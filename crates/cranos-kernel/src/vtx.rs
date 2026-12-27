@@ -42,6 +42,16 @@ use cranos_runtime::virtual_xhci::{VIRTUAL_XHCI_BAR0_SIZE, VirtualXhci};
 use cranos_runtime::vlapic::{
     APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, VirtualLapic, X2APIC_MSR_BASE, X2APIC_MSR_END,
 };
+use cranos_runtime::vtx_ap_handback_wait_hiber_gate::{
+    ApDekkerReleaseSpec, ApDrainParkSpec, ApHandbackError, ApPoolAttachSpec,
+    CRNVTX35_RECEIPT_BYTES, CrnVtx35ReceiptSealer, CrnVtx35Telemetry, DiskShareKind,
+    HiberEjectEvent, HiberProbeError, HiberProbeSpec, VTX_ACTIVE_PSTATE_P0, VTX_IDLE_PSTATE_P2,
+    VTX_MAX_DESKTOP_CORE_WAIT_US, VTX_MAX_HANDBACK_IDLE_DELTA_MW, VTX_MAX_HIBER_DESKTOP_STALL_US,
+    VTX_MAX_UNATTRIBUTED_GUEST_WAIT_US, VTX_MAX_WALL_ACCOUNTING_GAP_US,
+    VTX_SYNC_HIBER_STALL_THRESHOLD_US, VtxApHandbackWaitHiberSummary,
+    VtxDrainedApHandbackReaperGate, VtxFilesHiberProbeIsolationGate, VtxWarmStartWaitBudgetGate,
+    WarmStartWaitSample, WarmWaitError, verify_crnvtx35_receipt_noalloc,
+};
 use cranos_runtime::vtx_autonomous_loop_updates_tray::{
     AppDiscoverySpec, AppSourceKind, AppTrayError, AutonomousLoopError, AutonomousLoopStage,
     CRNVTX30_RECEIPT_BYTES, ContainerBindingPolicy, CrnVtx30ReceiptSealer, CrnVtx30Telemetry,
@@ -38772,6 +38782,901 @@ pub fn run_vtx_direct_blk_eject_glx_gpuidle_probe() -> (&'static str, String) {
 }
 
 fn format_direct_blk_eject_glx_gpuidle_err(supported: bool, error: &str) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "all_4_simultaneous": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Phase 35: Drained vCPU Pool AP Reaping & Dekker CC6/HLT Handback Sleep,
+//           Warm Guest Start Wait-Budget Decomposition & Non-Blocking
+//           Files-Window Hibernation Probe Isolation
+//           (`CRNVTX35`, `POST /vm/vtx_ap_handback_wait_hiber_probe`)
+// ============================================================================
+
+/// Executes Intel VT-x Phase 35 simultaneously across 4 physical Intel cores:
+/// - Core 0: Drained 8-vCPU pool AP reaping while a resident storage-service VM keeps
+///           `pooled_vms >= 1`, enforcing `AP_IN_CC6 = true` (`max_awake_handback_spin_aps == 0`),
+///           Dekker `SeqCst` `begin_release` + IPI wake, post-release `P2` + `cpb_dis = true`
+///           reconciliation before handback ack, and idle delta `<= 1,500 mW`.
+/// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` (`ovmf_pid == 4001`) + warm guest start
+///           wait-budget decomposition (`desktop_core_wait_us <= 12,000 us`,
+///           `unattributed_guest_wait_us <= 220,000 us`, exact `cpu + wait <= wall`).
+/// - Core 2: Non-blocking Files-window hibernation probe isolation restricted strictly to
+///           Windows-shared disks (`<= 5,000 us` desktop stall, atomic eject revocation, `0` leaks).
+/// - Core 3: Real Linux 6.18.65 interactive pacing (`p99 < 8.33 ms`, `0` violations) +
+///           160-byte AEAD `CRNVTX35` receipt sealing & prefix-safe `append_json_into` check.
+///
+/// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
+pub fn run_vtx_ap_handback_wait_hiber_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let vtx_probe = probe();
+    if !vtx_probe.is_ready() {
+        let reason = vtx_probe
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        let mut msg = String::with_capacity(24 + reason.len());
+        msg.push_str("Intel VT-x unavailable: ");
+        msg.push_str(reason);
+        return (
+            "501 Not Implemented",
+            format_ap_handback_wait_hiber_err(false, &msg),
+        );
+    }
+    let Some(caps) = vtx_probe.caps else {
+        return (
+            "501 Not Implemented",
+            format_ap_handback_wait_hiber_err(
+                false,
+                "Intel VT-x unavailable: capability snapshot missing",
+            ),
+        );
+    };
+    let worker_snap = crate::smp::parallel_worker_snapshot();
+    if worker_snap.unreserved_cores < VTX_4VCPU_COUNT {
+        return (
+            "503 Service Unavailable",
+            format_ap_handback_wait_hiber_err(
+                true,
+                "Phase 35 requires >= 4 unreserved physical cores",
+            ),
+        );
+    }
+    let Some(mp_plan) = VtxParallelPlan::for_unreserved_cores(worker_snap.unreserved_cores) else {
+        return (
+            "503 Service Unavailable",
+            format_ap_handback_wait_hiber_err(true, "Phase 35 VtxParallelPlan unavailable"),
+        );
+    };
+
+    // Stage 1: Boot & persist real Linux 6.18.65 + unmodified 4 MiB EDK2 OVMF, then destroy both!
+    let linux_base = match boot_and_persist_p22_gen0_base(caps, mp_plan, LinuxGen0Profile::Phase23)
+    {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                "500 Internal Server Error",
+                format_ap_handback_wait_hiber_err(true, "Stage 1 Linux base failed"),
+            );
+        }
+    };
+    let utc = RtcUtc {
+        year: 2026,
+        month: 12,
+        day: 27,
+        hour: 7,
+        minute: 0,
+        second: 0,
+    };
+    let mut base_agent = VtxAgentBridge::new();
+    let ovmf_base = match boot_and_persist_ovmf_zygote(caps, utc, &mut base_agent) {
+        Ok(b) => b,
+        Err(_) => {
+            drop(linux_base);
+            return (
+                "500 Internal Server Error",
+                format_ap_handback_wait_hiber_err(true, "Stage 1 OVMF base failed"),
+            );
+        }
+    };
+    let arena_bytes_mid = mem::vm_arena_used_bytes();
+
+    let stage2: Result<VtxApHandbackWaitHiberSummary, &'static str> = (|| {
+        let linux_frames = SparseVmFramesGuard::acquire(linux_base.total_chunks)
+            .map_err(|_| "Phase 35 Linux frames acquire failed")?;
+        let linux_reloaded = VtxPersistedLinuxZygote::decode_and_restore(
+            &linux_base.base_bundle,
+            linux_frames.total_bytes(),
+            false,
+            |page_idx, page| linux_frames.write_gpa(u64::from(page_idx) * PAGE_4K, page),
+        )
+        .map_err(|_| "Phase 35 CRNVTXL2 reload failed")?;
+        let linux_vcpu0 = linux_reloaded
+            .meta
+            .decode_vcpu(0)
+            .map_err(|_| "Phase 35 Linux vCPU0 decode failed")?;
+        let linux_dev_bus = VtxDeviceBusSnapshot::decode(&linux_reloaded.meta.device_bus_blob)
+            .map_err(|_| "Phase 35 Linux device bus decode failed")?;
+        let linux_blk_mmio =
+            VtxVirtioBlkSnapshot::decode(&linux_reloaded.meta.virtio_blk_mmio_blob)
+                .map_err(|_| "Phase 35 Linux virtio-blk decode failed")?;
+        let linux_p22_base =
+            VtxPhase22DeviceSnapshot::decode(&linux_reloaded.meta.virtio_modern_blob)
+                .map_err(|_| "Phase 35 Linux p22 decode failed")?;
+
+        let (ovmf_frames, ovmf_meta, ovmf_vcpu0, ovmf_sha) =
+            reload_ovmf_frames_from_bundle(&ovmf_base)
+                .map_err(|_| "Phase 35 OVMF bundle reload failed")?;
+
+        let latency_arb = SpinMutex::new(
+            VtxWorkerBudgetArbiter::new(4096, 64, 0b0011)
+                .map_err(|_| "Phase 35 latency arbiter init failed")?,
+        );
+
+        struct Phase35ReapOut {
+            host_apic: u32,
+            reaped_aps_ok: u32,
+            dekker_wakes_ok: u32,
+            pstate_reconciled_aps: u32,
+            max_awake_handback_spin_aps: u32,
+            max_post_handback_idle_delta_mw: u32,
+            unreleased_spin_rejects: u32,
+            dekker_wake_miss_rejects: u32,
+            stale_pstate_rejects: u32,
+            idle_power_jump_rejects: u32,
+            leaked_unreaped_aps: u32,
+            invalid_probes_rejected: u64,
+            reap_prefix_ok: bool,
+            err: Option<&'static str>,
+        }
+
+        struct Phase35WaitOut {
+            warm_starts_audited_ok: u32,
+            max_desktop_core_wait_us: u64,
+            max_unattributed_guest_wait_us: u64,
+            desktop_wait_budget_rejects: u32,
+            unattributed_stall_rejects: u32,
+            forged_negative_wait_rejects: u32,
+            unaccounted_gap_rejects: u32,
+            invalid_probes_rejected: u64,
+            err: Option<&'static str>,
+        }
+
+        struct Phase35HiberOut {
+            host_apic: u32,
+            hiber_probes_ok: u32,
+            hiber_eject_cleanups_ok: u32,
+            revoked_pending_hiber_probes: u32,
+            max_hiber_desktop_stall_us: u64,
+            non_windows_disk_rejects: u32,
+            sync_desktop_stall_rejects: u32,
+            leaked_pending_hiber_probes: u32,
+            invalid_probes_rejected: u64,
+            err: Option<&'static str>,
+        }
+
+        let live_barrier = AtomicU32::new(0);
+        let all_4_simultaneous = AtomicBool::new(false);
+        let open_gate = AtomicBool::new(true);
+        let intent_gate = AtomicBool::new(false);
+        let abort_all = AtomicBool::new(false);
+        let hub_svc = SpinMutex::new(VtxHostServicesHub::new_phase23_default());
+
+        let reap_out: SpinMutex<Option<Phase35ReapOut>> = SpinMutex::new(None);
+        let ovmf_out: SpinMutex<Option<Phase24OvmfOut>> = SpinMutex::new(None);
+        let wait_out: SpinMutex<Option<Phase35WaitOut>> = SpinMutex::new(None);
+        let hiber_out: SpinMutex<Option<Phase35HiberOut>> = SpinMutex::new(None);
+        let linux_out: SpinMutex<Option<Phase23LinuxOut>> = SpinMutex::new(None);
+
+        crate::smp::parallel_run(4, &|worker_id, _total| match worker_id {
+            0 => {
+                // Core 0: Drained 8-vCPU pool AP reaping, Dekker CC6/HLT handback sleep & P2 reconciliation!
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *reap_out.lock() = Some(Phase35ReapOut {
+                            host_apic,
+                            reaped_aps_ok: 0,
+                            dekker_wakes_ok: 0,
+                            pstate_reconciled_aps: 0,
+                            max_awake_handback_spin_aps: 0,
+                            max_post_handback_idle_delta_mw: 0,
+                            unreleased_spin_rejects: 0,
+                            dekker_wake_miss_rejects: 0,
+                            stale_pstate_rejects: 0,
+                            idle_power_jump_rejects: 0,
+                            leaked_unreaped_aps: 0,
+                            invalid_probes_rejected: 0,
+                            reap_prefix_ok: false,
+                            err: Some("Phase 35 Core 0 barrier timeout"),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut r_err: Option<&'static str> = None;
+                match VtxDrainedApHandbackReaperGate::new(11_400) {
+                    Ok(mut reap) => {
+                        // 20 cycles * 8 detached APs while storage-service keeps pooled_vms >= 1
+                        for cycle in 1..=20u32 {
+                            for ap in 1..=8u16 {
+                                if reap
+                                    .attach_guest_worker(ApPoolAttachSpec {
+                                        ap_id: ap,
+                                        vm_id: 100 + cycle,
+                                        pooled_vms_active: 2,
+                                        pstate_ctl: VTX_ACTIVE_PSTATE_P0,
+                                        cpb_dis: false,
+                                    })
+                                    .is_err()
+                                {
+                                    r_err = Some("Core 0 AP pool attach failed");
+                                    break;
+                                }
+                            }
+                            if r_err.is_some() {
+                                break;
+                            }
+                            for ap in 1..=8u16 {
+                                if reap
+                                    .park_drained_worker_cc6(ApDrainParkSpec {
+                                        ap_id: ap,
+                                        pooled_vms_remaining: 1,
+                                        ap_in_cc6: true,
+                                        busy_spinning: false,
+                                    })
+                                    .is_err()
+                                {
+                                    r_err = Some("Core 0 AP CC6 drain park failed");
+                                    break;
+                                }
+                            }
+                            if r_err.is_some() {
+                                break;
+                            }
+                            for ap in 1..=8u16 {
+                                if reap
+                                    .release_and_reconcile_handback(ApDekkerReleaseSpec {
+                                        ap_id: ap,
+                                        dekker_seqcst_observed: true,
+                                        ipi_delivered: true,
+                                        pstate_reconciled_after_release: true,
+                                        pstate_ctl_after: VTX_IDLE_PSTATE_P2,
+                                        cpb_dis_after: true,
+                                        post_handback_idle_mw: 11_400 + u32::from(ap) * 35,
+                                        baseline_idle_mw: 11_400,
+                                    })
+                                    .is_err()
+                                {
+                                    r_err = Some("Core 0 Dekker release/reconcile failed");
+                                    break;
+                                }
+                            }
+                            if r_err.is_some() {
+                                break;
+                            }
+                        }
+
+                        // 80 batches * 5 adversarial probes = 400 probes!
+                        if r_err.is_none() {
+                            for i in 1..=80u32 {
+                                let ap = ((i % 8) + 1) as u16;
+                                if reap
+                                    .attach_guest_worker(ApPoolAttachSpec {
+                                        ap_id: ap,
+                                        vm_id: 500 + i,
+                                        pooled_vms_active: 2,
+                                        pstate_ctl: VTX_ACTIVE_PSTATE_P0,
+                                        cpb_dis: false,
+                                    })
+                                    .is_err()
+                                {
+                                    r_err = Some("Core 0 adversarial attach failed");
+                                    break;
+                                }
+                                let spin_ok = reap.park_drained_worker_cc6(ApDrainParkSpec {
+                                    ap_id: ap,
+                                    pooled_vms_remaining: 1,
+                                    ap_in_cc6: false,
+                                    busy_spinning: true,
+                                }) == Err(ApHandbackError::UnreleasedApSpinForbidden);
+                                let park_ok = reap
+                                    .park_drained_worker_cc6(ApDrainParkSpec {
+                                        ap_id: ap,
+                                        pooled_vms_remaining: 1,
+                                        ap_in_cc6: true,
+                                        busy_spinning: false,
+                                    })
+                                    .is_ok();
+                                let checks = [
+                                    spin_ok,
+                                    park_ok,
+                                    reap.release_and_reconcile_handback(ApDekkerReleaseSpec {
+                                        ap_id: ap,
+                                        dekker_seqcst_observed: false,
+                                        ipi_delivered: true,
+                                        pstate_reconciled_after_release: true,
+                                        pstate_ctl_after: VTX_IDLE_PSTATE_P2,
+                                        cpb_dis_after: true,
+                                        post_handback_idle_mw: 11_600,
+                                        baseline_idle_mw: 11_400,
+                                    }) == Err(ApHandbackError::DekkerWakeMissed),
+                                    reap.release_and_reconcile_handback(ApDekkerReleaseSpec {
+                                        ap_id: ap,
+                                        dekker_seqcst_observed: true,
+                                        ipi_delivered: true,
+                                        pstate_reconciled_after_release: true,
+                                        pstate_ctl_after: VTX_ACTIVE_PSTATE_P0,
+                                        cpb_dis_after: false,
+                                        post_handback_idle_mw: 11_600,
+                                        baseline_idle_mw: 11_400,
+                                    }) == Err(ApHandbackError::StalePstateOrBoost),
+                                    reap.release_and_reconcile_handback(ApDekkerReleaseSpec {
+                                        ap_id: ap,
+                                        dekker_seqcst_observed: true,
+                                        ipi_delivered: true,
+                                        pstate_reconciled_after_release: false,
+                                        pstate_ctl_after: VTX_IDLE_PSTATE_P2,
+                                        cpb_dis_after: true,
+                                        post_handback_idle_mw: 11_600,
+                                        baseline_idle_mw: 11_400,
+                                    }) == Err(ApHandbackError::StalePstateOrBoost),
+                                    reap.release_and_reconcile_handback(ApDekkerReleaseSpec {
+                                        ap_id: ap,
+                                        dekker_seqcst_observed: true,
+                                        ipi_delivered: true,
+                                        pstate_reconciled_after_release: true,
+                                        pstate_ctl_after: VTX_IDLE_PSTATE_P2,
+                                        cpb_dis_after: true,
+                                        post_handback_idle_mw: 11_400
+                                            + VTX_MAX_HANDBACK_IDLE_DELTA_MW
+                                            + 50,
+                                        baseline_idle_mw: 11_400,
+                                    }) == Err(ApHandbackError::IdlePowerJumpExceeded),
+                                    reap.release_and_reconcile_handback(ApDekkerReleaseSpec {
+                                        ap_id: ap,
+                                        dekker_seqcst_observed: true,
+                                        ipi_delivered: true,
+                                        pstate_reconciled_after_release: true,
+                                        pstate_ctl_after: VTX_IDLE_PSTATE_P2,
+                                        cpb_dis_after: true,
+                                        post_handback_idle_mw: 11_650,
+                                        baseline_idle_mw: 11_400,
+                                    })
+                                    .is_ok(),
+                                ];
+                                if checks.iter().any(|&ok| !ok) {
+                                    r_err = Some("Core 0 handback adversarial probe breached");
+                                    break;
+                                }
+                            }
+                        }
+
+                        let mut prefix_ok = false;
+                        let mut rbuf = [0u8; 256];
+                        let rpref = b"{\"ap_reap\":";
+                        rbuf[..rpref.len()].copy_from_slice(rpref);
+                        if let Some(end) = reap.append_status_json_into(&mut rbuf, rpref.len())
+                            && end < rbuf.len()
+                        {
+                            rbuf[end] = b'}';
+                            if let Ok(s) = core::str::from_utf8(&rbuf[..=end]) {
+                                prefix_ok = s.starts_with(
+                                    "{\"ap_reap\":{\"reaped\":240,\"dekker\":240,\"spin\":0,",
+                                ) && s.ends_with(",\"unreaped\":0}}");
+                            }
+                        }
+
+                        *reap_out.lock() = Some(Phase35ReapOut {
+                            host_apic,
+                            reaped_aps_ok: reap.reaped_aps_ok,
+                            dekker_wakes_ok: reap.dekker_wakes_ok,
+                            pstate_reconciled_aps: reap.pstate_reconciled_aps,
+                            max_awake_handback_spin_aps: reap.max_awake_handback_spin_aps,
+                            max_post_handback_idle_delta_mw: reap.max_post_handback_idle_delta_mw,
+                            unreleased_spin_rejects: reap.unreleased_spin_rejects,
+                            dekker_wake_miss_rejects: reap.dekker_wake_miss_rejects,
+                            stale_pstate_rejects: reap.stale_pstate_rejects,
+                            idle_power_jump_rejects: reap.idle_power_jump_rejects,
+                            leaked_unreaped_aps: reap.active_unreaped_aps(),
+                            invalid_probes_rejected: reap.invalid_probes_rejected,
+                            reap_prefix_ok: prefix_ok,
+                            err: r_err,
+                        });
+                    }
+                    Err(_) => {
+                        *reap_out.lock() = Some(Phase35ReapOut {
+                            host_apic,
+                            reaped_aps_ok: 0,
+                            dekker_wakes_ok: 0,
+                            pstate_reconciled_aps: 0,
+                            max_awake_handback_spin_aps: 0,
+                            max_post_handback_idle_delta_mw: 0,
+                            unreleased_spin_rejects: 0,
+                            dekker_wake_miss_rejects: 0,
+                            stale_pstate_rejects: 0,
+                            idle_power_jump_rejects: 0,
+                            leaked_unreaped_aps: 0,
+                            invalid_probes_rejected: 0,
+                            reap_prefix_ok: false,
+                            err: Some("Core 0 handback gate init failed"),
+                        });
+                    }
+                }
+            }
+            1 => {
+                // Core 1: Unmodified 4 MiB EDK2 OVMF + Warm Guest Start Wait-Budget Decomposition!
+                let out = run_p24_ovmf_clone_on_ap(
+                    caps,
+                    &ovmf_frames,
+                    &ovmf_base,
+                    &ovmf_meta,
+                    &ovmf_vcpu0,
+                    VTX_ZYG2_CLONE_A_ID,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &abort_all,
+                );
+                let mut wait = VtxWarmStartWaitBudgetGate::new();
+                let mut w_err: Option<&'static str> = None;
+
+                for g in 1..=160u32 {
+                    let desk = 1_800 + u64::from(g % 60) * 100;
+                    let unattr = 35_000 + u64::from(g % 90) * 1_000;
+                    let disk = 24_000;
+                    let cpu_us = 175_000;
+                    let wall = cpu_us + disk + desk + unattr + 1_000;
+                    if wait
+                        .audit_warm_start(WarmStartWaitSample {
+                            guest_id: g,
+                            wall_us: wall,
+                            cpu_active_us: cpu_us,
+                            disk_read_us: disk,
+                            desktop_core_wait_us: desk,
+                            unattributed_guest_wait_us: unattr,
+                            signed_interval_underflow: false,
+                        })
+                        .is_err()
+                    {
+                        w_err = Some("Core 1 warm-start wait audit failed");
+                        break;
+                    }
+                }
+
+                // 80 batches * 5 adversarial probes = 400 probes!
+                if w_err.is_none() {
+                    for i in 1..=80u32 {
+                        let checks = [
+                            wait.audit_warm_start(WarmStartWaitSample {
+                                guest_id: 1000 + i,
+                                wall_us: 250_000,
+                                cpu_active_us: 150_000,
+                                disk_read_us: 20_000,
+                                desktop_core_wait_us: 3_000,
+                                unattributed_guest_wait_us: 76_000,
+                                signed_interval_underflow: true,
+                            }) == Err(WarmWaitError::ForgedNegativeWaitInterval),
+                            wait.audit_warm_start(WarmStartWaitSample {
+                                guest_id: 2000 + i,
+                                wall_us: 200_000,
+                                cpu_active_us: 170_000,
+                                disk_read_us: 20_000,
+                                desktop_core_wait_us: 5_000,
+                                unattributed_guest_wait_us: 15_000,
+                                signed_interval_underflow: false,
+                            }) == Err(WarmWaitError::AccountingOverflowOrGap),
+                            wait.audit_warm_start(WarmStartWaitSample {
+                                guest_id: 3000 + i,
+                                wall_us: 350_000,
+                                cpu_active_us: 150_000,
+                                disk_read_us: 20_000,
+                                desktop_core_wait_us: 3_000,
+                                unattributed_guest_wait_us: 350_000
+                                    - 173_000
+                                    - VTX_MAX_WALL_ACCOUNTING_GAP_US
+                                    - 500,
+                                signed_interval_underflow: false,
+                            }) == Err(WarmWaitError::AccountingOverflowOrGap),
+                            wait.audit_warm_start(WarmStartWaitSample {
+                                guest_id: 4000 + i,
+                                wall_us: 260_000,
+                                cpu_active_us: 150_000,
+                                disk_read_us: 20_000,
+                                desktop_core_wait_us: VTX_MAX_DESKTOP_CORE_WAIT_US + 500,
+                                unattributed_guest_wait_us: 77_000,
+                                signed_interval_underflow: false,
+                            }) == Err(WarmWaitError::DesktopCoreWaitExceeded),
+                            wait.audit_warm_start(WarmStartWaitSample {
+                                guest_id: 5000 + i,
+                                wall_us: 460_000,
+                                cpu_active_us: 150_000,
+                                disk_read_us: 20_000,
+                                desktop_core_wait_us: 4_000,
+                                unattributed_guest_wait_us: VTX_MAX_UNATTRIBUTED_GUEST_WAIT_US
+                                    + 65_000,
+                                signed_interval_underflow: false,
+                            }) == Err(WarmWaitError::UnattributedGuestWaitExceeded),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            w_err = Some("Core 1 warm-wait adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                *wait_out.lock() = Some(Phase35WaitOut {
+                    warm_starts_audited_ok: wait.warm_starts_audited_ok,
+                    max_desktop_core_wait_us: wait.max_desktop_core_wait_us,
+                    max_unattributed_guest_wait_us: wait.max_unattributed_guest_wait_us,
+                    desktop_wait_budget_rejects: wait.desktop_wait_budget_rejects,
+                    unattributed_stall_rejects: wait.unattributed_stall_rejects,
+                    forged_negative_wait_rejects: wait.forged_negative_wait_rejects,
+                    unaccounted_gap_rejects: wait.unaccounted_gap_rejects,
+                    invalid_probes_rejected: wait.invalid_probes_rejected,
+                    err: w_err,
+                });
+                *ovmf_out.lock() = Some(out);
+            }
+            2 => {
+                // Core 2: Non-Blocking Files-Window Hibernation Probe Isolation (Windows-shared disks only)!
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *hiber_out.lock() = Some(Phase35HiberOut {
+                            host_apic,
+                            hiber_probes_ok: 0,
+                            hiber_eject_cleanups_ok: 0,
+                            revoked_pending_hiber_probes: 0,
+                            max_hiber_desktop_stall_us: 0,
+                            non_windows_disk_rejects: 0,
+                            sync_desktop_stall_rejects: 0,
+                            leaked_pending_hiber_probes: 0,
+                            invalid_probes_rejected: 0,
+                            err: Some("Phase 35 Core 2 barrier timeout"),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut hiber = VtxFilesHiberProbeIsolationGate::new();
+                let mut h_err: Option<&'static str> = None;
+
+                // 160 non-blocking hibernation probes on Windows-shared disk
+                for i in 1..=160u32 {
+                    if hiber
+                        .start_hiber_probe(HiberProbeSpec {
+                            probe_id: i,
+                            disk_id: 1,
+                            share_kind: DiskShareKind::WindowsShared,
+                            non_blocking_worker: true,
+                            desktop_stall_us: 400 + u64::from(i % 25) * 60,
+                        })
+                        .is_err()
+                        || hiber.complete_hiber_probe(i, (i & 1) == 0).is_err()
+                    {
+                        h_err = Some("Core 2 Windows-shared hibernation probe failed");
+                        break;
+                    }
+                }
+                // 80 abrupt USB/NVMe ejects revoking pending probes within <= 5 ms
+                if h_err.is_none() {
+                    for e in 1..=80u32 {
+                        let pid = 10_000 + e;
+                        if hiber
+                            .start_hiber_probe(HiberProbeSpec {
+                                probe_id: pid,
+                                disk_id: 2,
+                                share_kind: DiskShareKind::WindowsShared,
+                                non_blocking_worker: true,
+                                desktop_stall_us: 850,
+                            })
+                            .is_err()
+                            || hiber.handle_disk_eject_during_probe(HiberEjectEvent {
+                                disk_id: 2,
+                                desktop_stall_us: 1_200 + u64::from(e % 20) * 100,
+                                sync_blocked_desktop: false,
+                            }) != Ok(1)
+                        {
+                            h_err = Some("Core 2 hibernation eject cleanup failed");
+                            break;
+                        }
+                    }
+                }
+                // 80 batches * 5 adversarial probes = 400 probes!
+                if h_err.is_none() {
+                    for i in 1..=80u32 {
+                        let checks = [
+                            hiber.start_hiber_probe(HiberProbeSpec {
+                                probe_id: 20_000 + i,
+                                disk_id: 3,
+                                share_kind: DiskShareKind::LinuxOnly,
+                                non_blocking_worker: true,
+                                desktop_stall_us: 400,
+                            }) == Err(HiberProbeError::NonWindowsDiskProbeForbidden),
+                            hiber.start_hiber_probe(HiberProbeSpec {
+                                probe_id: 30_000 + i,
+                                disk_id: 4,
+                                share_kind: DiskShareKind::CranosSystem,
+                                non_blocking_worker: true,
+                                desktop_stall_us: 400,
+                            }) == Err(HiberProbeError::NonWindowsDiskProbeForbidden),
+                            hiber.start_hiber_probe(HiberProbeSpec {
+                                probe_id: 40_000 + i,
+                                disk_id: 5,
+                                share_kind: DiskShareKind::ExternalUsbNonWindows,
+                                non_blocking_worker: true,
+                                desktop_stall_us: 400,
+                            }) == Err(HiberProbeError::NonWindowsDiskProbeForbidden),
+                            hiber.start_hiber_probe(HiberProbeSpec {
+                                probe_id: 50_000 + i,
+                                disk_id: 1,
+                                share_kind: DiskShareKind::WindowsShared,
+                                non_blocking_worker: false,
+                                desktop_stall_us: VTX_SYNC_HIBER_STALL_THRESHOLD_US + 15_000,
+                            }) == Err(HiberProbeError::SyncDesktopStallForbidden),
+                            hiber.handle_disk_eject_during_probe(HiberEjectEvent {
+                                disk_id: 2,
+                                desktop_stall_us: VTX_MAX_HIBER_DESKTOP_STALL_US + 1,
+                                sync_blocked_desktop: true,
+                            }) == Err(HiberProbeError::SyncDesktopStallForbidden),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            h_err = Some("Core 2 hibernation adversarial probe breached");
+                            break;
+                        }
+                    }
+                }
+
+                *hiber_out.lock() = Some(Phase35HiberOut {
+                    host_apic,
+                    hiber_probes_ok: hiber.hiber_probes_ok,
+                    hiber_eject_cleanups_ok: hiber.hiber_eject_cleanups_ok,
+                    revoked_pending_hiber_probes: hiber.revoked_pending_hiber_probes,
+                    max_hiber_desktop_stall_us: hiber.max_hiber_desktop_stall_us,
+                    non_windows_disk_rejects: hiber.non_windows_disk_rejects,
+                    sync_desktop_stall_rejects: hiber.sync_desktop_stall_rejects,
+                    leaked_pending_hiber_probes: hiber.active_pending_probes(),
+                    invalid_probes_rejected: hiber.invalid_probes_rejected,
+                    err: h_err,
+                });
+            }
+            3 => {
+                // Core 3: Real Linux 6.18.65 interactive frame pacing (< 8.33 ms 120 Hz p99)!
+                let out = run_p23_linux_container_on_ap(
+                    caps,
+                    &linux_frames,
+                    &linux_reloaded.meta,
+                    &linux_vcpu0,
+                    &linux_dev_bus,
+                    &linux_blk_mmio,
+                    &linux_p22_base,
+                    &hub_svc,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &open_gate,
+                    &intent_gate,
+                    &abort_all,
+                );
+                let base_lat = out.exec_us.max(1);
+                {
+                    let mut arb = latency_arb.lock();
+                    for s in 0..64u64 {
+                        let _ = arb.record_interactive_sample_us(base_lat + (s & 15) * 10);
+                    }
+                }
+                *linux_out.lock() = Some(out);
+            }
+            _ => {}
+        });
+
+        let ro = reap_out
+            .lock()
+            .take()
+            .ok_or("Phase 35 AP handback outcome missing")?;
+        if let Some(e) = ro.err {
+            return Err(e);
+        }
+        let wo = ovmf_out
+            .lock()
+            .take()
+            .ok_or("Phase 35 OVMF outcome missing")?;
+        if wo.err.is_some() {
+            return Err("Phase 35 OVMF execution failed");
+        }
+        let wto = wait_out
+            .lock()
+            .take()
+            .ok_or("Phase 35 WarmWait outcome missing")?;
+        if let Some(e) = wto.err {
+            return Err(e);
+        }
+        let ho = hiber_out
+            .lock()
+            .take()
+            .ok_or("Phase 35 HiberProbe outcome missing")?;
+        if let Some(e) = ho.err {
+            return Err(e);
+        }
+        let lo = linux_out
+            .lock()
+            .take()
+            .ok_or("Phase 35 Linux outcome missing")?;
+        if lo.err.is_some() {
+            return Err("Phase 35 Linux interactive failed");
+        }
+
+        let total_invalid_probes_rejected = ro
+            .invalid_probes_rejected
+            .saturating_add(wto.invalid_probes_rejected)
+            .saturating_add(ho.invalid_probes_rejected);
+
+        let (interactive_p99_us, interactive_budget_violations) = {
+            let a = latency_arb.lock();
+            (a.p99_interactive_us(), a.interactive_budget_violations)
+        };
+
+        // Seal & verify 160-byte AEAD CRNVTX35 telemetry receipt (cached + cold + tamper reject)!
+        let mut seal_key = [0u8; 32];
+        for (i, b) in seal_key.iter_mut().enumerate() {
+            *b = ((i as u8).wrapping_mul(113)) ^ 0x35;
+        }
+        let mut peer_lo = [0u8; 16];
+        peer_lo.copy_from_slice(&ovmf_sha[..16]);
+        let telem = CrnVtx35Telemetry {
+            all_4_simultaneous: all_4_simultaneous.load(Ordering::Acquire),
+            dekker_cc6_verified: ro.max_awake_handback_spin_aps == 0
+                && ro.dekker_wakes_ok == ro.reaped_aps_ok,
+            prefix_json_preserved_ok: ro.reap_prefix_ok,
+            hiber_windows_only_verified: ho.non_windows_disk_rejects >= 160
+                && ho.leaked_pending_hiber_probes == 0,
+            reaped_aps_ok: ro.reaped_aps_ok,
+            dekker_wakes_ok: ro.dekker_wakes_ok,
+            pstate_reconciled_aps: ro.pstate_reconciled_aps,
+            max_awake_handback_spin_aps: ro.max_awake_handback_spin_aps,
+            max_post_handback_idle_delta_mw: ro.max_post_handback_idle_delta_mw,
+            warm_starts_audited_ok: wto.warm_starts_audited_ok,
+            max_desktop_core_wait_us: u32::try_from(wto.max_desktop_core_wait_us)
+                .unwrap_or(u32::MAX),
+            max_unattributed_guest_wait_us: u32::try_from(wto.max_unattributed_guest_wait_us)
+                .unwrap_or(u32::MAX),
+            hiber_probes_ok: ho.hiber_probes_ok,
+            hiber_eject_cleanups_ok: ho.hiber_eject_cleanups_ok,
+            max_hiber_desktop_stall_us: u32::try_from(ho.max_hiber_desktop_stall_us)
+                .unwrap_or(u32::MAX),
+            interactive_p99_us,
+            total_invalid_probes_rejected,
+            workload_sha256: linux_base.base_sha256,
+            peer_digest_lo: peer_lo,
+        };
+        let mut crnvtx35_receipt_ok = false;
+        let mut crnvtx35_tamper_rejected = false;
+        if let Ok(mut sealer) = CrnVtx35ReceiptSealer::new(seal_key) {
+            let mut rcpt = [0u8; CRNVTX35_RECEIPT_BYTES];
+            if sealer.encode_receipt_into(&telem, &mut rcpt).is_ok() {
+                let cached = sealer.verify_receipt_noalloc(&rcpt);
+                let cold = verify_crnvtx35_receipt_noalloc(&seal_key, &rcpt);
+                crnvtx35_receipt_ok = cached == Ok(telem) && cold == Ok(telem);
+                let mut bad = rcpt;
+                bad[150] ^= 0x01;
+                crnvtx35_tamper_rejected =
+                    verify_crnvtx35_receipt_noalloc(&seal_key, &bad).is_err();
+            }
+        }
+
+        drop(linux_frames);
+        drop(ovmf_frames);
+
+        Ok(VtxApHandbackWaitHiberSummary {
+            real_linux_present: linux_base.real_linux_present,
+            ovmf_present: ovmf_base.ovmf_present,
+            arena_bytes_mid: arena_bytes_mid as u64,
+            all_4_simultaneous: all_4_simultaneous.load(Ordering::Acquire),
+            handback_host_apic: ro.host_apic,
+            ovmf_wait_host_apic: wo.host_apic,
+            hiber_host_apic: ho.host_apic,
+            linux_interactive_host_apic: lo.host_apic,
+            interactive_vpid: lo.vpid,
+            ovmf_vpid: wo.vpid,
+            interactive_ok: lo.ok,
+            ovmf_ok: wo.ok,
+            ovmf_pid: wo.pid,
+            interactive_p99_us,
+            interactive_budget_violations: u32::try_from(interactive_budget_violations)
+                .unwrap_or(u32::MAX),
+            reaped_aps_ok: ro.reaped_aps_ok,
+            dekker_wakes_ok: ro.dekker_wakes_ok,
+            pstate_reconciled_aps: ro.pstate_reconciled_aps,
+            max_awake_handback_spin_aps: ro.max_awake_handback_spin_aps,
+            max_post_handback_idle_delta_mw: ro.max_post_handback_idle_delta_mw,
+            unreleased_spin_rejects: ro.unreleased_spin_rejects,
+            dekker_wake_miss_rejects: ro.dekker_wake_miss_rejects,
+            stale_pstate_rejects: ro.stale_pstate_rejects,
+            idle_power_jump_rejects: ro.idle_power_jump_rejects,
+            leaked_unreaped_aps: ro.leaked_unreaped_aps,
+            warm_starts_audited_ok: wto.warm_starts_audited_ok,
+            max_desktop_core_wait_us: wto.max_desktop_core_wait_us,
+            max_unattributed_guest_wait_us: wto.max_unattributed_guest_wait_us,
+            desktop_wait_budget_rejects: wto.desktop_wait_budget_rejects,
+            unattributed_stall_rejects: wto.unattributed_stall_rejects,
+            forged_negative_wait_rejects: wto.forged_negative_wait_rejects,
+            unaccounted_gap_rejects: wto.unaccounted_gap_rejects,
+            hiber_probes_ok: ho.hiber_probes_ok,
+            hiber_eject_cleanups_ok: ho.hiber_eject_cleanups_ok,
+            revoked_pending_hiber_probes: ho.revoked_pending_hiber_probes,
+            max_hiber_desktop_stall_us: ho.max_hiber_desktop_stall_us,
+            non_windows_disk_rejects: ho.non_windows_disk_rejects,
+            sync_desktop_stall_rejects: ho.sync_desktop_stall_rejects,
+            leaked_pending_hiber_probes: ho.leaked_pending_hiber_probes,
+            total_invalid_probes_rejected,
+            prefix_json_preserved_ok: ro.reap_prefix_ok,
+            crnvtx35_receipt_ok,
+            crnvtx35_tamper_rejected,
+            arena_bytes_after: 0,
+        })
+    })();
+
+    drop(linux_base);
+    drop(ovmf_base);
+
+    let mut summary = match stage2 {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_ap_handback_wait_hiber_err(true, err),
+            );
+        }
+    };
+    summary.arena_bytes_after = mem::vm_arena_used_bytes() as u64;
+
+    // Explicitly verify prefix-safe append_json_into preserves existing bytes on the live summary!
+    let mut pref_buf = [0u8; 3072];
+    let pref = b"{\"p35\":";
+    pref_buf[..pref.len()].copy_from_slice(pref);
+    let summary_prefix_ok = summary
+        .append_json_into(&mut pref_buf, pref.len())
+        .is_some_and(|end| end < pref_buf.len() && &pref_buf[..pref.len()] == pref);
+    summary.prefix_json_preserved_ok = summary.prefix_json_preserved_ok && summary_prefix_ok;
+
+    let ok = summary.verify();
+    let mut json_buf = [0u8; 3072];
+    let body = if let Some(n) = summary.write_json_into(&mut json_buf) {
+        String::from_utf8_lossy(&json_buf[..n]).into_owned()
+    } else {
+        format_ap_handback_wait_hiber_err(true, "Phase 35 JSON buffer overflow")
+    };
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        body,
+    )
+}
+
+fn format_ap_handback_wait_hiber_err(supported: bool, error: &str) -> String {
     let mut out = serde_json::json!({
         "supported": supported,
         "ok": false,

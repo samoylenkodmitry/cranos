@@ -2,16 +2,20 @@
 
 use core::ffi::c_void;
 
-use cranos_boot_info::board_key::{self, ATTRIBUTES, BUFFER, BoardKey, Found, LEN, Retired, VENDOR, Variable};
+use cranos_boot_info::board_key::{
+    self, ATTRIBUTES, BUFFER, BoardKey, Found, LEN, Retired, VENDOR, Variable,
+};
 
 use crate::firmware_random;
 use crate::uefi::{BootServices, EFI_NOT_FOUND, EFI_SUCCESS, Guid, RuntimeServices, SystemTable};
 
-const GUID: Guid = Guid { data1: VENDOR.0, data2: VENDOR.1, data3: VENDOR.2, data4: VENDOR.3 };
-const NAME_UTF16: [u16; 15] = [
-    b'C' as u16, b'r' as u16, b'a' as u16, b'n' as u16, b'o' as u16, b's' as u16, b'B' as u16,
-    b'o' as u16, b'a' as u16, b'r' as u16, b'd' as u16, b'K' as u16, b'e' as u16, b'y' as u16, 0,
-];
+const GUID: Guid = Guid {
+    data1: VENDOR.0,
+    data2: VENDOR.1,
+    data3: VENDOR.2,
+    data4: VENDOR.3,
+};
+const NAME_UTF16: [u16; 15] = crate::uefi::utf16_const("CranosBoardKey");
 
 struct Firmware<'a>(&'a RuntimeServices);
 
@@ -35,7 +39,9 @@ impl Variable for Firmware<'_> {
 /// Reads the key of this computer. The first start makes it.
 pub fn obtain(bs: &BootServices, st: &SystemTable, retired: &[Retired]) -> BoardKey {
     // SAFETY: the firmware gives this table until the end of the boot services.
-    let Some(services) = (unsafe { st.runtime_services.as_ref() }) else { return BoardKey::NONE };
+    let Some(services) = (unsafe { st.runtime_services.as_ref() }) else {
+        return BoardKey::NONE;
+    };
     board_key::obtain(&mut Firmware(services), retired, || {
         let firmware = firmware_random(bs);
         let times = core::array::from_fn(|_| {

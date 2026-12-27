@@ -36,11 +36,15 @@ use uefi::{
 // Embedded higher-half bare-metal kernel ELF (set by scripts/build.sh).
 static KERNEL_ELF: &[u8] = include_bytes!(env!("CRANOS_KERNEL_ELF"));
 
+fn halt_forever() -> ! {
+    loop {
+        unsafe { asm!("hlt", options(nomem, nostack)) };
+    }
+}
+
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    loop {
-        unsafe { asm!("hlt") };
-    }
+    halt_forever()
 }
 
 fn find_firmware_tables(st: &SystemTable) -> (u64, u64) {
@@ -154,11 +158,10 @@ fn init_gop(bs: &BootServices) -> Result<FramebufferInfo, &'static str> {
         }
     }
 
-    if let Some(m) = best_mode {
-        let cur = unsafe { (*(*gop).mode).mode };
-        if m != cur {
-            let _ = unsafe { ((*gop).set_mode)(gop, m) };
-        }
+    if let Some(m) = best_mode
+        && m != current.mode
+    {
+        let _ = unsafe { ((*gop).set_mode)(gop, m) };
     }
 
     let mode = unsafe { (*gop).mode.as_ref() }.ok_or("missing active GOP mode")?;
@@ -227,13 +230,24 @@ fn dir_file_exists_u16(dir: *mut FileProtocol, name_u16: &[u16]) -> bool {
     }
 }
 
+struct BootFile(*mut FileProtocol);
+
+impl Drop for BootFile {
+    fn drop(&mut self) {
+        unsafe { ((*self.0).close)(self.0) };
+    }
+}
+
 fn read_dir_small_file_u16(dir: *mut FileProtocol, name_u16: &[u16], out: &mut [u8]) -> usize {
     let Some(file) = open_file_ro_u16(dir, name_u16) else {
         return 0;
     };
     let mut n = out.len();
-    let rd_st = unsafe { ((*file).read)(file, &mut n, out.as_mut_ptr() as *mut c_void) };
-    unsafe { ((*file).close)(file) };
+    let rd_st = unsafe {
+        let st = ((*file).read)(file, &mut n, out.as_mut_ptr() as *mut c_void);
+        ((*file).close)(file);
+        st
+    };
     if rd_st == EFI_SUCCESS && n > 0 { n } else { 0 }
 }
 
@@ -254,28 +268,27 @@ fn try_load_model_from_root(
         ("\\cranos\\model.gguf", &MODEL_CRANOS_UTF16),
     ];
     for &(cand, cand_u16) in CANDIDATES {
-        let Some(file) = open_file_ro_u16(root, cand_u16) else {
+        let Some(raw_file) = open_file_ro_u16(root, cand_u16) else {
             continue;
         };
+        let file = BootFile(raw_file);
         let mut info_buf = [0u8; 256];
         let mut info_size = info_buf.len();
         let gi_st = unsafe {
-            ((*file).get_info)(
-                file,
+            ((*file.0).get_info)(
+                file.0,
                 &FILE_INFO_ID,
                 &mut info_size,
                 info_buf.as_mut_ptr() as *mut c_void,
             )
         };
         if gi_st != EFI_SUCCESS {
-            unsafe { ((*file).close)(file) };
             continue;
         }
         let file_info =
             unsafe { core::ptr::read_unaligned(info_buf.as_ptr() as *const FileInfoHeader) };
         let file_size = file_info.file_size;
         if file_size == 0 {
-            unsafe { ((*file).close)(file) };
             continue;
         }
 
@@ -287,12 +300,11 @@ fn try_load_model_from_root(
 
         // 2 MiB-aligned allocation for optimal huge-page TLB behavior.
         let align = 2 * 1024 * 1024u64;
-        let pages = ((file_size + align + 4095) / 4096) as usize;
+        let pages = (file_size + align).div_ceil(4096) as usize;
         let mut raw_addr = 0u64;
         if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, &mut raw_addr)
             != EFI_SUCCESS
         {
-            unsafe { ((*file).close)(file) };
             continue;
         }
         let aligned = (raw_addr + align - 1) & !(align - 1);
@@ -302,8 +314,8 @@ fn try_load_model_from_root(
         while offset < file_size as usize {
             let mut chunk = (file_size as usize - offset).min(16 * 1024 * 1024);
             let rd_st = unsafe {
-                ((*file).read)(
-                    file,
+                ((*file.0).read)(
+                    file.0,
                     &mut chunk,
                     (aligned as *mut u8).add(offset) as *mut c_void,
                 )
@@ -314,7 +326,7 @@ fn try_load_model_from_root(
             }
             offset += chunk;
         }
-        unsafe { ((*file).close)(file) };
+        drop(file);
 
         if ok {
             let mut name = [0u8; 64];
@@ -346,10 +358,8 @@ struct EspConfig {
     static_mask: [u8; 4],
     static_gw: [u8; 4],
     static_dns: [u8; 4],
-    /// The keys of the board that a person retired. Each drive can name one.
     retired_keys: [Retired; 4],
     retired_count: usize,
-    /// See [`drivers`].
     exit_test: bool,
 }
 
@@ -399,8 +409,6 @@ fn parse_positive_u32_bytes(buf: &[u8]) -> Option<u32> {
     (any_digit && val > 0).then_some(val)
 }
 
-/// Takes the pages of the list from the firmware, so nothing else gets them. `held` gets the ranges
-/// that worked. The firmware refuses a page that is already in use. Then it stays with its user.
 fn hold_bad_pages(
     bs: &BootServices,
     st: &SystemTable,
@@ -438,7 +446,6 @@ fn hold_bad_pages(
     print_ascii(st, "\n");
 }
 
-/// The bad pages that the loader took. A page without a place here stays reserved without a mark.
 struct HeldPages {
     ranges: [bad_memory::Range; 2 * bad_memory::MAX_RANGES],
     count: usize,
@@ -468,15 +475,6 @@ impl HeldPages {
     }
 }
 
-/// Scans every UEFI SimpleFileSystem volume once (opening each volume and `\EFI\cranos`
-/// directory at most once) to load optional headless ESP configuration and any FAT-resident
-/// `/model.gguf` payload:
-/// - `\EFI\cranos\watchdog` / `\watchdog` (unattended auto-reboot timeout in seconds, clamped 20..=600)
-/// - `\EFI\cranos\TRIALWDT` (optional Slot B trial-only timeout in seconds, clamped 4..=600)
-/// - `\EFI\cranos\token` (optional HTTP Bearer token for HTTP routes only)
-/// - `\EFI\cranos\no_vnc` (presence disables the separate RFB listener)
-/// - `\EFI\cranos\net.cfg` (optional static IPv4 fallback: `ip=... mask=... gw=... dns=...`)
-/// - `\EFI\cranos\airgap` / `\airgap` (hardened offline bastion mode: disables all NIC initialization)
 fn load_esp_config_and_model(
     bs: &BootServices,
     st: &SystemTable,
@@ -672,7 +670,6 @@ const SYSTEMD_GUID: crate::uefi::Guid = crate::uefi::Guid {
     data4: [0x93, 0x87, 0x6d, 0x87, 0x60, 0x50, 0xdc, 0x67],
 };
 
-/// Reads the place of a Linux system that sleeps on a disk.
 fn hibernate_location(st: &SystemTable) -> HibernateLocation {
     if st.runtime_services.is_null() {
         return HibernateLocation::NONE;
@@ -694,7 +691,6 @@ fn hibernate_location(st: &SystemTable) -> HibernateLocation {
     }
 }
 
-/// Asks the random generator of the firmware.
 fn firmware_random(bs: &BootServices) -> FirmwareRandom {
     let mut found: *mut c_void = core::ptr::null_mut();
     if (bs.locate_protocol)(&RNG_PROTOCOL_GUID, core::ptr::null_mut(), &mut found) != EFI_SUCCESS
@@ -720,8 +716,6 @@ fn firmware_random(bs: &BootServices) -> FirmwareRandom {
     }
 }
 
-/// Captures Ventoy's `VentoyOsParam` UEFI variable and its referenced `ventoy_image_location`
-/// disk-extent table into `EFI_LOADER_DATA` pages before `ExitBootServices`.
 fn collect_ventoy_os_param(bs: &BootServices, st: &SystemTable) -> (u64, u32, u64, u32) {
     if st.runtime_services.is_null() {
         return (0, 0, 0, 0);
@@ -778,8 +772,6 @@ fn collect_ventoy_os_param(bs: &BootServices, st: &SystemTable) -> (u64, u32, u6
     (param_phys, 512, loc_phys, saved_loc_len)
 }
 
-/// Reads UEFI `BootCurrent`, `BootOrder`, and `BootXXXX` labels via Runtime Services before
-/// `ExitBootServices` so the kernel can list boot targets cleanly without touching firmware later.
 fn collect_uefi_boot_entries(bs: &BootServices, st: &SystemTable) -> (u16, u64, u32) {
     if st.runtime_services.is_null() {
         return (0, 0, 0);
@@ -932,11 +924,19 @@ fn classify_efi_mem(ty: u32) -> MemoryKind {
     }
 }
 
+/// UEFI entry point for the CranOS bootloader.
+///
+/// # Safety
+///
+/// Must be invoked exclusively by UEFI firmware with a valid `image_handle` and
+/// a non-null, initialized `system_table` pointer whose `boot_services` table is valid.
 #[unsafe(no_mangle)]
-pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemTable) -> Status {
+pub unsafe extern "efiapi" fn efi_main(
+    image_handle: Handle,
+    system_table: *mut SystemTable,
+) -> Status {
     let loader = cranos_boot_info::timing::stamp();
-    let st = unsafe { &*system_table };
-    let bs = unsafe { &*st.boot_services };
+    let (st, bs) = unsafe { (&*system_table, &*(*system_table).boot_services) };
 
     // Disable the 5-minute UEFI watchdog immediately.
     let _ = (bs.set_watchdog_timer)(0, 0, 0, core::ptr::null());
@@ -948,9 +948,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             print_ascii(st, "[cranos-boot] FATAL GOP: ");
             print_ascii(st, msg);
             print_ascii(st, "\n");
-            loop {
-                unsafe { asm!("hlt") };
-            }
+            halt_forever();
         }
     };
     let gop_tsc = cranos_boot_info::timing::stamp();
@@ -983,9 +981,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         let kernel = elf::load_kernel_elf(bs, KERNEL_ELF).unwrap_or_else(|msg| {
             print_ascii(st, "[cranos-boot] FATAL ELF: ");
             print_ascii(st, msg);
-            loop {
-                unsafe { asm!("hlt") };
-            }
+            halt_forever();
         });
         let hash = *include_bytes!(concat!(env!("OUT_DIR"), "/recovery.sha256"));
         (kernel, RECOVERY, BootUpdate::verified(0, hash))
@@ -1027,7 +1023,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     // Batch BootInfo, copied MemoryRegion table, and UEFI memory map scratch into one
     // contiguous EFI_LOADER_DATA page allocation before building page tables.
     let max_regions = 1024usize;
-    let regions_pages = (max_regions * core::mem::size_of::<MemoryRegion>() + 4095) / 4096;
+    let regions_pages = (max_regions * core::mem::size_of::<MemoryRegion>()).div_ceil(4096);
     let mmap_buf_pages = 32usize; // 128 KiB
     let total_scratch_pages = 1 + regions_pages + mmap_buf_pages;
     let mut scratch_phys = 0u64;
@@ -1038,9 +1034,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         &mut scratch_phys,
     ) != EFI_SUCCESS
     {
-        loop {
-            unsafe { asm!("hlt") };
-        }
+        halt_forever();
     }
     let boot_info_phys = scratch_phys;
     let regions_phys = boot_info_phys + 4096;
@@ -1088,9 +1082,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             print_ascii(st, "[cranos-boot] FATAL PAGING: ");
             print_ascii(st, msg);
             print_ascii(st, "\n");
-            loop {
-                unsafe { asm!("hlt") };
-            }
+            halt_forever();
         }
     };
     let paging_tsc = cranos_boot_info::timing::stamp();
@@ -1136,9 +1128,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             &mut dver,
         );
         if st_map == EFI_BUFFER_TOO_SMALL || st_map != EFI_SUCCESS || dsize == 0 {
-            loop {
-                unsafe { asm!("hlt") };
-            }
+            halt_forever();
         }
 
         let entries = map_size / dsize;

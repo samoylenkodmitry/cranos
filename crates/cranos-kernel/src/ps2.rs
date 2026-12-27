@@ -1,3 +1,4 @@
+use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::kernel_tail_apps_pol_hotpath::{
     Ps2ControllerDecoder, Ps2DecodeEvent, ps2_resume_ctrl_byte,
 };
@@ -11,10 +12,10 @@ const CMD_READ_CTR: u8 = 0x20;
 const CMD_WRITE_CTR: u8 = 0x60;
 const CTRL_WAIT_SPINS: usize = 4096;
 
-static mut PRESENT: bool = false;
+static PRESENT: AtomicBool = AtomicBool::new(false);
 static mut DECODER: Ps2ControllerDecoder = Ps2ControllerDecoder::new();
 
-unsafe fn wait_ibf_clear() -> bool {
+fn wait_ibf_clear() -> bool {
     for _ in 0..CTRL_WAIT_SPINS {
         if (unsafe { inb(STATUS_PORT) } & 0x02) == 0 {
             return true;
@@ -24,7 +25,7 @@ unsafe fn wait_ibf_clear() -> bool {
     false
 }
 
-unsafe fn wait_obf_full() -> bool {
+fn wait_obf_full() -> bool {
     for _ in 0..CTRL_WAIT_SPINS {
         if (unsafe { inb(STATUS_PORT) } & 0x01) != 0 {
             return true;
@@ -34,12 +35,14 @@ unsafe fn wait_obf_full() -> bool {
     false
 }
 
-unsafe fn drain_output() {
-    for _ in 0..32 {
-        if (unsafe { inb(STATUS_PORT) } & 0x01) == 0 {
-            break;
+fn drain_output() {
+    unsafe {
+        for _ in 0..32 {
+            if (inb(STATUS_PORT) & 0x01) == 0 {
+                break;
+            }
+            let _ = inb(DATA_PORT);
         }
-        let _ = unsafe { inb(DATA_PORT) };
     }
 }
 
@@ -47,17 +50,15 @@ pub fn init() {
     let status = unsafe { inb(STATUS_PORT) };
     // No i8042 controller on USB-only systems (returns floating bus 0xFF).
     if status == 0xFF {
-        unsafe { PRESENT = false };
+        PRESENT.store(false, Ordering::Release);
         return;
     }
 
     // Drain any stale bytes without probing the AUX/MUX port (Clevo/TUXEDO
     // laptop ECs such as samarch require i8042.noaux / i8042.nomux and can
     // lock up if AUX commands 0xA8/0xD4 are written).
-    unsafe {
-        PRESENT = true;
-        drain_output();
-    }
+    PRESENT.store(true, Ordering::Release);
+    drain_output();
 }
 
 // Restores PS/2 keyboard state after ACPI S3 resume: clears held modifiers/prefix/repeat
@@ -66,18 +67,19 @@ pub fn init() {
 pub fn resume_after_s3() {
     init();
     unsafe {
-        (*(&raw mut DECODER)).reset();
+        let decoder = &raw mut DECODER;
+        (*decoder).reset();
     }
     input::push_modifiers(0);
     input::keys_lost();
 
+    if !PRESENT.load(Ordering::Acquire) {
+        return;
+    }
+    if !wait_ibf_clear() {
+        return;
+    }
     unsafe {
-        if !PRESENT {
-            return;
-        }
-        if !wait_ibf_clear() {
-            return;
-        }
         outb(STATUS_PORT, CMD_READ_CTR);
         if !wait_obf_full() {
             return;
@@ -91,16 +93,17 @@ pub fn resume_after_s3() {
                 outb(DATA_PORT, desired);
             }
         }
-        drain_output();
     }
+    drain_output();
 }
 
 pub fn poll() {
+    if !PRESENT.load(Ordering::Relaxed) {
+        return;
+    }
     unsafe {
-        if !PRESENT {
-            return;
-        }
-        let decoder = &mut *(&raw mut DECODER);
+        let decoder_ptr = &raw mut DECODER;
+        let decoder = &mut *decoder_ptr;
         for _ in 0..32 {
             let st = inb(STATUS_PORT);
             if (st & 0x01) == 0 {

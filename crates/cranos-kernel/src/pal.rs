@@ -36,12 +36,10 @@ pub struct IoVec {
 
 static KERNEL_FUTEX: FutexTable<128> = FutexTable::new();
 
-/// Exposes active futex waiter count for kernel concurrency diagnostics.
 pub(crate) fn futex_active_waiters() -> usize {
     KERNEL_FUTEX.active_waiters()
 }
 
-/// Number of waiters currently parked (`STATE_WAITING`) on `address`.
 pub(crate) fn futex_waiting_on(address: *const u32) -> usize {
     KERNEL_FUTEX.waiting_on(address)
 }
@@ -388,15 +386,12 @@ pub(crate) fn try_rdrand_u64() -> Option<u64> {
 }
 
 static POOL: SpinMutex<Pool> = SpinMutex::new(Pool::new());
-/// The times of the last events, for example of keys and network packets.
 static EVENTS: AtomicU64 = AtomicU64::new(0);
 
-/// Takes the random bytes of the firmware.
 pub(crate) fn seed_random(firmware: &[u8]) {
     POOL.lock().add_firmware(firmware);
 }
 
-/// The time of an event that nobody can predict exactly.
 pub(crate) fn event_time() {
     let time = unsafe { core::arch::x86_64::_rdtsc() };
     let _ = EVENTS.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
@@ -404,14 +399,17 @@ pub(crate) fn event_time() {
     });
 }
 
-/// Fills `out`. The error means that these bytes make no key that stays on a disk.
 pub(crate) fn fill_random(out: &mut [u8]) -> Result<(), &'static str> {
     let mut words: entropy::Words = [0; 8];
     let has_words = cpu_has_rdrand()
         && words
             .iter_mut()
             .all(|word| try_rdrand_u64_hw().map(|new| *word = new).is_some());
-    let times = [unsafe { core::arch::x86_64::_rdtsc() }, cpu::now_nanos(), EVENTS.load(Ordering::Relaxed)];
+    let times = [
+        unsafe { core::arch::x86_64::_rdtsc() },
+        cpu::now_nanos(),
+        EVENTS.load(Ordering::Relaxed),
+    ];
     POOL.lock().draw(has_words.then_some(&words), &times, out)
 }
 
@@ -422,7 +420,6 @@ unsafe fn fill_entropy_bytes(dest: *mut u8, len: usize) {
     }
 }
 
-/// Random bytes, for a salt or a connection.
 pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
     let _ = fill_random(&mut bytes);

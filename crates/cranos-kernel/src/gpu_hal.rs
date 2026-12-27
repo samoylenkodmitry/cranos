@@ -7,11 +7,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
-pub use cranos_runtime::gpu_hal_arch::{GpuArch, GpuClassIds};
 use cranos_runtime::gpu_hal_arch::{
     ConstantBufferDesc, GSP_RM_VERSION, NVIDIA_VENDOR_ID, QmdV03_00, QmdV03_00Spec,
     VIRTIO_GPU_DEVICE_ID, VIRTIO_VENDOR_ID, all_arch_dispatch_plans, self_check as hal_self_check,
 };
+pub use cranos_runtime::gpu_hal_arch::{GpuArch, GpuClassIds};
 use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
     gpu_hal_pci_is_display_class, gpu_hal_pci_max_functions, gpu_hal_pci_vendor_device,
     write_gpu_hal_error_into,
@@ -77,7 +77,11 @@ pub trait GpuHal {
     fn dma_copy(&self, dst_va: u64, src_va: u64, len: usize) -> Result<(), String>;
     fn submit(&self, first_qmd_va: u64) -> Result<(u64, u32), String>;
     fn wait(&self, target: u32, timeout_ms: u64, label: &str) -> Result<(), String>;
-    fn fill_launch(&self, desc: &GpuLaunchDesc<'_>, qmd_bytes: &mut [u8; 256]) -> Result<(), String>;
+    fn fill_launch(
+        &self,
+        desc: &GpuLaunchDesc<'_>,
+        qmd_bytes: &mut [u8; 256],
+    ) -> Result<(), String>;
     fn telemetry(&self) -> GpuTelemetry;
 }
 
@@ -141,7 +145,7 @@ fn scan_pci(mut visit: impl FnMut(u8, u8, u8, u16, u16) -> ControlFlow<()>) {
 
 /// Scans PCIe buses for QEMU/KVM `virtio-gpu-pci` (`0x1AF4:0x1050`) display devices.
 pub fn pci_probe_virtio_gpu() -> Vec<(u8, u8, u8, u16)> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(1);
     scan_pci(|bus, dev, func, vendor, device| {
         if vendor == VIRTIO_VENDOR_ID && device == VIRTIO_GPU_DEVICE_ID {
             out.push((bus, dev, func, device));
@@ -153,7 +157,7 @@ pub fn pci_probe_virtio_gpu() -> Vec<(u8, u8, u8, u16)> {
 
 /// Scans PCIe buses for NVIDIA display/3D accelerators and reports GSP-RM `570.144` class tables.
 pub fn pci_probe_nvidia() -> Vec<GpuDeviceProbe> {
-    let mut found = Vec::new();
+    let mut found = Vec::with_capacity(2);
     scan_pci(|bus, dev, func, vendor_id, device_id| {
         if vendor_id != NVIDIA_VENDOR_ID {
             return ControlFlow::Continue(());
@@ -241,7 +245,11 @@ impl GpuHal for TuringGpuHal {
         nvgpu_exec::with_compute(|st| st.wait_compute_sem(target, timeout_ms, label))
     }
 
-    fn fill_launch(&self, desc: &GpuLaunchDesc<'_>, qmd_bytes: &mut [u8; 256]) -> Result<(), String> {
+    fn fill_launch(
+        &self,
+        desc: &GpuLaunchDesc<'_>,
+        qmd_bytes: &mut [u8; 256],
+    ) -> Result<(), String> {
         let mut qmd = nvgpu_exec::QmdV203::build_kernel(
             desc.kernel,
             desc.prog_va,
@@ -291,13 +299,15 @@ pub fn status_json() -> String {
     let telem = hal.telemetry();
     let plans = all_arch_dispatch_plans();
     let check_res = hal_self_check();
-    let mut err_buf = String::new();
-    let check_ref = match &check_res {
-        Ok(report) => Ok(report),
-        Err(err) => {
-            write_gpu_hal_error_into(&mut err_buf, *err);
-            Err(err_buf.as_str())
-        }
+    let err_buf = check_res.as_ref().err().map(|err| {
+        let mut buf = String::with_capacity(96);
+        write_gpu_hal_error_into(&mut buf, *err);
+        buf
+    });
+    let check_ref = match (&check_res, err_buf.as_deref()) {
+        (Ok(report), _) => Ok(report),
+        (Err(_), Some(msg)) => Err(msg),
+        (Err(_), None) => Err(""),
     };
     let mut rows = GpuHalDeviceRowBuf::new();
     let mut virtio_gpu_count = 0usize;
@@ -335,6 +345,13 @@ pub fn status_json() -> String {
         virtio_gpu_count,
     };
     let mut out = String::with_capacity(1280 + rows_slice.len() * 224);
-    write_gpu_hal_status_json_into(&mut out, GSP_RM_VERSION, &snap, rows_slice, &plans, check_ref);
+    write_gpu_hal_status_json_into(
+        &mut out,
+        GSP_RM_VERSION,
+        &snap,
+        rows_slice,
+        &plans,
+        check_ref,
+    );
     out
 }

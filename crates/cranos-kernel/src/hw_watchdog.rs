@@ -6,6 +6,7 @@
 //! the trial deadline on promotion while preserving any explicit unattended policy.
 
 use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_boot_info::watchdog::{
     I6300ESB_DEVICE_ID, I6300ESB_VENDOR_ID, I6300EsbIo, PromotionWatchdogAction, WatchdogDeadline,
@@ -81,6 +82,7 @@ impl State {
     }
 }
 
+static HW_ARMED: AtomicBool = AtomicBool::new(false);
 static STATE: SpinMutex<State> = SpinMutex::new(State::empty());
 
 #[derive(Clone, Copy, Debug)]
@@ -194,6 +196,7 @@ pub fn init(explicit_secs: u32, trial_secs: u32, trial_active: bool) {
     let mut st = STATE.lock();
     st.dev = Some(io);
     st.armed = armed;
+    HW_ARMED.store(armed, Ordering::Release);
     st.fired_prev = fired_prev;
     st.hw_timeout_secs = if armed { effective_secs } else { 0 };
     st.pets = 0;
@@ -208,7 +211,11 @@ pub fn init(explicit_secs: u32, trial_secs: u32, trial_active: bool) {
         armed,
         if armed { effective_secs } else { 0 },
         policy.explicit_secs,
-        if policy.trial_active { policy.trial_secs } else { 0 },
+        if policy.trial_active {
+            policy.trial_secs
+        } else {
+            0
+        },
         fired_prev
     );
 }
@@ -222,6 +229,9 @@ pub fn check_elapsed(elapsed_secs: u32) -> WatchdogDeadline {
 }
 
 pub fn pet() {
+    if !HW_ARMED.load(Ordering::Acquire) {
+        return;
+    }
     let mut st = STATE.lock();
     if st.armed
         && let Some(mut io) = st.dev
@@ -241,6 +251,7 @@ pub fn suspend_for_s3() {
     {
         if disarm_i6300esb(&mut io).is_ok() {
             st.armed = false;
+            HW_ARMED.store(false, Ordering::Release);
         } else {
             pet_i6300esb(&mut io, false);
         }
@@ -257,6 +268,7 @@ pub fn resume_after_s3() {
         let _ = arm_i6300esb(&mut io, secs);
         pet_i6300esb(&mut io, true);
         st.armed = true;
+        HW_ARMED.store(true, Ordering::Release);
         st.hw_timeout_secs = secs;
     }
 }
@@ -273,6 +285,7 @@ pub fn prepare_for_warm_handoff(effective_secs: u32) {
             Ok(_) => {
                 pet_i6300esb(&mut io, false);
                 st.armed = true;
+                HW_ARMED.store(true, Ordering::Release);
                 st.hw_timeout_secs = effective_secs;
             }
             Err(_) if st.armed => {
@@ -283,6 +296,7 @@ pub fn prepare_for_warm_handoff(effective_secs: u32) {
     } else if st.armed {
         if disarm_i6300esb(&mut io).is_ok() {
             st.armed = false;
+            HW_ARMED.store(false, Ordering::Release);
             st.hw_timeout_secs = 0;
         } else {
             pet_i6300esb(&mut io, false);
@@ -301,10 +315,13 @@ pub fn on_trial_promoted() {
                 match disarm_i6300esb(&mut io) {
                     Ok(()) => {
                         st.armed = false;
+                        HW_ARMED.store(false, Ordering::Release);
                         st.hw_timeout_secs = 0;
                         drop(st);
                         net::set_watchdog_left_s(0);
-                        kprintln!("[watchdog] Trial promoted: hardware i6300esb and trial timer disarmed");
+                        kprintln!(
+                            "[watchdog] Trial promoted: hardware i6300esb and trial timer disarmed"
+                        );
                         return;
                     }
                     Err(err) => {
@@ -327,6 +344,7 @@ pub fn on_trial_promoted() {
                 match arm_i6300esb(&mut io, explicit_secs) {
                     Ok(_) => {
                         st.armed = true;
+                        HW_ARMED.store(true, Ordering::Release);
                         st.hw_timeout_secs = explicit_secs;
                         drop(st);
                         net::set_watchdog_left_s(explicit_secs);

@@ -2300,7 +2300,7 @@ impl Tokenizer {
 
     /// Decodes a single token ID to raw UTF-8 bytes.
     pub fn decode_token_bytes(&self, id: u32) -> Vec<u8> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(16);
         self.decode_token_bytes_into(id, &mut bytes);
         bytes
     }
@@ -2407,7 +2407,7 @@ impl Utf8StreamDecoder {
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(bytes.len());
         self.push_bytes_into(bytes, &mut out);
         out
     }

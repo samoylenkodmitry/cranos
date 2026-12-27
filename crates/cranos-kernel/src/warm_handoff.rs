@@ -18,8 +18,8 @@
 use alloc::alloc::{Layout, alloc_zeroed, dealloc};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::arch::{asm, global_asm};
 use core::arch::x86_64::__cpuid;
+use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use cranos_boot_info::board_key::BoardKey;
@@ -35,8 +35,7 @@ use cranos_runtime::kernel_boot_s3_search_hotpath::{
     write_warm_trampoline_size_error_into,
 };
 use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{
-    effective_trial_watchdog_secs, format_warm_handoff_error_string,
-    usable_ram_bytes_and_max_phys,
+    effective_trial_watchdog_secs, format_warm_handoff_error_string, usable_ram_bytes_and_max_phys,
 };
 use cranos_runtime::warm_handoff::{
     CopyDirection, DEFAULT_MIN_DEST_PHYS, HandoffConstraints, MAX_LOAD_SEGMENTS, PAGE_SIZE,
@@ -45,14 +44,17 @@ use cranos_runtime::warm_handoff::{
 };
 use cranos_runtime::xapian_hwid_hotpath::{
     WarmHandoffArmedView, WarmHandoffDryRunView, WarmHandoffStatusView,
-    write_warm_handoff_armed_json, write_warm_handoff_dry_run_json,
-    write_warm_handoff_error_json, write_warm_handoff_status_json,
+    write_warm_handoff_armed_json, write_warm_handoff_dry_run_json, write_warm_handoff_error_json,
+    write_warm_handoff_status_json,
 };
 
 use crate::boot_slots::{self, WarmTarget};
 use crate::net::HttpClient;
 use crate::sync::SpinMutex;
-use crate::{cpu, fat32, hw_watchdog, iommu, kprintln, mem, net, nvgpu, nvme, pal, serial, smp, store_key, svm, xhci};
+use crate::{
+    cpu, fat32, hw_watchdog, iommu, kprintln, mem, net, nvgpu, nvme, pal, serial, smp, store_key,
+    svm, xhci,
+};
 
 const MAX_BOOT_REGIONS: usize = 1024;
 const MAX_BOOT_ENTRIES: usize = 32;
@@ -334,8 +336,6 @@ pub struct WarmRebootRequest {
     pub consume_try: bool,
 }
 
-/// RAII page-aligned heap block (identity-mapped physical RAM) returned cleanly to `ALLOCATOR`
-/// if warm-handoff preparation fails before committing.
 struct PageBlock {
     ptr: *mut u8,
     layout: Layout,
@@ -541,7 +541,9 @@ fn check_runtime_preconditions() -> Result<(), (&'static str, String)> {
     if iommu::is_busy() {
         return Err((
             "409 Conflict",
-            String::from("active IOMMU domain in use; stop isolated GPU/PCI workloads before warm reboot"),
+            String::from(
+                "active IOMMU domain in use; stop isolated GPU/PCI workloads before warm reboot",
+            ),
         ));
     }
     if smp::has_reserved_dedicated_aps() {
@@ -576,7 +578,9 @@ impl LowPagePool {
 
     fn alloc_zero_page(&mut self) -> Result<u64, String> {
         if self.next_phys + PAGE_SIZE > self.end_phys {
-            return Err(String::from("exhausted <4 GiB warm-handoff page-table pool"));
+            return Err(String::from(
+                "exhausted <4 GiB warm-handoff page-table pool",
+            ));
         }
         let page = self.next_phys;
         self.next_phys += PAGE_SIZE;
@@ -634,21 +638,21 @@ fn build_handoff_page_tables(
 
     if has_1gib {
         let pdpt_tbl = unsafe { table_mut(id_pdpt) };
-        for g in 0..512usize {
-            pdpt_tbl[g] = ((g as u64) << 30) | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
+        for (g, entry) in pdpt_tbl.iter_mut().enumerate() {
+            *entry = ((g as u64) << 30) | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
         }
     } else {
-        let map_gib = ((max_phys_addr.max(64 * 1024 * 1024 * 1024) + (1 << 30) - 1) >> 30)
-            .clamp(1, 128);
+        let map_gib =
+            ((max_phys_addr.max(64 * 1024 * 1024 * 1024) + (1 << 30) - 1) >> 30).clamp(1, 128);
         for g in 0..map_gib as usize {
             let pd = pool.alloc_zero_page()?;
             unsafe {
                 table_mut(id_pdpt)[g] = pd | PTE_PRESENT | PTE_WRITABLE;
             }
             let pd_tbl = unsafe { table_mut(pd) };
-            for m in 0..512usize {
+            for (m, entry) in pd_tbl.iter_mut().enumerate() {
                 let phys = ((g as u64) << 30) | ((m as u64) << 21);
-                pd_tbl[m] = phys | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
+                *entry = phys | PTE_PRESENT | PTE_WRITABLE | PTE_HUGE;
             }
         }
     }
@@ -695,7 +699,9 @@ fn alloc_or_reuse_trampoline_page() -> Result<u64, String> {
     let page = mem::alloc_dma_zeroed(PAGE_SIZE as usize, PAGE_SIZE as usize)
         .ok_or_else(|| String::from("failed to allocate identity-mapped trampoline page"))?;
     if page + PAGE_SIZE > 0x1_0000_0000 {
-        return Err(String::from("warm-handoff trampoline page fell above 4 GiB"));
+        return Err(String::from(
+            "warm-handoff trampoline page fell above 4 GiB",
+        ));
     }
     REUSABLE_TRAMPOLINE.store(page, Ordering::Release);
     Ok(page)
@@ -725,8 +731,19 @@ fn plan_dry_run_sync(
 
     let mut scratch = WarmHandoffScratch::new();
     let mut plan = WarmHandoffPlan::empty();
-    plan_warm_handoff_into(elf_bytes, expected_sha256, &constraints, &mut scratch, &mut plan)
-        .map_err(|e| ("422 Unprocessable Entity", format_warm_handoff_error_string(&e)))?;
+    plan_warm_handoff_into(
+        elf_bytes,
+        expected_sha256,
+        &constraints,
+        &mut scratch,
+        &mut plan,
+    )
+    .map_err(|e| {
+        (
+            "422 Unprocessable Entity",
+            format_warm_handoff_error_string(&e),
+        )
+    })?;
 
     let mut resp = String::with_capacity(320);
     write_warm_handoff_dry_run_json(
@@ -799,7 +816,12 @@ fn prepare_live_plan_and_pt_sync(
         &mut scratch,
         plan,
     )
-    .map_err(|e| ("422 Unprocessable Entity", format_warm_handoff_error_string(&e)))?;
+    .map_err(|e| {
+        (
+            "422 Unprocessable Entity",
+            format_warm_handoff_error_string(&e),
+        )
+    })?;
 
     let claimed_kernel_ranges = [
         PhysRange::new(plan.dest_phys_base, plan.image_size),
@@ -813,14 +835,27 @@ fn prepare_live_plan_and_pt_sync(
         &mut scratch,
         updated_map,
     )
-    .map_err(|e| ("422 Unprocessable Entity", format_warm_handoff_error_string(&e)))?;
+    .map_err(|e| {
+        (
+            "422 Unprocessable Entity",
+            format_warm_handoff_error_string(&e),
+        )
+    })?;
 
     let mut pt_pool = LowPagePool::new(inp.pt_pool_phys, inp.pt_pool_bytes);
-    build_handoff_page_tables(&mut pt_pool, plan, inp.stack_phys, inp.max_phys, inp.has_1gib)
-        .map_err(|e| ("500 Internal Server Error", e))
+    build_handoff_page_tables(
+        &mut pt_pool,
+        plan,
+        inp.stack_phys,
+        inp.max_phys,
+        inp.has_1gib,
+    )
+    .map_err(|e| ("500 Internal Server Error", e))
 }
 
-async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'static str, String)> {
+async fn handle_warm_reboot_later(
+    req: WarmRebootRequest,
+) -> Result<String, (&'static str, String)> {
     check_runtime_preconditions()?;
 
     let selection = boot_slots::load_warm_handoff_target_later(
@@ -832,8 +867,13 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
     .map_err(|e| ("422 Unprocessable Entity", e))?;
 
     // Pure preflight ELF + SHA-256 verification before touching any physical page allocation.
-    let summary = validate_elf_image(&selection.elf_bytes, selection.expected_sha256)
-        .map_err(|e| ("422 Unprocessable Entity", format_warm_handoff_error_string(&e)))?;
+    let summary =
+        validate_elf_image(&selection.elf_bytes, selection.expected_sha256).map_err(|e| {
+            (
+                "422 Unprocessable Entity",
+                format_warm_handoff_error_string(&e),
+            )
+        })?;
 
     let (base_map, bi_snap, esp_guid, hibernate_location) = {
         let snap = SNAPSHOT.lock();
@@ -871,7 +911,11 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
     let (_, base_max_phys) =
         usable_ram_bytes_and_max_phys(&base_map, bi_snap.fb.phys_addr, bi_snap.fb.size);
     let max_phys = base_max_phys
-        .max(dest_kernel_buf.phys_addr().saturating_add(dest_kernel_buf.size()))
+        .max(
+            dest_kernel_buf
+                .phys_addr()
+                .saturating_add(dest_kernel_buf.size()),
+        )
         .max(stack_buf.phys_addr().saturating_add(stack_buf.size()));
 
     // Layout inside contiguous `< 4 GiB` block:
@@ -895,12 +939,15 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
     let regions_pages = pt_layout.regions_pages;
     let pt_pages = pt_layout.pt_pages;
     let meta_pt_bytes = pt_layout.total_bytes;
-    let meta_pt_phys = mem::alloc_dma_zeroed(meta_pt_bytes, PAGE_SIZE as usize).ok_or_else(|| {
-        (
-            "500 Internal Server Error",
-            String::from("failed to allocate <4 GiB BootInfo/page-table block for warm handoff"),
-        )
-    })?;
+    let meta_pt_phys =
+        mem::alloc_dma_zeroed(meta_pt_bytes, PAGE_SIZE as usize).ok_or_else(|| {
+            (
+                "500 Internal Server Error",
+                String::from(
+                    "failed to allocate <4 GiB BootInfo/page-table block for warm handoff",
+                ),
+            )
+        })?;
     if meta_pt_phys + meta_pt_bytes as u64 > 0x1_0000_0000 {
         return Err((
             "500 Internal Server Error",
@@ -967,10 +1014,8 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
     // Populate outgoing MemoryRegion and UefiBootEntry tables in `< 4 GiB` handoff memory
     // without cloning `boot_entries` onto the heap.
     let (boot_entries_len, snap_random) = unsafe {
-        let out_regions = core::slice::from_raw_parts_mut(
-            regions_phys as *mut MemoryRegion,
-            MAX_BOOT_REGIONS,
-        );
+        let out_regions =
+            core::slice::from_raw_parts_mut(regions_phys as *mut MemoryRegion, MAX_BOOT_REGIONS);
         out_regions[..updated_map.len()].copy_from_slice(&updated_map);
 
         let out_entries = core::slice::from_raw_parts_mut(
@@ -1179,7 +1224,8 @@ pub fn execute_pending_if_ready() {
         let out_v2 = &mut *(prepared.boot_info_phys as *mut BootInfoV2);
         store_key::move_to_handoff(&mut out_v2.board_key);
     }
-    let handoff_exit_tsc = cranos_boot_info::timing::stamp().max(handoff_start_tsc.saturating_add(1));
+    let handoff_exit_tsc =
+        cranos_boot_info::timing::stamp().max(handoff_start_tsc.saturating_add(1));
     unsafe {
         let args = &mut *(prepared.args_phys as *mut TrampolineArgs);
         args.loader_tsc = handoff_start_tsc;

@@ -35,7 +35,6 @@ use wgpu::naga::{
     VectorSize,
 };
 
-/// Computes the deterministic canonical structural `CRNP_NAGA_V1` hash of `module`.
 pub(super) fn hash_naga_module(module: &Module) -> u64 {
     let Module {
         types,
@@ -67,7 +66,13 @@ pub(super) fn hash_naga_module(module: &Module) -> u64 {
     h.write_len(constants.len());
     for (handle, c) in constants.iter() {
         let Constant { name, ty, init } = c;
-        write_naga_constant(&mut h, handle.index(), name.as_deref(), ty.index(), init.index());
+        write_naga_constant(
+            &mut h,
+            handle.index(),
+            name.as_deref(),
+            ty.index(),
+            init.index(),
+        );
     }
 
     h.write_tag(0x04);
@@ -846,7 +851,9 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
             h.write_handle(ty.index());
             h.write_bool(*comparison);
         }
-        Expression::WorkGroupUniformLoadResult { ty } => write_naga_tagged_handle(h, 27, ty.index()),
+        Expression::WorkGroupUniformLoadResult { ty } => {
+            write_naga_tagged_handle(h, 27, ty.index())
+        }
         Expression::ArrayLength(e) => write_naga_tagged_handle(h, 28, e.index()),
         Expression::RayQueryVertexPositions { query, committed } => {
             h.write_tag(29);
@@ -875,11 +882,12 @@ fn hash_expression(h: &mut CanonicalHasher, expr: &Expression) {
             columns,
             rows,
             role,
-            data: CooperativeData {
-                pointer,
-                stride,
-                row_major,
-            },
+            data:
+                CooperativeData {
+                    pointer,
+                    stride,
+                    row_major,
+                },
         } => write_naga_coop_load(
             h,
             coop_size_u8(*columns),
@@ -1196,11 +1204,12 @@ fn hash_statement(h: &mut CanonicalHasher, stmt: &Statement) {
         }
         Statement::CooperativeStore {
             target,
-            data: CooperativeData {
-                pointer,
-                stride,
-                row_major,
-            },
+            data:
+                CooperativeData {
+                    pointer,
+                    stride,
+                    row_major,
+                },
         } => {
             h.write_tag(25);
             h.write_handle(target.index());
@@ -1314,29 +1323,31 @@ fn hash_entry_point(h: &mut CanonicalHasher, ep: &EntryPoint) {
     hash_function(h, function);
     write_naga_mesh_stage_info(
         h,
-        mesh_info.as_ref().map(|MeshStageInfo {
-                                    topology,
-                                    max_vertices,
-                                    max_vertices_override,
-                                    max_primitives,
-                                    max_primitives_override,
-                                    vertex_output_type,
-                                    primitive_output_type,
-                                    output_variable,
-                                }| NagaMeshStageDigest {
-            topology_tag: match topology {
-                MeshOutputTopology::Points => 1,
-                MeshOutputTopology::Lines => 2,
-                MeshOutputTopology::Triangles => 3,
+        mesh_info.as_ref().map(
+            |MeshStageInfo {
+                 topology,
+                 max_vertices,
+                 max_vertices_override,
+                 max_primitives,
+                 max_primitives_override,
+                 vertex_output_type,
+                 primitive_output_type,
+                 output_variable,
+             }| NagaMeshStageDigest {
+                topology_tag: match topology {
+                    MeshOutputTopology::Points => 1,
+                    MeshOutputTopology::Lines => 2,
+                    MeshOutputTopology::Triangles => 3,
+                },
+                max_vertices: *max_vertices,
+                max_vertices_override: max_vertices_override.map(Handle::index),
+                max_primitives: *max_primitives,
+                max_primitives_override: max_primitives_override.map(Handle::index),
+                vertex_output_type: vertex_output_type.index(),
+                primitive_output_type: primitive_output_type.index(),
+                output_variable: output_variable.index(),
             },
-            max_vertices: *max_vertices,
-            max_vertices_override: max_vertices_override.map(Handle::index),
-            max_primitives: *max_primitives,
-            max_primitives_override: max_primitives_override.map(Handle::index),
-            vertex_output_type: vertex_output_type.index(),
-            primitive_output_type: primitive_output_type.index(),
-            output_variable: output_variable.index(),
-        }),
+        ),
     );
     h.write_opt_handle(task_payload.map(Handle::index));
     h.write_opt_handle(incoming_ray_payload.map(Handle::index));

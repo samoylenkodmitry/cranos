@@ -90,18 +90,14 @@ pub fn tls_check_json() -> String {
     out
 }
 
-/// The results of [`wake_cores`].
 #[derive(Default)]
 struct Wakes {
-    /// The cores that slept at the same time.
     asleep: usize,
     jobs: usize,
-    /// Jobs without one of the cores.
     short: usize,
     longest_ns: u64,
     device: usize,
     spare: usize,
-    /// The sleep of a reserved core with a timer of 2 ms.
     timer_ns: u64,
 }
 
@@ -136,8 +132,6 @@ extern "C" fn sleep_with_timer(_: *mut ()) {
     TIMER_SLEEP_NS.store(cpu::now_nanos() - start, Ordering::SeqCst);
 }
 
-/// Gives each kind of work to cores that sleep until an interrupt. A lost wake holds `parallel_run` for
-/// ever, so the caller of the test needs a time limit.
 fn wake_cores(cores: usize) -> Wakes {
     let all_sleep = || (1..cores).all(smp::sleeps);
     let mut wakes = Wakes::default();
@@ -166,7 +160,13 @@ fn wake_cores(cores: usize) -> Wakes {
         // One job comes while all cores sleep. The next one comes at the moment when one core falls asleep.
         let falls_asleep = 1 + wakes.jobs / 2 % (cores - 1);
         let is_even = wakes.jobs % 2 == 0;
-        wait_until(100, || if is_even { all_sleep() } else { smp::sleeps(falls_asleep) });
+        wait_until(100, || {
+            if is_even {
+                all_sleep()
+            } else {
+                smp::sleeps(falls_asleep)
+            }
+        });
         run_job(&mut wakes);
     }
 
@@ -175,19 +175,22 @@ fn wake_cores(cores: usize) -> Wakes {
         wait_until(1_000, || smp::sleeps(core));
         let before = idt::peek_driver_msi_count(SLOT);
         smp::interrupt_core(core, idt::DRIVER_MSI_VECTOR_BASE + SLOT as u8);
-        wakes.device += usize::from(wait_until(1_000, || idt::peek_driver_msi_count(SLOT) != before));
+        wakes.device += usize::from(wait_until(1_000, || {
+            idt::peek_driver_msi_count(SLOT) != before
+        }));
     }
 
     wait_until(1_000, all_sleep);
     let done = Arc::new(AtomicUsize::new(0));
-    let piece = |_| {
-        let done = done.clone();
-        Work::new(move || {
+    let mut pieces = alloc::vec::Vec::with_capacity(cores - 1);
+    for _ in 1..cores {
+        let done = Arc::clone(&done);
+        pieces.push(Work::new(move || {
             done.fetch_add(1, Ordering::SeqCst);
             None
-        })
-    };
-    spare_work::give((1..cores).map(piece).collect());
+        }));
+    }
+    spare_work::give(pieces);
     wait_until(1_000, || done.load(Ordering::SeqCst) == cores - 1);
     wakes.spare = done.load(Ordering::SeqCst);
 
@@ -213,7 +216,7 @@ fn wake_cores(cores: usize) -> Wakes {
 /// Runs the full SMP synchronization + `%fs:` TLS + nested trap + SVM `VMSAVE`/`VMLOAD` selftest.
 pub fn run_selftest_json() -> String {
     const MAX_SELFTEST_CORES: usize = 16;
-    let max_cores = smp::physical_cores().min(MAX_SELFTEST_CORES).max(1);
+    let max_cores = smp::physical_cores().clamp(1, MAX_SELFTEST_CORES);
     let layout = core_tls::layout();
 
     // 1. Per-core TLS isolation + cross-core SpinMutex, std::sync::{Mutex, RwLock, OnceLock}, Arc.
@@ -326,9 +329,8 @@ pub fn run_selftest_json() -> String {
                 let (lock, cvar) = &cond_pair;
                 // Phase A: pure timed-out wait (no producer signal).
                 let guard = lock.lock().unwrap();
-                let (guard, timeout_res) = cvar
-                    .wait_timeout(guard, Duration::from_millis(2))
-                    .unwrap();
+                let (guard, timeout_res) =
+                    cvar.wait_timeout(guard, Duration::from_millis(2)).unwrap();
                 cond_timeout_ok.store(
                     timeout_res.timed_out() && !guard.cancelled && guard.published.is_none(),
                     Ordering::Release,
@@ -383,8 +385,7 @@ pub fn run_selftest_json() -> String {
                 idt::arm_recovery_ownership_probe();
                 own_armed.store(true, Ordering::Release);
                 let own_deadline = crate::cpu::now_nanos() + 2_000_000_000;
-                while !own_ap_done.load(Ordering::Acquire)
-                    && crate::cpu::now_nanos() < own_deadline
+                while !own_ap_done.load(Ordering::Acquire) && crate::cpu::now_nanos() < own_deadline
                 {
                     core::hint::spin_loop();
                 }
@@ -436,9 +437,7 @@ pub fn run_selftest_json() -> String {
                 futex_wake_ret.store(woken.max(0) as u32, Ordering::Release);
 
                 let own_deadline = crate::cpu::now_nanos() + 2_000_000_000;
-                while !own_armed.load(Ordering::Acquire)
-                    && crate::cpu::now_nanos() < own_deadline
-                {
+                while !own_armed.load(Ordering::Acquire) && crate::cpu::now_nanos() < own_deadline {
                     core::hint::spin_loop();
                 }
                 if own_armed.load(Ordering::Acquire) {
@@ -491,8 +490,19 @@ pub fn run_selftest_json() -> String {
     let ud2_ok = fault_res.is_err()
         && core_tls::current_fs_base() == bsp_fs_before
         && read_bsp_tls_sentinel() == 0x7269_6E67_305F_746C;
-    let iretq_gp_res =
-        unsafe { idt::try_call_ring3(0x0000_8000_0000_0000, 0x0000_7fff_0000_0000, 0, 0, 0, 0, 0, 0, 50) };
+    let iretq_gp_res = unsafe {
+        idt::try_call_ring3(
+            0x0000_8000_0000_0000,
+            0x0000_7fff_0000_0000,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            50,
+        )
+    };
     let iretq_gp_ok = matches!(iretq_gp_res, Err(f) if f.vector == 13)
         && core_tls::current_fs_base() == bsp_fs_before
         && read_bsp_tls_sentinel() == 0x7269_6E67_305F_746C;
@@ -512,7 +522,11 @@ pub fn run_selftest_json() -> String {
 
     // 4. Work, a timer and a device wake each core out of its sleep.
     let by_interrupt = smp::sleeps_until_interrupt();
-    let wakes = if by_interrupt { wake_cores(ran_cores) } else { Wakes::default() };
+    let wakes = if by_interrupt {
+        wake_cores(ran_cores)
+    } else {
+        Wakes::default()
+    };
     let wakes_ok = !by_interrupt || wakes.ok(ran_cores);
 
     let active_waiters = pal::futex_active_waiters();

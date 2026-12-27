@@ -9,8 +9,7 @@ use cranos_llm::{
 };
 
 use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{
-    DflashAdaptiveState, KvPrefixPlan, plan_kv_prefix_reuse,
-    push_utf8_stream_with_min_reserve_into,
+    DflashAdaptiveState, KvPrefixPlan, plan_kv_prefix_reuse, push_utf8_stream_with_min_reserve_into,
 };
 use cranos_runtime::kernel_session_docs_hotpath::{
     format_forced_tool_prompt_into, format_tool_call_id_into, parse_xml_function_call_into,
@@ -22,9 +21,7 @@ use cranos_runtime::vram_layout::{discard_utf8_stream, push_utf8_stream_into};
 
 use crate::cpu;
 use crate::kprintln;
-use crate::llm_worker::{
-    CpuApReclaim, CpuJobOp, LlmCpuTeam, alloc_free_aps, plan_cpu_pool_budget,
-};
+use crate::llm_worker::{CpuApReclaim, CpuJobOp, LlmCpuTeam, alloc_free_aps, plan_cpu_pool_budget};
 use crate::nvgpu_card::{SharedCardLeaveJob, SharedCardOpenJob};
 use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
 use crate::smp;
@@ -63,9 +60,6 @@ impl ParallelRunner for SmpRunner {
     }
 }
 
-/// 0-spare-AP fallback runner used only when every physical AP is already occupied by the Linux
-/// vCPU pool or system services. Keeps Core 0 responsive by polling input, audio, thermal state,
-/// non-blocking HTTP progress, and cancellation between transformer layers.
 struct BspFallbackRunner {
     cancelled: AtomicBool,
     api_conn: Option<usize>,
@@ -289,7 +283,7 @@ fn upload_model(model: &Model<'_>) -> Compute {
 
 enum BgGpuReupload {
     LeavingLostCard(SharedCardLeaveJob),
-    OpeningCard(SharedCardOpenJob),
+    OpeningCard(Box<SharedCardOpenJob>),
     MappingWindow,
     Uploading(GpuUploadJob),
 }
@@ -531,7 +525,10 @@ impl LlmSession {
             Some(st) => st,
             None => Box::new(parsed.model.new_state_with_dense_kv(|elements| {
                 let cache = unsafe { crate::mem::reserve_dense_kv(elements)? };
-                kprintln!("[llm] Dense KV cache in model arena: {} bytes", core::mem::size_of_val(cache));
+                kprintln!(
+                    "[llm] Dense KV cache in model arena: {} bytes",
+                    core::mem::size_of_val(cache)
+                );
                 Ok(cache)
             })?),
         };
@@ -592,7 +589,10 @@ impl LlmSession {
     }
 
     pub fn experts_info(&self) -> (usize, usize) {
-        (self.model.config.n_experts_used, self.model.config.n_experts)
+        (
+            self.model.config.n_experts_used,
+            self.model.config.n_experts,
+        )
     }
 
     pub fn has_routecrack(&self) -> bool {
@@ -668,7 +668,8 @@ impl LlmSession {
             return true;
         }
         if !self.shared_gpu_faulted && crate::nvgpu_exec::is_shared_compute_ready() {
-            return crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
+            return crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty()))
+                .unwrap_or(false);
         }
         !self.shared_gpu_faulted
             && !crate::nvgpu_exec::is_compute_ready()
@@ -814,10 +815,13 @@ impl LlmSession {
                 && !crate::nvgpu_card::is_shared_card_unsupported()
             {
                 if !crate::gpu_bridge::is_card_link_closed() {
-                    self.bg_gpu_reupload =
-                        Some(BgGpuReupload::LeavingLostCard(SharedCardLeaveJob::start_link_only()));
+                    self.bg_gpu_reupload = Some(BgGpuReupload::LeavingLostCard(
+                        SharedCardLeaveJob::start_link_only(),
+                    ));
                 } else {
-                    self.bg_gpu_reupload = Some(BgGpuReupload::OpeningCard(SharedCardOpenJob::start()));
+                    self.bg_gpu_reupload = Some(BgGpuReupload::OpeningCard(Box::new(
+                        SharedCardOpenJob::start(),
+                    )));
                 }
             }
         }
@@ -846,7 +850,10 @@ impl LlmSession {
                         }
                     }
                     Some(Err(err)) => {
-                        kprintln!("[nvgpu-card] background shared compute attach skipped: {}", err);
+                        kprintln!(
+                            "[nvgpu-card] background shared compute attach skipped: {}",
+                            err
+                        );
                     }
                 }
             }
@@ -862,7 +869,10 @@ impl LlmSession {
                         self.begin_bg_weight_upload();
                     }
                     Ok(Some(Err(err))) => {
-                        kprintln!("[nvgpu-card] async weights ReadWindow skipped ({}); continuing staged upload", err);
+                        kprintln!(
+                            "[nvgpu-card] async weights ReadWindow skipped ({}); continuing staged upload",
+                            err
+                        );
                         self.begin_bg_weight_upload();
                     }
                     Err(_) => {}
@@ -1070,7 +1080,8 @@ impl LlmSession {
 
     /// Keep the request live during a pause. Card loss still needs teardown and recovery.
     pub fn can_step(&self) -> bool {
-        self.is_busy() && (!self.inference.gpu_paused() || crate::nvgpu_exec::is_shared_compute_lost())
+        self.is_busy()
+            && (!self.inference.gpu_paused() || crate::nvgpu_exec::is_shared_compute_lost())
     }
 
     pub fn is_hidden_thinking(&self) -> bool {
@@ -1139,7 +1150,6 @@ impl LlmSession {
         self.hit_length && !self.hit_stop_seq
     }
 
-    /// Generated IDs for this turn only. The model's prompt and KV cache are separate.
     pub(super) fn completion_token_ids(&self) -> &[u32] {
         &self.generated_tokens
     }
@@ -1492,15 +1502,14 @@ impl LlmSession {
             rc.observe_tokens(&tokens);
         }
 
-        self.stream_mode = if self.model.tokenizer.inkling2_user_id.is_some()
-            && (enable_thinking || use_tools)
-        {
-            InklingStreamMode::Header
-        } else if self.model.tokenizer.is_qwen4 && enable_thinking {
-            InklingStreamMode::Thinking
-        } else {
-            InklingStreamMode::Text
-        };
+        self.stream_mode =
+            if self.model.tokenizer.inkling2_user_id.is_some() && (enable_thinking || use_tools) {
+                InklingStreamMode::Header
+            } else if self.model.tokenizer.is_qwen4 && enable_thinking {
+                InklingStreamMode::Thinking
+            } else {
+                InklingStreamMode::Text
+            };
 
         let cur_pos = self.state_pos();
         self.metrics.prompt_tokens = tokens.len();
@@ -1531,8 +1540,6 @@ impl LlmSession {
         };
     }
 
-    /// Consumes one emitted model token through the Inkling-2 message/tool parser.
-    /// Returns `true` when `<|end_message|>` just completed a tool call invocation.
     fn consume_generated_token(
         &mut self,
         tok: u32,
@@ -1620,11 +1627,12 @@ impl LlmSession {
                         self.emitted_tc_count += 1;
                         let mut id = String::with_capacity(24);
                         format_tool_call_id_into(self.tool_call_seq, idx, &mut id);
-                        self.emitted_tool_calls.push(crate::openai::EmittedToolCall {
-                            id,
-                            name,
-                            arguments_json: json,
-                        });
+                        self.emitted_tool_calls
+                            .push(crate::openai::EmittedToolCall {
+                                id,
+                                name,
+                                arguments_json: json,
+                            });
                         return false;
                     }
                     self.pending_tool_call = Some((name, json));
@@ -1688,7 +1696,10 @@ impl LlmSession {
             }
         }
 
-        if tz.is_qwen4 && self.stream_mode == InklingStreamMode::Thinking && tz.think_end_id == Some(tok) {
+        if tz.is_qwen4
+            && self.stream_mode == InklingStreamMode::Thinking
+            && tz.think_end_id == Some(tok)
+        {
             self.utf8_pending.clear();
             if self.active_thinking {
                 piece.push_str("\n\n");
@@ -1865,14 +1876,14 @@ impl LlmSession {
         );
         let next_delta = match action {
             cranos_runtime::tool_completion::ContinuationAction::FeedFull => Some(full_delta),
-            cranos_runtime::tool_completion::ContinuationAction::FeedReceipt { receipt, .. } => {
-                Some(self.model.tokenizer.encode_tool_result_delta(
-                    last_tok,
-                    &outcome.resolved_name,
-                    &receipt,
-                    self.active_thinking,
-                ))
-            }
+            cranos_runtime::tool_completion::ContinuationAction::FeedReceipt {
+                receipt, ..
+            } => Some(self.model.tokenizer.encode_tool_result_delta(
+                last_tok,
+                &outcome.resolved_name,
+                &receipt,
+                self.active_thinking,
+            )),
             cranos_runtime::tool_completion::ContinuationAction::EndTurnContextFull {
                 handle_id,
                 ..
@@ -1910,9 +1921,6 @@ impl LlmSession {
         }
     }
 
-    /// Runs between complete steps, after CPU workers return their state. The
-    /// GPU leaves only a position in the CPU cache. Neither device can reuse
-    /// the other device's attention or recurrent state at that position.
     fn reconcile_compute(&mut self) -> Result<(), &'static str> {
         if crate::nvgpu_exec::is_shared_compute_lost() {
             crate::nvgpu_llm::detach_active_for_async_unload();
@@ -1931,7 +1939,8 @@ impl LlmSession {
                 let native_ok = crate::nvgpu_exec::is_compute_ready()
                     && !crate::iommu::is_gpu_assigned()
                     && crate::gpu_bridge::desktop_status() == crate::gpu_status::GpuStatus::Native
-                    && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
+                    && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty()))
+                        .unwrap_or(false);
                 if native_ok {
                     return true;
                 }
@@ -1941,11 +1950,13 @@ impl LlmSession {
                 // Shared GPU-service compute worker: attach when a healthy service runs and
                 // its compute arena is empty (works for CPU rejoin and Venus-first order).
                 if crate::nvgpu_exec::is_shared_compute_ready() {
-                    return crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false);
+                    return crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty()))
+                        .unwrap_or(false);
                 }
                 !crate::nvgpu_exec::is_compute_ready()
                     && crate::nvgpu_exec::try_attach_shared_compute()
-                    && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty())).unwrap_or(false)
+                    && crate::nvgpu_exec::with_compute(|st| Ok(st.model_arena_empty()))
+                        .unwrap_or(false)
             },
             || upload_model(&self.model),
         ) || core::mem::take(&mut self.pending_gpu_kv_rebuild);
@@ -1986,9 +1997,6 @@ impl LlmSession {
         Ok(())
     }
 
-    /// Recovers cleanly when the shared compute worker dies mid-step: tears down the dead worker,
-    /// triggers `#552` KV rebuild onto CPU (preserving any already-sampled `preserve_next` token),
-    /// or ends the turn with an error under a strict GPU-only boot profile.
     fn recover_lost_shared_gpu(
         &mut self,
         piece: &mut String,
@@ -2103,7 +2111,11 @@ impl LlmSession {
                 }
             }
         }
-        if self.pending_build.as_ref().is_some_and(tools::is_build_complete) {
+        if self
+            .pending_build
+            .as_ref()
+            .is_some_and(tools::is_build_complete)
+        {
             let receipt = self.pending_build.take().unwrap();
             if let Some((invocation, result)) = tools::take_completed_build(receipt) {
                 return self.complete_tool(piece, invocation, result);
@@ -2170,7 +2182,10 @@ impl LlmSession {
                     SessionPhase::Idle => 0,
                 };
                 if desired > 0
-                    && matches!(self.ensure_cpu_team_for_step(desired), CpuTeamReady::Pending)
+                    && matches!(
+                        self.ensure_cpu_team_for_step(desired),
+                        CpuTeamReady::Pending
+                    )
                 {
                     return false;
                 }
@@ -2298,7 +2313,8 @@ impl LlmSession {
                 } else {
                     let runner = BspFallbackRunner::new(self.active_api_conn);
                     let st = self.state.as_deref_mut().expect("llm state missing");
-                    self.model.forward_batch(slice, st, &runner, single_mode, false)
+                    self.model
+                        .forward_batch(slice, st, &runner, single_mode, false)
                 };
                 self.finish_prefill_slice(single_end, total, kv_base, is_tool, piece, res)
             }
@@ -2324,8 +2340,12 @@ impl LlmSession {
                     let now = cpu::now_nanos();
                     let boot_ms = now / 1_000_000;
                     crate::net::record_first_token(boot_ms);
-                    kprintln!("[FIRST_TOKEN] boot_ms={} request_ms={} backend={}",
-                        boot_ms, now.saturating_sub(self.t_start_ns) / 1_000_000, self.backend());
+                    kprintln!(
+                        "[FIRST_TOKEN] boot_ms={} request_ms={} backend={}",
+                        boot_ms,
+                        now.saturating_sub(self.t_start_ns) / 1_000_000,
+                        self.backend()
+                    );
                 }
 
                 let tool_ready = self.consume_generated_token(tok, piece, 16);
@@ -2349,13 +2369,11 @@ impl LlmSession {
                     && crate::nvgpu_qwen4::has_dflash()
                     && let Some(q4) = self.model.qwen4exp()
                 {
-                    let remaining = self.max_gen_tokens.saturating_sub(self.generated_tokens.len());
+                    let remaining = self
+                        .max_gen_tokens
+                        .saturating_sub(self.generated_tokens.len());
                     let pos = self.state_pos();
-                    let max_ctx_left = self
-                        .model
-                        .config
-                        .max_seq_len
-                        .saturating_sub(pos + 1);
+                    let max_ctx_left = self.model.config.max_seq_len.saturating_sub(pos + 1);
                     let max_draft = self.df2.next_max_draft(
                         crate::nvgpu_qwen4::dflash_adaptive(),
                         crate::nvgpu_qwen4::dflash_max_draft(),
@@ -2384,8 +2402,9 @@ impl LlmSession {
                         InklingStreamMode::Header | InklingStreamMode::ToolJson
                     ) {
                         rc.propose_draft(&mut self.draft_buf);
-                        let remaining =
-                            self.max_gen_tokens.saturating_sub(self.generated_tokens.len());
+                        let remaining = self
+                            .max_gen_tokens
+                            .saturating_sub(self.generated_tokens.len());
                         let max_ctx_left = self
                             .model
                             .config
@@ -2399,7 +2418,7 @@ impl LlmSession {
                 }
 
                 if self.draft_buf.is_empty() {
-                    return self.run_decode_single(tok, false, piece);
+                    self.run_decode_single(tok, false, piece)
                 } else if used_dflash {
                     self.verify_batch.clear();
                     self.verify_batch.push(tok);
@@ -2433,13 +2452,13 @@ impl LlmSession {
                         self.finish_generation();
                         return true;
                     }
-                    return self.advance_inflight_gpu(
+                    self.advance_inflight_gpu(
                         InflightGpuKind::DecodeSpecVerify {
                             base_pos,
                             greedy_only,
                         },
                         piece,
-                    );
+                    )
                 } else {
                     self.verify_batch.clear();
                     self.verify_batch.push(tok);
@@ -2463,7 +2482,7 @@ impl LlmSession {
                         LogitsMode::All,
                         true,
                     );
-                    return self.finish_spec_verify(base_pos, piece, res);
+                    self.finish_spec_verify(base_pos, piece, res)
                 }
             }
         }
@@ -2507,7 +2526,10 @@ impl LlmSession {
                     crate::nvgpu_qwen4::reset_prof();
                 }
             }
-            self.next_token = self.prompt.finish().unwrap_or_else(|| self.sample_next_token());
+            self.next_token = self
+                .prompt
+                .finish()
+                .unwrap_or_else(|| self.sample_next_token());
             self.phase = SessionPhase::Generating;
         } else {
             self.phase = SessionPhase::Prefilling {
@@ -2523,9 +2545,16 @@ impl LlmSession {
     fn begin_dense_token(&mut self, kind: InflightGpuKind, tok: u32, piece: &mut String) -> bool {
         use crate::nvgpu_llm::Output;
         let output = match &kind {
-            InflightGpuKind::Prefill { is_final_slice: false, .. } => Output::Skip,
-            InflightGpuKind::Prefill { greedy_only: true, .. }
-            | InflightGpuKind::DecodeSingle { greedy_only: true, .. } => Output::Greedy,
+            InflightGpuKind::Prefill {
+                is_final_slice: false,
+                ..
+            } => Output::Skip,
+            InflightGpuKind::Prefill {
+                greedy_only: true, ..
+            }
+            | InflightGpuKind::DecodeSingle {
+                greedy_only: true, ..
+            } => Output::Greedy,
             _ => Output::Logits,
         };
         self.gpu_greedy_tok = None;
@@ -2536,8 +2565,8 @@ impl LlmSession {
 
     fn advance_inflight_gpu(&mut self, kind: InflightGpuKind, piece: &mut String) -> bool {
         if crate::nvgpu_llm::token_pending() {
-            use core::task::Poll;
             use crate::nvgpu_qwen4::ForwardStep;
+            use core::task::Poll;
             let state = self.state.as_deref_mut().expect("llm state missing");
             let step = crate::nvgpu_llm::poll_token(&mut state.logits).map(|poll| match poll {
                 Poll::Pending => ForwardStep::Pending,
@@ -2770,11 +2799,9 @@ impl LlmSession {
         self.metrics.kv_pos = self.state_pos();
         self.metrics.spec_drafted += draft_len as u64;
         self.metrics.spec_accepted += accepted as u64;
-        self.metrics.spec_accept_pct = if self.metrics.spec_drafted > 0 {
-            ((self.metrics.spec_accepted * 100) / self.metrics.spec_drafted) as u32
-        } else {
-            0
-        };
+        self.metrics.spec_accept_pct = (self.metrics.spec_accepted * 100)
+            .checked_div(self.metrics.spec_drafted)
+            .unwrap_or(0) as u32;
         // Adaptive DFlash2 draft depth with two-level hysteresis to avoid wasted
         // routed MoE experts on low-acceptance code while keeping k=7 on math/edits.
         self.df2
@@ -3052,8 +3079,6 @@ impl LlmSession {
             )
     }
 
-    /// Uses deterministic greedy sampling while generating Inkling-2 headers and tool JSON
-    /// so JSON keys, quotes, and code payloads never suffer random token slips.
     fn sample_next_token(&mut self) -> u32 {
         if let Some(t) = self.gpu_greedy_tok.take() {
             return t;
@@ -3065,8 +3090,7 @@ impl LlmSession {
         ) {
             self.sampler.sample_greedy(&st.logits)
         } else {
-            self.sampler
-                .sample(&mut st.logits, &self.generated_tokens)
+            self.sampler.sample(&mut st.logits, &self.generated_tokens)
         }
     }
 
@@ -3129,7 +3153,7 @@ impl Drop for LlmSession {
                     crate::mem::adopt_pending_leave_job(leave_job);
                 }
                 BgGpuReupload::OpeningCard(open_job) => {
-                    if let Some(leave_job) = open_job.into_leave_job() {
+                    if let Some(leave_job) = (*open_job).into_leave_job() {
                         crate::mem::adopt_pending_leave_job(leave_job);
                     }
                 }

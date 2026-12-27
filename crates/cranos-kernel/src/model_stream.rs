@@ -87,7 +87,9 @@ impl DiskModelStreamer {
         let total_bytes = model.size_bytes;
         let model_for_look = model.clone();
         let mut look = Look::new();
-        look.start(async move { read_later(move || ext4::collect_model_extents(&model_for_look)).await });
+        look.start(async move {
+            read_later(move || ext4::collect_model_extents(&model_for_look)).await
+        });
         Self {
             model,
             dst_phys,
@@ -204,7 +206,9 @@ impl DiskModelStreamer {
                 // 2. Submit new NVMe Queue #2 reads and bounded zero-fills within budget.
                 let mut zero_works: Vec<Work> = Vec::new();
                 while cpu::now_nanos() < deadline {
-                    if shared.inflight.load(Ordering::Acquire) + tickets.len() >= MAX_INFLIGHT_COPIES {
+                    if shared.inflight.load(Ordering::Acquire) + tickets.len()
+                        >= MAX_INFLIGHT_COPIES
+                    {
                         break;
                     }
                     let step = match pending_step.take().or_else(|| cursor.next_step()) {
@@ -281,7 +285,11 @@ impl DiskModelStreamer {
                     match step {
                         StreamStep::Zero { file_off, len } => {
                             unsafe {
-                                core::ptr::write_bytes((self.dst_phys + file_off) as *mut u8, 0, len);
+                                core::ptr::write_bytes(
+                                    (self.dst_phys + file_off) as *mut u8,
+                                    0,
+                                    len,
+                                );
                             }
                             *done_bytes = done_bytes.saturating_add(len as u64);
                         }
@@ -314,7 +322,8 @@ impl DiskModelStreamer {
                         self.phase = StreamPhase::Finished;
                         return Some(Ok(()));
                     }
-                    let take = (self.total_bytes - *offset).min(FALLBACK_PIECE_BYTES as u64) as usize;
+                    let take =
+                        (self.total_bytes - *offset).min(FALLBACK_PIECE_BYTES as u64) as usize;
                     let dst = unsafe {
                         core::slice::from_raw_parts_mut((self.dst_phys + *offset) as *mut u8, take)
                     };
@@ -395,7 +404,10 @@ impl DiskModelStreamer {
 
 impl Drop for DiskModelStreamer {
     fn drop(&mut self) {
-        if let StreamPhase::Nvme { tickets, shared, .. } = &mut self.phase {
+        if let StreamPhase::Nvme {
+            tickets, shared, ..
+        } = &mut self.phase
+        {
             shared.cancelled.store(true, Ordering::Release);
             tickets.clear();
             drain_inflight_copies(shared);

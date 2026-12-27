@@ -205,7 +205,7 @@ pub unsafe fn try_call_u64(
     if faulted == 0 {
         Ok(out_val)
     } else {
-        Err(unsafe { *(&raw const LAST_FAULT) })
+        Err(unsafe { LAST_FAULT })
     }
 }
 
@@ -280,11 +280,9 @@ static mut RING3_RESUME_RSP: u64 = 0;
 static mut RING3_RESUME_RBP: u64 = 0;
 #[unsafe(no_mangle)]
 static mut KERNEL_RING3_FS_BASE: u64 = 0;
-static mut RING3_RET_RAX: u64 = 0;
-static mut RING3_FAULTED: bool = false;
+static RING3_RET_RAX: AtomicU64 = AtomicU64::new(0);
+static RING3_FAULTED: AtomicBool = AtomicBool::new(false);
 
-/// State owned by one pending call. The pointer is live only while the
-/// desktop core has the invocation guard and is executing the trampoline.
 static ACTIVE_SLICE: core::sync::atomic::AtomicPtr<UserContext> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 static PAUSED: AtomicBool = AtomicBool::new(false);
@@ -303,9 +301,6 @@ unsafe extern "C" {
     static __cranos_safe_rdmsr_fixup_ip: u8;
 }
 
-/// Lock-free, per-core recoverable `rdmsr` using a fixed-RIP exception fixup.
-/// Safe concurrently on any AP or BSP without touching `FAULT_RECOVERY_ACTIVE`
-/// or `RING3_SANDBOX_ACTIVE`.
 #[unsafe(naked)]
 extern "sysv64" fn safe_rdmsr_local_raw(msr: u32, out_val: *mut u64) -> u64 {
     naked_asm!(
@@ -478,9 +473,9 @@ unsafe fn enter(
         ACTIVE_SLICE.store(ptr, Ordering::Release);
     }
     RING3_OWNER_FS.store(crate::core_tls::current_fs_base(), Ordering::Release);
+    RING3_RET_RAX.store(0, Ordering::Release);
+    RING3_FAULTED.store(false, Ordering::Release);
     unsafe {
-        *(&raw mut RING3_RET_RAX) = 0;
-        *(&raw mut RING3_FAULTED) = false;
         try_call_ring3_trampoline(ptr);
     }
     RING3_SANDBOX_ACTIVE.store(false, Ordering::Release);
@@ -492,10 +487,10 @@ unsafe fn enter(
         Ok(SliceStop::Syscall)
     } else if PAUSED.load(Ordering::Acquire) {
         Ok(SliceStop::Preempted)
-    } else if unsafe { *(&raw const RING3_FAULTED) } {
-        Err(unsafe { *(&raw const LAST_FAULT) })
+    } else if RING3_FAULTED.load(Ordering::Acquire) {
+        Err(unsafe { LAST_FAULT })
     } else {
-        Ok(SliceStop::Exited(unsafe { *(&raw const RING3_RET_RAX) }))
+        Ok(SliceStop::Exited(RING3_RET_RAX.load(Ordering::Acquire)))
     }
 }
 
@@ -685,8 +680,6 @@ fn in_ring3_user_fs_window(rip: u64) -> bool {
     (rip >= es && rip < ee) || (rip >= xs && rip < xe)
 }
 
-/// Checks Ring-3 recovery ownership and execution context BEFORE touching `RING3_SANDBOX_ACTIVE`.
-/// Non-owner CPUs and ordinary Ring-0 faults never modify the owner's recovery flag.
 #[inline]
 fn try_claim_ring3_recovery(
     vector: u64,
@@ -712,9 +705,6 @@ fn try_claim_ring3_recovery(
     RING3_SANDBOX_ACTIVE.swap(false, Ordering::AcqRel)
 }
 
-/// Checks Ring-0 `try_call_u64` recovery ownership and context BEFORE touching `FAULT_RECOVERY_ACTIVE`.
-/// Keeps ordinary Ring-0 faults strictly distinct from Ring-3 / transition-window faults and
-/// prevents non-owner CPUs from consuming BSP recovery state.
 #[inline]
 fn try_claim_ring0_recovery(vector: u64, cs: u64, rip: u64, current_fs: u64) -> bool {
     if vector == 8 || current_fs == 0 || (cs & 3) != 0 || in_ring3_user_fs_window(rip) {
@@ -726,7 +716,6 @@ fn try_claim_ring0_recovery(vector: u64, cs: u64, rip: u64, current_fs: u64) -> 
     FAULT_RECOVERY_ACTIVE.swap(false, Ordering::AcqRel)
 }
 
-/// Arms both recovery flags under BSP ownership for live cross-core ownership testing.
 pub(crate) fn arm_recovery_ownership_probe() {
     assert!(crate::core_tls::is_bsp());
     let bsp_fs = crate::core_tls::current_fs_base();
@@ -736,18 +725,11 @@ pub(crate) fn arm_recovery_ownership_probe() {
     FAULT_RECOVERY_ACTIVE.store(true, Ordering::Release);
 }
 
-/// Matches ONLY Ring-0 `#GP` (vector 13) at `safe_rdmsr_local_raw`'s `rdmsr` instruction,
-/// leaving unrelated exceptions such as NMI (vector 2) on their normal dispatch path.
 #[inline]
 fn is_safe_rdmsr_fixup(vector: u64, cs: u64, rip: u64) -> bool {
-    vector == 13
-        && (cs & 3) == 0
-        && rip == core::ptr::addr_of!(__cranos_safe_rdmsr_fault_ip) as u64
+    vector == 13 && (cs & 3) == 0 && rip == core::ptr::addr_of!(__cranos_safe_rdmsr_fault_ip) as u64
 }
 
-/// Executes on a non-owner AP core while BSP owns both recovery slots; verifies every
-/// claim attempt is rejected and both a valid and a `#GP`-rejected `safe_rdmsr_local`
-/// complete cleanly without clearing BSP's recovery state or corrupting AP TLS.
 pub(crate) fn probe_non_owner_recovery_on_current_core() -> (bool, bool) {
     let ap_fs = crate::core_tls::current_fs_base();
     let ((es, ee), (xs, xe)) = ring3_user_fs_windows();
@@ -772,9 +754,6 @@ pub(crate) fn probe_non_owner_recovery_on_current_core() -> (bool, bool) {
     (claims_rejected, msr_ok)
 }
 
-/// Completes the live recovery-ownership test on BSP: confirms the non-owner AP left both
-/// owner flags intact, checks Ring-0 vs transition-window separation and exact window bounds,
-/// and cleans up both slots.
 pub(crate) fn finish_recovery_ownership_probe() -> bool {
     assert!(crate::core_tls::is_bsp());
     let bsp_fs = crate::core_tls::current_fs_base();
@@ -798,8 +777,9 @@ pub(crate) fn finish_recovery_ownership_probe() -> bool {
         && FAULT_RECOVERY_ACTIVE.load(Ordering::Acquire);
 
     // 2. Ordinary Ring-0 fault on BSP must NOT consume RING3_SANDBOX_ACTIVE.
-    let r0_no_steal_r3 = !try_claim_ring3_recovery(6, KERNEL_CS as u64, ordinary_rip, bsp_fs, false)
-        && RING3_SANDBOX_ACTIVE.load(Ordering::Acquire);
+    let r0_no_steal_r3 =
+        !try_claim_ring3_recovery(6, KERNEL_CS as u64, ordinary_rip, bsp_fs, false)
+            && RING3_SANDBOX_ACTIVE.load(Ordering::Acquire);
 
     // 3. Transition-window faults on BSP must NOT consume FAULT_RECOVERY_ACTIVE.
     let win_no_steal_r0 = !try_claim_ring0_recovery(13, KERNEL_CS as u64, es, bsp_fs)
@@ -835,6 +815,40 @@ pub(crate) fn finish_recovery_ownership_probe() -> bool {
         && msr_fixup_narrow
 }
 
+#[inline]
+fn fault_info_from_frame(
+    vector: u64,
+    error_code: u64,
+    cr2: u64,
+    frame: &ExceptionFrame,
+) -> FaultInfo {
+    FaultInfo {
+        vector,
+        error_code,
+        rip: frame.rip,
+        cr2,
+        rsp: frame.rsp,
+        rax: frame.rax,
+        rbx: frame.rbx,
+        rcx: frame.rcx,
+        rdx: frame.rdx,
+        rsi: frame.rsi,
+        rdi: frame.rdi,
+    }
+}
+
+#[inline]
+unsafe fn redirect_frame_to_ring3_resume(frame: &mut ExceptionFrame) {
+    unsafe {
+        frame.rip = RING3_RESUME_RIP;
+        frame.cs = KERNEL_CS as u64;
+        frame.ss = KERNEL_DS as u64;
+        frame.rsp = RING3_RESUME_RSP;
+        frame.rbp = RING3_RESUME_RBP;
+        frame.rflags = 0x002;
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) -> u64 {
     let current_fs = crate::core_tls::current_fs_base();
@@ -860,27 +874,10 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
                     });
                     PAUSED.store(true, Ordering::Release);
                 } else {
-                    *(&raw mut LAST_FAULT) = FaultInfo {
-                        vector: 0x40,
-                        error_code: 0,
-                        rip: frame.rip,
-                        cr2: 0,
-                        rsp: frame.rsp,
-                        rax: frame.rax,
-                        rbx: frame.rbx,
-                        rcx: frame.rcx,
-                        rdx: frame.rdx,
-                        rsi: frame.rsi,
-                        rdi: frame.rdi,
-                    };
-                    *(&raw mut RING3_FAULTED) = true;
+                    LAST_FAULT = fault_info_from_frame(0x40, 0, 0, frame);
+                    RING3_FAULTED.store(true, Ordering::Release);
                 }
-                frame.rip = *(&raw const RING3_RESUME_RIP);
-                frame.cs = KERNEL_CS as u64;
-                frame.ss = KERNEL_DS as u64;
-                frame.rsp = *(&raw const RING3_RESUME_RSP);
-                frame.rbp = *(&raw const RING3_RESUME_RBP);
-                frame.rflags = 0x002;
+                redirect_frame_to_ring3_resume(frame);
             }
             return 1;
         }
@@ -890,15 +887,10 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
     // Clean Ring-3 sandbox exit gate (INT 0x80, DPL=3): capture RAX and return to Ring 0.
     if frame.vector == 0x80 {
         if try_claim_ring3_recovery(frame.vector, frame.cs, frame.rip, current_fs, true) {
+            RING3_RET_RAX.store(frame.rax, Ordering::Release);
+            RING3_FAULTED.store(false, Ordering::Release);
             unsafe {
-                *(&raw mut RING3_RET_RAX) = frame.rax;
-                *(&raw mut RING3_FAULTED) = false;
-                frame.rip = *(&raw const RING3_RESUME_RIP);
-                frame.cs = KERNEL_CS as u64;
-                frame.ss = KERNEL_DS as u64;
-                frame.rsp = *(&raw const RING3_RESUME_RSP);
-                frame.rbp = *(&raw const RING3_RESUME_RBP);
-                frame.rflags = 0x002;
+                redirect_frame_to_ring3_resume(frame);
             }
             return 1;
         }
@@ -918,29 +910,12 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
                         fs_base,
                     });
                     SYSCALL_PENDING.store(true, Ordering::Release);
-                    *(&raw mut RING3_FAULTED) = false;
+                    RING3_FAULTED.store(false, Ordering::Release);
                 } else {
-                    *(&raw mut LAST_FAULT) = FaultInfo {
-                        vector: 0x81,
-                        error_code: 0,
-                        rip: frame.rip,
-                        cr2: 0,
-                        rsp: frame.rsp,
-                        rax: frame.rax,
-                        rbx: frame.rbx,
-                        rcx: frame.rcx,
-                        rdx: frame.rdx,
-                        rsi: frame.rsi,
-                        rdi: frame.rdi,
-                    };
-                    *(&raw mut RING3_FAULTED) = true;
+                    LAST_FAULT = fault_info_from_frame(0x81, 0, 0, frame);
+                    RING3_FAULTED.store(true, Ordering::Release);
                 }
-                frame.rip = *(&raw const RING3_RESUME_RIP);
-                frame.cs = KERNEL_CS as u64;
-                frame.ss = KERNEL_DS as u64;
-                frame.rsp = *(&raw const RING3_RESUME_RSP);
-                frame.rbp = *(&raw const RING3_RESUME_RBP);
-                frame.rflags = 0x002;
+                redirect_frame_to_ring3_resume(frame);
             }
             return 1;
         }
@@ -961,26 +936,9 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
     // `#GP` on `iretq` inside the BSP user-FS transition window: check owner + context first!
     if try_claim_ring3_recovery(frame.vector, frame.cs, frame.rip, current_fs, false) {
         unsafe {
-            *(&raw mut LAST_FAULT) = FaultInfo {
-                vector: frame.vector,
-                error_code: frame.error_code,
-                rip: frame.rip,
-                cr2,
-                rsp: frame.rsp,
-                rax: frame.rax,
-                rbx: frame.rbx,
-                rcx: frame.rcx,
-                rdx: frame.rdx,
-                rsi: frame.rsi,
-                rdi: frame.rdi,
-            };
-            *(&raw mut RING3_FAULTED) = true;
-            frame.rip = *(&raw const RING3_RESUME_RIP);
-            frame.cs = KERNEL_CS as u64;
-            frame.ss = KERNEL_DS as u64;
-            frame.rsp = *(&raw const RING3_RESUME_RSP);
-            frame.rbp = *(&raw const RING3_RESUME_RBP);
-            frame.rflags = 0x002;
+            LAST_FAULT = fault_info_from_frame(frame.vector, frame.error_code, cr2, frame);
+            RING3_FAULTED.store(true, Ordering::Release);
+            redirect_frame_to_ring3_resume(frame);
         }
         return 1;
     }
@@ -989,22 +947,10 @@ extern "C" fn exception_dispatch(frame: &mut ExceptionFrame, state: &FxState) ->
     // check owner + Ring-0 context before modifying `FAULT_RECOVERY_ACTIVE`.
     if try_claim_ring0_recovery(frame.vector, frame.cs, frame.rip, current_fs) {
         unsafe {
-            *(&raw mut LAST_FAULT) = FaultInfo {
-                vector: frame.vector,
-                error_code: frame.error_code,
-                rip: frame.rip,
-                cr2,
-                rsp: frame.rsp,
-                rax: frame.rax,
-                rbx: frame.rbx,
-                rcx: frame.rcx,
-                rdx: frame.rdx,
-                rsi: frame.rsi,
-                rdi: frame.rdi,
-            };
-            frame.rip = *(&raw const FAULT_RESUME_RIP);
-            frame.rsp = *(&raw const FAULT_RESUME_RSP);
-            frame.rbp = *(&raw const FAULT_RESUME_RBP);
+            LAST_FAULT = fault_info_from_frame(frame.vector, frame.error_code, cr2, frame);
+            frame.rip = FAULT_RESUME_RIP;
+            frame.rsp = FAULT_RESUME_RSP;
+            frame.rbp = FAULT_RESUME_RBP;
             // Guarantee IF=0 and DF=0 on resume even if sandboxed code modified flags.
             frame.rflags = (frame.rflags & !((1 << 9) | (1 << 10))) | 0x002;
         }
@@ -1266,8 +1212,6 @@ extern "C" fn isr_spurious() {
     naked_asm!("iretq");
 }
 
-/// Safe LAPIC interrupt handler (timer tick vector 0x40 + stray external vectors):
-/// preserves all caller-saved registers, acknowledges LAPIC EOI, and returns cleanly.
 #[unsafe(naked)]
 extern "C" fn isr_lapic_eoi() {
     naked_asm!(
@@ -1540,10 +1484,10 @@ pub fn init() {
         IDT[16] = IdtEntry::interrupt_gate(isr_mf as *const () as u64, 0);
         IDT[19] = IdtEntry::interrupt_gate(isr_xm as *const () as u64, 0);
 
-        let eoi_addr = isr_lapic_eoi as *const () as u64;
-        for vec in 32..=254usize {
-            IDT[vec] = IdtEntry::interrupt_gate(eoi_addr, 0);
-        }
+        let eoi_entry = IdtEntry::interrupt_gate(isr_lapic_eoi as *const () as u64, 0);
+        let idt_ptr = &raw mut IDT;
+        let idt = &mut *idt_ptr;
+        idt[32..=254].fill(eoi_entry);
         // Preemptive 250 Hz LAPIC timer tick (DPL=0; used for idle HLT wakeup + Ring-3 timeouts)
         IDT[0x40] = IdtEntry::interrupt_gate(isr_lapic_timer as *const () as u64, 0);
         // Wired NIC RX MSI wakeup gate (0x43; wakes BSP immediately out of idle HLT / CC6)
@@ -1571,7 +1515,7 @@ pub fn init() {
 pub fn load() {
     unsafe {
         let idtr = IdtPointer {
-            limit: (core::mem::size_of_val(&*(&raw const IDT)) - 1) as u16,
+            limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
             base: &raw const IDT as u64,
         };
         asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));

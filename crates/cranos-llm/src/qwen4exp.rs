@@ -721,9 +721,11 @@ impl Qwen4ExpState {
                 } else {
                     0
                 };
-                (0..c.hc_count)
-                    .map(|_| QuantInput::with_capacities(d0, dk))
-                    .collect()
+                let mut qs = Vec::with_capacity(c.hc_count);
+                for _ in 0..c.hc_count {
+                    qs.push(QuantInput::with_capacities(d0, dk));
+                }
+                qs
             } else {
                 Vec::new()
             },
@@ -1006,12 +1008,11 @@ fn load_f32_all(gguf: &GgufFile<'_>, name: &str) -> Result<Vec<f32>, &'static st
         .ok_or("missing qwen4exp f32 tensor")?;
     let total = info.dims[0] * info.dims[1] * info.dims[2] * info.dims[3];
     if info.ty == GgmlType::F32 && data.len() >= total.saturating_mul(4) {
-        return Ok(data[..total * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect());
+        let mut out = Vec::with_capacity(total);
+        for c in data[..total * 4].as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*c));
+        }
+        return Ok(out);
     }
     let mut out = vec![0.0f32; total];
     dequantize_row(info.ty, data, &mut out);

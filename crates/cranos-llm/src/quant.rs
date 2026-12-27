@@ -1140,6 +1140,114 @@ fn dot_q6_k_batch_scalar(w_row: &[u8], x_qs: &[&[BlockQ8K]], out: &mut [f32]) {
     }
 }
 
+#[inline]
+fn dot_i8_32_scalar(q: &[i8; 32], x: &[i8; 32]) -> i32 {
+    let (mut s0, mut s1, mut s2, mut s3) = (0i32, 0i32, 0i32, 0i32);
+    for (qc, xc) in q.as_chunks::<4>().0.iter().zip(x.as_chunks::<4>().0) {
+        s0 += (qc[0] as i32) * (xc[0] as i32);
+        s1 += (qc[1] as i32) * (xc[1] as i32);
+        s2 += (qc[2] as i32) * (xc[2] as i32);
+        s3 += (qc[3] as i32) * (xc[3] as i32);
+    }
+    (s0 + s1) + (s2 + s3)
+}
+
+#[inline]
+fn dot_block32_batch_const<const BLK: usize, const N: usize, F>(
+    w_row: &[u8],
+    x_qs: &[&[BlockQ8_0]; N],
+    out: &mut [f32; N],
+    mut unpack: F,
+) where
+    F: FnMut(&[u8; BLK], &mut [i8; 32]) -> f32,
+{
+    let nb = x_qs[0].len();
+    let mut acc = [0.0f32; N];
+    let mut q_unpacked = [0i8; 32];
+    for (b, blk) in w_row.as_chunks::<BLK>().0.iter().take(nb).enumerate() {
+        let dw = unpack(blk, &mut q_unpacked);
+        for t in 0..N {
+            let xb = &x_qs[t][b];
+            acc[t] += (dw * xb.d) * (dot_i8_32_scalar(&q_unpacked, &xb.qs) as f32);
+        }
+    }
+    *out = acc;
+}
+
+#[inline]
+fn dot_block32_batch_scalar<const BLK: usize, F>(
+    w_row: &[u8],
+    x_qs: &[&[BlockQ8_0]],
+    out: &mut [f32],
+    mut unpack: F,
+) where
+    F: FnMut(&[u8; BLK], &mut [i8; 32]) -> f32,
+{
+    let batch = x_qs.len();
+    if let (Ok(xs), Ok(dst)) = (
+        <&[&[BlockQ8_0]; 8]>::try_from(x_qs),
+        <&mut [f32; 8]>::try_from(&mut out[..batch]),
+    ) {
+        dot_block32_batch_const::<BLK, 8, _>(w_row, xs, dst, unpack);
+        return;
+    }
+    if let (Ok(xs), Ok(dst)) = (
+        <&[&[BlockQ8_0]; 4]>::try_from(x_qs),
+        <&mut [f32; 4]>::try_from(&mut out[..batch]),
+    ) {
+        dot_block32_batch_const::<BLK, 4, _>(w_row, xs, dst, unpack);
+        return;
+    }
+    let nb = x_qs[0].len();
+    let mut acc = [0.0f32; 8];
+    let mut q_unpacked = [0i8; 32];
+    for (b, blk) in w_row.as_chunks::<BLK>().0.iter().take(nb).enumerate() {
+        let dw = unpack(blk, &mut q_unpacked);
+        for (a, x_q) in acc[..batch].iter_mut().zip(x_qs) {
+            let xb = &x_q[b];
+            *a += (dw * xb.d) * (dot_i8_32_scalar(&q_unpacked, &xb.qs) as f32);
+        }
+    }
+    out[..batch].copy_from_slice(&acc[..batch]);
+}
+
+// Reuses one Q8_0 row across `2..=8` Q8_0 activation vectors, cutting weight memory traffic
+// and f16 scale decodes proportionally to batch size on ARM64 and portable targets.
+fn dot_q8_0_batch_scalar(w_row: &[u8], x_qs: &[&[BlockQ8_0]], out: &mut [f32]) {
+    dot_block32_batch_scalar::<34, _>(w_row, x_qs, out, |blk, q_unpacked| {
+        for (dst, &src) in q_unpacked.iter_mut().zip(&blk[2..34]) {
+            *dst = src as i8;
+        }
+        f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]))
+    });
+}
+
+// Unpacks one IQ4_NL row once per 18-byte block into a contiguous 32-byte signed vector across
+// `2..=8` Q8_0 activation vectors so LUT gathers run once and LLVM vectorizes the inner dot.
+fn dot_iq4_nl_batch_scalar(w_row: &[u8], x_qs: &[&[BlockQ8_0]], out: &mut [f32]) {
+    dot_block32_batch_scalar::<18, _>(w_row, x_qs, out, |blk, q_unpacked| {
+        let (q_lo, q_hi) = q_unpacked.split_at_mut(16);
+        for ((lo, hi), &byte) in q_lo.iter_mut().zip(q_hi.iter_mut()).zip(&blk[2..18]) {
+            *lo = KVALUES_IQ4NL[(byte & 0x0F) as usize];
+            *hi = KVALUES_IQ4NL[(byte >> 4) as usize];
+        }
+        f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]))
+    });
+}
+
+// Unpacks one MXFP4 row once per 17-byte block into a contiguous 32-byte signed vector across
+// `2..=8` Q8_0 activation vectors so E8M0 scale + LUT decode run once per block.
+fn dot_mxfp4_batch_scalar(w_row: &[u8], x_qs: &[&[BlockQ8_0]], out: &mut [f32]) {
+    dot_block32_batch_scalar::<17, _>(w_row, x_qs, out, |blk, q_unpacked| {
+        let (q_lo, q_hi) = q_unpacked.split_at_mut(16);
+        for ((lo, hi), &byte) in q_lo.iter_mut().zip(q_hi.iter_mut()).zip(&blk[1..17]) {
+            *lo = KVALUES_MXFP4[(byte & 0x0F) as usize];
+            *hi = KVALUES_MXFP4[(byte >> 4) as usize];
+        }
+        e8m0_to_fp32_half(blk[0])
+    });
+}
+
 // ---------------------------------------------------------------------------
 // x86_64 AVX2 + FMA + F16C + AVX-VNNI SIMD Kernels
 // ---------------------------------------------------------------------------
@@ -1192,7 +1300,7 @@ mod simd_x86 {
             let src_ptr = src.as_ptr();
             let dst_ptr = qs.as_mut_ptr();
 
-            for j in 0..16usize {
+            for (j, bsum) in bsums.iter_mut().enumerate() {
                 let base = j * 16;
                 let v0 = _mm256_loadu_ps(src_ptr.add(base));
                 let v1 = _mm256_loadu_ps(src_ptr.add(base + 8));
@@ -1204,7 +1312,7 @@ mod simd_x86 {
                 let r1 = _mm256_cvttps_epi32(_mm256_add_ps(p1, adj1));
                 let c0 = _mm256_min_epi32(_mm256_max_epi32(r0, v_min), v_max);
                 let c1 = _mm256_min_epi32(_mm256_max_epi32(r1, v_min), v_max);
-                bsums[j] = hsum_epi32(_mm256_add_epi32(c0, c1)) as i16;
+                *bsum = hsum_epi32(_mm256_add_epi32(c0, c1)) as i16;
                 let p16 = _mm256_packs_epi32(c0, c1);
                 let ord16 = _mm256_permute4x64_epi64::<0xD8>(p16);
                 let lo = _mm256_castsi256_si128(ord16);
@@ -2585,13 +2693,13 @@ mod simd_x86 {
                 sc[j] = s as i32;
                 mn[j] = m as i32;
             }
-            for t in 0..b_cnt {
+            for (t, mt) in min_tot.iter_mut().enumerate().take(b_cnt) {
                 let xb = x_qs.get_unchecked(t).get_unchecked(b);
                 let mut msum = 0i32;
                 for j in 0..8usize {
                     msum += mn[j] * (xb.bsums[2 * j] as i32 + xb.bsums[2 * j + 1] as i32);
                 }
-                min_tot[t] -= (dmin_w * xb.d) * (msum as f32);
+                *mt -= (dmin_w * xb.d) * (msum as f32);
             }
 
             let mut iacc0 = _mm256_setzero_si256();
@@ -2708,13 +2816,13 @@ mod simd_x86 {
                 sc[j] = s as i32;
                 mn[j] = m as i32;
             }
-            for t in 0..b_cnt {
+            for (t, mt) in min_tot.iter_mut().enumerate().take(b_cnt) {
                 let xb = x_qs.get_unchecked(t).get_unchecked(b);
                 let mut msum = 0i32;
                 for j in 0..8usize {
                     msum += mn[j] * (xb.bsums[2 * j] as i32 + xb.bsums[2 * j + 1] as i32);
                 }
-                min_tot[t] -= (dmin_w * xb.d) * (msum as f32);
+                *mt -= (dmin_w * xb.d) * (msum as f32);
             }
 
             let mut iacc = [_mm256_setzero_si256(); 8];
@@ -2729,7 +2837,7 @@ mod simd_x86 {
                 let sc1_32 = _mm256_set1_epi32(sc[2 * j]);
                 let sc2_32 = _mm256_set1_epi32(sc[2 * j + 1]);
 
-                for t in 0..b_cnt {
+                for (t, acc_t) in iacc.iter_mut().enumerate().take(b_cnt) {
                     let xp = x_qs.get_unchecked(t).get_unchecked(b).qs.as_ptr() as *const __m256i;
                     let x_lo = _mm256_load_si256(xp.add(2 * j));
                     let x_hi = _mm256_load_si256(xp.add(2 * j + 1));
@@ -2747,7 +2855,7 @@ mod simd_x86 {
                             _mm256_madd_epi16(p16_hi, sc2_16),
                         )
                     };
-                    iacc[t] = _mm256_add_epi32(iacc[t], _mm256_add_epi32(s_lo, s_hi));
+                    *acc_t = _mm256_add_epi32(*acc_t, _mm256_add_epi32(s_lo, s_hi));
                 }
             }
 
@@ -2785,10 +2893,10 @@ mod simd_x86 {
             let sc16 = _mm256_cvtepi8_epi16(sc_bytes);
 
             let mut iacc = [_mm256_setzero_si256(); 8];
-            for t in 0..b_cnt {
+            for (t, acc_t) in iacc.iter_mut().enumerate().take(b_cnt) {
                 let xb = x_qs.get_unchecked(t).get_unchecked(b);
                 let bs16 = _mm256_loadu_si256(xb.bsums.as_ptr() as *const __m256i);
-                iacc[t] = _mm256_sub_epi32(
+                *acc_t = _mm256_sub_epi32(
                     _mm256_setzero_si256(),
                     _mm256_slli_epi32::<5>(_mm256_madd_epi16(sc16, bs16)),
                 );
@@ -2827,16 +2935,15 @@ mod simd_x86 {
                 ];
                 let sc_off = half * 8;
                 let x_off = half * 4;
-                for g in 0..4usize {
+                for (g, &qv) in qs_arr.iter().enumerate() {
                     let s_lo = _mm_set1_epi16(*sc_base.add(sc_off + g * 2) as i16);
                     let s_hi = _mm_set1_epi16(*sc_base.add(sc_off + g * 2 + 1) as i16);
                     let sc_vec = _mm256_set_m128i(s_hi, s_lo);
-                    let qv = qs_arr[g];
-                    for t in 0..b_cnt {
+                    for (t, acc_t) in iacc.iter_mut().enumerate().take(b_cnt) {
                         let xp =
                             x_qs.get_unchecked(t).get_unchecked(b).qs.as_ptr() as *const __m256i;
                         let p16 = _mm256_maddubs_epi16(qv, _mm256_load_si256(xp.add(x_off + g)));
-                        iacc[t] = _mm256_add_epi32(iacc[t], _mm256_madd_epi16(p16, sc_vec));
+                        *acc_t = _mm256_add_epi32(*acc_t, _mm256_madd_epi16(p16, sc_vec));
                     }
                 }
             }
@@ -3798,8 +3905,8 @@ pub unsafe fn matmul_batch_row_range_ptr(
                         let w = unsafe { weights.as_ptr().add(r * row_stride) };
                         unsafe {
                             simd_x86::dot_q6_k_batch(w, active, &mut tmp[..chunk]);
-                            for i in 0..chunk {
-                                *out_ptr.add((t_base + i) * out_stride + r) = tmp[i];
+                            for (i, &val) in tmp[..chunk].iter().enumerate() {
+                                *out_ptr.add((t_base + i) * out_stride + r) = val;
                             }
                         }
                     }
@@ -3809,8 +3916,8 @@ pub unsafe fn matmul_batch_row_range_ptr(
                         let w = unsafe { weights.as_ptr().add(r * row_stride) };
                         unsafe {
                             simd_x86::dot_q4_k_batch4(w, active, &mut tmp, use_vnni);
-                            for i in 0..chunk {
-                                *out_ptr.add((t_base + i) * out_stride + r) = tmp[i];
+                            for (i, &val) in tmp[..chunk].iter().enumerate() {
+                                *out_ptr.add((t_base + i) * out_stride + r) = val;
                             }
                         }
                     }
@@ -3820,8 +3927,8 @@ pub unsafe fn matmul_batch_row_range_ptr(
                         let w = unsafe { weights.as_ptr().add(r * row_stride) };
                         unsafe {
                             simd_x86::dot_q4_k_batch8(w, active, &mut tmp, use_vnni);
-                            for i in 0..chunk {
-                                *out_ptr.add((t_base + i) * out_stride + r) = tmp[i];
+                            for (i, &val) in tmp[..chunk].iter().enumerate() {
+                                *out_ptr.add((t_base + i) * out_stride + r) = val;
                             }
                         }
                     }
@@ -3849,8 +3956,8 @@ pub unsafe fn matmul_batch_row_range_ptr(
                             }
                             _ => unreachable!(),
                         }
-                        for i in 0..chunk {
-                            *out_ptr.add((t_base + i) * out_stride + r) = tmp[i];
+                        for (i, &val) in tmp[..chunk].iter().enumerate() {
+                            *out_ptr.add((t_base + i) * out_stride + r) = val;
                         }
                     }
                 }
@@ -3877,8 +3984,8 @@ pub unsafe fn matmul_batch_row_range_ptr(
                             }
                             _ => unreachable!(),
                         }
-                        for i in 0..chunk {
-                            *out_ptr.add((t_base + i) * out_stride + r) = tmp[i];
+                        for (i, &val) in tmp[..chunk].iter().enumerate() {
+                            *out_ptr.add((t_base + i) * out_stride + r) = val;
                         }
                     }
                 }
@@ -3888,23 +3995,40 @@ pub unsafe fn matmul_batch_row_range_ptr(
         return;
     }
 
-    // Portable batched Q4_K / Q6_K path: unpack each weight row once across up to 8 tokens.
-    if matches!(ty, GgmlType::Q4K | GgmlType::Q6K) {
+    // Portable batched Q4_K / Q6_K / IQ4_NL / MXFP4 / Q8_0 path: unpack each weight row once
+    // across up to 8 tokens.
+    if matches!(
+        ty,
+        GgmlType::Q4K | GgmlType::Q6K | GgmlType::Iq4Nl | GgmlType::Mxfp4 | GgmlType::Q8_0
+    ) {
+        let use_k = matches!(ty, GgmlType::Q4K | GgmlType::Q6K);
         let nb_k = cols / 256;
+        let nb_0 = cols / 32;
         let mut t_base = 0usize;
         while t_base < batch {
             let chunk = (batch - t_base).min(8);
-            let mut slices: [&[BlockQ8K]; 8] = [&[]; 8];
-            for i in 0..chunk {
-                slices[i] = &x_qs[t_base + i].q8_k[..nb_k];
+            let mut slices_k: [&[BlockQ8K]; 8] = [&[]; 8];
+            let mut slices_0: [&[BlockQ8_0]; 8] = [&[]; 8];
+            if use_k {
+                for (dst, q) in slices_k.iter_mut().zip(&x_qs[t_base..t_base + chunk]) {
+                    *dst = &q.q8_k[..nb_k];
+                }
+            } else {
+                for (dst, q) in slices_0.iter_mut().zip(&x_qs[t_base..t_base + chunk]) {
+                    *dst = &q.q8_0[..nb_0];
+                }
             }
-            let active = &slices[..chunk];
+            let active_k = &slices_k[..chunk];
+            let active_0 = &slices_0[..chunk];
             let mut tmp = [0.0f32; 8];
             for r in row_start..row_end {
                 let w_row = &weights[r * row_stride..(r + 1) * row_stride];
                 match ty {
-                    GgmlType::Q4K => dot_q4_k_batch_scalar(w_row, active, &mut tmp[..chunk]),
-                    GgmlType::Q6K => dot_q6_k_batch_scalar(w_row, active, &mut tmp[..chunk]),
+                    GgmlType::Q4K => dot_q4_k_batch_scalar(w_row, active_k, &mut tmp[..chunk]),
+                    GgmlType::Q6K => dot_q6_k_batch_scalar(w_row, active_k, &mut tmp[..chunk]),
+                    GgmlType::Iq4Nl => dot_iq4_nl_batch_scalar(w_row, active_0, &mut tmp[..chunk]),
+                    GgmlType::Mxfp4 => dot_mxfp4_batch_scalar(w_row, active_0, &mut tmp[..chunk]),
+                    GgmlType::Q8_0 => dot_q8_0_batch_scalar(w_row, active_0, &mut tmp[..chunk]),
                     _ => unreachable!(),
                 }
                 for (i, &val) in tmp[..chunk].iter().enumerate() {

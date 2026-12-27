@@ -19,8 +19,8 @@ use cranos_runtime::kernel_session_docs_hotpath::{
     format_lock_end_line_into, format_lock_keyboard_label_into, format_password_dots_into,
 };
 use cranos_runtime::lock::{self, Derive, Disk, Key, Press, Screen, Typed, View};
-use cranos_runtime::store_keys::Older;
 use cranos_runtime::session_end::{Goal, Origin};
+use cranos_runtime::store_keys::Older;
 use cranos_runtime::text_edit::TextEdit;
 use cranos_shell::controls::{ButtonKind, Label, PushButton, TextField};
 use cranos_shell::icons::{Symbol, SymbolView};
@@ -39,11 +39,9 @@ const KEY_PATH: &str = "/esp/EFI/cranos/LOCK.KEY";
 const COPY_PATH: &str = "/esp/EFI/cranos/LOCK.BAK";
 const ATTEMPTS_PATH: &str = "/esp/EFI/cranos/LOCKTRY.DAT";
 const MAX_FILE: usize = 256;
-/// The desktop loop gives this time of each pass to the check of a password.
 const WORK_NS: u64 = 4_000_000;
 
 static SCREEN: SpinMutex<Screen> = SpinMutex::new(Screen::new());
-/// The two answers of the screen for other parts of the kernel, without its lock.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static COVERS: AtomicBool = AtomicBool::new(false);
@@ -52,10 +50,12 @@ struct Files;
 
 impl Disk for Files {
     fn write_attempts(&mut self, count: u32) -> Result<(), String> {
-        fat32::write_file_safe(ATTEMPTS_PATH, &lock::encode_attempts(count)).map(|_| ()).map_err(|error| {
-            kprintln!("[lock] {ATTEMPTS_PATH}: {error}");
-            String::from(error)
-        })
+        fat32::write_file_safe(ATTEMPTS_PATH, &lock::encode_attempts(count))
+            .map(|_| ())
+            .map_err(|error| {
+                kprintln!("[lock] {ATTEMPTS_PATH}: {error}");
+                String::from(error)
+            })
     }
 
     fn write_key(&mut self, key: Option<&Key>) -> Result<(), String> {
@@ -96,7 +96,13 @@ pub fn restore() {
     let (key, copy, attempts) = (read(KEY_PATH), read(COPY_PATH), read(ATTEMPTS_PATH));
     let protection = lock::protection(file(&key), file(&copy));
     store_key::restore(&protection);
-    with(|screen| *screen = Screen::at_start(protection, lock::decode_attempts(file(&attempts)), cpu::now_nanos()));
+    with(|screen| {
+        *screen = Screen::at_start(
+            protection,
+            lock::decode_attempts(file(&attempts)),
+            cpu::now_nanos(),
+        )
+    });
 }
 
 fn with<T>(run: impl FnOnce(&mut Screen) -> T) -> T {
@@ -159,13 +165,10 @@ pub fn work() -> bool {
     store_key::step() | checks
 }
 
-/// What the picture shows. A change of it draws a new picture.
 #[derive(Clone, Default, PartialEq)]
 struct Picture {
-    /// The display is off. Nothing else shows.
     dark: bool,
     screen: View,
-    /// The active layout, when the person can choose another one.
     layout: Option<&'static str>,
     caps_lock: bool,
     time: Rc<str>,
@@ -173,23 +176,25 @@ struct Picture {
     ends: Option<End>,
 }
 
-/// A restart or a shutdown runs.
 #[derive(Clone, PartialEq)]
 struct End {
     title: String,
-    /// The number of the programs that still run.
     programs: usize,
     cancel: bool,
 }
 
-/// Time and date.
 fn clock() -> (String, String) {
-    local_time::now().map_or_else(Default::default, |now| (system_config::time().clock.time(&now), now.long_date()))
+    local_time::now().map_or_else(Default::default, |now| {
+        (system_config::time().clock.time(&now), now.long_date())
+    })
 }
 
 fn picture((time, date): (String, String), dark: bool) -> Picture {
     if dark {
-        return Picture { dark, ..Picture::default() };
+        return Picture {
+            dark,
+            ..Picture::default()
+        };
     }
     let keyboard = input::keyboard_status();
     Picture {
@@ -219,7 +224,6 @@ enum Click {
 struct State {
     picture: RefCell<Rc<Picture>>,
     clicks: RefCell<Vec<Click>>,
-    /// Counts the changes of the picture.
     changes: RefCell<Option<MutableState<u64>>>,
 }
 
@@ -227,9 +231,7 @@ struct State {
 pub struct Cover {
     host: CranposeHost,
     state: Rc<State>,
-    /// Reusable drain buffer avoiding per-click `Vec` reallocation in `poll()`.
     clicks_drain: Vec<Click>,
-    /// The next look at the hardware clock.
     clock_ns: u64,
     _look: OtherInterface,
 }
@@ -246,7 +248,12 @@ impl Drop for Cover {
 }
 
 impl Cover {
-    pub fn new((width, height): (u32, u32), scale: f32, fonts: &[&'static [u8]], dark: bool) -> Self {
+    pub fn new(
+        (width, height): (u32, u32),
+        scale: f32,
+        fonts: &[&'static [u8]],
+        dark: bool,
+    ) -> Self {
         let state = Rc::new(State {
             picture: RefCell::new(Rc::new(picture(clock(), dark))),
             clicks: RefCell::default(),
@@ -259,7 +266,13 @@ impl Cover {
             LockApp(&shown, area);
         });
         COVERS.store(true, Ordering::Release);
-        Self { host, state, clicks_drain: Vec::new(), clock_ns: 0, _look: look }
+        Self {
+            host,
+            state,
+            clicks_drain: Vec::new(),
+            clock_ns: 0,
+            _look: look,
+        }
     }
 
     pub fn host(&mut self) -> &mut CranposeHost {
@@ -269,13 +282,20 @@ impl Cover {
     /// Takes a key. The other events go to the user interface.
     pub fn takes(&mut self, keyed: &KeyedEvent) -> bool {
         let press = match keyed.event {
-            InputEvent::KeyDown { key, ctrl, shift, alt } if switches_layout(key, ctrl, shift, alt) => {
+            InputEvent::KeyDown {
+                key,
+                ctrl,
+                shift,
+                alt,
+            } if switches_layout(key, ctrl, shift, alt) => {
                 if !keyed.repeat {
                     input::next_layout();
                 }
                 return true;
             }
-            InputEvent::KeyDown { ctrl: true, .. } | InputEvent::KeyDown { alt: true, .. } => return true,
+            InputEvent::KeyDown { ctrl: true, .. } | InputEvent::KeyDown { alt: true, .. } => {
+                return true;
+            }
             InputEvent::KeyDown { key, .. } => match key {
                 KeyCode::Char(letter) => Press::Char(letter),
                 KeyCode::Backspace => Press::Backspace,
@@ -321,7 +341,10 @@ impl Cover {
                     false
                 } else {
                     self.clock_ns = 0;
-                    *cur = Rc::new(Picture { dark: true, ..Picture::default() });
+                    *cur = Rc::new(Picture {
+                        dark: true,
+                        ..Picture::default()
+                    });
                     true
                 }
             };
@@ -331,7 +354,11 @@ impl Cover {
             return;
         }
         let now = cpu::now_nanos();
-        let next_clock = if lock_screen_should_poll_clock(now, self.clock_ns, self.state.picture.borrow().dark) {
+        let next_clock = if lock_screen_should_poll_clock(
+            now,
+            self.clock_ns,
+            self.state.picture.borrow().dark,
+        ) {
             self.clock_ns = lock_screen_next_clock_deadline(now);
             Some(clock())
         } else {
@@ -348,9 +375,9 @@ impl Cover {
         });
         let changed = {
             let mut cur = self.state.picture.borrow_mut();
-            let clock_changed = next_clock
-                .as_ref()
-                .is_some_and(|(t, d)| t.as_str() != cur.time.as_ref() || d.as_str() != cur.date.as_ref());
+            let clock_changed = next_clock.as_ref().is_some_and(|(t, d)| {
+                t.as_str() != cur.time.as_ref() || d.as_str() != cur.date.as_ref()
+            });
             if cur.dark
                 || cur.layout != layout
                 || cur.caps_lock != caps_lock
@@ -382,14 +409,18 @@ impl Cover {
     }
 }
 
-/// The shortcut of the desktop for the next keyboard layout.
 fn switches_layout(key: KeyCode, ctrl: bool, shift: bool, alt: bool) -> bool {
-    let mods = HotkeyModifiers { ctrl, alt, shift, meta: input::meta_pressed() };
+    let mods = HotkeyModifiers {
+        ctrl,
+        alt,
+        shift,
+        meta: input::meta_pressed(),
+    };
     key.hotkey_name_str().is_some_and(|key| {
         let bindings = system_config::effective_hotkeys();
-        bindings
-            .iter()
-            .any(|binding| binding.action == HotkeyAction::SwitchKeyboard && binding.chord.matches(mods, key))
+        bindings.iter().any(|binding| {
+            binding.action == HotkeyAction::SwitchKeyboard && binding.chord.matches(mods, key)
+        })
     })
 }
 
@@ -405,27 +436,49 @@ fn LockApp(state: &Rc<State>, (width, height): (f32, f32)) {
     let _ = changes.get();
     let shown = Rc::clone(&*state.picture.borrow());
     let state = Rc::clone(state);
-    Box(Modifier::empty().fill_max_size(), BoxSpec::default(), move || {
-        shell_ui::Wallpaper(width, height);
-        let (shown, state) = (Rc::clone(&shown), Rc::clone(&state));
-        if shown.dark {
-            Box(Modifier::empty().fill_max_size().background(Color::BLACK).test_tag("display:off"), BoxSpec::default(), || {});
-            return;
-        }
-        Column(
-            Modifier::empty().fill_max_size().background(SHADE).padding(space::XL),
-            ColumnSpec::default().horizontal_alignment(HorizontalAlignment::CenterHorizontally),
-            move || {
-                Spacer(Modifier::empty().height(height * 0.1));
-                Label(String::from(shown.date.as_ref()), strong(GRAY, size::TITLE), Modifier::empty());
-                Label(String::from(shown.time.as_ref()), strong(WHITE, 72.0), Modifier::empty().test_tag("lock:time"));
-                Spacer(Modifier::empty().weight(1.0));
-                Entry(&shown, &state);
-                Spacer(Modifier::empty().height(height * 0.08));
-                Ends(&shown, &state);
-            },
-        );
-    });
+    Box(
+        Modifier::empty().fill_max_size(),
+        BoxSpec::default(),
+        move || {
+            shell_ui::Wallpaper(width, height);
+            let (shown, state) = (Rc::clone(&shown), Rc::clone(&state));
+            if shown.dark {
+                Box(
+                    Modifier::empty()
+                        .fill_max_size()
+                        .background(Color::BLACK)
+                        .test_tag("display:off"),
+                    BoxSpec::default(),
+                    || {},
+                );
+                return;
+            }
+            Column(
+                Modifier::empty()
+                    .fill_max_size()
+                    .background(SHADE)
+                    .padding(space::XL),
+                ColumnSpec::default().horizontal_alignment(HorizontalAlignment::CenterHorizontally),
+                move || {
+                    Spacer(Modifier::empty().height(height * 0.1));
+                    Label(
+                        String::from(shown.date.as_ref()),
+                        strong(GRAY, size::TITLE),
+                        Modifier::empty(),
+                    );
+                    Label(
+                        String::from(shown.time.as_ref()),
+                        strong(WHITE, 72.0),
+                        Modifier::empty().test_tag("lock:time"),
+                    );
+                    Spacer(Modifier::empty().weight(1.0));
+                    Entry(&shown, &state);
+                    Spacer(Modifier::empty().height(height * 0.08));
+                    Ends(&shown, &state);
+                },
+            );
+        },
+    );
 }
 
 fn click(state: &Rc<State>, click: Click) -> impl Fn() + 'static {
@@ -445,18 +498,38 @@ fn Entry(shown: &Rc<Picture>, state: &Rc<State>) {
             let view = &shown.screen;
             SymbolView(Symbol::Lock, 36.0, WHITE);
             if !view.title.is_empty() {
-                Label(view.title.into(), strong(WHITE, size::HEADING), Modifier::empty().test_tag("lock:title"));
+                Label(
+                    view.title.into(),
+                    strong(WHITE, size::HEADING),
+                    Modifier::empty().test_tag("lock:title"),
+                );
             }
             if let Some(name) = view.field {
                 let mut dots = String::with_capacity(view.letters.saturating_mul(3));
                 format_password_dots_into(view.letters, &mut dots);
                 let cursor = Some(TextEdit::at_end(&dots));
                 let nothing = cranos_shell::text_mouse::OnEdit::new(|_| {});
-                TextField("lock:password".into(), None, dots, name.into(), cursor, Modifier::empty().width(FIELD_W), nothing);
+                TextField(
+                    "lock:password".into(),
+                    None,
+                    dots,
+                    name.into(),
+                    cursor,
+                    Modifier::empty().width(FIELD_W),
+                    nothing,
+                );
             }
             // The line keeps its place, so nothing moves when a message appears.
-            let message = if view.busy && view.message.is_empty() { "Checking…".into() } else { view.message.clone() };
-            Label(message, text(WHITE, size::BODY), Modifier::empty().height(20.0).test_tag("lock:message"));
+            let message = if view.busy && view.message.is_empty() {
+                "Checking…".into()
+            } else {
+                view.message.clone()
+            };
+            Label(
+                message,
+                text(WHITE, size::BODY),
+                Modifier::empty().height(20.0).test_tag("lock:message"),
+            );
             let (enter, cancel) = (
                 lock_screen_enter_enabled(view.field.is_some(), view.busy, view.letters),
                 view.cancel,
@@ -470,17 +543,28 @@ fn Entry(shown: &Rc<Picture>, state: &Rc<State>) {
                 RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
                 move || {
                     if cancel {
-                        PushButton("lock:cancel".into(), "Cancel".into(), ButtonKind::Normal, true, click(&state, Click::Cancel));
+                        PushButton(
+                            "lock:cancel".into(),
+                            "Cancel".into(),
+                            ButtonKind::Normal,
+                            true,
+                            click(&state, Click::Cancel),
+                        );
                     }
                     let name = if cancel { "Continue" } else { "Unlock" };
-                    PushButton("lock:enter".into(), name.into(), ButtonKind::Primary, enter, click(&state, Click::Enter));
+                    PushButton(
+                        "lock:enter".into(),
+                        name.into(),
+                        ButtonKind::Primary,
+                        enter,
+                        click(&state, Click::Enter),
+                    );
                 },
             );
         },
     );
 }
 
-/// The keyboard layout and Caps Lock, because the field does not show the typed letters.
 #[composable(no_skip)]
 fn Keys(layout: Option<&'static str>, caps_lock: bool, state: &Rc<State>) {
     let state = Rc::clone(state);
@@ -493,10 +577,20 @@ fn Keys(layout: Option<&'static str>, caps_lock: bool, state: &Rc<State>) {
             if let Some(name) = layout {
                 let mut label = String::with_capacity(12 + name.len());
                 format_lock_keyboard_label_into(name, &mut label);
-                PushButton("lock:keyboard".into(), label, ButtonKind::Normal, true, click(&state, Click::NextLayout));
+                PushButton(
+                    "lock:keyboard".into(),
+                    label,
+                    ButtonKind::Normal,
+                    true,
+                    click(&state, Click::NextLayout),
+                );
             }
             if caps_lock {
-                Label("Caps Lock is on.".into(), text(WHITE, size::BODY), Modifier::empty().test_tag("lock:caps"));
+                Label(
+                    "Caps Lock is on.".into(),
+                    text(WHITE, size::BODY),
+                    Modifier::empty().test_tag("lock:caps"),
+                );
             }
         },
     );
@@ -514,18 +608,38 @@ fn Ends(shown: &Rc<Picture>, state: &Rc<State>) {
             .horizontal_arrangement(LinearArrangement::spaced_by(space::M))
             .vertical_alignment(VerticalAlignment::CenterVertically),
         move || match &shown.ends {
-            Some(End { title, programs, cancel }) => {
+            Some(End {
+                title,
+                programs,
+                cancel,
+            }) => {
                 let mut line = String::with_capacity(title.len() + 48);
                 format_lock_end_line_into(title, *programs, &mut line);
-                Label(line, text(WHITE, size::BODY), Modifier::empty().test_tag("lock:ends"));
+                Label(
+                    line,
+                    text(WHITE, size::BODY),
+                    Modifier::empty().test_tag("lock:ends"),
+                );
                 if *cancel {
-                    PushButton("lock:keep".into(), "Cancel".into(), ButtonKind::Normal, true, click(&state, Click::KeepRunning));
+                    PushButton(
+                        "lock:keep".into(),
+                        "Cancel".into(),
+                        ButtonKind::Normal,
+                        true,
+                        click(&state, Click::KeepRunning),
+                    );
                 }
             }
             None => {
                 let restart = Goal::Restart { entry: None };
                 for (tag, goal) in [("lock:restart", restart), ("lock:shutdown", Goal::PowerOff)] {
-                    PushButton(tag.into(), goal.verb().into(), ButtonKind::Normal, true, click(&state, Click::End(goal)));
+                    PushButton(
+                        tag.into(),
+                        goal.verb().into(),
+                        ButtonKind::Normal,
+                        true,
+                        click(&state, Click::End(goal)),
+                    );
                 }
             }
         },

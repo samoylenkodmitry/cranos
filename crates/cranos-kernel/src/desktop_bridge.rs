@@ -16,9 +16,9 @@ use cranos_runtime::desktop_host_openai_hotpath::{
 use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::host_desktop::{
     BridgeStatus, CatalogItem, CatalogKind, ContainerCommand, ContainerPersistence,
-    DesktopPixelFormat, HostDesktopPolicy, HostInputAction, RunningContainer, TrackedWindow,
-    WindowDescriptorRef, WindowIdentity, MAX_KEY_TEXT_BYTES, MAX_NOTIFY_BYTES, MAX_SNAPSHOT_BYTES,
-    MOD_ALT, MOD_CTRL, MOD_SHIFT,
+    DesktopPixelFormat, HostDesktopPolicy, HostInputAction, MAX_KEY_TEXT_BYTES, MAX_NOTIFY_BYTES,
+    MAX_SNAPSHOT_BYTES, MOD_ALT, MOD_CTRL, MOD_SHIFT, RunningContainer, TrackedWindow,
+    WindowDescriptorRef, WindowIdentity,
 };
 use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
     CranvrKeySpec, DesktopBridgeStatusView, map_cranvr_keycode_spec,
@@ -133,8 +133,6 @@ fn append_container_catalog(
     }
 }
 
-/// Zero-allocation exact equality check between the live catalog inputs and `existing` so
-/// 60–120 Hz BSP desktop ticks skip rebuilding `st.catalog` when no app or container changed.
 fn catalog_matches_live(
     existing: &[CatalogItem],
     native_open_mask: u32,
@@ -244,8 +242,6 @@ impl BridgeState {
         }
     }
 
-    /// The headset has access to the windows. Behind the lock screen nobody has it, because another
-    /// person can take the headset too. The picture of the screen then shows the lock screen.
     fn grants(&self, grant_id: u64) -> bool {
         !crate::lock_screen::is_shown() && self.policy.is_grant_valid(grant_id)
     }
@@ -469,7 +465,9 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
 
     for (host_id, binding, title, rect) in &v2_windows {
         scratch.emitted_live.push(*binding);
-        let Some(bounds) = clamp_window_rect_px(rect.x, rect.y, rect.w, rect.h, TOP_BAR_H, disp_w, disp_h) else {
+        let Some(bounds) =
+            clamp_window_rect_px(rect.x, rect.y, rect.w, rect.h, TOP_BAR_H, disp_w, disp_h)
+        else {
             continue;
         };
         descs.push(WindowDescriptorRef {
@@ -481,12 +479,16 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
         });
     }
     for &(app, rect) in scratch.visible.iter().rev() {
-        let Some(bounds) = clamp_window_rect_px(rect.x, rect.y, rect.w, rect.h, TOP_BAR_H, disp_w, disp_h) else {
+        let Some(bounds) =
+            clamp_window_rect_px(rect.x, rect.y, rect.w, rect.h, TOP_BAR_H, disp_w, disp_h)
+        else {
             continue;
         };
         if app == AppId::Guest {
             let common = live_window::common_binding();
-            if let Some(fg) = live_surfaces.iter().find(|live| Some(live.binding) == common)
+            if let Some(fg) = live_surfaces
+                .iter()
+                .find(|live| Some(live.binding) == common)
                 && !scratch.emitted_live.contains(&fg.binding)
             {
                 scratch.emitted_live.push(fg.binding);
@@ -627,8 +629,6 @@ pub fn focus_window(grant_id: u64, window_id: u32) -> Result<(), BridgeStatus> {
     }
 }
 
-/// Does what a click on the icon of the window in the dock does. The window comes back from the
-/// dock with its dialogs, and the dialog that blocks it gets the focus.
 fn choose_guest_window(host_id: HostWindowId) -> Result<(), BridgeStatus> {
     if live_window::resolve_v2_focus_target(host_id).is_none() {
         return Err(BridgeStatus::StaleWindow);
@@ -775,10 +775,10 @@ pub fn inject_key(grant_id: u64, code: u16, modifiers: u8) -> Result<(), BridgeS
         });
         input::push(InputEvent::KeyUp { key });
     }
-    if modifiers != 0 {
-        if let Ok(Some(clear)) = BRIDGE.lock().policy.set_modifiers(grant_id, 0) {
-            emit_input_actions(&[clear]);
-        }
+    if modifiers != 0
+        && let Ok(Some(clear)) = BRIDGE.lock().policy.set_modifiers(grant_id, 0)
+    {
+        emit_input_actions(&[clear]);
     }
     Ok(())
 }
@@ -912,7 +912,11 @@ fn dispatch_catalog_action(
             let live_surfaces = live_window::list_live_surfaces();
             match resolve_live_container_command(id, subj, &entries, &live_surfaces)? {
                 ContainerCommand::LaunchSaved(idx) => {
-                    let label = entries.get(idx).ok_or(BridgeStatus::Invalid)?.label.as_str();
+                    let label = entries
+                        .get(idx)
+                        .ok_or(BridgeStatus::Invalid)?
+                        .label
+                        .as_str();
                     st.push_pending(PendingBridgeAction::Ui(UiAction::StartGuest(
                         Some(idx),
                         false,
@@ -928,7 +932,11 @@ fn dispatch_catalog_action(
             let live_surfaces = live_window::list_live_surfaces();
             match resolve_live_container_command(id, subj, &entries, &live_surfaces)? {
                 ContainerCommand::LaunchTemporary(idx) => {
-                    let label = entries.get(idx).ok_or(BridgeStatus::Invalid)?.label.as_str();
+                    let label = entries
+                        .get(idx)
+                        .ok_or(BridgeStatus::Invalid)?
+                        .label
+                        .as_str();
                     st.push_pending(PendingBridgeAction::Ui(UiAction::StartGuest(
                         Some(idx),
                         true,
@@ -962,7 +970,9 @@ fn dispatch_catalog_action(
             match resolve_live_container_command(id, subj, &entries, &live_surfaces)? {
                 ContainerCommand::Stop(binding) => {
                     st.push_pending(PendingBridgeAction::CloseLiveSurface(binding));
-                    Ok(String::from("Stopping container and returning to CranOS lobby"))
+                    Ok(String::from(
+                        "Stopping container and returning to CranOS lobby",
+                    ))
                 }
                 _ => Err(BridgeStatus::Invalid),
             }
@@ -975,7 +985,9 @@ fn dispatch_catalog_action(
             let ws = subject
                 .and_then(|s| s.parse::<u8>().ok())
                 .ok_or(BridgeStatus::Invalid)?;
-            st.push_pending(PendingBridgeAction::Ui(UiAction::SwitchWorkspace(ws.min(1))));
+            st.push_pending(PendingBridgeAction::Ui(UiAction::SwitchWorkspace(
+                ws.min(1),
+            )));
             Ok(format_catalog_reply(CatalogReply::SwitchedWorkspace(ws)))
         }
         _ => Err(BridgeStatus::Invalid),
@@ -1026,10 +1038,8 @@ pub fn capture_display(
     }
     let dst_cap = dst_cap.min(MAX_SNAPSHOT_BYTES);
     let res = fb::read_published_snapshot(after_content_seq, |seq, w, h, fmt, pixels| {
-        let byte_len =
-            desktop_bridge_validate_display_capture(w, h, dst_cap, MAX_SNAPSHOT_BYTES)?;
-        let raw =
-            unsafe { core::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), byte_len) };
+        let byte_len = desktop_bridge_validate_display_capture(w, h, dst_cap, MAX_SNAPSHOT_BYTES)?;
+        let raw = unsafe { core::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), byte_len) };
         if !write_chunk(0, raw) {
             return Err(BridgeStatus::Invalid);
         }
@@ -1173,8 +1183,7 @@ pub fn capture_window(
                     MAX_SNAPSHOT_BYTES,
                 )?;
                 for row in 0..bounds.height as usize {
-                    let src_start =
-                        (bounds.y as usize + row) * (w as usize) + (bounds.x as usize);
+                    let src_start = (bounds.y as usize + row) * (w as usize) + (bounds.x as usize);
                     let row_px = &pixels[src_start..src_start + bounds.width as usize];
                     let row_raw = unsafe {
                         core::slice::from_raw_parts(row_px.as_ptr().cast::<u8>(), row_bytes)

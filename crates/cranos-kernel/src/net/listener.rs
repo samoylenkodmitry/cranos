@@ -45,10 +45,6 @@ pub(super) enum ApiConnState {
     FinWait,
 }
 
-/// The receiver has reported the same missing byte since the last advancing ACK.
-///
-/// Tracks `recover_seq` (RFC 6582 NewReno) so multiple drops in a large burst recover immediately
-/// on each partial ACK without waiting for three more duplicate ACKs or the 150 ms RTO.
 #[derive(Clone, Copy)]
 pub(super) enum Recovery {
     Counting(u8),
@@ -95,11 +91,8 @@ pub(super) struct ApiConn {
     pub(super) keep_alive: bool,
     pub(super) peer_fin_recvd: bool,
     pub(super) close_after_tx: bool,
-    /// The number of the newest change of a file before this request.
     pub(super) changes_before: u64,
-    /// The answer leaves after this change is on the disk.
     pub(super) waits_for_change: Option<u64>,
-    /// The body of the answer for a disk that did not take the change. `None`: the request failed.
     pub(super) without_disk: Option<String>,
     pub(super) last_ns: u64,
     pub(super) last_tx_ns: u64,
@@ -199,7 +192,6 @@ impl ApiConn {
         self.vr_conn_id = 0;
     }
 
-    /// Returns the exact byte length of the first complete HTTP request in `rx_buf`, if present.
     pub(super) fn complete_http_request_len(&self) -> Option<usize> {
         parse_complete_http_request_len(&self.rx_buf)
     }
@@ -215,15 +207,6 @@ impl ApiConn {
             && self.waits_for_change.is_none()
     }
 
-    /// Priority key `(tier, last_ns)` for reclaiming a slot when the connection table is full.
-    ///
-    /// Lower tiers are reclaimed first so silent/half-open clients can never hold all places:
-    /// - `0`: half-open `SynRecvd` (client sent `SYN` and never finished the handshake)
-    /// - `1`: `FinWait` (server already sent `FIN` and is only waiting for the peer's final `ACK`)
-    /// - `2`: silent `Established` HTTP slot that has never sent a request (`!keep_alive`)
-    /// - `3`: idle `Established` HTTP keep-alive slot between requests (`keep_alive`)
-    ///
-    /// Active requests, waiting/streaming replies, VNC and CranVR sessions return `None`.
     #[inline]
     pub(super) fn eviction_priority(&self) -> Option<(u8, u64)> {
         match self.state {
@@ -249,10 +232,6 @@ impl ApiConn {
     }
 }
 
-/// Determines whether an HTTP request header block requests a persistent connection (RFC 9112 §9.3).
-///
-/// HTTP/1.1 defaults to keep-alive unless `Connection` contains `close`; HTTP/1.0 defaults to close
-/// unless `Connection` contains `keep-alive`. Any `Transfer-Encoding` forces close.
 pub(super) fn http_request_wants_keep_alive(headers: &str) -> bool {
     parse_http_keep_alive(headers)
 }

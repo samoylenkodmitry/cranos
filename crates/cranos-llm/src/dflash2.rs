@@ -223,18 +223,26 @@ fn load_layer_f32<'a>(gguf: &GgufFile<'a>, il: usize, suffix: &str) -> Result<&'
     load_f32_from(info, data, || err_layer_name(il, suffix))
 }
 
+fn map_slice_to_usize<T: Copy>(arr: &[T], to_usize: impl Fn(T) -> usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(arr.len());
+    for &v in arr {
+        out.push(to_usize(v));
+    }
+    out
+}
+
 fn load_target_layers(gguf: &GgufFile<'_>) -> Result<Vec<usize>, String> {
     if let Some(arr) = gguf.get_u64_slice("dflash.target_layers") {
-        return Ok(arr.iter().map(|&v| v as usize).collect());
+        return Ok(map_slice_to_usize(arr, |v| v as usize));
     }
     if let Some(arr) = gguf.get_i64_slice("dflash.target_layers") {
-        return Ok(arr.iter().map(|&v| (v as u64) as usize).collect());
+        return Ok(map_slice_to_usize(arr, |v| (v as u64) as usize));
     }
     if let Some(arr) = gguf.get_u32_slice("dflash.target_layers") {
-        return Ok(arr.iter().map(|&v| v as usize).collect());
+        return Ok(map_slice_to_usize(arr, |v| v as usize));
     }
     if let Some(arr) = gguf.get_i32_slice("dflash.target_layers") {
-        return Ok(arr.iter().map(|&v| (v as u64) as usize).collect());
+        return Ok(map_slice_to_usize(arr, |v| (v as u64) as usize));
     }
     if let Some(GgufValue::BoolArray(_)) | None = gguf.kv.get("dflash.target_layers") {
         return Err(String::from("dflash2: missing dflash.target_layers"));

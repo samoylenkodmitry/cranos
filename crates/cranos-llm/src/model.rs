@@ -545,12 +545,11 @@ fn load_layer_matrix<'a>(
 fn dequant_1d_f32(info: &TensorInfo, data: &[u8]) -> Vec<f32> {
     let len = info.dims[0];
     if info.ty == GgmlType::F32 && data.len() >= len.saturating_mul(4) {
-        return data[..len * 4]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
+        let mut out = Vec::with_capacity(len);
+        for c in data[..len * 4].as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(*c));
+        }
+        return out;
     }
     let mut out = vec![0.0f32; len];
     dequantize_row(info.ty, data, &mut out);

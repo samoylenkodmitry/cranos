@@ -89,9 +89,9 @@ impl<const N: usize> RxRingState<N> {
         assert!(N >= 16 && N.is_multiple_of(8));
         self.reset_empty();
         let initial_count = N - 8;
-        for i in 0..initial_count {
+        for (i, slot) in self.owner[..initial_count].iter_mut().enumerate() {
             write_free(i, i);
-            self.owner[i] = RxBufOwner::InHw;
+            *slot = RxBufOwner::InHw;
         }
         self.free_wr = initial_count;
         self.published_widx = initial_count;

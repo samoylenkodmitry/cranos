@@ -1,8 +1,9 @@
 //! Networking on the BSP. A lease owns both the return path and its pending
 //! packets. Closing the window drops the lease even in the middle of a transfer.
-use core::sync::atomic::{AtomicUsize, Ordering};
 use super::{ETH_TYPE_IPV4, IfaceId, NET_STATE, NetStack, cpu, is_airgap, is_ready};
 use crate::sync::{SpinMutex, SpinMutexGuard};
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use cranos_runtime::{
     guest_net::{Link, Ports, Router, VrPeerGrant},
     guest_talk::Talk,
@@ -17,7 +18,7 @@ enum GuestNetSlot {
     Bound {
         id: Binding,
         iface: IfaceId,
-        router: Router,
+        router: Box<Router>,
         vr_grant: Option<VrPeerGrant>,
         talk: Talk,
     },
@@ -27,7 +28,6 @@ enum GuestNetSlot {
         extra: Option<Ports>,
         vr_grant: Option<VrPeerGrant>,
         slot_idx: usize,
-        /// The guest sent a packet that got no answer.
         asked: bool,
     },
 }
@@ -95,15 +95,18 @@ fn select_egress_link(
         st.router
             .select_egress(None, grant.peer)
             .map(|r| r.iface)
-            .or_else(|| st.router.primary_interface().filter(|i| i.is_routable()).map(|i| i.id))
+            .or_else(|| {
+                st.router
+                    .primary_interface()
+                    .filter(|i| i.is_routable())
+                    .map(|i| i.id)
+            })
     } else if web {
         st.router
             .interfaces()
             .iter()
             .filter(|i| {
-                i.is_routable()
-                    && i.ipv4
-                        .is_some_and(|l| l.has_gateway() && l.dns != [0; 4])
+                i.is_routable() && i.ipv4.is_some_and(|l| l.has_gateway() && l.dns != [0; 4])
             })
             .min_by_key(|i| (i.priority, i.id))
             .map(|i| i.id)
@@ -164,7 +167,7 @@ fn bind_slot(
     Some(GuestNetSlot::Bound {
         id,
         iface: selected_iface,
-        router,
+        router: Box::new(router),
         vr_grant,
         talk: Talk::default(),
     })
@@ -297,7 +300,9 @@ pub fn status(id: Binding) -> String {
 /// Returns `true` when this guest runs with the network permission.
 pub fn has_web(id: Binding) -> bool {
     active().iter().flatten().any(|slot| match slot {
-        GuestNetSlot::Bound { id: owner, router, .. } => *owner == id && router.has_web(),
+        GuestNetSlot::Bound {
+            id: owner, router, ..
+        } => *owner == id && router.has_web(),
         GuestNetSlot::Pending { id: owner, web, .. } => *owner == id && *web,
     })
 }
@@ -352,7 +357,9 @@ pub fn next_look_ns(id: Binding, now_ns: u64) -> Option<u64> {
         return None;
     }
     active().iter().flatten().find_map(|slot| match slot {
-        GuestNetSlot::Bound { id: owner, talk, .. } if *owner == id => talk.next_look_ns(now_ns),
+        GuestNetSlot::Bound {
+            id: owner, talk, ..
+        } if *owner == id => talk.next_look_ns(now_ns),
         _ => None,
     })
 }

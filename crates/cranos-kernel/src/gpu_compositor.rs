@@ -40,10 +40,10 @@ use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::p99_u64;
 use cranos_runtime::kernel_fb_comp_vram_dbridge_hotpath::{
     gpu_comp_clamp_backdrop_radius, gpu_comp_clip_layer_blit, gpu_comp_plan_work_scratch,
 };
-use cranos_runtime::vram_layout::TextureFootprint;
 use cranos_runtime::vr_livewin_gpucomp_hotpath::{
     GpuCompositorStatusSnapshot, write_gpu_compositor_status_json_into,
 };
+use cranos_runtime::vram_layout::TextureFootprint;
 use cranos_runtime::wgpu_batch::{
     MAX_SCRATCH_RETAIN_BYTES, pack_pitched_bgra_to_u32, stage_rgba_pitched_into,
     trim_scratch_if_oversized,
@@ -230,11 +230,7 @@ impl FrameTimingRing {
     }
 
     fn avg_us(&self) -> u64 {
-        if self.frames == 0 {
-            0
-        } else {
-            self.total_us / self.frames
-        }
+        self.total_us.checked_div(self.frames).unwrap_or(0)
     }
 
     fn p99_us(&self) -> u64 {
@@ -364,8 +360,6 @@ impl GpuCompositorState {
         }
     }
 
-    /// Moves the currently active scene into `retired_scenes` so any in-flight `CaptureLease`
-    /// or GPU fence continues reading immutable VRAM until its real leases and fences drain.
     fn retire_active_scene(&mut self) {
         if let Some(scene) = self.scene.take() {
             let mut retired = RetiredScene {
@@ -593,26 +587,18 @@ pub fn record_ui_frame_us(us: u64) {
     STATE.lock().ui_timing.record(us);
 }
 
-/// Number of times the root desktop composable ran. A pointer sweep must leave it unchanged.
 static UI_COMPOSITIONS: AtomicU64 = AtomicU64::new(0);
 
 pub fn count_ui_composition() {
     UI_COMPOSITIONS.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Number of screen pixels that the CPU compositor drew again.
 static CPU_REDRAWN_PX: AtomicU64 = AtomicU64::new(0);
-/// Number of screen pixels composited on the GPU across daily-desktop and `wgpu_host` passes.
 static GPU_DAMAGED_PX: AtomicU64 = AtomicU64::new(0);
-/// Number of `CranposeWgpuHost` frames composited on the GPU path.
 static WGPU_GPU_COMPOSITES: AtomicU64 = AtomicU64::new(0);
-/// Number of `CranposeWgpuHost` frames composited on the CPU shadow fallback path.
 static WGPU_CPU_COMPOSITES: AtomicU64 = AtomicU64::new(0);
-/// Number of secondary window layers composited by `CranposeWgpuHost`.
 static WGPU_LAYERS_COMPOSITED: AtomicU64 = AtomicU64::new(0);
-/// Total damaged pixel area composited by `CranposeWgpuHost`.
 static WGPU_DAMAGED_PX: AtomicU64 = AtomicU64::new(0);
-/// Number of zero-damage frames skipped by `CranposeWgpuHost`.
 static WGPU_ZERO_DAMAGE_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 pub fn count_cpu_redrawn_px(pixels: u64) {
@@ -738,10 +724,7 @@ pub fn configure_window_backdrop(
     res
 }
 
-fn abort_to_cpu_fallback(
-    st: &mut GpuCompositorState,
-    sub: FrameSubmission,
-) -> GpuComposeOutcome {
+fn abort_to_cpu_fallback(st: &mut GpuCompositorState, sub: FrameSubmission) -> GpuComposeOutcome {
     if let Some(ab) = st.scene.as_mut().unwrap().abort_frame(sub) {
         vram_arbiter::clamp_aborted_ui_fence(ab.aborted_fence, ab.fallback_fence);
     }
@@ -808,7 +791,10 @@ pub fn compose_and_present(
         }
         st.alloc_failures += 1;
         st.fallback_frames += 1;
-        kprintln!("[gpu-compositor] alloc failed (keeping fallback intact): {}", e);
+        kprintln!(
+            "[gpu-compositor] alloc failed (keeping fallback intact): {}",
+            e
+        );
         return GpuComposeOutcome::UseCpuFallback;
     }
 
@@ -907,7 +893,8 @@ pub fn compose_and_present(
     let mut frame_uploads = 0u64;
     st.retire_slices_scratch.clear();
     st.ordered_ids_scratch.clear();
-    st.ordered_ids_scratch.extend(layers.iter().map(|l| l.host_id));
+    st.ordered_ids_scratch
+        .extend(layers.iter().map(|l| l.host_id));
     {
         let scene = st.scene.as_mut().unwrap();
         // Unmap windows no longer present.
@@ -1026,7 +1013,9 @@ pub fn compose_and_present(
                     .prepared_backings_scratch
                     .iter()
                     .position(|p| p.host_id == layer.host_id)
-                    && let Some(mapped) = scene.window(layer.host_id).map(|w| (w.backing_gen, w.content_rev))
+                    && let Some(mapped) = scene
+                        .window(layer.host_id)
+                        .map(|w| (w.backing_gen, w.content_rev))
                 {
                     let prep = st.prepared_backings_scratch.swap_remove(pos);
                     let _ = scene.mark_layer_uploaded(layer.host_id, mapped.0, mapped.1);
@@ -1134,8 +1123,7 @@ pub fn compose_and_present(
         let Some(input) = layers.iter().find(|l| l.host_id == pl.window_id) else {
             continue;
         };
-        if let Some(wt_idx) =
-            find_window_tex_idx(&st.window_textures, pl.window_id, pl.backing_gen)
+        if let Some(wt_idx) = find_window_tex_idx(&st.window_textures, pl.window_id, pl.backing_gen)
         {
             let wt = &mut st.window_textures[wt_idx];
             match upload_rgba_pitched(
@@ -1176,8 +1164,7 @@ pub fn compose_and_present(
     let primary_pitch_px = st.primary_tex.as_ref().unwrap().pitch_bytes / 4;
     let is_bgrx = nvgpu_ui::gop_geometry().is_some_and(|(_, _, _, bgrx)| bgrx);
     let rb = sub.read_bounds;
-    let plan =
-        gpu_comp_plan_work_scratch(rb, sub.damage, back_va, back_pitch_px, scratch_region);
+    let plan = gpu_comp_plan_work_scratch(rb, sub.damage, back_va, back_pitch_px, scratch_region);
     let use_work_scratch = plan.use_work_scratch;
     let target_va = plan.target_va;
     let target_pitch_px = plan.target_pitch_px;
@@ -1216,16 +1203,9 @@ pub fn compose_and_present(
             continue;
         };
         let wt = &st.window_textures[wt_idx];
-        let Some(blit) = gpu_comp_clip_layer_blit(
-            pl.dst_x,
-            pl.dst_y,
-            pl.src_crop,
-            width,
-            height,
-            rb,
-            ox,
-            oy,
-        ) else {
+        let Some(blit) =
+            gpu_comp_clip_layer_blit(pl.dst_x, pl.dst_y, pl.src_crop, width, height, rb, ox, oy)
+        else {
             continue;
         };
         let tex_pitch_px = wt.pitch_bytes / 4;
@@ -1430,7 +1410,8 @@ pub fn sync_front_to_shadow_if_needed() -> bool {
         CAPTURE_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
         // If CPU backend took over concurrently, shadow is already valid!
         return GPU_VISIBLE_SEQ.load(Ordering::Acquire) == 0
-            || SHADOW_SYNCED_SEQ.load(Ordering::Acquire) == GPU_VISIBLE_SEQ.load(Ordering::Acquire);
+            || SHADOW_SYNCED_SEQ.load(Ordering::Acquire)
+                == GPU_VISIBLE_SEQ.load(Ordering::Acquire);
     };
 
     let pitch = pitch_bytes as usize;
@@ -1441,7 +1422,8 @@ pub fn sync_front_to_shadow_if_needed() -> bool {
     if raw.len() != raw_len {
         raw.resize(raw_len, 0);
     }
-    let dl_ok = nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(slot_va, &mut raw)).is_ok();
+    let dl_ok =
+        nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(slot_va, &mut raw)).is_ok();
     let packed_ok = dl_ok && pack_pitched_bgra_to_u32(&raw, pitch, w, h, &mut packed_buf).is_ok();
 
     let lease_seq = lease.visible_seq();

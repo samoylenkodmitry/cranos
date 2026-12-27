@@ -2,6 +2,9 @@
 extern crate alloc;
 
 #[allow(dead_code)]
+#[path = "../../cranos-kernel/src/sync.rs"]
+mod sync;
+#[allow(dead_code)]
 #[path = "../../cranos-kernel/src/input.rs"]
 mod input;
 mod serial {

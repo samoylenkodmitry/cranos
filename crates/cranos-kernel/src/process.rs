@@ -5,8 +5,8 @@ use alloc::alloc::{alloc_zeroed, dealloc};
 use core::alloc::Layout;
 use core::arch::asm;
 use cranos_runtime::kernel_net_process_hotpath::{
-    check_dynamic_map_budget, compute_pte_indices, copy_frame_slice_into,
-    user_range_covered_with, write_budget_fault_error_into, write_user_fault_error_into,
+    check_dynamic_map_budget, compute_pte_indices, copy_frame_slice_into, user_range_covered_with,
+    write_budget_fault_error_into, write_user_fault_error_into,
 };
 use cranos_runtime::process::{self as abi, BASE, FRAME_CAP};
 use cranos_runtime::{audio, files, service, service_ipc};
@@ -121,8 +121,8 @@ impl Space {
             root,
             directory,
             pds: alloc::vec![pd0],
-            tables: Vec::new(),
-            regions: Vec::new(),
+            tables: Vec::with_capacity(4),
+            regions: Vec::with_capacity(8),
             region_bytes: 0,
         })
     }
@@ -165,8 +165,14 @@ impl Space {
         self.map_inner(va, len, flags, false)
     }
 
-    fn map_inner(&mut self, va: u64, len: usize, flags: u64, dynamic: bool) -> Result<usize, String> {
-        if va % PAGE as u64 != 0 || len == 0 {
+    fn map_inner(
+        &mut self,
+        va: u64,
+        len: usize,
+        flags: u64,
+        dynamic: bool,
+    ) -> Result<usize, String> {
+        if !va.is_multiple_of(PAGE as u64) || len == 0 {
             return Err("invalid mapping alignment or length".into());
         }
         let region = Pages::new(len)?;
@@ -194,7 +200,9 @@ impl Space {
                             }
                         }
                     }
-                    return Err(err.err().unwrap_or_else(|| String::from("allocated PTE slot")));
+                    return Err(err
+                        .err()
+                        .unwrap_or_else(|| String::from("allocated PTE slot")));
                 }
             };
             unsafe {
@@ -216,7 +224,6 @@ impl Space {
         self.regions[index].pages.bytes()
     }
 
-    /// Allocates and maps `pages` zeroed RW+NX dynamic pages at `va`, enforcing `memory_limit`.
     pub(crate) fn map_dynamic(
         &mut self,
         va: u64,
@@ -228,7 +235,6 @@ impl Space {
         Ok(())
     }
 
-    /// Unmaps and frees an exact dynamic mapping created via [`Self::map_dynamic`].
     pub(crate) fn unmap_dynamic(&mut self, va: u64, pages: usize) -> Result<(), ()> {
         let len = pages.checked_mul(PAGE).filter(|&n| n > 0).ok_or(())?;
         let Some(pos) = self
@@ -250,7 +256,6 @@ impl Space {
         Ok(())
     }
 
-    /// Copies bytes out of mapped user virtual memory into reusable `out` without switching CR3.
     pub(crate) fn read_user_into(&self, va: u64, len: usize, out: &mut Vec<u8>) -> bool {
         out.clear();
         if len == 0 {
@@ -281,13 +286,11 @@ impl Space {
         true
     }
 
-    /// Copies bytes out of mapped user virtual memory safely without switching CR3.
     pub(crate) fn read_user(&self, va: u64, len: usize) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         self.read_user_into(va, len, &mut out).then_some(out)
     }
 
-    /// Copies bytes into mapped writable user virtual memory safely without switching CR3.
     pub(crate) fn user_writable(&self, va: u64, len: usize) -> bool {
         user_range_covered_with(va, len, |cur| {
             self.regions

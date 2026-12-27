@@ -23,7 +23,10 @@ pub enum ToolMode {
     /// Built-in CranOS hardware/search tools (`"tools": true`).
     Builtin,
     /// Client-supplied OpenAI function declarations (`"tools": [...]`).
-    External { tools_json: String, forced_name: Option<String> },
+    External {
+        tools_json: String,
+        forced_name: Option<String>,
+    },
 }
 
 /// Parsed OpenAI `/v1/chat/completions` request.
@@ -316,7 +319,10 @@ pub fn parse_chat_request(body: &str) -> Result<OpenAiChatRequest, &'static str>
         .field("temperature")
         .and_then(JsonRef::as_f64)
         .map(|v| v as f32);
-    let top_p = root.field("top_p").and_then(JsonRef::as_f64).map(|v| v as f32);
+    let top_p = root
+        .field("top_p")
+        .and_then(JsonRef::as_f64)
+        .map(|v| v as f32);
     let greedy = root.field("greedy").and_then(JsonRef::as_bool);
     let seed = root.field("seed").and_then(JsonRef::as_u64);
     let clear = root
@@ -540,8 +546,11 @@ pub fn format_sse_role_chunk(req_id: &str, created: u64, model: &str) -> String 
 
 /// Formats one incremental SSE `delta.content` chunk.
 pub fn format_sse_content_chunk(req_id: &str, created: u64, model: &str, text: &str) -> String {
-    let mut out =
-        String::with_capacity(openai_sse_content_cap(req_id.len(), model.len(), text.len()));
+    let mut out = String::with_capacity(openai_sse_content_cap(
+        req_id.len(),
+        model.len(),
+        text.len(),
+    ));
     write_sse_content_chunk_into(&mut out, req_id, created, model, text);
     out
 }

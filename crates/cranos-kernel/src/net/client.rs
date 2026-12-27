@@ -127,7 +127,7 @@ impl ClientPool {
             next_id: 1,
             dns: InlineSlotPool::new(),
             sntp: InlineSlotPool::new(),
-            tcp: Vec::new(),
+            tcp: Vec::with_capacity(4),
         }
     }
 
@@ -230,8 +230,8 @@ impl NetStack {
                         let ack_num = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
                         let expected_ack = slot.isn.wrapping_add(1);
                         if ack_num == expected_ack {
-                            let pseq =
-                                u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]).wrapping_add(1);
+                            let pseq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]])
+                                .wrapping_add(1);
                             slot.our_seq = expected_ack;
                             slot.highest_ack = expected_ack;
                             slot.peer_seq = pseq;
@@ -454,7 +454,7 @@ pub async fn dns_resolve_async(host: &str) -> Result<[u8; 4], &'static str> {
             txid,
             result: None,
         });
-        st.send_udp_on(route.iface, dns_mac, route.local_ip, dns_ip, sport, 53, &q);
+        st.send_udp_on(route.iface, dns_mac, route.local_ip, dns_ip, sport, 53, q);
         (id, sport)
     };
     let _guard = DnsSlotGuard(slot_id);
@@ -475,7 +475,7 @@ pub async fn dns_resolve_async(host: &str) -> Result<[u8; 4], &'static str> {
             }
             if !retried && now >= t0.saturating_add(750_000_000) {
                 retried = true;
-                st.send_udp_on(route.iface, dns_mac, route.local_ip, dns_ip, sport, 53, &q);
+                st.send_udp_on(route.iface, dns_mac, route.local_ip, dns_ip, sport, 53, q);
             }
         }
         if now >= deadline {
@@ -525,9 +525,7 @@ pub async fn sntp_query_async(
         let sport = st.ephemeral_port;
         st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
         let t1 = cpu::now_nanos();
-        let seed = t1
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ id.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let seed = t1.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ id.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         let orig_secs = ((seed >> 32) as u32) | 1;
         let orig_frac = (seed as u32) | 1;
         let req = sntp::build_request(orig_secs, orig_frac);
@@ -640,9 +638,7 @@ impl AsyncTcpStream {
         let syn_opts = [2u8, 4, 0x05, 0xB4]; // MSS = 1460
         let (id, tuple, isn) = {
             let mut guard = NET_STATE.lock();
-            let st = guard
-                .as_mut()
-                .ok_or_else(|| String::from("NIC missing"))?;
+            let st = guard.as_mut().ok_or_else(|| String::from("NIC missing"))?;
             if st.client.tcp.len() >= MAX_CLIENT_TCP {
                 return Err(String::from("too many concurrent outbound TCP connections"));
             }
@@ -695,9 +691,7 @@ impl AsyncTcpStream {
             let now = cpu::now_nanos();
             {
                 let mut guard = NET_STATE.lock();
-                let st = guard
-                    .as_mut()
-                    .ok_or_else(|| String::from("NIC missing"))?;
+                let st = guard.as_mut().ok_or_else(|| String::from("NIC missing"))?;
                 let slot = st
                     .client
                     .tcp
@@ -744,9 +738,7 @@ impl AsyncTcpStream {
         while off < data.len() {
             let (tuple, seg_seq, seg_end, take, flags) = {
                 let mut guard = NET_STATE.lock();
-                let st = guard
-                    .as_mut()
-                    .ok_or_else(|| String::from("NIC missing"))?;
+                let st = guard.as_mut().ok_or_else(|| String::from("NIC missing"))?;
                 let pos = st
                     .client
                     .tcp
@@ -754,11 +746,7 @@ impl AsyncTcpStream {
                     .position(|s| s.id == self.id)
                     .ok_or_else(|| String::from("TCP stream closed"))?;
                 let iface = st.client.tcp[pos].tuple.iface;
-                if !st
-                    .router
-                    .interface(iface)
-                    .is_some_and(|i| i.is_routable())
-                {
+                if !st.router.interface(iface).is_some_and(|i| i.is_routable()) {
                     return Err(String::from("network interface link down"));
                 }
                 let slot = &mut st.client.tcp[pos];
@@ -784,9 +772,7 @@ impl AsyncTcpStream {
             for attempt in 0..8 {
                 if attempt > 0 {
                     let mut guard = NET_STATE.lock();
-                    let st = guard
-                        .as_mut()
-                        .ok_or_else(|| String::from("NIC missing"))?;
+                    let st = guard.as_mut().ok_or_else(|| String::from("NIC missing"))?;
                     let Some(slot) = st.client.tcp.iter().find(|s| s.id == self.id) else {
                         return Err(String::from("TCP stream closed"));
                     };
@@ -802,9 +788,7 @@ impl AsyncTcpStream {
                     let now = cpu::now_nanos();
                     {
                         let guard = NET_STATE.lock();
-                        let st = guard
-                            .as_ref()
-                            .ok_or_else(|| String::from("NIC missing"))?;
+                        let st = guard.as_ref().ok_or_else(|| String::from("NIC missing"))?;
                         let Some(slot) = st.client.tcp.iter().find(|s| s.id == self.id) else {
                             return Err(String::from("TCP stream closed"));
                         };
@@ -847,9 +831,7 @@ impl AsyncTcpStream {
         loop {
             {
                 let mut guard = NET_STATE.lock();
-                let st = guard
-                    .as_mut()
-                    .ok_or_else(|| String::from("NIC missing"))?;
+                let st = guard.as_mut().ok_or_else(|| String::from("NIC missing"))?;
                 let Some(pos) = st.client.tcp.iter().position(|s| s.id == self.id) else {
                     return Ok(0);
                 };
@@ -861,11 +843,7 @@ impl AsyncTcpStream {
                     return Ok(0);
                 }
                 let iface = st.client.tcp[pos].tuple.iface;
-                if !st
-                    .router
-                    .interface(iface)
-                    .is_some_and(|i| i.is_routable())
-                {
+                if !st.router.interface(iface).is_some_and(|i| i.is_routable()) {
                     return Err(String::from("network interface link down"));
                 }
             }
@@ -889,11 +867,7 @@ impl AsyncTcpStream {
                 return Err(TcpNonblockErr::Closed);
             };
             let iface = st.client.tcp[pos].tuple.iface;
-            if !st
-                .router
-                .interface(iface)
-                .is_some_and(|i| i.is_routable())
-            {
+            if !st.router.interface(iface).is_some_and(|i| i.is_routable()) {
                 return Err(TcpNonblockErr::Io("network interface link down"));
             }
             if let Some(mut inflight) = self.inflight {
@@ -1007,11 +981,7 @@ impl AsyncTcpStream {
             return Ok(Some(0));
         }
         let iface = st.client.tcp[pos].tuple.iface;
-        if !st
-            .router
-            .interface(iface)
-            .is_some_and(|i| i.is_routable())
-        {
+        if !st.router.interface(iface).is_some_and(|i| i.is_routable()) {
             return Err("network interface link down");
         }
         Ok(None)

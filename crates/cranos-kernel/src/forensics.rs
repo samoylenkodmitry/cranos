@@ -38,17 +38,26 @@ use crate::power;
 use crate::ring0;
 use crate::serial;
 use crate::smp;
+use crate::sync::SpinMutex;
 
 mod thermal;
+
+struct BootInventory {
+    uefi_boot_entries: Vec<UefiBootEntry>,
+    memory_map_snapshot: Vec<(u64, u64, u32)>,
+    gop_fb_info: (u64, u64, u32, u32, u32, u32),
+}
 
 static SMBIOS_ADDR: AtomicU64 = AtomicU64::new(0);
 static UEFI_RT_ADDR: AtomicU64 = AtomicU64::new(0);
 static BOOT_CURRENT: AtomicU16 = AtomicU16::new(0);
 static ECAM_BASE: AtomicU64 = AtomicU64::new(0);
 static ECAM_BUS_END: AtomicUsize = AtomicUsize::new(0);
-static mut UEFI_BOOT_ENTRIES: Vec<UefiBootEntry> = Vec::new();
-static mut MEMORY_MAP_SNAPSHOT: Vec<(u64, u64, u32)> = Vec::new();
-static mut GOP_FB_INFO: (u64, u64, u32, u32, u32, u32) = (0, 0, 0, 0, 0, 0);
+static BOOT_INVENTORY: SpinMutex<BootInventory> = SpinMutex::new(BootInventory {
+    uefi_boot_entries: Vec::new(),
+    memory_map_snapshot: Vec::new(),
+    gop_fb_info: (0, 0, 0, 0, 0, 0),
+});
 
 /// Returns the physical address of the firmware SMBIOS 2.1/3.0 entry point table, or `0`.
 pub fn smbios_phys() -> u64 {
@@ -57,21 +66,26 @@ pub fn smbios_phys() -> u64 {
 
 /// Returns `(start, len, kind)` entries captured from the UEFI memory map at boot.
 pub fn memory_map_snapshot() -> Vec<(u64, u64, u32)> {
-    unsafe { (*(&raw const MEMORY_MAP_SNAPSHOT)).clone() }
+    BOOT_INVENTORY.lock().memory_map_snapshot.clone()
 }
 
 /// Tells if the loader took this page for CranOS. An older loader does not tell its own pages from the
 /// reserved ones of the firmware.
 pub fn is_from_loader(page: u64) -> bool {
-    let map = unsafe { &*(&raw const MEMORY_MAP_SNAPSHOT) };
+    let inv = BOOT_INVENTORY.lock();
+    let map = &inv.memory_map_snapshot;
     let of = |wanted: MemoryKind| map.iter().filter(move |region| region.2 == wanted as u32);
-    let kind = if of(MemoryKind::Kernel).next().is_some() { MemoryKind::Kernel } else { MemoryKind::Reserved };
+    let kind = if of(MemoryKind::Kernel).next().is_some() {
+        MemoryKind::Kernel
+    } else {
+        MemoryKind::Reserved
+    };
     of(kind).any(|&(start, len, _)| (start..start + len).contains(&page))
 }
 
 /// Returns `(phys_addr, size, width, height, stride_pixels, format)` of the boot GOP framebuffer.
 pub fn gop_framebuffer_info() -> (u64, u64, u32, u32, u32, u32) {
-    unsafe { *(&raw const GOP_FB_INFO) }
+    BOOT_INVENTORY.lock().gop_fb_info
 }
 
 #[repr(C)]
@@ -125,22 +139,23 @@ pub fn init(boot_info: &BootInfo) {
 
     let entries = unsafe { boot_info.uefi_boot_entries() };
     let regions = unsafe { boot_info.memory_regions() };
-    unsafe {
-        UEFI_BOOT_ENTRIES = entries.to_vec();
-        MEMORY_MAP_SNAPSHOT = regions
-            .iter()
-            .take(512)
-            .map(|r| (r.start, r.len, r.kind as u32))
-            .collect();
-        GOP_FB_INFO = (
+    let cap = regions.len().min(512);
+    let mut snapshot = Vec::with_capacity(cap);
+    for r in &regions[..cap] {
+        snapshot.push((r.start, r.len, r.kind as u32));
+    }
+    *BOOT_INVENTORY.lock() = BootInventory {
+        uefi_boot_entries: entries.to_vec(),
+        memory_map_snapshot: snapshot,
+        gop_fb_info: (
             boot_info.fb.phys_addr,
             boot_info.fb.size,
             boot_info.fb.width,
             boot_info.fb.height,
             boot_info.fb.stride_pixels,
             boot_info.fb.format as u32,
-        );
-    }
+        ),
+    };
 
     if let Some((base, start_bus, end_bus)) = acpi::find_mcfg_ecam_base()
         && start_bus == 0
@@ -161,7 +176,8 @@ pub fn init(boot_info: &BootInfo) {
 
 pub fn uefi_boot_entries_report() -> String {
     let cur = BOOT_CURRENT.load(Ordering::Acquire);
-    let entries = unsafe { &*(&raw const UEFI_BOOT_ENTRIES) };
+    let inv = BOOT_INVENTORY.lock();
+    let entries = &inv.uefi_boot_entries;
     let mut out = String::with_capacity(64 + entries.len() * 48);
     write_uefi_boot_entries_report_into(
         cur,
@@ -173,7 +189,8 @@ pub fn uefi_boot_entries_report() -> String {
 
 pub fn uefi_boot_entries_json() -> String {
     let cur = BOOT_CURRENT.load(Ordering::Acquire);
-    let entries = unsafe { &*(&raw const UEFI_BOOT_ENTRIES) };
+    let inv = BOOT_INVENTORY.lock();
+    let entries = &inv.uefi_boot_entries;
     let mut out = String::with_capacity(64 + entries.len() * 48);
     write_uefi_boot_entries_json_into(
         &mut out,
@@ -357,13 +374,10 @@ fn read_ecam_aer(bus: u8, dev: u8, func: u8) -> Option<(u32, u32)> {
     if base == 0 || (bus as usize) > end_bus || bus >= 16 {
         return None;
     }
-    let dev_base = base
-        + ((bus as u64) << 20)
-        + ((dev as u64) << 15)
-        + ((func as u64) << 12);
+    let dev_base = base + ((bus as u64) << 20) + ((dev as u64) << 15) + ((func as u64) << 12);
     let mut off = 0x100u64;
     for _ in 0..32 {
-        if off < 0x100 || off >= 0xFFC {
+        if !(0x100..0xFFC).contains(&off) {
             break;
         }
         let hdr = ring0::safe_mmio_read32(dev_base + off).ok()?;
@@ -488,7 +502,7 @@ pub fn smbios_report() -> String {
         let addr = u32::from_le_bytes([ep[24], ep[25], ep[26], ep[27]]) as u64;
         (addr, len.min(256 * 1024), maj, min)
     } else {
-        let mut msg = String::new();
+        let mut msg = String::with_capacity(64);
         write_smbios_unknown_anchor_into(ep_addr, &mut msg);
         return msg;
     };
@@ -520,9 +534,18 @@ pub fn ram_torture_report(req_mb: usize) -> String {
             } else {
                 req_mb.clamp(8, max_mb)
             };
-            (arena_base, mb * 1024 * 1024, "Model Arena (1GiB physical)", None)
+            (
+                arena_base,
+                mb * 1024 * 1024,
+                "Model Arena (1GiB physical)",
+                None,
+            )
         } else {
-            let mb = if req_mb == 0 { 32 } else { req_mb.clamp(8, 128) };
+            let mb = if req_mb == 0 {
+                32
+            } else {
+                req_mb.clamp(8, 128)
+            };
             let words = (mb * 1024 * 1024) / 8;
             let buf = vec![0u64; words];
             let ptr = buf.as_ptr() as u64;
@@ -689,7 +712,11 @@ fn build_triage_report(nvme_health: &[nvme::ControllerHealth], nvme_gpt: &str) -
 /// Runs a complete non-destructive bare-metal health sweep and returns a prioritized triage report.
 pub fn triage_report() -> String {
     let nvme_health = nvme::collect_health(true, None);
-    let nvme_gpt = if nvme_health.is_empty() { String::new() } else { nvme::gpt_report() };
+    let nvme_gpt = if nvme_health.is_empty() {
+        String::new()
+    } else {
+        nvme::gpt_report()
+    };
     build_triage_report(&nvme_health, &nvme_gpt)
 }
 
@@ -713,7 +740,8 @@ fn format_bundle_json(triage: &str, models: &[ext4::DiscoveredModel]) -> String 
     let esp_list = crate::fat32::summary_line();
     let ntfs_list = crate::ntfs::summary_line();
     let cur = BOOT_CURRENT.load(Ordering::Acquire);
-    let entries = unsafe { &*(&raw const UEFI_BOOT_ENTRIES) };
+    let inv = BOOT_INVENTORY.lock();
+    let entries = &inv.uefi_boot_entries;
 
     let mut out = String::with_capacity(
         1024 + triage.len()

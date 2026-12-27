@@ -19,19 +19,6 @@ static int failed(const char *command, const char *object) {
     return 1;
 }
 
-/* chroot FOLDER PROGRAM ARGUMENT... */
-static int run_chroot(char **args) {
-    if (!args[0] || !args[1]) return WRONG_USE;
-    if (chroot(args[0]) || chdir("/")) {
-        failed("chroot", args[0]);
-        return 125;
-    }
-    execvp(args[1], args + 1);
-    int missing = errno == ENOENT;
-    failed("chroot", args[1]);
-    return missing ? 127 : 126;
-}
-
 static int drop(const char *path, const struct stat *st, int kind, struct FTW *place) {
     (void)st, (void)kind, (void)place;
     return remove(path) ? failed("rm", path) : 0;
@@ -92,7 +79,7 @@ static int run_insmod(char **args) {
 
 int main(int argc, char **argv) {
     static const struct { const char *name; int (*run)(char **args); } commands[] = {
-        {"chroot", run_chroot}, {"insmod", run_insmod}, {"rm", run_rm}, {"umount", run_umount},
+        {"insmod", run_insmod}, {"rm", run_rm}, {"umount", run_umount},
     };
     const char *call = argc > 0 ? argv[0] : "", *slash = strrchr(call, '/');
     if (slash) call = slash + 1;

@@ -84,6 +84,10 @@ def build_pkgbuilder_image(
         ], check=True)
         subprocess.run([
             "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+            HERE / "cranos_root.c", "-o", prebuilt / "cranos_root",
+        ], check=True)
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror",
             HERE / "xkbcomp_cache.c", "-o", prebuilt / "xkbcomp_cache",
         ], check=True)
         subprocess.run([

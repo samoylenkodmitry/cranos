@@ -2,8 +2,8 @@
  * archive has one copy of the C library. `guest_tools.py` renames each `main`. */
 #include <string.h>
 
-#define TOOLS(tool) tool(guest_tools) tool(vfs_ro) tool(cranos_init) tool(cranos_snap_wait) tool(cranos_zygote) \
-    tool(xdg_open) tool(net)
+#define TOOLS(tool) tool(guest_tools) tool(vfs_ro) tool(cranos_root) tool(cranos_init) tool(cranos_snap_wait) \
+    tool(cranos_zygote) tool(xdg_open) tool(net)
 
 #define DECLARE(name) int name##_main(int argc, char **argv);
 TOOLS(DECLARE)

@@ -308,7 +308,7 @@ while read -r no; do echo "$((1 + 2))" "${no#(no }"; done < <(inner)
         run = subprocess.run(["bash", "-c", f"set -euo pipefail\n{block}{block}printf '%s\\n' \"$PATH\"\n"],
                              env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=True)
         self.assertEqual(run.stdout, "/usr/bin:/bin:/mnt/cranos/commands\n")
-        self.assertLess(launch.index(block), launch.index("mkdir /guest_root"))
+        self.assertLess(launch.index(block), launch.index("exec /mnt/cranos_root"))
 
 
 def as_root():
@@ -380,7 +380,8 @@ class TestCommands(ToolsTest):
             self.assertIn(f"umount: {directory}: Invalid argument", run.stderr)
 
 
-# The first program of a guest makes these folders and links (cranos_builder_init.c).
+# The first program of a guest makes these folders and links (cranos_builder_init.c). The third argument holds
+# more commands of the test, and the others are the program with its environment.
 GUEST = r"""
 set -e
 mount --make-rprivate /
@@ -388,26 +389,37 @@ mount -t tmpfs root "$1"
 cd "$1"
 mkdir dev proc tmp mnt
 mount -t proc proc proc
-mount -t tmpfs tmp tmp
-mknod -m 666 dev/null c 1 3
+mount -t tmpfs -o "$3" tmp tmp
+: >dev/null
+mount --bind /dev/null dev/null
 cp -a "$2/tools" tools
 mount --bind "$2/image" mnt
 mount -o remount,bind,ro mnt
+echo hook >render.sh
 ln -s /mnt/usr usr
 ln -s /mnt/usr/lib lib
 ln -s /mnt/usr/lib lib64
 ln -s /mnt/usr/bin bin
 chroot=$(command -v chroot)
 env -i "$chroot" . /tools/guest_tools
-exec env -i PATH=/mnt/rust/bin:/usr/bin:/bin LD_LIBRARY_PATH=/mnt/rust/lib:/mnt/usr/lib \
-    "$chroot" . /usr/bin/bash /mnt/launch.sh base
+program=$4
+shift 4
+exec env -i PATH=/mnt/rust/bin:/usr/bin:/bin LD_LIBRARY_PATH=/mnt/rust/lib:/mnt/usr/lib "$@" \
+    "$chroot" . /usr/bin/bash /mnt/launch.sh "$program"
 """
-# The guest starts this helper after its own start is complete.
+# The start of a guest ends with one of these programs. This one tells what it finds.
 READY = r"""#!/usr/bin/bash
-[[ -d /usr && ! -L /usr && -L /lib64 && -f /etc/machine-id ]] || exit 1
 rm -f /tmp/none
-printf 'moved=%s chroot=%s cp=%s\n' "$CRANOS_ROOT_MOVED" "$(type -P chroot)" "$(type -P cp)"
+printf '%s\n' "ready=$0 $*" "rm=$(type -P rm)" "cp=$(type -P cp)" "id=$(< /etc/machine-id)" "hook=$(< /render.sh)"
+env -0 | while IFS= read -rd '' line; do echo "$line"; done
+for path in /* /etc/* /etc/.[!.]* /etc/fonts/* /etc/glib-2.0/settings/* /dev/* /tmp/* /tmp/.X11-unix /tmp/run/* /tmp/run/*/* /var/*; do
+    [[ ! -e $path && ! -L $path ]] || stat -c 'path:%n=%A %u %N' "$path"
+done
+stat -fc 'size:%n=%T %b %S' /tmp /dev/shm /sys /sys/fs/cgroup /dev/pts
+echo "lo=$(( $(< /sys/class/net/lo/flags) & 1 ))"
+while read -r _ _ _ _ at _; do [[ $at != / ]] || echo root; done </proc/self/mountinfo
 """
+OLD_FONTS = "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>\n"
 
 
 @unittest.skipIf(ROOT is None, "The test needs root.")
@@ -417,11 +429,15 @@ class TestFirstImage(ToolsTest):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
-        image = Image(cls.temp / "image")
-        for name in FIRST_IMAGE - {"Xvfb", "xkbcomp"}:
+        cls.image = image = Image(cls.temp / "image")
+        for name in FIRST_IMAGE - {"Xvfb", "xkbcomp"} | {"env", "stat"}:
             image.binary("/usr/bin/" + name)
-        image.write("etc/cran-guest", "1\n")
-        for name, text in (("launch.sh", "exit 99\n"), ("cranos_snap_wait", READY)):
+        for name, text in (("etc/cran-guest", "1\n"), ("etc/machine-id", "of the image\n"), ("etc/.hidden", "1\n"),
+                           ("etc/fonts/conf.d/rule", "1\n"), ("usr/share/zoneinfo/Far/City", "zone\n"),
+                           ("apps/calc.sh", "")):
+            image.write(name, text)
+        for name, text in (("launch.sh", "exit 99\n"), ("cranos_snap_wait", READY), ("cranos_init", READY),
+                           ("session.sh", READY)):
             image.write(name, text)
             image.target(name).chmod(0o755)
         # The image has no program for this empty one.
@@ -437,23 +453,86 @@ class TestFirstImage(ToolsTest):
                 path.chmod(stat.S_IMODE(mode))
         cls.list = (cls.temp / "tools/list").read_text()
 
-    def start(self, without):
+    def start(self, *environment, program="base", without=(), tmp="size=50%"):
+        """Return the end of the start and the facts of READY."""
+        without = ("cranos_snap_wait ", "cranos_init ", "session.sh ", *without)
         lines = [line for line in self.list.splitlines(True) if not line.startswith(without)]
-        self.assertLess(len(lines), len(self.list.splitlines()))
+        self.assertEqual(len(lines), len(self.list.splitlines()) - len(without))
         (self.temp / "tools/list").write_text("".join(lines))
         with tempfile.TemporaryDirectory() as directory:
-            return subprocess.run([*ROOT, "unshare", "--mount", "--net", "--pid", "--cgroup", "--fork", "bash", "-c", GUEST,
-                                   "bash", directory, self.temp], capture_output=True, text=True, timeout=30)
+            run = subprocess.run([*ROOT, "unshare", "--mount", "--net", "--pid", "--cgroup", "--fork", "bash", "-c", GUEST,
+                                  "bash", directory, self.temp, tmp, program, *environment],
+                                 capture_output=True, text=True, timeout=30)
+        return run, dict(line.replace("'", "").partition("=")[::2] for line in run.stdout.splitlines())
 
     def test_starts_with_the_commands_of_the_guest_tools(self) -> None:
-        run = self.start(("cranos_snap_wait ",))
-        self.assertEqual((run.returncode, run.stdout),
-                         (0, "moved=1 chroot=/mnt/cranos/commands/chroot cp=/usr/bin/cp\n"), run.stderr)
+        run, found = self.start()
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        self.assertEqual([found[name] for name in ("ready", "rm", "cp")],
+                         ["/mnt/cranos_snap_wait --base-template", "/mnt/cranos/commands/rm", "/usr/bin/cp"])
 
-    def test_does_not_start_without_them(self) -> None:
-        run = self.start(("cranos_snap_wait ", "cranos/commands/"))
-        self.assertEqual((run.returncode, run.stdout), (127, ""), run.stderr)
-        self.assertIn("chroot: not found", run.stderr)
+    def test_makes_the_root_folder(self) -> None:
+        run, found = self.start("KEEP=a  b", "TZ=Far/City", "TZDIR=/usr/share/zoneinfo")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        # bwrap needs a root outside the initramfs, a real /usr and relative links to it.
+        self.assertEqual(run.stdout.splitlines().count("root"), 1)
+        links = {"/bin": "usr/bin", "/sbin": "usr/bin", "/lib": "usr/lib", "/lib64": "usr/lib", "/opt": "/mnt/opt",
+                 "/etc/.hidden": "/mnt/etc/.hidden", "/etc/cran-guest": "/mnt/etc/cran-guest", "/etc/fonts": "/mnt/etc/fonts",
+                 "/etc/localtime": "/usr/share/zoneinfo/Far/City", "/dev/fd": "/proc/self/fd",
+                 "/dev/stdin": "/proc/self/fd/0", "/dev/stdout": "/proc/self/fd/1", "/dev/stderr": "/proc/self/fd/2",
+                 "/dev/ptmx": "/dev/pts/ptmx", "/etc/glib-2.0/settings/defaults": "/mnt/cranos/window/gsettings",
+                 "/tmp/run/dconf-service/cranos_look": "/mnt/cranos/window/dconf"}
+        for path, target in links.items():
+            self.assertEqual(found.get(f"path:{path}"), f"lrwxrwxrwx 0 {path} -> {target}")
+        rights = {"/usr": "drwxr-xr-x 0", "/etc/machine-id": "-rw-r--r-- 0", "/tmp": "drwxrwxrwt 0", "/var/tmp": "drwxrwxrwt 0",
+                  "/tmp/.X11-unix": "drwxrwxrwt 0", "/tmp/volume": "drwx------ 0", "/tmp/home": "drwx------ 1000",
+                  "/tmp/run": "drwx------ 1000", "/tmp/run/dconf-service": "drwxr-xr-x 1000"}
+        for path, wanted in rights.items():
+            self.assertTrue(found[f"path:{path}"].startswith(wanted), (path, found[f"path:{path}"]))
+        self.assertNotIn("path:/guest_root", found)
+        self.assertEqual((found["hook"], found["lo"], found["size:/dev/shm"]), ("hook", "1", "tmpfs 49152 4096"))
+        self.assertEqual([found[f"size:{path}"].split()[0] for path in ("/sys", "/sys/fs/cgroup", "/dev/pts")],
+                         ["sysfs", "cgroup2fs", "devpts"])
+        self.assertRegex(found["id"], "^[0-9a-f]{32}$")
+        self.assertNotEqual(found["id"], self.start()[1]["id"])
+        # The time zone is a file now. All other words reach the program.
+        self.assertFalse({"TZ", "TZDIR", "OLDPWD"} & found.keys())
+        self.assertEqual([found[name] for name in ("KEEP", "PWD", "PATH", "XDG_DATA_DIRS", "XDG_CONFIG_DIRS", "DCONF_PROFILE")],
+                         ["a  b", "/", "/mnt/cranos/bin:/mnt/rust/bin:/usr/bin:/bin:/mnt/cranos/commands",
+                          "/mnt/cranos/share:/usr/share:/usr/local/share:/mnt/cranos/window",
+                          "/etc/xdg:/mnt/cranos/window", "/mnt/cranos/window/dconf-profile"])
+
+    def test_the_tmp_folder_grows_with_the_memory(self) -> None:
+        half = self.start()[1]["size:/tmp"]
+        self.assertEqual(self.start(tmp="size=1m")[1]["size:/tmp"], half)
+        larger = self.start(tmp="size=80%")[1]["size:/tmp"]
+        self.assertGreater(int(larger.split()[1]), int(half.split()[1]))
+
+    def test_an_older_image_gets_the_font_rules(self) -> None:
+        for text, without, new in ((OLD_FONTS, (), True), (OLD_FONTS, ("cranos/fonts.conf ",), False), ("own\n", (), False)):
+            with self.subTest(text=text, without=without):
+                self.image.write("etc/fonts/fonts.conf", text)
+                found = self.start(without=without)[1]
+                self.image.target("etc/fonts/fonts.conf").unlink()
+                self.assertEqual(found["path:/etc/fonts"].startswith("d"), new)
+                self.assertEqual("-> /mnt/cranos/fonts.conf" in found["path:/etc/fonts/fonts.conf"], new)
+                self.assertIn("path:/etc/fonts/conf.d", found)
+
+    def test_goes_on_with_a_shell_only_for_a_session_that_needs_one(self) -> None:
+        for environment, ready, count in (([], "/mnt/session.sh /mnt/apps/calc.sh", None),
+                                          (["CRANOS_LINUX_FORK=1"], "/mnt/cranos_init calc", "1")):
+            with self.subTest(environment=environment):
+                run, found = self.start(*environment, program="calc")
+                self.assertEqual((run.returncode, found["ready"], found["CRANOS_SKIP_BASE_INIT"]), (0, ready, "1"), run.stderr)
+                self.assertEqual(found.get("CRANOS_LINUX_FORK"), count)
+
+    def test_a_failed_step_ends_the_start(self) -> None:
+        run, _ = self.start(tmp="size=1m,nr_inodes=1")
+        self.assertEqual((run.returncode, run.stdout), (1, ""))
+        self.assertIn("cranos_root: folder /tmp/.X11-unix: No space left on device", run.stderr)
+        run, _ = self.start(without=("cranos_root ",))
+        self.assertEqual((run.returncode, run.stdout), (127, ""))
+        self.assertIn("cranos_root: No such file", run.stderr)
 
 
 if __name__ == "__main__":

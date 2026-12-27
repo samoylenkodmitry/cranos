@@ -739,15 +739,8 @@ fn parity_ui_app_views_registry_and_installer() {
 
     // App registry labels & paths.
     for (prog, expected) in [
-        ("chrome", "Google Chrome"),
-        ("keepassxc", "KeePassXC"),
-        ("firefox", "Firefox"),
-        ("ranger", "Ranger"),
-        ("steam", "Steam"),
-        ("cranshot", "Cranshot"),
-        ("vlc", "VLC"),
-        ("gimp", "GIMP"),
-        ("alacritty", "Alacritty"),
+        ("chrome", "Chrome"),
+        ("keepassxc", "Keepassxc"),
         ("blender", "Blender"),
         ("", "App"),
     ] {

@@ -2,13 +2,14 @@
 //! their packages: `apps/<program>.open` in an image holds one MIME type in each line.
 //!
 //! An image from an older builder has no such data. CranOS then reads the desktop entries inside the image
-//! and takes the one that starts the same command, see [`listed_by_entries`].
+//! and takes the one that starts the same command, see [`described_by_entries`]. The name of a program comes from
+//! the same entry in each image.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::intent::MediaType;
-use crate::linux_app::Entry;
+use crate::linux_app::{Entry, MAX_LABEL_CHARS, valid_entry_label};
 
 /// The largest `apps/<program>.open` file. The kernel reads no more.
 pub const MAX_TYPES_BYTES: usize = 64 * 1024;
@@ -146,34 +147,65 @@ pub const MAX_ENTRY_BYTES: usize = 64 * 1024;
 /// The most desktop entries of one image.
 pub const MAX_ENTRIES: usize = 256;
 
-/// Finds the types of a program in an image from an older builder. `script` starts the program and `entries` are
-/// the desktop entries of the image. Returns `None` when no entry starts the command of the script.
-pub fn listed_by_entries(script: &str, entries: &[String]) -> Option<Opens> {
+/// What the desktop entries of an image say about one of its programs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Described {
+    /// The name for a person, for example "Text Editor". `None` when the entry has none.
+    pub name: Option<String>,
+    pub types: Vec<String>,
+}
+
+struct DesktopEntry<'a> {
+    command: Vec<String>,
+    name: &'a str,
+    types: &'a str,
+    hidden: bool,
+}
+
+/// Finds a program in the desktop entries of its image. `script` starts the program. Returns `None` when no entry
+/// starts the command of the script.
+pub fn described_by_entries(script: &str, entries: &[String]) -> Option<Described> {
+    let entries: Vec<DesktopEntry> = entries.iter().filter_map(|text| parse_entry(text)).collect();
     let script: Vec<String> = script
         .lines()
         .filter(|line| !line.trim_start().starts_with('#'))
         .flat_map(words)
         .collect();
-    let entries: Vec<(Vec<String>, &str)> = entries.iter().filter_map(|text| command_of(text)).collect();
     // A script can start a terminal with the program behind it, and both can have an entry. The program comes last.
-    let (_, _, program) = entries
+    // The first one of two equal entries counts.
+    let (_, found) = entries
         .iter()
-        .filter_map(|(command, _)| {
+        .rev()
+        .filter_map(|entry| {
             let at = script
-                .windows(command.len())
-                .rposition(|part| starts_same(part, command))?;
-            Some((at, command.len(), file_name(&command[0])))
+                .windows(entry.command.len())
+                .rposition(|part| starts_same(part, &entry.command))?;
+            Some(((at, entry.command.len(), !entry.hidden), entry))
         })
-        .max_by_key(|&(at, len, _)| (at, len))?;
+        .max_by_key(|(rank, _)| *rank)?;
     // A package can have one entry for each kind of document, all with the same program.
+    let program = file_name(&found.command[0]);
     let mut text = String::new();
-    for (_, types) in entries.iter().filter(|(command, _)| file_name(&command[0]) == program) {
-        for one in types.split(';') {
+    for entry in entries.iter().filter(|entry| file_name(&entry.command[0]) == program) {
+        for one in entry.types.split(';') {
             text.push_str(&one.trim().to_ascii_lowercase());
             text.push('\n');
         }
     }
-    Some(Opens::Listed(parse_types(&text)))
+    let name: String = found
+        .name
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|letter| !letter.is_control())
+        .take(MAX_LABEL_CHARS)
+        .collect();
+    let name = String::from(name.trim_end());
+    Some(Described {
+        name: valid_entry_label(&name).then_some(name),
+        types: parse_types(&text),
+    })
 }
 
 fn starts_same(part: &[String], command: &[String]) -> bool {
@@ -184,22 +216,23 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-// The words of `Exec=` without the places for files, and the value of `MimeType=`.
-fn command_of(entry: &str) -> Option<(Vec<String>, &str)> {
-    let (mut exec, mut types, mut inside) = (None, "", false);
-    for line in entry.lines().map(str::trim) {
-        if line.starts_with('[') {
-            if inside {
-                break;
-            }
-            inside = line == "[Desktop Entry]";
-        } else if let Some((key, value)) = line.split_once('=').filter(|_| inside) {
-            match key.trim_end() {
-                "Exec" => exec = exec.or(Some(value.trim())),
-                "MimeType" if types.is_empty() => types = value.trim(),
-                _ => {}
-            }
-        }
+fn parse_entry(text: &str) -> Option<DesktopEntry<'_>> {
+    let (mut exec, mut name, mut types, mut hidden) = (None, None, None, None);
+    let lines = text
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['));
+    for (key, value) in lines.filter_map(|line| line.split_once('=')) {
+        let place = match key.trim_end() {
+            "Exec" => &mut exec,
+            "Name" => &mut name,
+            "MimeType" => &mut types,
+            "NoDisplay" => &mut hidden,
+            _ => continue,
+        };
+        place.get_or_insert(value.trim());
     }
     let mut command: Vec<String> = words(exec?)
         .into_iter()
@@ -211,7 +244,12 @@ fn command_of(entry: &str) -> Option<(Vec<String>, &str)> {
         .take_while(|word| *word == "env" || word.contains('='))
         .count();
     command.drain(..settings);
-    (!command.is_empty()).then_some((command, types))
+    (!command.is_empty()).then(|| DesktopEntry {
+        command,
+        name: name.unwrap_or_default(),
+        types: types.unwrap_or_default(),
+        hidden: hidden.is_some_and(|value| value.eq_ignore_ascii_case("true")),
+    })
 }
 
 // `%f` and the other codes hold the place of a file. `%%` is one sign.

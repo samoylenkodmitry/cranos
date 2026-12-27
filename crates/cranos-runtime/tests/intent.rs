@@ -3,7 +3,7 @@ use cranos_runtime::intent::{
     resolve_intent_for_kind, resolve_media, sanitize_open_filename,
 };
 use cranos_runtime::linux_app::parse as parse_catalog;
-use cranos_runtime::program_types::{Opens, ProgramTypes, listed_by_entries};
+use cranos_runtime::program_types::{Opens, ProgramTypes, described_by_entries};
 use cranos_runtime::system_config::SystemConfig;
 
 #[test]
@@ -328,12 +328,34 @@ fn a_program_from_kept_memory_has_five_seconds_after_it_runs_again() {
     assert_eq!(KeptOpen::address().lost_text("Reader"), text);
 }
 
-fn listed(script: &str, entries: &[&str]) -> Option<Vec<String>> {
+fn described(script: &str, entries: &[&str]) -> Option<(Option<String>, Vec<String>)> {
     let entries: Vec<String> = entries.iter().map(|text| String::from(*text)).collect();
-    listed_by_entries(script, &entries).map(|opens| match opens {
-        Opens::Listed(types) => types,
-        other => panic!("{other:?}"),
-    })
+    described_by_entries(script, &entries).map(|found| (found.name, found.types))
+}
+
+fn listed(script: &str, entries: &[&str]) -> Option<Vec<String>> {
+    described(script, entries).map(|(_, types)| types)
+}
+
+#[test]
+fn the_desktop_entry_gives_the_name_of_a_program() {
+    let name = |script: &str, entries: &[&str]| described(script, entries).unwrap().0;
+    let entry = |file: &str| format!("[Desktop Entry]\nName[ru]=Другое\n{file}\n[Desktop Action new]\nName=New Window\nExec=other\n");
+    let writer = entry("Name=Suite  Writer\nExec=suite --writer %U");
+    let sheets = entry("Name=Suite Sheets\nExec=suite --calc %U");
+    let hidden = entry("Name=Handler of links\nNoDisplay=true\nExec=suite --calc %u");
+    let second = entry("Name=Second entry\nExec=suite --calc %U");
+    let all = [&*writer, &*hidden, &*sheets, &*second];
+    assert_eq!(name("exec /usr/bin/suite --writer", &all).as_deref(), Some("Suite Writer"));
+    // The first visible entry of the same command counts.
+    assert_eq!(name("exec /usr/bin/suite --calc", &all).as_deref(), Some("Suite Sheets"));
+    assert_eq!(name("exec suite --calc", &[&*hidden]).as_deref(), Some("Handler of links"));
+    // An entry without a name, with an empty name, with a long name and with other letters.
+    assert_eq!(name("exec suite", &[&*entry("Exec=suite")]), None);
+    assert_eq!(name("exec suite", &[&*entry("Name= \u{7}\nExec=suite")]), None);
+    let long = name("exec suite", &[&*entry(&format!("Name={}\nExec=suite", "ab ".repeat(40)))]).unwrap();
+    assert!(long.len() <= 36 && long.starts_with("ab ab") && !long.ends_with(' '), "{long:?}");
+    assert_eq!(name("exec suite", &[&*entry("Name=Блокнот\nExec=suite")]).as_deref(), Some("Блокнот"));
 }
 
 #[test]

@@ -30,13 +30,14 @@ static ENDS: [AtomicU64; DirectEnd::COUNT] = [const { AtomicU64::new(0) }; Direc
 
 /// How many file requests ended in which way since the start of CranOS.
 pub(crate) fn counts_json() -> alloc::string::String {
-    let mut out = alloc::string::String::from("{");
-    for (name, count) in DirectEnd::NAMES.iter().zip(&ENDS) {
-        let comma = if out.len() > 1 { "," } else { "" };
-        out.push_str(&alloc::format!("{comma}\"{name}\":{}", count.load(Ordering::Relaxed)));
+    let mut counts = [0u64; DirectEnd::COUNT];
+    for (dst, src) in counts.iter_mut().zip(&ENDS) {
+        *dst = src.load(Ordering::Relaxed);
     }
-    out.push('}');
-    out
+    cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::format_direct_vfs_counts_json(
+        &DirectEnd::NAMES,
+        &counts,
+    )
 }
 
 /// Works on the request that `PooledVfsChannel::submit_direct` took.

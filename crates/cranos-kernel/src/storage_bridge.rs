@@ -29,6 +29,8 @@ use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
     build_guest_folder_child_payload_into, build_guest_folder_rename_payload_into,
     format_storage_service_image_path_into,
 };
+use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::vec_into_utf8_lossy;
+use cranos_runtime::ld_userdrv_zygote_hotpath::copy_utf8_prefix_into;
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     validate_readdir_page, write_disk_fallback_name_into, write_host_vfs_path_ok_json_into,
     write_host_vfs_stat_json_into, write_host_vfs_statfs_json_into,
@@ -1087,13 +1089,15 @@ impl Service {
             if self.generation() != generation {
                 return true;
             }
+            let mut vol_buf = [0u8; 64];
+            let vol_log = copy_utf8_prefix_into(&vol, &mut vol_buf);
             match reply {
                 Ok(reply) if reply.status == STATUS_OK => {
                     let protects = LEASES.lock().protects_files(generation);
-                    self.mounted(generation, protects, vec![(vol.clone(), reply.aux0 != 0)]);
+                    self.mounted(generation, protects, vec![(vol, reply.aux0 != 0)]);
                 }
                 Ok(VfsMessage { status, .. }) | Err(status) => {
-                    crate::kprintln!("[storage] the service did not open {vol}: status {status}");
+                    crate::kprintln!("[storage] the service did not open {vol_log}: status {status}");
                     // The guest can still finish the mount after the limit. It gets the same request again.
                     self.disks.still_late(slot);
                     is_done = false;
@@ -1107,7 +1111,7 @@ impl Service {
                 self.pump();
                 cranos_runtime::checkpoint().await;
             }
-            crate::kprintln!("[storage] {vol} is open, its disk answers again");
+            crate::kprintln!("[storage] {vol_log} is open, its disk answers again");
         }
         // The launcher can show the programs of this disk.
         crate::disk_look::start();
@@ -1467,15 +1471,32 @@ pub fn execute_vfs2_rpc(
     aux1: u32,
     payload: Vec<u8>,
 ) -> Result<VfsMessage, i16> {
+    let mut payload = Some(payload);
     // A reader that runs beside the desktop only reads.
     if !require_rw
         && matches!(op, OP_READ | OP_READDIR | OP_STAT | OP_STATFS)
-        && let Some(reply) =
-            crate::read_later::ask(|| Question { vol: vol_name.into(), op, arg0, arg1, aux0, aux1, payload: payload.clone() })
+        && let Some(reply) = crate::read_later::ask(|| Question {
+            vol: vol_name.into(),
+            op,
+            arg0,
+            arg1,
+            aux0,
+            aux1,
+            payload: payload.take().unwrap_or_default(),
+        })
     {
         return reply;
     }
-    wait_for_rpc(submit_vfs2_rpc(vol_name, require_rw, op, arg0, arg1, aux0, aux1, payload)?)
+    wait_for_rpc(submit_vfs2_rpc(
+        vol_name,
+        require_rw,
+        op,
+        arg0,
+        arg1,
+        aux0,
+        aux1,
+        payload.unwrap_or_default(),
+    )?)
 }
 
 /// The desktop core waits for a slow stick once for this time. After that only callers that let the
@@ -1929,16 +1950,6 @@ fn parse_live_service_target_into(host_path: &str, svc_path: &mut String) -> Opt
     Some((vol_len, rw))
 }
 
-/// Normalizes a CranOS host path (`/ntfs2/foo`, `/vol0/bar`, `vol0:/bar`, `/btrfs0/baz`) to
-/// `(vol_name, service_path, rw)` when that volume is actively owned by `storage-service`.
-pub fn parse_live_service_target(host_path: &str) -> Option<(String, String, bool)> {
-    let mut svc_path = String::with_capacity(host_path.len().saturating_add(4));
-    let (vol_len, rw) = parse_live_service_target_into(host_path, &mut svc_path)?;
-    let (vol_slice, _) = split_normalized_service_path(&svc_path, vol_len)?;
-    let vol = String::from(vol_slice);
-    Some((vol, svc_path, rw))
-}
-
 /// Refuses a read of a disk whose last changes are not at their place yet.
 pub fn may_read_direct(host_path: &str) -> Result<(), String> {
     let vol = host_path.trim().trim_start_matches('/').split([':', '/']).next().unwrap_or_default();
@@ -2029,7 +2040,7 @@ pub fn try_read_text_live(host_path: &str, max_bytes: usize) -> Option<Result<St
         write_storage_status_err_into("storage-service read status ", rep.status, "", &mut msg);
         return Some(Err(msg));
     }
-    Some(Ok(String::from_utf8_lossy(&rep.payload).into_owned()))
+    Some(Ok(vec_into_utf8_lossy(rep.payload)))
 }
 
 /// Locates `<image>.img` under `/<vol>/cranos/images/<image>.img` on any active `storage-service`
@@ -2266,7 +2277,10 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
 /// Writes a whole text file. After a failure or a loss of power the path has its old or its new text. A new path has
 /// its whole text, or it does not exist. On ext4 a loss of power soon after the answer can bring the old state back.
 pub async fn write_text(path: String, text: String) -> Result<String, String> {
-    let (vol, file, _) = parse_live_service_target(&path)
+    let mut file = String::with_capacity(path.len().saturating_add(4));
+    let (vol_len, _) = parse_live_service_target_into(&path, &mut file)
+        .ok_or("path is not on a partition mounted by storage-service")?;
+    let (vol, _) = split_normalized_service_path(&file, vol_len)
         .ok_or("path is not on a partition mounted by storage-service")?;
     let (base, draft) = document::beside(&file, crate::cpu::now_nanos()).ok_or("the path has no file name")?;
     let most = MAX_VFS_BULK_PAYLOAD_BYTES.saturating_sub(draft.len());
@@ -2277,7 +2291,7 @@ pub async fn write_text(path: String, text: String) -> Result<String, String> {
     }
     let (base, len) = (base as u32, draft.len() as u32);
     let ask = async |op, arg1, aux0, aux1, payload: Vec<u8>| {
-        checked(op, execute_vfs2_rpc_async(&vol, true, op, 0, arg1, aux0, aux1, payload).await)
+        checked(op, execute_vfs2_rpc_async(vol, true, op, 0, arg1, aux0, aux1, payload).await)
     };
     ask(OP_CREATE, 0o644, document::O_EXCL, base, draft.as_bytes().to_vec()).await?;
     let saved = async {
@@ -2300,7 +2314,7 @@ pub async fn write_text(path: String, text: String) -> Result<String, String> {
         return Err(why);
     }
     let mut out = String::new();
-    write_host_vfs_written_json_into(&vol, text.len(), &mut out);
+    write_host_vfs_written_json_into(vol, text.len(), &mut out);
     Ok(out)
 }
 

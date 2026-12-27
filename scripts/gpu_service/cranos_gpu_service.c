@@ -1733,6 +1733,20 @@ static void probe_service_caps(struct cranos_gpu_hello_resp *resp, bool self_tes
     close(sv[0]);
 }
 
+/* The first instance of the driver after a power-on waits for the disk. A process makes one here and ends. The
+ * files of the driver are then in memory for the first program. `reap_workers` takes the end of the process. */
+static void load_driver_files(void) {
+    if (fork() != 0) return;
+    if (!take_user(PROBE_USER)) _exit(3);
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    close_host_fds();
+    if (scanout.fd >= 0) close(scanout.fd);
+    if (display_receipt >= 0) close(display_receipt);
+    const VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    VkInstance instance;
+    _exit(vkCreateInstance(&info, NULL, &instance) != VK_SUCCESS);
+}
+
 /* Standalone self-test used during Milestone 2b bare-metal GPU-service boot verification. */
 static int run_self_test(void) {
     struct cranos_gpu_hello_resp hello;
@@ -1909,6 +1923,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    load_driver_files();
     uint8_t *req_buf = (uint8_t *)malloc(CRANOS_GPU_MAX_PAYLOAD);
     uint8_t *resp_buf = (uint8_t *)malloc(CRANOS_GPU_MAX_PAYLOAD);
     struct host_rx_buf *in_rx = (struct host_rx_buf *)calloc(1, sizeof(*in_rx));

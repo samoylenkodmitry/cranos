@@ -4,14 +4,15 @@
 //! for the test with the file `EXITTEST` in the folder of CranOS. The loader deletes the file first, so a firmware
 //! that hangs in the test starts CranOS as always at the next power-on.
 use crate::uefi::{
-    BY_PROTOCOL, BootServices, EFI_SUCCESS, FILE_MODE_READ, FILE_MODE_WRITE, FileProtocol, Guid, Handle, Status,
+    BY_PROTOCOL, BootServices, EFI_SUCCESS, FILE_MODE_READ, FILE_MODE_WRITE, FileProtocol, Guid,
+    Handle, Status,
 };
 use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 use cranos_boot_info::slots::{DRIVER_CLASSES, FirmwareExit};
 use cranos_boot_info::timing::stamp;
 
-const FILE: &str = r"\EFI\cranos\EXITTEST";
+const EXITTEST_REL_UTF16: [u16; 9] = crate::uefi::utf16_const("EXITTEST");
 
 const PCI_IO: Guid = Guid {
     data1: 0x4cf5b200,
@@ -22,32 +23,39 @@ const PCI_IO: Guid = Guid {
 const WIDTH_U32: u32 = 2;
 const CLASS_REGISTER: u32 = 8;
 
-/// UEFI PCI I/O protocol until its read of the configuration space.
+// UEFI PCI I/O protocol until its read of the configuration space.
 #[repr(C)]
 struct PciIo {
     poll: [usize; 2],
     mem: [usize; 2],
     io: [usize; 2],
-    read_config: extern "efiapi" fn(*mut Self, width: u32, offset: u32, count: usize, buffer: *mut c_void) -> Status,
+    read_config: extern "efiapi" fn(
+        *mut Self,
+        width: u32,
+        offset: u32,
+        count: usize,
+        buffer: *mut c_void,
+    ) -> Status,
 }
 
-fn open(root: *mut FileProtocol, mode: u64) -> Option<*mut FileProtocol> {
-    let mut path = [0u16; FILE.len() + 1];
-    path.iter_mut().zip(FILE.bytes()).for_each(|(unit, byte)| *unit = byte.into());
+fn open_rel(dir: *mut FileProtocol, mode: u64) -> Option<*mut FileProtocol> {
     let mut file = null_mut();
-    // SAFETY: the caller holds the open root of a volume. The path ends with zero.
-    let status = unsafe { ((*root).open)(root, &mut file, path.as_ptr(), mode, 0) };
+    // SAFETY: the caller holds the open `\EFI\cranos` directory handle and the UTF-16 name is NUL-terminated.
+    let status = unsafe { ((*dir).open)(dir, &mut file, EXITTEST_REL_UTF16.as_ptr(), mode, 0) };
     (status == EFI_SUCCESS && !file.is_null()).then_some(file)
 }
 
-/// Takes the wish for the test from the volume. A volume that keeps the file gives no test.
-pub fn test_wanted(root: *mut FileProtocol) -> bool {
-    let Some(file) = open(root, FILE_MODE_READ | FILE_MODE_WRITE) else { return false };
-    // SAFETY: `open` returned the file. The delete closes it in each case.
+/// Takes the wish for the test from an already-opened `\EFI\cranos` directory handle.
+/// A volume that keeps the file gives no test.
+pub fn test_wanted_in(cranos_dir: *mut FileProtocol) -> bool {
+    let Some(file) = open_rel(cranos_dir, FILE_MODE_READ | FILE_MODE_WRITE) else {
+        return false;
+    };
+    // SAFETY: `open_rel` returned the file. The delete closes it in each case.
     if unsafe { ((*file).delete)(file) } != EFI_SUCCESS {
         return false;
     }
-    match open(root, FILE_MODE_READ) {
+    match open_rel(cranos_dir, FILE_MODE_READ) {
         Some(file) => {
             // SAFETY: as above.
             unsafe { ((*file).close)(file) };
@@ -65,9 +73,12 @@ fn class(bs: &BootServices, handle: Handle) -> Option<usize> {
     let pci = ptr.cast::<PciIo>();
     let mut value = 0u32;
     // SAFETY: a successful HandleProtocol supplies this interface. The buffer has one value of 32 bits.
-    let status = unsafe { ((*pci).read_config)(pci, WIDTH_U32, CLASS_REGISTER, 1, (&raw mut value).cast()) };
+    let status =
+        unsafe { ((*pci).read_config)(pci, WIDTH_U32, CLASS_REGISTER, 1, (&raw mut value).cast()) };
     let found = [(value >> 24) as u8, (value >> 16) as u8];
-    DRIVER_CLASSES.iter().position(|(_, class, sub)| status == EFI_SUCCESS && found == [*class, *sub])
+    DRIVER_CLASSES
+        .iter()
+        .position(|(_, class, sub)| status == EFI_SUCCESS && found == [*class, *sub])
 }
 
 pub fn stop(bs: &BootServices, times: &mut FirmwareExit) {

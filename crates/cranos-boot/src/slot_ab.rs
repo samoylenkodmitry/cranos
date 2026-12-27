@@ -112,8 +112,10 @@ pub fn esp_guid(bs: &BootServices, device: Handle) -> Option<[u8; 16]> {
     None
 }
 
+const EFI_CRANOS_UTF16: [u16; 12] = crate::uefi::utf16_const(r"\EFI\cranos");
+
 impl File {
-    fn root(bs: &BootServices, device: Handle) -> Option<Self> {
+    fn cranos_dir(bs: &BootServices, device: Handle) -> Option<Self> {
         let mut fs = core::ptr::null_mut();
         if device.is_null()
             || (bs.handle_protocol)(device, &SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, &mut fs)
@@ -125,17 +127,13 @@ impl File {
         let fs = fs.cast::<SimpleFileSystemProtocol>();
         let mut root = core::ptr::null_mut();
         let status = unsafe { ((*fs).open_volume)(fs, &mut root) };
-        (status == EFI_SUCCESS && !root.is_null()).then(|| Self(root))
+        if status != EFI_SUCCESS || root.is_null() {
+            return None;
+        }
+        Self(root).open_utf16(&EFI_CRANOS_UTF16, false)
     }
 
-    fn open(&self, name: &str, write: bool) -> Option<Self> {
-        let mut path = [0u16; 64];
-        for (slot, c) in path
-            .iter_mut()
-            .zip(r"\EFI\cranos\".bytes().chain(name.bytes()))
-        {
-            *slot = c.into();
-        }
+    fn open_utf16(&self, path: &[u16], write: bool) -> Option<Self> {
         let mut f = core::ptr::null_mut();
         let mode = if write {
             FILE_MODE_READ | FILE_MODE_WRITE
@@ -146,8 +144,18 @@ impl File {
         (status == EFI_SUCCESS && !f.is_null()).then(|| Self(f))
     }
 
+    fn open(&self, name: &str, write: bool) -> Option<Self> {
+        let mut path = [0u16; 64];
+        let len = name.len().min(path.len() - 1);
+        for (slot, &c) in path[..len].iter_mut().zip(&name.as_bytes()[..len]) {
+            *slot = u16::from(c);
+        }
+        path[len] = 0;
+        self.open_utf16(&path, write)
+    }
+
     fn size(&self) -> Option<usize> {
-        let mut header = [0u64; 64];
+        let mut header = [0u64; 32];
         let mut n = size_of_val(&header);
         let status = unsafe {
             ((*self.0).get_info)(self.0, &FILE_INFO_ID, &mut n, header.as_mut_ptr().cast())
@@ -241,7 +249,7 @@ pub fn select(
     st: &SystemTable,
     device: Handle,
 ) -> Option<(elf::LoadedKernel, u8, BootUpdate)> {
-    let root = File::root(bs, device)?;
+    let root = File::cranos_dir(bs, device)?;
     let banks = BANKS.map(|(meta, _)| Stable::decode(root.metadata(meta, &mut [0; Stable::LEN])?));
     let order = newest_first(&banks);
     let current = banks[order[0]];

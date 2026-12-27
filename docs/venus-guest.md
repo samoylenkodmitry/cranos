@@ -377,6 +377,28 @@ option accepts either pinned archive without a network request.
 The `--system-virgl` option selects the installed distribution pair for
 comparison. The builder leaves the host installation unchanged.
 
+### Ready processes for the next contexts
+
+The renderer runs each context in its own process. The first Vulkan
+instance of a process takes about 160 ms on an RTX 2070 with the driver
+620.73.04. A second instance in the same process takes 4 ms. The driver
+does not support a `fork` after its setup, so no process can hand its
+setup to a child.
+
+A second [patch](../scripts/gpu_service/virgl-ready-instance.patch) lets
+the render server start processes before the request for a context. Each
+one makes an instance in a thread, keeps it and waits. A new context takes
+such a process and answers at once. Only its own first instance waits for
+the thread. The service asks for two at the start of a program: one for the
+window server and one for the program. After that one process waits. It
+starts 250 ms after the last context, because two setups at once take
+longer. A context without a ready process starts one as before. A waiting
+process holds 22 MiB of the service memory and ends with its program.
+
+The first device of a process still takes 80 ms.
+[This test](../scripts/gpu_service/test_ready_instance.py) checks the
+order and the end of the processes with any Vulkan driver.
+
 ### Users in the service
 
 The service runs one worker for each program. A program sends commands and

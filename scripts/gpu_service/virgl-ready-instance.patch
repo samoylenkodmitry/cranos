@@ -1,0 +1,501 @@
+The driver of the card takes 150 ms and more for the first instance of a process. Each context has its own
+process. This change keeps processes with a ready instance for the next contexts of a client. The variable
+VIRGL_RENDER_SPARES turns it on.
+Copyright 2021 Google LLC
+SPDX-License-Identifier: MIT
+
+--- a/server/render_client.c
++++ b/server/render_client.c
+@@ -27,6 +27,25 @@
+    struct list_head head;
+ };
+ 
++/* The driver does its long setup for the first instance of a process, and it does
++ * not support a fork after that.  A spare is a worker that does this setup
++ * before the client asks for a context.
++ *
++ * VIRGL_RENDER_SPARES gives the number of spares at the start of the client.
++ * After the last of them one spare waits.  It starts its setup after a delay,
++ * because two setups at once take longer: the last context makes its device in
++ * this time.
++ */
++#define RENDER_CLIENT_MAX_SPARES 4
++#define RENDER_CLIENT_SPARE_DELAY_MS 250
++
++struct render_client_spare {
++   struct render_worker *worker;
++   int remote_fd;
++
++   struct list_head head;
++};
++
+ static struct render_context_record *
+ render_client_find_record(struct render_client *client, uint32_t ctx_id)
+ {
+@@ -50,6 +69,15 @@
+                              head)
+       free(rec);
+    list_inithead(&client->context_records);
++
++   /* A copy of remote_fd in this process would hide the end of the server from
++    * the spare.
++    */
++   list_for_each_entry_safe (struct render_client_spare, spare, &client->spares, head) {
++      close(spare->remote_fd);
++      free(spare);
++   }
++   list_inithead(&client->spares);
+ }
+ 
+ static void
+@@ -100,55 +128,44 @@
+ 
+ #endif /* ENABLE_RENDER_SERVER_WORKER_THREAD */
+ 
+-static bool
+-render_client_create_context(struct render_client *client,
+-                             const struct render_client_op_create_context_request *req,
+-                             int *out_remote_fd)
++/* Starts a worker.  In the worker itself this sets the state of the server and
++ * the arguments of the context, and *out_remote_fd is -1.
++ */
++static struct render_worker *
++render_client_start_worker(struct render_client *client,
++                           struct render_context_args *ctx_args,
++                           int *out_remote_fd)
+ {
+    struct render_server *srv = client->server;
+ 
+-   struct render_context_record *rec = calloc(1, sizeof(*rec));
+-   if (!rec) {
+-      *out_remote_fd = -1;
+-      return false;
+-   }
++   *out_remote_fd = -1;
+ 
+    int socket_fds[2];
+-   if (!render_socket_pair(socket_fds)) {
+-      free(rec);
+-      *out_remote_fd = -1;
+-      return false;
+-   }
++   if (!render_socket_pair(socket_fds))
++      return NULL;
+    int ctx_fd = socket_fds[0];
+    int remote_fd = socket_fds[1];
++   ctx_args->ctx_fd = ctx_fd;
+ 
+-   struct render_context_args ctx_args;
+-   init_context_args(&ctx_args, client->init_flags, req, ctx_fd);
+-
+ #ifdef ENABLE_RENDER_SERVER_WORKER_THREAD
+-   rec->worker = render_worker_create(srv->worker_jail, render_client_worker_thread,
+-                                      &ctx_args, sizeof(ctx_args));
+-   if (rec->worker)
++   struct render_worker *worker = render_worker_create(
++      srv->worker_jail, render_client_worker_thread, ctx_args, sizeof(*ctx_args));
++   if (worker)
+       ctx_fd = -1; /* ownership transferred */
+ #else
+-   rec->worker = render_worker_create(srv->worker_jail, NULL, NULL, 0);
++   struct render_worker *worker = render_worker_create(srv->worker_jail, NULL, NULL, 0);
+ #endif
+-   if (!rec->worker) {
++   if (!worker) {
+       render_log("failed to create a context worker");
+       close(ctx_fd);
+       close(remote_fd);
+-      free(rec);
+-      *out_remote_fd = -1;
+-      return false;
++      return NULL;
+    }
+ 
+-   rec->ctx_id = req->ctx_id;
+-   list_addtail(&rec->head, &client->context_records);
+-
+-   if (!render_worker_is_record(rec->worker)) {
++   if (!render_worker_is_record(worker)) {
+       /* this is the child process */
+       srv->state = RENDER_SERVER_STATE_SUBPROCESS;
+-      *srv->context_args = ctx_args;
++      *srv->context_args = *ctx_args;
+ 
+       render_client_detach_all_records(client);
+ 
+@@ -156,9 +173,8 @@
+       assert(srv->context_args->ctx_fd == ctx_fd);
+ 
+       close(remote_fd);
+-      *out_remote_fd = -1;
+ 
+-      return true;
++      return worker;
+    }
+ 
+    /* this is the parent process */
+@@ -166,6 +182,95 @@
+       close(ctx_fd);
+    *out_remote_fd = remote_fd;
+ 
++   return worker;
++}
++
++static void
++render_client_remove_spare(struct render_client *client,
++                           struct render_client_spare *spare)
++{
++   render_worker_destroy(client->server->worker_jail, spare->worker);
++   close(spare->remote_fd);
++   list_del(&spare->head);
++   free(spare);
++}
++
++static void
++render_client_start_spares(struct render_client *client, int count, int delay_ms)
++{
++#ifndef ENABLE_RENDER_SERVER_WORKER_THREAD
++   for (int i = 0; i < count; i++) {
++      struct render_client_spare *spare = calloc(1, sizeof(*spare));
++      if (!spare)
++         return;
++
++      struct render_context_args ctx_args = {
++         .valid = true,
++         .spare = true,
++         .spare_delay_ms = delay_ms,
++      };
++      spare->worker = render_client_start_worker(client, &ctx_args, &spare->remote_fd);
++      if (!spare->worker || client->server->state == RENDER_SERVER_STATE_SUBPROCESS) {
++         free(spare);
++         return;
++      }
++      list_addtail(&spare->head, &client->spares);
++   }
++#else
++   (void)client;
++   (void)count;
++   (void)delay_ms;
++#endif
++}
++
++/* Gives the request to the first spare that still lives. */
++static struct render_worker *
++render_client_take_spare(struct render_client *client,
++                         const struct render_context_args *ctx_args,
++                         int *out_remote_fd)
++{
++   list_for_each_entry_safe (struct render_client_spare, spare, &client->spares, head) {
++      struct render_socket socket;
++      render_socket_init(&socket, spare->remote_fd);
++      if (!render_socket_send_reply(&socket, ctx_args, sizeof(*ctx_args))) {
++         render_client_remove_spare(client, spare);
++         continue;
++      }
++
++      struct render_worker *worker = spare->worker;
++      *out_remote_fd = spare->remote_fd;
++      list_del(&spare->head);
++      free(spare);
++      return worker;
++   }
++   return NULL;
++}
++
++static bool
++render_client_create_context(struct render_client *client,
++                             const struct render_client_op_create_context_request *req,
++                             int *out_remote_fd)
++{
++   *out_remote_fd = -1;
++
++   struct render_context_record *rec = calloc(1, sizeof(*rec));
++   if (!rec)
++      return false;
++   rec->ctx_id = req->ctx_id;
++
++   struct render_context_args ctx_args;
++   init_context_args(&ctx_args, client->init_flags, req, -1);
++
++   rec->worker = render_client_take_spare(client, &ctx_args, out_remote_fd);
++   if (!rec->worker)
++      rec->worker = render_client_start_worker(client, &ctx_args, out_remote_fd);
++   if (!rec->worker || client->server->state == RENDER_SERVER_STATE_SUBPROCESS) {
++      const bool ok = rec->worker != NULL;
++      free(rec);
++      return ok;
++   }
++
++   list_addtail(&rec->head, &client->context_records);
+    return true;
+ }
+ 
+@@ -207,6 +312,9 @@
+                                           &remote_fd, 1);
+    close(remote_fd);
+ 
++   if (ok && client->first_spares && list_is_empty(&client->spares))
++      render_client_start_spares(client, 1, RENDER_CLIENT_SPARE_DELAY_MS);
++
+    return ok;
+ }
+ 
+@@ -224,6 +332,8 @@
+ {
+    client->init_flags = req->init.flags;
+    vkr_library_preload_icd();
++   if (list_is_empty(&client->spares))
++      render_client_start_spares(client, client->first_spares, 0);
+    return true;
+ }
+ 
+@@ -288,6 +398,8 @@
+    if (srv->state == RENDER_SERVER_STATE_SUBPROCESS) {
+       assert(list_is_empty(&client->context_records));
+    } else {
++      list_for_each_entry_safe (struct render_client_spare, spare, &client->spares, head)
++         render_client_remove_spare(client, spare);
+       render_client_clear_records(client);
+    }
+ 
+@@ -307,6 +419,10 @@
+    render_socket_init(&client->socket, client_fd);
+ 
+    list_inithead(&client->context_records);
++   list_inithead(&client->spares);
++
++   const char *spares = getenv("VIRGL_RENDER_SPARES");
++   client->first_spares = spares ? CLAMP(atoi(spares), 0, RENDER_CLIENT_MAX_SPARES) : 0;
+ 
+    return client;
+ }
+--- a/server/render_client.h
++++ b/server/render_client.h
+@@ -15,6 +15,10 @@
+    uint32_t init_flags;
+ 
+    struct list_head context_records;
++
++   /* workers that make an instance before the request for their context */
++   struct list_head spares;
++   int first_spares;
+ };
+ 
+ struct render_client *
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -5,12 +5,14 @@
+ 
+ #include "render_context.h"
+ 
++#include <poll.h>
+ #include <sys/mman.h>
+ 
+ #include "util/u_thread.h"
+ #include "virgl_util.h"
+ 
+ #include "render_state.h"
++#include "vkr_library.h"
+ 
+ void
+ render_context_update_timeline(struct render_context *ctx,
+@@ -350,28 +352,65 @@
+    return true;
+ }
+ 
++/* The setup of the driver runs in a thread.  The client waits for the first
++ * answer of its context and must not wait for the driver too.
++ *
++ * The end of the file on ctx_fd comes when nobody needs the worker anymore.
++ */
++static bool
++render_context_wait_args(const struct render_context_args *spare,
++                         struct render_context_args *args)
++{
++   struct pollfd fd = { .fd = spare->ctx_fd, .events = POLLIN };
++   (void)poll(&fd, 1, spare->spare_delay_ms);
++
++   vkr_library_warm_up();
++
++   struct render_socket socket;
++   render_socket_init(&socket, spare->ctx_fd);
++   size_t size;
++   if (!render_socket_receive_request(&socket, args, sizeof(*args), &size) ||
++       size != sizeof(*args))
++      return false;
++
++   args->ctx_fd = spare->ctx_fd;
++   return true;
++}
++
+ bool
+ render_context_main(const struct render_context_args *args)
+ {
+    struct render_context ctx;
++   bool ok = false;
+ 
++   struct render_context_args request;
++   if (args->spare) {
++      if (!render_context_wait_args(args, &request)) {
++         close(args->ctx_fd);
++         goto finish;
++      }
++      args = &request;
++   }
++
+    assert(args->valid && args->ctx_id && args->ctx_fd >= 0);
+ 
+    if (!render_state_init(args->init_flags)) {
+       close(args->ctx_fd);
+-      return false;
++      goto finish;
+    }
+ 
+    if (!render_context_init(&ctx, args)) {
+       render_state_fini();
+       close(args->ctx_fd);
+-      return false;
++      goto finish;
+    }
+ 
+-   const bool ok = render_context_run(&ctx);
++   ok = render_context_run(&ctx);
+    render_context_fini(&ctx);
+ 
+    render_state_fini();
+ 
++finish:
++   vkr_library_warm_up_finish();
+    return ok;
+ }
+--- a/server/render_context.h
++++ b/server/render_context.h
+@@ -39,6 +39,13 @@
+ 
+    /* render_context_main always takes ownership even on errors */
+    int ctx_fd;
++
++   /* The worker started before the request for its context.  The first message
++    * on ctx_fd is the render_context_args of the request.  The worker makes its
++    * instance after spare_delay_ms or at the request.
++    */
++   bool spare;
++   int spare_delay_ms;
+ };
+ 
+ bool
+--- a/src/venus/vkr_instance.c
++++ b/src/venus/vkr_instance.c
+@@ -8,6 +8,7 @@
+ #include "venus-protocol/vn_protocol_renderer_instance.h"
+ 
+ #include "vkr_context.h"
++#include "vkr_library.h"
+ #include "vkr_physical_device.h"
+ 
+ static void
+@@ -110,6 +111,8 @@
+       args->ret = VK_ERROR_EXTENSION_NOT_PRESENT;
+       return;
+    }
++
++   vkr_library_warm_up_finish();
+ 
+    uint32_t instance_version;
+    args->ret = vk->EnumerateInstanceVersion(&instance_version);
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -7,6 +7,7 @@
+ #include "vkr_library.h"
+ 
+ #include <dlfcn.h>
++#include <pthread.h>
+ 
+ void
+ vkr_library_preload_icd(void)
+@@ -31,6 +32,62 @@
+ 
+    vkr_library_unload(&lib);
+ #endif
++}
++
++static struct {
++   pthread_mutex_t mutex;
++   pthread_t thread;
++   bool running;
++} warm_up = { .mutex = PTHREAD_MUTEX_INITIALIZER };
++
++static void *
++vkr_library_warm_up_thread(UNUSED void *data)
++{
++   static struct vulkan_library lib;
++   if (!vkr_library_load(&lib))
++      return NULL;
++
++   PFN_vkCreateInstance create_instance =
++      (PFN_vkCreateInstance)lib.GetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
++   const VkApplicationInfo app_info = {
++      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
++      .apiVersion = VK_API_VERSION_1_1,
++   };
++   const VkInstanceCreateInfo create_info = {
++      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
++      .pApplicationInfo = &app_info,
++   };
++   VkInstance instance;
++   if (!create_instance || create_instance(&create_info, NULL, &instance) != VK_SUCCESS)
++      return NULL;
++
++   PFN_vkEnumeratePhysicalDevices enumerate_devices =
++      (PFN_vkEnumeratePhysicalDevices)lib.GetInstanceProcAddr(
++         instance, "vkEnumeratePhysicalDevices");
++   uint32_t count = 0;
++   if (enumerate_devices)
++      enumerate_devices(instance, &count, NULL);
++   return NULL;
++}
++
++void
++vkr_library_warm_up(void)
++{
++   pthread_mutex_lock(&warm_up.mutex);
++   if (!warm_up.running)
++      warm_up.running =
++         !pthread_create(&warm_up.thread, NULL, vkr_library_warm_up_thread, NULL);
++   pthread_mutex_unlock(&warm_up.mutex);
++}
++
++void
++vkr_library_warm_up_finish(void)
++{
++   pthread_mutex_lock(&warm_up.mutex);
++   if (warm_up.running)
++      pthread_join(warm_up.thread, NULL);
++   warm_up.running = false;
++   pthread_mutex_unlock(&warm_up.mutex);
+ }
+ 
+ #if defined(ENABLE_VULKAN_DLOAD)
+--- a/src/venus/vkr_library.h
++++ b/src/venus/vkr_library.h
+@@ -18,6 +18,20 @@
+ void
+ vkr_library_preload_icd(void);
+ 
++/* Starts a thread that makes an instance and keeps it until the end of the
++ * process.  The driver does its long setup for the first instance of a process
++ * only.  Call this in the process that uses the driver: some drivers do not
++ * work after a fork.
++ */
++void
++vkr_library_warm_up(void);
++
++/* Waits for the end of this thread.  Call this before another instance and
++ * before the end of the process.  It returns at once when no thread runs.
++ */
++void
++vkr_library_warm_up_finish(void);
++
+ #if defined(ENABLE_VULKAN_DLOAD)
+ 
+ bool

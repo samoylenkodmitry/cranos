@@ -54,6 +54,7 @@ PARTS = ("linux", "windows", "model", "prepare")
 OWN_ENTRY = "CranOS check"  # The label in the launcher.
 PREPARE_TIME = 150  # CranOS waits 10 s for a quiet computer, starts the program and stores its memory.
 START_STEPS = re.compile(r"\[start\] (first picture after (\d+) ms: .* processors worked \d+ ms.*)")
+START_STOPS = re.compile(r"\[start\] (work of CranOS for the stops of the guest: .*)")
 HOT_CARD = re.compile(r"\[power\] graphics card \d+ C, work of the model")
 
 
@@ -227,10 +228,10 @@ class Live(Machine):
 
         host = wait_for("picture of the program", drawn, 60, 0.02)[0]
         seconds = time.monotonic() - began
-        # The count begins at 0 with each start. Other open programs count too.
-        exits = sorted(self.d.get("/vm/status")["smp_exits"].items(), key=lambda exit: -exit[1])
-        self.steps.note("reasons to leave the guest: " + ", ".join(f"{name} {count}" for name, count in exits if count))
         log = self.log_after(mark)
+        # `/vm/status` counts the stops of all guests together, also of the storage service.
+        if stops := START_STOPS.search(log):
+            self.steps.note(stops[1])
         # The seconds also hold the answers of the network interface, and a desktop at rest answers later.
         steps = START_STEPS.search(log)
         self.inside = steps and int(steps[2]) / 1000

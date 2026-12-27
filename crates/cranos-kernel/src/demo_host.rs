@@ -17,6 +17,7 @@ use cranos_runtime::kernel_wregs_gsp_nvbg_vrb_hotpath::{
 };
 
 use crate::cranpose_host::{CranposeHost, KeyEventType, Modifiers, PointerButton};
+use crate::sync::SpinMutex;
 #[cfg(feature = "wgpu-custom")]
 use crate::wgpu_host::CranposeWgpuHost;
 use cranpose_audio::backend::{AudioOutputBackend, AudioSink, Renderer, set_platform_output};
@@ -51,10 +52,8 @@ impl HttpClient for CranosHttpClient {
             let mut resp = HttpResponse::new(fetched.final_url, fetched.status, body)
                 .with_content_length(Some(total));
             if !fetched.content_type.is_empty() {
-                resp = resp.with_headers(vec![(
-                    String::from("content-type"),
-                    fetched.content_type,
-                )]);
+                resp =
+                    resp.with_headers(vec![(String::from("content-type"), fetched.content_type)]);
             }
             Ok(resp)
         })
@@ -90,7 +89,8 @@ struct ActiveHdaStream {
     next_refill_ns: u64,
 }
 
-static mut ACTIVE_STREAM: Option<ActiveHdaStream> = None;
+static ACTIVE_STREAM_RUNNING: AtomicBool = AtomicBool::new(false);
+static ACTIVE_STREAM: SpinMutex<Option<ActiveHdaStream>> = SpinMutex::new(None);
 
 struct CranosAudioBackend;
 
@@ -104,13 +104,13 @@ impl AudioOutputBackend for CranosAudioBackend {
         let mut buf = vec![0.0f32; 1920 * 2];
         let _ = renderer.render(&mut buf);
         let _ = crate::hda::play_pcm_f32_stereo(&buf);
-        unsafe {
-            ACTIVE_STREAM = Some(ActiveHdaStream {
-                renderer,
-                buf,
-                next_refill_ns: crate::cpu::now_nanos() + 36_000_000,
-            });
-        }
+        let mut slot = ACTIVE_STREAM.lock();
+        *slot = Some(ActiveHdaStream {
+            renderer,
+            buf,
+            next_refill_ns: crate::cpu::now_nanos() + 36_000_000,
+        });
+        ACTIVE_STREAM_RUNNING.store(true, Ordering::Release);
         Ok(Box::new(HdaAudioSink {
             running: AtomicBool::new(true),
         }))
@@ -125,29 +125,33 @@ pub fn install_platform_backends() {
 
 /// Cooperatively pumps active `cranpose-audio` synth output into Intel HDA DMA between frames.
 pub fn poll_audio() {
-    unsafe {
-        let Some(stream) = (*(&raw mut ACTIVE_STREAM)).as_mut() else {
-            return;
-        };
-        let now = crate::cpu::now_nanos();
-        if now < stream.next_refill_ns {
-            return;
-        }
-        stream.buf.fill(0.0);
-        let status = stream.renderer.render(&mut stream.buf);
-        if matches!(status, cranpose_audio::RenderStatus::Continue) {
-            let _ = crate::hda::play_pcm_f32_stereo(&stream.buf);
-            stream.next_refill_ns = now + 36_000_000;
-        } else {
-            stream.next_refill_ns = now + 100_000_000;
-        }
+    if !ACTIVE_STREAM_RUNNING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut slot = ACTIVE_STREAM.lock();
+    let Some(stream) = slot.as_mut() else {
+        ACTIVE_STREAM_RUNNING.store(false, Ordering::Release);
+        return;
+    };
+    let now = crate::cpu::now_nanos();
+    if now < stream.next_refill_ns {
+        return;
+    }
+    stream.buf.fill(0.0);
+    let status = stream.renderer.render(&mut stream.buf);
+    if matches!(status, cranpose_audio::RenderStatus::Continue) {
+        let _ = crate::hda::play_pcm_f32_stereo(&stream.buf);
+        stream.next_refill_ns = now + 36_000_000;
+    } else {
+        stream.next_refill_ns = now + 100_000_000;
     }
 }
 
 pub fn stop_audio() {
-    unsafe {
-        ACTIVE_STREAM = None;
-    }
+    let mut slot = ACTIVE_STREAM.lock();
+    *slot = None;
+    ACTIVE_STREAM_RUNNING.store(false, Ordering::Release);
+    drop(slot);
     crate::hda::stop();
 }
 
@@ -185,7 +189,13 @@ pub enum DemoSession {
 }
 
 impl DemoSession {
-    pub fn open(width: u32, height: u32, scale: f32, tab_slug: Option<&str>, gpu: bool) -> Result<Self, String> {
+    pub fn open(
+        width: u32,
+        height: u32,
+        scale: f32,
+        tab_slug: Option<&str>,
+        gpu: bool,
+    ) -> Result<Self, String> {
         if gpu {
             #[cfg(feature = "wgpu-custom")]
             {
@@ -245,7 +255,12 @@ impl DemoSession {
         }
     }
 
-    pub fn key_event(&mut self, key: crate::input::KeyCode, shortcut: crate::input::KeyCode, event_type: KeyEventType) -> bool {
+    pub fn key_event(
+        &mut self,
+        key: crate::input::KeyCode,
+        shortcut: crate::input::KeyCode,
+        event_type: KeyEventType,
+    ) -> bool {
         match self {
             Self::Cpu(host) => host.key_event(key, shortcut, event_type),
             #[cfg(feature = "wgpu-custom")]
@@ -329,10 +344,8 @@ fn capture_wgpu_demo(
     let w = width.clamp(64, 1920);
     let h = height.clamp(64, 1080);
     let initial_tab = tab_slug.and_then(parse_tab);
-    let (pack_entries, pack_source) = match crate::wgpu_custom::load_shader_pack_auto() {
-        Ok(info) => info,
-        Err(_) => (0, "none"),
-    };
+    let (pack_entries, pack_source) =
+        crate::wgpu_custom::load_shader_pack_auto().unwrap_or((0, "none"));
     crate::wgpu_custom::clear_pack_miss_log();
     crate::wgpu_custom::clear_last_render_err();
     let (hits0, misses0, naga0, _) = crate::wgpu_custom::shader_pack_telemetry();
@@ -390,7 +403,11 @@ fn capture_wgpu_demo(
 
 /// Renders `desktop-app` through direct `CranposeWgpuHost` (`AppShell<WgpuRenderer>`) as a 24-bit top-down BMP.
 #[cfg(feature = "wgpu-custom")]
-pub fn render_wgpu_demo_bmp(tab_slug: Option<&str>, width: u32, height: u32) -> Result<Vec<u8>, String> {
+pub fn render_wgpu_demo_bmp(
+    tab_slug: Option<&str>,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
     let cap = capture_wgpu_demo(tab_slug, width, height, false)?;
     Ok(crate::fb::encode_topdown_bmp(cap.w, cap.h, &cap.bgra, true))
 }

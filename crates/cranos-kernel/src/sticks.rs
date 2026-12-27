@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::kernel_apps_bridge_hotpath::StickStatusEntry;
@@ -25,14 +25,13 @@ use crate::storage_bridge::{self as bridge, LEASES};
 use crate::sync::SpinMutex;
 use crate::xhci;
 
-/// The guest of a stick says in this time which volumes it opened.
 const START_NS: u64 = 25_000_000_000;
 const SLOW: &str = "The stick did not open in time. The computer can be busy. Open it again, or pull it out and plug it in again.";
-const UNREADABLE: &str = "CranOS cannot read this volume. It can be damaged. Check it on the computer that wrote it.";
+const UNREADABLE: &str =
+    "CranOS cannot read this volume. It can be damaged. Check it on the computer that wrote it.";
 
 type Job<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// CranOS looks for the volumes of a stick.
 struct Look {
     number: usize,
     product: String,
@@ -41,13 +40,10 @@ struct Look {
 
 struct Work {
     sticks: Sticks,
-    /// The disks that have a look or had one. A number never comes back.
     known: Vec<usize>,
     looks: Vec<Look>,
-    /// The disks from the start of CranOS. They are here after the first pass.
     quiet: Vec<usize>,
     started: bool,
-    /// The rows of the last pass.
     shown: Vec<Row>,
     // Reused buffers for steady-state zero-alloc polling and departure sweeps.
     scratch_rows: Vec<Row>,
@@ -66,12 +62,11 @@ static WORK: SpinMutex<Work> = SpinMutex::new(Work {
     scratch_gone: Vec::new(),
     scratch_done: Vec::new(),
 });
-/// Counts the changes of the rows.
 static REVISION: AtomicU32 = AtomicU32::new(0);
-/// What a person started: an eject, or the start of a guest over the desktop API.
+static HAS_JOBS: AtomicBool = AtomicBool::new(false);
+static HAS_LOOKS: AtomicBool = AtomicBool::new(false);
 static JOBS: SpinMutex<Vec<Job<()>>> = SpinMutex::new(Vec::new());
 
-/// The blocks of the stick with this number.
 struct Disk(usize);
 
 impl Blocks for Disk {
@@ -95,18 +90,27 @@ fn say(text: String) {
 
 /// Runs in each pass of the main loop. Returns true when the rows changed.
 pub fn poll() -> bool {
-    let jobs = {
-        let mut guard = JOBS.lock();
-        if guard.is_empty() {
-            None
-        } else {
-            Some(core::mem::take(&mut *guard))
-        }
-    };
-    if let Some(mut jobs) = jobs {
-        jobs.retain_mut(|job| job.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-        if !jobs.is_empty() {
-            JOBS.lock().append(&mut jobs);
+    if HAS_JOBS.load(Ordering::Acquire) {
+        let jobs = {
+            let mut guard = JOBS.lock();
+            if guard.is_empty() {
+                HAS_JOBS.store(false, Ordering::Release);
+                None
+            } else {
+                Some(core::mem::take(&mut *guard))
+            }
+        };
+        if let Some(mut jobs) = jobs {
+            jobs.retain_mut(|job| {
+                job.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            });
+            let mut guard = JOBS.lock();
+            if !jobs.is_empty() {
+                guard.append(&mut jobs);
+            }
+            HAS_JOBS.store(!guard.is_empty(), Ordering::Release);
         }
     }
     look();
@@ -133,10 +137,9 @@ pub fn revision() -> u32 {
 
 /// Returns true while CranOS looks at a new stick or does a job of a person.
 pub fn is_busy() -> bool {
-    !JOBS.lock().is_empty() || !WORK.lock().looks.is_empty()
+    HAS_JOBS.load(Ordering::Acquire) || HAS_LOOKS.load(Ordering::Acquire)
 }
 
-/// Looks for new sticks and for sticks that are gone.
 fn look() {
     let mut work = WORK.lock();
     let started = core::mem::replace(&mut work.started, true);
@@ -152,9 +155,14 @@ fn look() {
             && let Some(disk) = xhci::disk_info(number)
         {
             let size = disk.total_sectors.saturating_mul(disk.sector_size as u64);
-            let look = Box::pin(async move { volumes(&Disk(number), disk.sector_size, size).await });
+            let look =
+                Box::pin(async move { volumes(&Disk(number), disk.sector_size, size).await });
             work.known.push(number);
-            work.looks.push(Look { number, product: disk.vendor_product, work: look });
+            work.looks.push(Look {
+                number,
+                product: disk.vendor_product,
+                work: look,
+            });
             if !started {
                 // Nobody waits for a message about a stick that was there before CranOS.
                 work.quiet.push(number);
@@ -170,10 +178,17 @@ fn look() {
     } = &mut *work;
     scratch_done.clear();
     looks.retain_mut(|look| {
-        let Poll::Ready(found) = look.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { return true };
+        let Poll::Ready(found) = look
+            .work
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            return true;
+        };
         scratch_done.push((look.number, core::mem::take(&mut look.product), found));
         false
     });
+    HAS_LOOKS.store(!looks.is_empty(), Ordering::Release);
     for (number, product, found) in scratch_done.drain(..) {
         let speaks = !quiet.contains(&number);
         add(sticks, number, product.trim(), found, speaks);
@@ -191,7 +206,13 @@ fn drop_gone(work: &mut Work) {
     }
 }
 
-fn add(sticks: &mut Sticks, number: usize, product: &str, found: Option<Vec<Volume>>, speaks: bool) {
+fn add(
+    sticks: &mut Sticks,
+    number: usize,
+    product: &str,
+    found: Option<Vec<Volume>>,
+    speaks: bool,
+) {
     let Some(volumes) = found else {
         let mut msg = String::with_capacity(40 + product.len());
         write_stick_notice_into(&mut msg, StickNotice::Unreadable { product });
@@ -211,7 +232,11 @@ fn add(sticks: &mut Sticks, number: usize, product: &str, found: Option<Vec<Volu
         let volume = &named.volume;
         crate::kprintln!(
             "[sticks] {} is '{}' ({}, {} MiB) on usb disk {number}, partition {}",
-            named.name, named.title, volume.fs.label(), volume.len >> 20, volume.part
+            named.name,
+            named.title,
+            volume.fs.label(),
+            volume.len >> 20,
+            volume.part
         );
         let _ = leases.register_partition(PartitionDesc {
             vol_name: named.name.clone(),
@@ -316,7 +341,9 @@ pub fn ended(place: usize, end: End) {
 
 /// Ejects the stick with this volume. A person can pull it out after the `Ok`.
 pub async fn eject(vol: &str) -> Result<(), String> {
-    let Some(place) = WORK.lock().sticks.eject(vol)? else { return Ok(()) };
+    let Some(place) = WORK.lock().sticks.eject(vol)? else {
+        return Ok(());
+    };
     let result = bridge::stick_service(place).eject_later().await;
     if result.is_err() && !bridge::stick_service(place).is_stopping() {
         WORK.lock().sticks.keep_open(place);
@@ -331,9 +358,12 @@ pub async fn eject(vol: &str) -> Result<(), String> {
 
 /// Ejects the stick with this volume and tells the person when it is safe to pull it out.
 pub fn start_eject(vol: &str) {
-    let Some(title) = WORK.lock().sticks.find(vol).map(|stick| stick.title()) else { return };
+    let Some(title) = WORK.lock().sticks.find(vol).map(|stick| stick.title()) else {
+        return;
+    };
     let vol = String::from(vol);
-    JOBS.lock().push(Box::pin(async move {
+    let mut jobs = JOBS.lock();
+    jobs.push(Box::pin(async move {
         let mut msg = String::with_capacity(32 + title.len());
         match eject(&vol).await {
             Ok(()) => write_stick_notice_into(&mut msg, StickNotice::EjectOk { title: &title }),
@@ -347,16 +377,18 @@ pub fn start_eject(vol: &str) {
         }
         say(msg);
     }));
+    HAS_JOBS.store(true, Ordering::Release);
 }
 
-/// Opens a stick for the desktop API. [`status_json`] tells the result.
 fn start_open(vol: &str) {
     let vol = String::from(vol);
-    JOBS.lock().push(Box::pin(async move {
+    let mut jobs = JOBS.lock();
+    jobs.push(Box::pin(async move {
         if let Err(why) = open(&vol).await {
             crate::kprintln!("[sticks] {vol} did not open: {why}");
         }
     }));
+    HAS_JOBS.store(true, Ordering::Release);
 }
 
 /// Runs a request of the desktop API: `op` is `open` or `eject`, `vol` is the name of a volume.

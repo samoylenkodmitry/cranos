@@ -77,16 +77,21 @@ impl SocketProvider for CranosSocketProvider {
             return Err(SocketError::Unsupported);
         };
         if net::is_airgap() {
-            return Err(SocketError::ConnectFailed(String::from("airgap mode active")));
+            return Err(SocketError::ConnectFailed(String::from(
+                "airgap mode active",
+            )));
         }
         if !net::is_ready() {
-            return Err(SocketError::ConnectFailed(String::from("network interface not ready")));
+            return Err(SocketError::ConnectFailed(String::from(
+                "network interface not ready",
+            )));
         }
         let dst_ip = v4.ip().octets();
         let port = v4.port();
-        let fut = Box::pin(async move {
-            AsyncTcpStream::connect(dst_ip, port, TCP_CONNECT_TIMEOUT_MS).await
-        });
+        let fut =
+            Box::pin(
+                async move { AsyncTcpStream::connect(dst_ip, port, TCP_CONNECT_TIMEOUT_MS).await },
+            );
         Ok(TcpStreamHandle::new(CranosTcpStream {
             peer: addr,
             state: TcpState::Connecting(fut),
@@ -102,7 +107,8 @@ impl SocketProvider for CranosSocketProvider {
         } else {
             v4.port()
         };
-        let sub_id = net::subscribe_udp(port, false).map_err(|e| SocketError::Io(String::from(e)))?;
+        let sub_id =
+            net::subscribe_udp(port, false).map_err(|e| SocketError::Io(String::from(e)))?;
         Ok(UdpSocketHandle::new(CranosUdpSocket {
             sub_id,
             local_addr: SocketAddr::V4(SocketAddrV4::new(*v4.ip(), port)),
@@ -137,9 +143,10 @@ impl DnsLookup for CranosDnsLookup {
                         self.state = DnsState::Pending(fut);
                         Ok(None)
                     }
-                    Poll::Ready(Ok(ip)) => {
-                        Ok(Some(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), self.port)]))
-                    }
+                    Poll::Ready(Ok(ip)) => Ok(Some(vec![SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::from(ip)),
+                        self.port,
+                    )])),
                     Poll::Ready(Err(err)) => Err(SocketError::DnsFailed(String::from(err))),
                 }
             }
@@ -234,7 +241,8 @@ impl TcpConnection for CranosTcpStream {
     }
 
     fn shutdown(&mut self) -> Result<(), SocketError> {
-        if let TcpState::Connected(mut stream) = core::mem::replace(&mut self.state, TcpState::Closed)
+        if let TcpState::Connected(mut stream) =
+            core::mem::replace(&mut self.state, TcpState::Closed)
         {
             stream.close();
         }
@@ -295,7 +303,10 @@ impl UdpSocket for CranosUdpSocket {
         };
         let n = buf.len().min(dgram.payload.len());
         buf[..n].copy_from_slice(&dgram.payload[..n]);
-        let src = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(dgram.src_ip), dgram.src_port));
+        let src = SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::from(dgram.src_ip),
+            dgram.src_port,
+        ));
         Ok((n, src))
     }
 
@@ -356,7 +367,9 @@ impl BlobStore for CranosBlobStore {
     fn write(&self, namespace: &str, key: &str, data: &[u8]) -> Result<(), BlobStoreError> {
         let path = blob_path(namespace, key)?;
         if data.len() > MAX_BLOB_BYTES {
-            return Err(BlobStoreError::Io(String::from("blob exceeds 16 MiB limit")));
+            return Err(BlobStoreError::Io(String::from(
+                "blob exceeds 16 MiB limit",
+            )));
         }
         fat32::write_blob_file(&path, data, MAX_BLOB_BYTES)
             .map_err(|err| BlobStoreError::Io(String::from(err)))

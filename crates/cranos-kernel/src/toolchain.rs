@@ -1,6 +1,7 @@
 //! Explicit, cancellable scans of a pinned offline build volume. The desktop
 //! polls one read at a time. Neither the ESP nor a Linux guest is involved.
 use crate::{build_job::Slot, cpu, nvme};
+use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::parse_toolchain_selection_json;
 use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::parse_toolchain_scan_request_fast;
 use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
@@ -131,10 +132,11 @@ struct ActivePin {
     commit: String,
 }
 
+static ACTIVE_READY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: Mutex<Option<ActivePin>> = Mutex::new(None);
 
 pub fn native_compiler_ready() -> bool {
-    ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    ACTIVE_READY.load(Ordering::Acquire)
 }
 
 pub fn active_pin() -> Option<(Id, String)> {
@@ -279,10 +281,12 @@ async fn verify(pin: Id, expected: Option<String>) -> Result<VerifiedToolchainCa
         let compiler_present = catalog.find("bin/rustc").is_some();
         let linker_present = catalog.find("bin/ld").is_some();
         if compiler_present && linker_present {
-            *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActivePin {
+            let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            *active = Some(ActivePin {
                 pin,
                 commit: catalog.commit.clone(),
             });
+            ACTIVE_READY.store(true, Ordering::Release);
         }
         Ok(VerifiedToolchainCatalog {
             release: catalog.release,
@@ -298,6 +302,7 @@ async fn verify(pin: Id, expected: Option<String>) -> Result<VerifiedToolchainCa
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         if active.as_ref().is_some_and(|a| a.pin == pin) {
             *active = None;
+            ACTIVE_READY.store(false, Ordering::Release);
         }
     }
     res
@@ -308,14 +313,19 @@ struct Scan {
     slot: Slot<Result<VerifiedToolchainCatalog>>,
 }
 
+static SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SCAN: Mutex<Scan> = Mutex::new(Scan {
     last: 0,
     slot: Slot::new(),
 });
 
 pub fn poll() {
+    if !SCAN_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     let mut scan = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     scan.slot.tick(cpu::now_nanos);
+    SCAN_ACTIVE.store(scan.slot.busy(), Ordering::Release);
 }
 
 pub fn terminal(args: &str) -> Result<String> {
@@ -345,6 +355,7 @@ fn start_scan(pin: Id, commit: Option<String>) -> Result<(u64, &'static str, Str
     scan.slot
         .start(|| (id, verify(pin, commit)))
         .map_err(|_| "toolchain scan busy")?;
+    SCAN_ACTIVE.store(true, Ordering::Release);
     scan.last = id;
     let view = ToolchainScanView::Running;
     let mut out = String::with_capacity(36);
@@ -361,6 +372,7 @@ fn scan_status(id: u64, cancel: bool) -> Result<(u64, &'static str, String)> {
     let mut scan = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     if cancel {
         scan.slot.cancel(id, || Err("cancelled"));
+        SCAN_ACTIVE.store(scan.slot.busy(), Ordering::Release);
     }
     let ticket = scan.slot.lookup(id).ok_or("unknown toolchain scan")?;
     let view = match ticket.result() {

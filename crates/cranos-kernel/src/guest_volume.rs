@@ -23,10 +23,8 @@ use cranos_runtime::kernel_session_docs_hotpath::{
 };
 
 static WRITERS: SpinMutex<Reservations> = SpinMutex::new(Reservations::new());
-/// The closed volumes with a write that still needs a flush.
 static CLOSING: SpinMutex<Vec<Closing>> = SpinMutex::new(Vec::new());
 static HAS_CLOSING: AtomicBool = AtomicBool::new(false);
-/// A new guest waits this long for the last flush of the old one.
 const CLOSE_WAIT: u64 = 12_000_000_000;
 
 /// Physical origin of one discovered verified `CRANVOL1` writable guest home volume.
@@ -69,8 +67,13 @@ impl HomeSource {
     fn location_view(&self) -> HomeLocationView<'_> {
         match self {
             Self::Raw { disk } => HomeLocationView::Raw { disk: *disk },
-            Self::Gpt { disk, part } => HomeLocationView::Gpt { disk: *disk, part: *part },
-            Self::File { path, .. } => HomeLocationView::File { path: path.as_str() },
+            Self::Gpt { disk, part } => HomeLocationView::Gpt {
+                disk: *disk,
+                part: *part,
+            },
+            Self::File { path, .. } => HomeLocationView::File {
+                path: path.as_str(),
+            },
         }
     }
 
@@ -98,14 +101,16 @@ pub struct DiscoveredHome {
 
 type FileHome = (Id, VolumeBacking, HomeSource);
 
-/// Returns the homes in files and the last error of a disk. After an error the list can lack a home.
 fn scan_file_backed_homes() -> (Vec<FileHome>, Option<&'static str>) {
     let mut found = Vec::new();
     let mut failed = None;
     let mut dir = String::with_capacity(32);
     let mut full_path = String::with_capacity(80);
     let mut skip = |error| {
-        if !matches!(error, "path not found" | "not a directory" | "not a regular file") {
+        if !matches!(
+            error,
+            "path not found" | "not a directory" | "not a regular file"
+        ) {
             failed = Some(error);
         }
     };
@@ -153,7 +158,8 @@ fn scan_file_backed_homes() -> (Vec<FileHome>, Option<&'static str>) {
             else {
                 continue;
             };
-            let Some((id, map)) = ExtentMap::new(nvme_disk, &hdr, file_size, sector_size, &raw_extents)
+            let Some((id, map)) =
+                ExtentMap::new(nvme_disk, &hdr, file_size, sector_size, &raw_extents)
             else {
                 continue;
             };
@@ -183,9 +189,11 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
         }
     }
 
-    let mut out: Vec<DiscoveredHome> = discover_all_volumes(&raw_specs, nvme::read_bytes)
-        .into_iter()
-        .map(|v| DiscoveredHome {
+    let raw_vols = discover_all_volumes(&raw_specs, nvme::read_bytes);
+    let file_homes = scan_file_backed_homes().0;
+    let mut out = Vec::with_capacity(raw_vols.len() + file_homes.len());
+    for v in raw_vols {
+        out.push(DiscoveredHome {
             id: v.id,
             source: match v.gpt_part {
                 Some(part) => HomeSource::Gpt {
@@ -196,11 +204,8 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
             },
             size_mib: v.range.len >> 20,
             duplicate: v.duplicate,
-        })
-        .collect();
-
-    let file_homes = scan_file_backed_homes().0;
-    out.reserve(file_homes.len());
+        });
+    }
     for (id, backing, source) in file_homes {
         out.push(DiscoveredHome {
             id,
@@ -214,16 +219,13 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
     out
 }
 
-/// The right of one program to use the volume. The right ends with this value.
 struct Grant {
     id: Id,
     backing: VolumeBacking,
     _claim: Claim,
 }
 
-/// Keeps the storage service away from the blocks of a home.
 enum Claim {
-    /// The service does not mount this partition.
     Partition(usize, u64, u64),
     File(#[allow(dead_code)] FileClaim),
 }
@@ -249,7 +251,11 @@ impl Drop for Claim {
 impl Grant {
     fn new(id: Id, backing: VolumeBacking, claim: Claim) -> Result<Self, &'static str> {
         WRITERS.lock().acquire_backing(backing.clone())?;
-        Ok(Self { id, backing, _claim: claim })
+        Ok(Self {
+            id,
+            backing,
+            _claim: claim,
+        })
     }
 }
 
@@ -259,14 +265,12 @@ impl Drop for Grant {
     }
 }
 
-/// The last flush of a closed volume. No other program gets the volume before its end.
 struct Closing {
     grant: Grant,
     flush: nvme::Job,
 }
 
 impl Closing {
-    /// Returns `true` at the end.
     fn poll(&mut self) -> bool {
         let Some((disk, result)) = self.flush.poll() else {
             return false;
@@ -354,8 +358,6 @@ pub async fn ready(id: Id) -> Result<Volume, String> {
     }
 }
 
-/// Claims the file of a home. The storage service can have changed the file system since the search, so
-/// only the blocks of the claim count.
 async fn claim_file(id: Id, path: &str, len: u64) -> Result<(VolumeBacking, Claim), &'static str> {
     const GONE: &str = "Linux home volume unavailable";
     let size = len.checked_add(HEADER as u64).ok_or(GONE)?;
@@ -374,12 +376,10 @@ async fn claim_file(id: Id, path: &str, len: u64) -> Result<(VolumeBacking, Clai
 }
 
 pub struct Volume {
-    /// `None` only after the close.
     grant: Option<Grant>,
     disk: nvme::OpenDisk,
     pub len: u64,
     failed: bool,
-    /// The guest has a write or a flush without a result.
     changes: bool,
 }
 
@@ -391,11 +391,12 @@ impl Volume {
             let info = nvme::disk_info(disk).ok_or("missing NVMe namespace")?;
             disks.push((info.sector_size, info.total_sectors));
         }
-        let mut selected = match read_later(|| discover_unique_volume(id, &disks, nvme::read_bytes)).await {
-            Ok(range) => Some((VolumeBacking::Range(range), None)),
-            Err("Linux home volume unavailable") => None,
-            Err(err) => return Err(err),
-        };
+        let mut selected =
+            match read_later(|| discover_unique_volume(id, &disks, nvme::read_bytes)).await {
+                Ok(range) => Some((VolumeBacking::Range(range), None)),
+                Err("Linux home volume unavailable") => None,
+                Err(err) => return Err(err),
+            };
         let (files, failed) = read_later(scan_file_backed_homes).await;
         if let Some(error) = failed {
             // The missing file can hold a second volume with this identifier.
@@ -421,7 +422,6 @@ impl Volume {
         }
     }
 
-    /// Opens a volume that is a whole disk or a partition.
     pub(crate) fn new(id: Id, backing: VolumeBacking) -> Result<Self, &'static str> {
         let claim = Claim::partition(&backing)?;
         Self::with_claim(id, backing, claim)
@@ -437,7 +437,6 @@ impl Volume {
         })
     }
 
-    /// The ranges of the disk behind a range of the volume.
     fn ranges(&self, offset: u64, len: usize) -> Option<Vec<(u64, usize)>> {
         match &self.grant.as_ref()?.backing {
             VolumeBacking::Range(range) => Some(vec![(range.translate(offset, len)?, len)]),
@@ -488,11 +487,15 @@ impl Volume {
     pub fn start(&mut self, request: Request) -> Option<nvme::Job> {
         self.changes = !matches!(request, Request::Read(..));
         match request {
-            Request::Read(offset, len) => Some(nvme::Job::read(self.disk, self.ranges(offset, len)?)),
-            _ if self.failed => None,
-            Request::Write(offset, src) => {
-                Some(nvme::Job::write(self.disk, self.ranges(offset, src.len())?, src))
+            Request::Read(offset, len) => {
+                Some(nvme::Job::read(self.disk, self.ranges(offset, len)?))
             }
+            _ if self.failed => None,
+            Request::Write(offset, src) => Some(nvme::Job::write(
+                self.disk,
+                self.ranges(offset, src.len())?,
+                src,
+            )),
             Request::Flush => Some(nvme::Job::flush(self.disk)),
         }
     }
@@ -507,7 +510,6 @@ impl Volume {
         self.failed
     }
 
-    /// Runs one request to its end. The desktop core continues with its other work meanwhile.
     async fn run(&mut self, request: Request) -> Option<Vec<u8>> {
         let mut job = self.start(request)?;
         loop {
@@ -541,7 +543,11 @@ impl Volume {
     /// to detect any mutation to the saved home across boots.
     pub fn superblock_fingerprint(&mut self) -> u64 {
         let mut sb = [0u8; 1024];
-        if self.read(1024, &mut sb) { fingerprint(&sb) } else { 0 }
+        if self.read(1024, &mut sb) {
+            fingerprint(&sb)
+        } else {
+            0
+        }
     }
 }
 
@@ -549,11 +555,12 @@ const SUPERBLOCK: Request = Request::Read(1024, 1024);
 
 fn fingerprint(superblock: &[u8]) -> u64 {
     let digest = cranos_runtime::vm_snapshot::sha256_chunk(superblock);
-    let first = digest.first_chunk().map_or(0, |first| u64::from_le_bytes(*first));
+    let first = digest
+        .first_chunk()
+        .map_or(0, |first| u64::from_le_bytes(*first));
     first.max(1)
 }
 
-/// The desktop core closes a volume. It never waits for the disk here.
 impl Drop for Volume {
     fn drop(&mut self) {
         if (self.changes || self.disk.needs_flush())

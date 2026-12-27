@@ -155,6 +155,22 @@ pub fn getenv(key: &str, buf: &mut [u8]) -> i64 {
     }
 }
 
+/// Reads CLI argument `index` as UTF-8 `&str` into caller stack scratch without heap allocation.
+pub fn argv_str<'a>(index: usize, buf: &'a mut [u8]) -> Option<&'a str> {
+    let n = argv(index, buf);
+    let len = usize::try_from(n).ok()?;
+    let slice = buf.get(..len)?;
+    core::str::from_utf8(slice).ok()
+}
+
+/// Reads environment variable `key` as UTF-8 `&str` into caller stack scratch without heap allocation.
+pub fn getenv_str<'a>(key: &str, buf: &'a mut [u8]) -> Option<&'a str> {
+    let n = getenv(key, buf);
+    let len = usize::try_from(n).ok()?;
+    let slice = buf.get(..len)?;
+    core::str::from_utf8(slice).ok()
+}
+
 pub fn clock_nanos() -> u64 {
     unsafe { syscall0(SYS_CLOCK_NANOS) as u64 }
 }

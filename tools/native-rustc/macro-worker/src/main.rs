@@ -40,9 +40,45 @@ fn request() -> Result<ExpandedParts, &'static str> {
     if fd < 0 {
         return Err("missing request");
     }
+    let mut stack_buf = [0u8; 8192];
+    let mut stack_len = 0usize;
     let mut bytes = Vec::new();
+    let mut using_heap = false;
     let mut chunk = [0u8; 8192];
     loop {
+        if !using_heap {
+            let avail = stack_buf.len() - stack_len;
+            if avail > 0 {
+                let n = sys::read(fd as u64, &mut stack_buf[stack_len..]);
+                if n < 0 {
+                    sys::close(fd as u64);
+                    return Err("read failed");
+                }
+                if n == 0 {
+                    break;
+                }
+                stack_len += n as usize;
+                continue;
+            }
+            let n = sys::read(fd as u64, &mut chunk);
+            if n < 0 {
+                sys::close(fd as u64);
+                return Err("read failed");
+            }
+            if n == 0 {
+                break;
+            }
+            let n = n as usize;
+            if stack_len + n > MAX_REQUEST {
+                sys::close(fd as u64);
+                return Err("invalid request or registry");
+            }
+            bytes.reserve(stack_len + n);
+            bytes.extend_from_slice(&stack_buf);
+            bytes.extend_from_slice(&chunk[..n]);
+            using_heap = true;
+            continue;
+        }
         let n = sys::read(fd as u64, &mut chunk);
         if n < 0 {
             sys::close(fd as u64);
@@ -56,15 +92,17 @@ fn request() -> Result<ExpandedParts, &'static str> {
             sys::close(fd as u64);
             return Err("invalid request or registry");
         }
-        if bytes.is_empty() && n < chunk.len() {
-            bytes.reserve_exact(n);
-        }
         bytes.extend_from_slice(&chunk[..n]);
     }
     sys::close(fd as u64);
+    let slice = if using_heap {
+        bytes.as_slice()
+    } else {
+        &stack_buf[..stack_len]
+    };
     // SAFETY: the pinned compiler exported a slice of Clients for this object.
     // The builder gets its symbol from the metadata of that same compilation.
-    expand_parts(&bytes, SLOTS, unsafe { CLIENTS })
+    expand_parts(slice, SLOTS, unsafe { CLIENTS })
 }
 
 fn run() -> i32 {

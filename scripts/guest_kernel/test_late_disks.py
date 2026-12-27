@@ -5,6 +5,7 @@ CranOS stores one booted Linux without a disk and gives each copy the disks of i
 the same here: it stores a guest without disks and loads its memory into two machines with disks.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
 import selectors
@@ -110,6 +111,44 @@ class Machine:
         self.vm.wait(timeout=60)
 
 
+def _run_copy(args, khz, cpus, archive, stored, work_dir, name):
+    run_dir = work_dir / name
+    run_dir.mkdir()
+    image, work = disk(run_dir / f"{name}-{cpus}.image", name), disk(run_dir / f"{name}-{cpus}.work", "")
+    with Machine(args, khz, cpus, run_dir, archive, "-incoming", f"exec:cat {stored}",
+                 "-drive", f"file={image},id=image,if=none,format=raw,readonly=on",
+                 "-device", "virtio-blk-device,drive=image,bus=virtio-mmio-bus.0",
+                 "-drive", f"file={work},id=work,if=none,format=raw",
+                 "-device", "virtio-blk-device,drive=work,bus=virtio-mmio-bus.1") as machine:
+        took, clock, rate = machine.until(r"LATE-DONE (\d+) (\S+) (\d+)", b"w\n").groups()
+    copy = subprocess.run(["debugfs", "-R", "cat /copy", work], capture_output=True, text=True, check=True).stdout
+    assert copy == name, (copy, name)
+    # The tick of a busy processor is 250 times in a second.
+    assert clock == "tsc" and int(rate) < 50, (clock, rate)
+    return [
+        f"PASS the {name} copy read its own image and wrote its own disk, {int(took) / 1000:.1f} ms for both disks",
+        f"     a sleep from before the wake ended, {rate} ticks in a second for each idle processor, clock {clock}",
+    ]
+
+
+def _run_cpus(args, khz, archive, tmp, cpus):
+    work_dir = tmp / f"cpus-{cpus}"
+    work_dir.mkdir()
+    stored = work_dir / "stored"
+    with Machine(args, khz, cpus, work_dir, archive) as machine:
+        machine.until("LATE-STORE")
+        machine.store(stored)
+    lines = [f"PASS a guest without disks and {cpus} processors was stored, {stored.stat().st_size >> 20} MiB"]
+    names = ("first", "second") if cpus == 2 else ("first",)
+    if len(names) == 1:
+        lines.extend(_run_copy(args, khz, cpus, archive, stored, work_dir, names[0]))
+    else:
+        with ThreadPoolExecutor(max_workers=len(names)) as pool:
+            for part in pool.map(lambda n: _run_copy(args, khz, cpus, archive, stored, work_dir, n), names):
+                lines.extend(part)
+    return lines
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path, required=True)
@@ -118,26 +157,11 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
-        archive, stored, khz = start_disk(tmp), tmp / "stored", tsc_khz(tmp)
-        for cpus in (1, 2, 3):
-            with Machine(args, khz, cpus, tmp, archive) as machine:
-                machine.until("LATE-STORE")
-                machine.store(stored)
-            print(f"PASS a guest without disks and {cpus} processors was stored, {stored.stat().st_size >> 20} MiB")
-            for name in ("first", "second") if cpus == 2 else ("first",):
-                image, work = disk(tmp / f"{name}-{cpus}.image", name), disk(tmp / f"{name}-{cpus}.work", "")
-                with Machine(args, khz, cpus, tmp, archive, "-incoming", f"exec:cat {stored}",
-                             "-drive", f"file={image},id=image,if=none,format=raw,readonly=on",
-                             "-device", "virtio-blk-device,drive=image,bus=virtio-mmio-bus.0",
-                             "-drive", f"file={work},id=work,if=none,format=raw",
-                             "-device", "virtio-blk-device,drive=work,bus=virtio-mmio-bus.1") as machine:
-                    took, clock, rate = machine.until(r"LATE-DONE (\d+) (\S+) (\d+)", b"w\n").groups()
-                copy = subprocess.run(["debugfs", "-R", "cat /copy", work], capture_output=True, text=True, check=True).stdout
-                assert copy == name, (copy, name)
-                print(f"PASS the {name} copy read its own image and wrote its own disk, {int(took) / 1000:.1f} ms for both disks")
-                print(f"     a sleep from before the wake ended, {rate} ticks in a second for each idle processor, clock {clock}")
-                # The tick of a busy processor is 250 times in a second.
-                assert clock == "tsc" and int(rate) < 50, (clock, rate)
+        archive, khz = start_disk(tmp), tsc_khz(tmp)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for lines in pool.map(lambda c: _run_cpus(args, khz, archive, tmp, c), (1, 2, 3)):
+                for line in lines:
+                    print(line, flush=True)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ python3 scripts/check_running.py --host ADDRESS --folder ~/cranos-checks \
   --model model.gguf --need linux,windows,model
 ```
 
-The script leaves out a part without its argument. `--need` makes a part that did not run a failure. `--card` names a Linux program that draws with the graphics card. It opens beside the model. `--folder` holds the numbers of all runs. It must be outside of the repository, because the evidence of a failed step has names of windows and lines of the log.
+The script leaves out a part without its argument. `--prepare` also measures the click on a program that CranOS prepared, see below. `--need` makes a part that did not run a failure. `--card` names a Linux program that draws with the graphics card. It opens beside the model. `--folder` holds the numbers of all runs. It must be outside of the repository, because the evidence of a failed step has names of windows and lines of the log.
 
 ## Steps
 
@@ -19,6 +19,7 @@ The script leaves out a part without its argument. `--need` makes a part that di
 | Start of the computer | CranOS crashed since the last check. |
 | Stored systems | The stored Linux or Windows is missing, or CranOS prepares one now. |
 | A Linux program | A start did not come from the stored Linux or from the copy that CranOS prepared. The program shows no typed text or does not end. |
+| A prepared Linux program | CranOS does not prepare the program in 150 s. A click did not continue the prepared memory. The program shows no typed text or does not end. |
 | A Windows program | A start did not come from the stored copy. An interrupt woke no processor. The program draws nothing after a key. |
 | The model | It does not run on the chosen device. It gives no answer after a stopped one. |
 | A program starts beside the model | The model stops, or the desktop stands still for 100 ms. |
@@ -31,6 +32,8 @@ The model waits while the graphics card is too hot. The script names this pause 
 Each start of a Linux program has a line with its steps: when the guest ran, its first read and its first window. A picture of a whole X11 display has no step for the window. The line also has the time of all reads from the image and the work of the processors until the first picture. The reads happen one after another. Two processors at work count twice. The end of the line has four parts of this work: the runs of the guest, the first writes to 2 MiB of the stored Linux with a copy, the first uses of 2 MiB of empty memory, and the short waits of a processor without work. The disk also makes copies and empty memory, so these two can hold time outside of the processors of the guest. All times begin when CranOS starts to build the guest, so the start in the table is longer.
 
 The first start of a program can read the disk, so it has its own number. The script takes the middle value of three later starts. The time of a start holds the requests of the script. A desktop at rest answers them later, so these requests can take 0.7 s. The number "by the log of CranOS" is the time from the start of the container to the first picture.
+
+CranOS starts a program that a person uses before the next click and keeps its memory. `--prepare` measures this click with the program of `--linux`. When this program has a home, the script adds the entry "CranOS check" to the launcher. The entry has the same settings and no home, so no home changes. The script opens the program once, waits for the preparation and measures the clicks. Then it removes the entry and its memory. The next run removes an entry that an interrupted run left there.
 
 Windows can have one processor or two of them, see [the stored Windows](windows.md#the-stored-windows). `--processors` names the number for this run. When the stored Windows has another number, the step counts as "not run". Without `--processors` the step also counts as "not run" while CranOS replaces the stored Windows after a change of this setting.
 
@@ -54,4 +57,4 @@ The exit code is 0 without a finding, 1 after a failed step and 2 when only a ti
 
 ## Tests
 
-`scripts/test_check_running.py` runs the script against a small imitation of CranOS with 22 faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.
+`scripts/test_check_running.py` runs the script against a small imitation of CranOS with 23 faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.

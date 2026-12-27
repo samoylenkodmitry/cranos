@@ -15,6 +15,9 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_debug_err;
+use cranos_runtime::kernel_pass3_drv_script_tools_cfg_hotpath::{
+    CowFuncTable, build_closure_scopes, flatten_scopes_into,
+};
 use cranos_runtime::kernel_tools_cranscript_snaphost_hotpath::{
     format_parser_expected_err, write_host_field_err_into, write_host_method_err_into,
     write_quoted_suffix_err_into, write_unknown_script_fn_err_into,
@@ -1251,7 +1254,7 @@ pub(crate) struct ScriptClosure {
     params: Rc<Vec<String>>,
     body: Rc<Vec<Stmt>>,
     captured: Rc<Vec<(String, Val)>>,
-    funcs: Rc<Vec<ScriptFuncEntry>>,
+    funcs: CowFuncTable<ScriptFuncEntry>,
 }
 
 pub(crate) trait ScriptHost {
@@ -1402,8 +1405,7 @@ struct Vm {
     scope_pool: Vec<Vec<(String, Val)>>,
     closure_scopes_pool: Vec<Vec<Vec<(String, Val)>>>,
     args_pool: Vec<Vec<Val>>,
-    funcs: Vec<ScriptFuncEntry>,
-    funcs_rc: Option<Rc<Vec<ScriptFuncEntry>>>,
+    funcs: CowFuncTable<ScriptFuncEntry>,
     output: String,
     steps: usize,
     shared_steps: Option<Rc<Cell<usize>>>,
@@ -1422,13 +1424,36 @@ impl Vm {
             scope_pool: Vec::new(),
             closure_scopes_pool: Vec::new(),
             args_pool: Vec::new(),
-            funcs: Vec::new(),
-            funcs_rc: None,
+            funcs: CowFuncTable::new(),
             output: String::new(),
             steps: 0,
             shared_steps: None,
             max_steps,
             pump_live: true,
+            depth: 0,
+            rng_state: if seed == 0 { 0xCAFE_BABE } else { seed },
+            interactive_frames: 0,
+        }
+    }
+
+    fn new_hosted_closure(
+        max_steps: usize,
+        shared_steps: Rc<Cell<usize>>,
+        funcs: CowFuncTable<ScriptFuncEntry>,
+        scopes: Vec<Vec<(String, Val)>>,
+    ) -> Self {
+        let seed = cpu::now_nanos() ^ 0x9E37_79B9_7F4A_7C15;
+        Self {
+            scopes,
+            scope_pool: Vec::new(),
+            closure_scopes_pool: Vec::new(),
+            args_pool: Vec::new(),
+            funcs,
+            output: String::new(),
+            steps: 0,
+            shared_steps: Some(shared_steps),
+            max_steps,
+            pump_live: false,
             depth: 0,
             rng_state: if seed == 0 { 0xCAFE_BABE } else { seed },
             interactive_frames: 0,
@@ -1464,20 +1489,8 @@ impl Vm {
     }
 
     fn capture_env(&self) -> Rc<Vec<(String, Val)>> {
-        if self.scopes.len() == 1 {
-            return Rc::new(self.scopes[0].clone());
-        }
-        let total: usize = self.scopes.iter().map(Vec::len).sum();
-        let mut flat: Vec<(String, Val)> = Vec::with_capacity(total);
-        for scope in &self.scopes {
-            for (k, v) in scope {
-                if let Some((_, slot)) = flat.iter_mut().find(|(n, _)| n == k) {
-                    *slot = v.clone();
-                } else {
-                    flat.push((k.clone(), v.clone()));
-                }
-            }
-        }
+        let mut flat = Vec::new();
+        flatten_scopes_into(&self.scopes, &mut flat);
         Rc::new(flat)
     }
 
@@ -1696,14 +1709,14 @@ impl Vm {
                 Ok(Flow::Normal(Val::Null))
             }
             Stmt::FnDef(name, params, body) => {
-                if let Some(slot) = self.funcs.iter_mut().find(|(n, _, _)| n == name) {
-                    slot.1 = Rc::clone(params);
-                    slot.2 = Rc::clone(body);
-                } else {
-                    self.funcs
-                        .push((name.clone(), Rc::clone(params), Rc::clone(body)));
-                }
-                self.funcs_rc = None;
+                self.funcs.upsert_cow(
+                    |(n, _, _)| n == name,
+                    |slot| {
+                        slot.1 = Rc::clone(params);
+                        slot.2 = Rc::clone(body);
+                    },
+                    || (name.clone(), Rc::clone(params), Rc::clone(body)),
+                );
                 Ok(Flow::Normal(Val::Null))
             }
             Stmt::Return(opt) => {
@@ -1891,22 +1904,12 @@ impl Vm {
                     }
                 }
             }
-            Expr::Closure(params, body) => {
-                let funcs = match &self.funcs_rc {
-                    Some(cached) => Rc::clone(cached),
-                    None => {
-                        let shared = Rc::new(self.funcs.clone());
-                        self.funcs_rc = Some(Rc::clone(&shared));
-                        shared
-                    }
-                };
-                Ok(Val::Closure(ScriptClosure {
-                    params: Rc::clone(params),
-                    body: Rc::clone(body),
-                    captured: self.capture_env(),
-                    funcs,
-                }))
-            }
+            Expr::Closure(params, body) => Ok(Val::Closure(ScriptClosure {
+                params: Rc::clone(params),
+                body: Rc::clone(body),
+                captured: self.capture_env(),
+                funcs: self.funcs.clone_handle(),
+            })),
             Expr::If(cond, then_b, else_b) => {
                 let flow = if self.eval(cond, host.as_deref_mut())?.is_truthy() {
                     self.exec_block(then_b, true, host)?
@@ -2862,18 +2865,13 @@ pub(crate) fn invoke_closure_hosted(
     shared_steps: Rc<Cell<usize>>,
     host: &mut dyn ScriptHost,
 ) -> Result<Val, String> {
-    let mut vm = Vm::new_hosted(max_steps, shared_steps);
-    vm.funcs = (*closure.funcs).clone();
-    let mut cap = Vec::with_capacity(closure.captured.len());
-    cap.extend(closure.captured.iter().cloned());
-    let mut frame = Vec::with_capacity(closure.params.len());
-    let mut arg_iter = args.into_iter();
-    for p in closure.params.iter() {
-        frame.push((p.clone(), arg_iter.next().unwrap_or(Val::Null)));
-    }
-    vm.scopes.clear();
-    vm.scopes.push(cap);
-    vm.scopes.push(frame);
+    let scopes = build_closure_scopes(&closure.captured, &closure.params, args, || Val::Null);
+    let mut vm = Vm::new_hosted_closure(
+        max_steps,
+        shared_steps,
+        closure.funcs.clone_handle(),
+        scopes,
+    );
     let flow = vm.exec_block(&closure.body, false, Some(host))?;
     Ok(match flow {
         Flow::Normal(v) | Flow::Return(v) => v,

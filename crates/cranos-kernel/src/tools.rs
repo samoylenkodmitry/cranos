@@ -42,7 +42,8 @@ use cranos_runtime::kernel_tools_devloop_zim_hotpath::{
     write_tool_arg_display_into, write_tool_arg_err_display_into, write_tool_display_into,
     write_usb_disk_line_into, write_vm_exec_report_into, write_zim_read_outcome_into,
 };
-use cranos_runtime::openai_sse::{push_json_escape_loose, push_u64_dec};
+use cranos_runtime::kernel_pass3_drv_script_tools_cfg_hotpath::append_raw_json_array_into;
+use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::sticks::{self, End};
 use cranos_runtime::tool_completion::{
     ContinuationAction, HubError, InvocationTicket, ToolCompletionEvent, ToolCompletionHub,
@@ -131,12 +132,6 @@ const BUILTIN_TOOLS_ENTRIES: &[&str] = &[
     r#"{"description":"Search offline Kiwix .zim archives (Wikipedia, StackOverflow, ArchWiki, medicine, math, etc.) via embedded Xapian Glass B-tree or title binary search. archive: name/substring like 'wikipedia', 'stackoverflow', 'archlinux', or 'all'. mode: auto (default), fulltext, or prefix.","name":"zim_search","parameters":{"properties":{"archive":{"type":"string"},"limit":{"type":"integer"},"mode":{"type":"string"},"query":{"type":"string"}},"required":["query"],"type":"object"},"type":"function"}"#,
 ];
 
-pub(crate) fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    push_json_escape_loose(&mut out, s);
-    out
-}
-
 const CORE_TOOL_NAMES: &[&str] = &[
     "compose_app",
     "rust_app",
@@ -190,16 +185,8 @@ fn all_tool_entries() -> Vec<(Cow<'static, str>, &'static str, Cow<'static, str>
 }
 
 fn join_tool_json_refs<'a>(items: impl ExactSizeIterator<Item = &'a str> + Clone) -> String {
-    let cap: usize = 2 + items.clone().map(|s| s.len() + 1).sum::<usize>();
-    let mut out = String::with_capacity(cap);
-    out.push('[');
-    for (i, js) in items.enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(js);
-    }
-    out.push(']');
+    let mut out = String::new();
+    append_raw_json_array_into(&mut out, items);
     out
 }
 
@@ -211,16 +198,20 @@ pub fn build_tools_declare_json() -> String {
 
 /// Builds the minimal core tool JSON array injected into LLM chat prompts by default.
 pub fn build_core_tools_declare_json() -> String {
-    let mut core: Vec<(&'static str, &'static str)> = Vec::with_capacity(CORE_TOOL_NAMES.len());
+    let mut core = [("", ""); CORE_TOOL_NAMES.len()];
+    let mut core_len = 0usize;
     for &raw in BUILTIN_TOOLS_ENTRIES {
         if let Some(Cow::Borrowed(name)) = extract_json_str_cow(raw, "name")
             && CORE_TOOL_NAMES.contains(&name)
+            && core_len < core.len()
         {
-            core.push((name, raw));
+            core[core_len] = (name, raw);
+            core_len += 1;
         }
     }
-    core.sort_by(|a, b| a.0.cmp(b.0));
-    join_tool_json_refs(core.iter().map(|(_, js)| *js))
+    let slice = &mut core[..core_len];
+    slice.sort_by(|a, b| a.0.cmp(b.0));
+    join_tool_json_refs(slice.iter().map(|(_, js)| *js))
 }
 
 pub struct ToolContext<'a> {

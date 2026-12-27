@@ -25,6 +25,10 @@ use cranos_runtime::host_desktop::{
     BridgeStatus, DesktopPixelFormat, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT, TrackedWindow,
 };
 use cranos_runtime::host_nvenc::HostNvencEvent;
+use cranos_runtime::kernel_60hz_pass3_compose_vr_livewin_hotpath::{
+    ParsedVrMenuRequest, VrBenchProfileScoreView, append_vr_benchmark_report_json_into,
+    append_vr_menu_request_json_into, assign_vec_u8_reusing_capacity, parse_vr_menu_request_json,
+};
 use cranos_runtime::kernel_compose_vr_livewin_wgpu_pass2_hotpath::{
     vr_assign_single_slice, vr_cursor_should_send, vr_cursor_uv, vr_pick_free_slot,
 };
@@ -2228,11 +2232,19 @@ impl VrHostState {
     }
 
     fn handle_console_request(&mut self, raw: &str, now_ns: u64, outbox: &mut Ipv4Outbox) {
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        let Ok(Some(parsed)) = parse_vr_menu_request_json(raw) else {
             return;
         };
-        let Some(req) = Request::from_json(&val) else {
-            return;
+        let req = match parsed {
+            ParsedVrMenuRequest::Set { id, subject, value } => Request::Set {
+                id: id.into_owned(),
+                subject: subject.map(alloc::borrow::Cow::into_owned),
+                value: value.into_owned(),
+            },
+            ParsedVrMenuRequest::Run { id, subject } => Request::Run {
+                id: id.into_owned(),
+                subject: subject.map(alloc::borrow::Cow::into_owned),
+            },
         };
         let _ = self.apply_unified_request(req, now_ns, outbox);
     }
@@ -2613,7 +2625,27 @@ impl VrHostState {
                     if let Some(sess) = self.session.as_mut()
                         && sess.core.is_running()
                     {
-                        let raw_json = hreq.to_json().to_string();
+                        let mut raw_json = String::with_capacity(96);
+                        match &hreq {
+                            Request::Set { id, subject, value } => {
+                                append_vr_menu_request_json_into(
+                                    &mut raw_json,
+                                    "set",
+                                    id,
+                                    subject.as_deref(),
+                                    Some(value.as_str()),
+                                );
+                            }
+                            Request::Run { id, subject } => {
+                                append_vr_menu_request_json_into(
+                                    &mut raw_json,
+                                    "run",
+                                    id,
+                                    subject.as_deref(),
+                                    None,
+                                );
+                            }
+                        }
                         let _ = sess
                             .core
                             .send_control(&HostMsg::HeadsetRequest(raw_json), &mut out_tcp);
@@ -4092,7 +4124,7 @@ impl VrHostState {
                     .send_control(&HostMsg::Microphone(mic), &mut out_tcp);
             }
             if let Some((codec, config)) = outbound.eye_config.take() {
-                sess.eye_config_bytes = config.clone();
+                assign_vec_u8_reusing_capacity(&mut sess.eye_config_bytes, &config);
                 let _ = sess.core.send_control(
                     &HostMsg::DecoderConfig {
                         stream: 0,
@@ -4733,10 +4765,31 @@ pub fn status_json() -> String {
         let mut recommend_json = String::with_capacity(512);
         let rec_view = recommend_state_view(&st.recommend);
         write_vr_recommend_state_json_into(&mut recommend_json, &rec_view);
-        let benchmark_report_json = st
-            .last_bench_report
-            .as_ref()
-            .and_then(|r| serde_json::to_string(r).ok());
+        let benchmark_report_json = st.last_bench_report.as_ref().map(|r| {
+            let mut buf = String::with_capacity(64 + r.gpu.len() + r.profiles.len() * 224);
+            append_vr_benchmark_report_json_into(
+                &mut buf,
+                &r.gpu,
+                r.profiles.iter().map(|p| VrBenchProfileScoreView {
+                    id: &p.id,
+                    codec: &p.codec,
+                    foveation: &p.foveation,
+                    eye_width: p.eye_width,
+                    eye_height: p.eye_height,
+                    encoded_width: p.encoded_width,
+                    encoded_height: p.encoded_height,
+                    ten_bit: p.ten_bit,
+                    slices: p.slices,
+                    render_ms: p.render_ms,
+                    gpu_ms: p.gpu_ms,
+                    encode_ms: p.encode_ms,
+                    encode_p95_ms: p.encode_p95_ms,
+                    max_fps: p.max_fps,
+                    avg_kb: p.avg_kb,
+                }),
+            );
+            buf
+        });
         let mut out = String::with_capacity(1536 + recommend_json.len());
         write_vr_status_json_into(
             &mut out,
@@ -5266,10 +5319,20 @@ pub fn menu_json() -> String {
 /// Applies a JSON-encoded `cranvr_common::menu::Request` from `POST /vr/menu/request`
 /// through the exact same unified handler used by Quest 3 and the local CranVR window.
 pub fn apply_menu_request_json(payload: &str) -> Result<String, String> {
-    let val = serde_json::from_str::<serde_json::Value>(payload)
-        .map_err(|_| String::from("Expected JSON menu request body."))?;
-    let req = Request::from_json(&val)
+    let parsed = parse_vr_menu_request_json(payload)
+        .map_err(|_| String::from("Expected JSON menu request body."))?
         .ok_or_else(|| String::from("Invalid cranvr menu request JSON."))?;
+    let req = match parsed {
+        ParsedVrMenuRequest::Set { id, subject, value } => Request::Set {
+            id: id.into_owned(),
+            subject: subject.map(alloc::borrow::Cow::into_owned),
+            value: value.into_owned(),
+        },
+        ParsedVrMenuRequest::Run { id, subject } => Request::Run {
+            id: id.into_owned(),
+            subject: subject.map(alloc::borrow::Cow::into_owned),
+        },
+    };
     let now_ns = cpu::now_nanos();
     let mut outbox = Ipv4Outbox::new();
     let (notice, recommend_raw) = with_host(|st| {

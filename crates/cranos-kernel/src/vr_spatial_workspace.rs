@@ -92,7 +92,7 @@ pub fn status_json() -> String {
 
 /// Lifts a desktop or containerized window into its own 3D VR panel (`POST /vr/workspace/lift`).
 pub fn lift_json(body: &str) -> (&'static str, String) {
-    let mut json_scratch = String::with_capacity(256);
+    let mut json_scratch = String::new();
     let Ok(req) = parse_spatial_lift_json(body, &mut json_scratch) else {
         return (
             "400 Bad Request",
@@ -210,7 +210,7 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
 
 /// Docks a lifted 3D VR window panel back to its host (`POST /vr/workspace/dock`).
 pub fn dock_json(body: &str) -> (&'static str, String) {
-    let mut json_scratch = String::with_capacity(256);
+    let mut json_scratch = String::new();
     let Ok(req) = parse_spatial_dock_json(body, &mut json_scratch) else {
         return (
             "400 Bad Request",

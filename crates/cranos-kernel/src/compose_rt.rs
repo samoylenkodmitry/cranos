@@ -50,6 +50,7 @@ use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     write_compose_unknown_ns_method_into, write_compose_unknown_sensor_into,
     write_scoped_i64_key_into,
 };
+use cranos_runtime::kernel_60hz_pass3_compose_vr_livewin_hotpath::format_compose_cell_key_stack;
 use cranos_runtime::kernel_compose_vr_livewin_wgpu_pass2_hotpath::{
     ComposeSnapshotHasher, collect_unique_app_tabs_into, str_slice_differs,
 };
@@ -57,6 +58,7 @@ use cranos_runtime::kernel_ui_compose_shell_files_hotpath::{
     compose_needs_hydrate, compose_window_initial_x, preview_diagnostic_string,
     write_compose_tab_tag_into,
 };
+use cranos_runtime::kernel_ui_registry_launcher_hotpath::StackOrSpillList;
 use cranos_runtime::generated_app::{
     AppEvaluator, AppHost, AppRegistry, AppRights, AppStateSnapshot, CandidateSpec,
     EvaluatedFrame, FakeClock, InstanceControlInvoke, LiveTelemetry, PreviewDiagnostic,
@@ -1535,22 +1537,26 @@ impl<'h> HeadlessSession<'h> {
     }
 }
 
-#[derive(Clone)]
-struct LiveBackend {
-    store: Rc<RefCell<PersistentStore>>,
-    rev_state: MutableState<u64>,
+struct LiveBackendMeta {
     rights: AppRights,
     sync_name: String,
     sync_instance: Option<u64>,
 }
 
+#[derive(Clone)]
+struct LiveBackend {
+    store: Rc<RefCell<PersistentStore>>,
+    rev_state: MutableState<u64>,
+    meta: Rc<LiveBackendMeta>,
+}
+
 impl LiveBackend {
     fn sync_state(&self) {
         if let Some(snap) = self.store.borrow_mut().export_snapshot_if_dirty(1) {
-            if let Some(inst) = self.sync_instance {
+            if let Some(inst) = self.meta.sync_instance {
                 sync_instance_snapshot(inst, snap);
-            } else if !self.sync_name.is_empty() {
-                sync_live_snapshot(&self.sync_name, snap);
+            } else if !self.meta.sync_name.is_empty() {
+                sync_live_snapshot(&self.meta.sync_name, snap);
             }
         }
     }
@@ -1781,7 +1787,7 @@ impl<'h> ComposeHost<'h> {
     fn schedule_timer_ms(&mut self, ms: u64) -> Result<(), String> {
         match &mut self.backend {
             HostBackend::Live(live) => {
-                if live.rights.allow_timers {
+                if live.meta.rights.allow_timers {
                     Ok(())
                 } else {
                     Err(preview_diagnostic_string(&PreviewDiagnostic::rights(
@@ -1870,7 +1876,7 @@ impl<'h> ComposeHost<'h> {
             HostBackend::Headless(h) => h
                 .text_keys
                 .get(idx)
-                .map(|k| h.snap.text(k).unwrap_or("").to_owned())
+                .map(|k| String::from(h.snap.text(k).unwrap_or("")))
                 .ok_or_else(|| String::from("invalid TextFieldState")),
         }
     }
@@ -1907,10 +1913,22 @@ impl<'h> ComposeHost<'h> {
                 if let Some((_, existing)) = h.remembers.iter().find(|(rk, _)| rk == k) {
                     return Some(existing.clone());
                 }
-                let mut cell_key = String::new();
-                write_compose_cell_key_into(k, &mut cell_key);
-                if let Some(sv) = h.snap.slot(&cell_key).cloned() {
+                let mut stack_buf = [0u8; 96];
+                let mut heap_buf = String::new();
+                let cell_key_str = if let Some(s) = format_compose_cell_key_stack(k, &mut stack_buf)
+                {
+                    s
+                } else {
+                    write_compose_cell_key_into(k, &mut heap_buf);
+                    heap_buf.as_str()
+                };
+                if let Some(sv) = h.snap.slot(cell_key_str).cloned() {
                     let idx = h.cells.len();
+                    let cell_key = if heap_buf.is_empty() {
+                        String::from(cell_key_str)
+                    } else {
+                        heap_buf
+                    };
                     h.cells.push((cell_key, sv));
                     let handle = tag_id(TAG_STATE, idx);
                     h.remembers.push((String::from(k), handle.clone()));
@@ -1956,7 +1974,7 @@ impl<'h> ComposeHost<'h> {
     fn read_sensor_host(&self, sensor: Sensor) -> Result<Val, String> {
         let reading = match &self.backend {
             HostBackend::Live(live) => {
-                if !live.rights.allowed_sensors.contains(sensor) {
+                if !live.meta.rights.allowed_sensors.contains(sensor) {
                     let mut msg = String::with_capacity(56 + sensor.key().len());
                     write_compose_sensor_grant_err_into(&mut msg, sensor.key());
                     return Err(preview_diagnostic_string(&PreviewDiagnostic::rights(msg)));
@@ -1974,7 +1992,7 @@ impl<'h> ComposeHost<'h> {
     fn read_task_host(&self, name: &str, field: &str) -> Result<Val, String> {
         let reading = match &self.backend {
             HostBackend::Live(live) => {
-                if !live.rights.allow_task_queries {
+                if !live.meta.rights.allow_task_queries {
                     return Err(preview_diagnostic_string(&PreviewDiagnostic::rights(
                         "task_value requires task read grant",
                     )));
@@ -2516,7 +2534,7 @@ impl<'h> ComposeHost<'h> {
 impl ScriptHost for ComposeHost<'_> {
     fn allow_intrinsic(&self, name: &str) -> Result<(), String> {
         let rights = match &self.backend {
-            HostBackend::Live(live) => &live.rights,
+            HostBackend::Live(live) => &live.meta.rights,
             HostBackend::Headless(h) => h.host.rights(),
         };
         authorize_intrinsic(name, rights).map_err(|d| preview_diagnostic_string(&d))
@@ -2810,12 +2828,12 @@ impl ScriptHost for ComposeHost<'_> {
                                 .map(|_| Val::Bool(true))
                                 .map_err(|d| preview_diagnostic_string(&d)),
                             HostBackend::Live(live) => {
-                                if !live.rights.allowed_actions.contains(&id) {
+                                if !live.meta.rights.allowed_actions.contains(&id) {
                                     let mut msg = String::with_capacity(64);
                                     write_compose_action_grant_err_into(&mut msg, id.0);
                                     Err(preview_diagnostic_string(&PreviewDiagnostic::rights(msg)))
                                 } else {
-                                    let inst = InstanceId(live.sync_instance.unwrap_or(0));
+                                    let inst = InstanceId(live.meta.sync_instance.unwrap_or(0));
                                     crate::tasks::invoke_action(id, ActionCaller::GeneratedApp(inst), false)
                                         .map(|launch| Val::Int(launch.instance.0 as i64))
                                         .map_err(String::from)
@@ -4461,8 +4479,11 @@ pub fn ComposeAppsView(host_rev: u64) {
                         let prog_c = Rc::clone(prog);
                         let store_c = Rc::clone(&store_box);
                         let arena_c = Rc::clone(&arena);
-                        let rights_c = (*rights_box).clone();
-                        let name_c = (*active_box).clone();
+                        let meta_c = Rc::new(LiveBackendMeta {
+                            rights: (*rights_box).clone(),
+                            sync_name: (*active_box).clone(),
+                            sync_instance: None,
+                        });
                         let tec = Rc::clone(&err_box);
                         *tec.borrow_mut() = None;
                         cranpose::key((active_rev, state_gen), move || {
@@ -4470,9 +4491,7 @@ pub fn ComposeAppsView(host_rev: u64) {
                                 backend: HostBackend::Live(LiveBackend {
                                     store: Rc::clone(&store_c),
                                     rev_state,
-                                    rights: rights_c,
-                                    sync_name: name_c,
-                                    sync_instance: None,
+                                    meta: Rc::clone(&meta_c),
                                 }),
                                 arena: Rc::clone(&arena_c),
                                 steps: Rc::clone(&steps),
@@ -4542,30 +4561,39 @@ fn stop_instance_run(instance: u64) {
 #[composable]
 pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
-    let views: Vec<_> = {
+    let views = {
         let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
         if mgr.registry.instances().is_empty() {
             mgr.window_states.clear();
             return;
         }
-        let list: Vec<_> = mgr
-            .registry
-            .instances()
-            .iter()
-            .filter_map(|inst| {
-                let surface = inst.status().surface?;
-                let run = inst.status().run?;
-                Some((
-                    surface,
-                    run,
-                    inst.title.clone(),
-                    inst.current_revision.id.0,
-                    inst.rights.clone(),
-                ))
-            })
-            .collect();
+        let mut list = StackOrSpillList::<_, 8>::new();
+        let mut active_surfaces = [0u64; 8];
+        let mut active_len = 0usize;
+        let mut active_spill = Vec::new();
+        for inst in mgr.registry.instances() {
+            let Some(surface) = inst.status().surface else {
+                continue;
+            };
+            let Some(run) = inst.status().run else {
+                continue;
+            };
+            if active_len < active_surfaces.len() {
+                active_surfaces[active_len] = surface;
+                active_len += 1;
+            } else {
+                active_spill.push(surface);
+            }
+            list.push((
+                surface,
+                run,
+                inst.title.clone(),
+                inst.current_revision.id.0,
+                inst.rights.clone(),
+            ));
+        }
         mgr.window_states
-            .retain(|(s, _)| list.iter().any(|(id, ..)| id == s));
+            .retain(|(s, _)| active_surfaces[..active_len].contains(s) || active_spill.contains(s));
         list
     };
     for (surface, run, title, rev_id, rights) in views {
@@ -4619,7 +4647,11 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
             let prog_box = program;
             let store_box = Rc::clone(&store);
             let arena_box = Rc::clone(&frame_arena);
-            let rights_box = rights;
+            let meta_box = Rc::new(LiveBackendMeta {
+                rights,
+                sync_name: String::new(),
+                sync_instance: Some(run),
+            });
             let perr_box = parse_err;
             AppWindow(
                 window,
@@ -4645,9 +4677,7 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                             backend: HostBackend::Live(LiveBackend {
                                 store: Rc::clone(&store_box),
                                 rev_state: rev_tick,
-                                rights: rights_box.clone(),
-                                sync_name: String::new(),
-                                sync_instance: Some(run),
+                                meta: Rc::clone(&meta_box),
                             }),
                             arena: Rc::clone(&arena),
                             steps: Rc::clone(&steps),

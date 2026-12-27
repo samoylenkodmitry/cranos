@@ -105,10 +105,16 @@ pub struct QuantInput {
 
 impl QuantInput {
     pub fn with_max_dim(max_dim: usize) -> Self {
+        Self::with_capacities(max_dim, max_dim)
+    }
+
+    /// Pre-allocates `q8_0` and `q8_k` buffers independently so models that only use one
+    /// quantization family skip allocating unused block storage.
+    pub fn with_capacities(q8_0_dim: usize, q8_k_dim: usize) -> Self {
         Self {
             f32_len: 0,
-            q8_0: Vec::with_capacity(max_dim.div_ceil(32)),
-            q8_k: Vec::with_capacity(max_dim.div_ceil(256)),
+            q8_0: Vec::with_capacity(q8_0_dim.div_ceil(32)),
+            q8_k: Vec::with_capacity(q8_k_dim.div_ceil(256)),
         }
     }
 

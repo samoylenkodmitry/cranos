@@ -14,6 +14,7 @@ use cranos_runtime::{
     kernel_dock_native_vr_storage_pass2_hotpath::{
         clamp_native_pointer_pos, native_window_place_step,
     },
+    kernel_ui_registry_launcher_hotpath::StackOrSpillList,
     kernel_wifi_pci_naga_tls_hotpath::SmallItemList,
     lifecycle::{Command, Lifecycle},
     scheduler::FrameClock,
@@ -509,7 +510,7 @@ struct CachedNativeCallbacks {
 #[composable(no_skip)]
 pub fn Windows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
-    let mut snapshots: SmallItemList<NativeWindowSnapshot, 8> = SmallItemList::new();
+    let mut snapshots: StackOrSpillList<NativeWindowSnapshot, 8> = StackOrSpillList::new();
     {
         let list = apps();
         for (n, app) in list.iter().enumerate() {
@@ -535,22 +536,20 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
             });
         }
     }
-    for snap in snapshots.iter() {
+    for snap in snapshots {
         let NativeWindowSnapshot {
             index,
             adaptive,
             has_files,
             handle,
-            ref name,
+            name,
             id,
             focus_gen,
             w,
             h,
-            ref image,
+            image,
             seq,
-        } = *snap;
-        let name = name.clone();
-        let image = image.clone();
+        } = snap;
         cranpose::key(0x5052_4f43_0000_0000u64 ^ id.surface, move || {
             let place = first_place(native_window_place_step(index), w, h + HEADER_H);
             let state = rememberWindowStateAt(place.x, place.y, w, h + HEADER_H);
@@ -595,7 +594,7 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
             });
             let window = AppWindow {
                 id: name.clone(),
-                title: name.clone(),
+                title: name,
                 detail: String::new(),
                 state,
                 active: front == Some(state),

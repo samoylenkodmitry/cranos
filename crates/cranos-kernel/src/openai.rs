@@ -12,9 +12,8 @@ use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
     openai_sse_tool_call_cap, scan_inline_tool_calls,
 };
 use cranos_runtime::openai_sse::{
-    SseToolCall, SseUsage, push_json_escape_strict, write_completion_json_into,
-    write_sse_content_chunk_into, write_sse_done_into, write_sse_role_chunk_into,
-    write_sse_tool_call_chunk_into,
+    SseToolCall, SseUsage, write_completion_json_into, write_sse_content_chunk_into,
+    write_sse_done_into, write_sse_role_chunk_into, write_sse_tool_call_chunk_into,
 };
 
 /// How the request wants tool calling handled.
@@ -93,13 +92,6 @@ impl JsonVal {
             _ => None,
         }
     }
-}
-
-/// Strict RFC 8259 JSON string escaper (escapes all control chars `< 0x20`).
-pub fn json_escape_strict(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    push_json_escape_strict(&mut out, s);
-    out
 }
 
 fn json_ref_to_val(v: JsonRef<'_>) -> JsonVal {

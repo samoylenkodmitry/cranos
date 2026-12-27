@@ -743,6 +743,7 @@ struct V2HostWindow {
     title: String,
     app_id: String,
     cached_display_title: String,
+    cached_display_title_arc: Arc<str>,
     cached_title_src: String,
     cached_app_id_src: String,
     cached_local_win_id: u32,
@@ -860,6 +861,9 @@ impl V2HostWindow {
             &self.app_id,
             self.local_win_id,
         );
+        if self.cached_display_title_arc.as_ref() != self.cached_display_title.as_str() {
+            self.cached_display_title_arc = Arc::from(self.cached_display_title.as_str());
+        }
     }
 }
 
@@ -3017,6 +3021,7 @@ fn sync_v2_windows(
                     title: sn.title.clone(),
                     app_id: sn.app_id.clone(),
                     cached_display_title: String::new(),
+                    cached_display_title_arc: Arc::from(""),
                     cached_title_src: String::new(),
                     cached_app_id_src: String::new(),
                     cached_local_win_id: 0,
@@ -3036,6 +3041,7 @@ fn sync_v2_windows(
                     told_place: None,
                     window_state: None,
                 };
+                hw.refresh_display_title();
                 hw.set_min_size(sn.min_size, work_w, work_h);
                 if is_overlay
                     && let (Some((px, py)), Some(anc)) = (parent_picture, sn.anchor)
@@ -3242,7 +3248,7 @@ struct V2FrameSnapshot {
     rect_h: f32,
     least_w: f32,
     least_h: f32,
-    display_title: String,
+    display_title: Arc<str>,
     bitmap: Option<ImageBitmap>,
 }
 
@@ -3254,31 +3260,26 @@ static V2_VISIBLE_SCRATCH: SpinMutex<Vec<V2FrameSnapshot>> = SpinMutex::new(Vec:
 pub fn V2Windows(revision: u64, shared: Rc<RefCell<UiShared>>) {
     let _ = revision;
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
-    let mut wins = core::mem::take(&mut *V2_VISIBLE_SCRATCH.lock());
-    wins.clear();
-    let (focused_id, layout_rev) = {
+    let (mut wins, focused_id, layout_rev) = {
         let st = V2_HOST_WINDOWS.lock();
         if st.windows.iter().all(|w| w.is_hidden(rec_binding)) {
-            drop(st);
-            if wins.capacity() <= 64 {
-                let mut scratch = V2_VISIBLE_SCRATCH.lock();
-                if scratch.capacity() < wins.capacity() {
-                    *scratch = wins;
-                }
-            }
             return;
         }
+        let mut wins = core::mem::take(&mut *V2_VISIBLE_SCRATCH.lock());
+        wins.clear();
         wins.reserve(st.windows.len());
         for w in &st.windows {
             if !w.is_hidden(rec_binding) {
                 let (pos_x, pos_y) = w.screen_pos();
                 let (least_w, least_h) = w.least();
-                let display_title = if !w.cached_display_title.is_empty() {
-                    w.cached_display_title.clone()
+                let display_title = if !w.cached_display_title_arc.is_empty() {
+                    Arc::clone(&w.cached_display_title_arc)
+                } else if !w.cached_display_title.is_empty() {
+                    Arc::from(w.cached_display_title.as_str())
                 } else {
                     let mut dt = String::new();
                     resolve_v2_display_title_into(&w.title, &w.app_id, w.local_win_id, &mut dt);
-                    dt
+                    Arc::from(dt.as_str())
                 };
                 wins.push(V2FrameSnapshot {
                     host_id: w.host_id,
@@ -3299,7 +3300,7 @@ pub fn V2Windows(revision: u64, shared: Rc<RefCell<UiShared>>) {
                 });
             }
         }
-        (st.focused, st.layout_rev)
+        (wins, st.focused, st.layout_rev)
     };
     for win in wins.drain(..) {
         let hid = win.host_id;
@@ -3393,7 +3394,7 @@ fn V2GuestWindowFrame(
         let zoom_opt = win.resizable.then(|| zoom.clone());
         let sh_close = Rc::clone(&shared);
         Bar {
-            title: win.display_title.clone(),
+            title: String::from(win.display_title.as_ref()),
             detail: String::new(),
             active,
             maximized,
@@ -3428,7 +3429,7 @@ fn V2GuestWindowFrame(
             ResizeEdges(win_state);
         }
     });
-    WindowSurface(win.display_title, win_state, setup, body);
+    WindowSurface(String::from(win.display_title.as_ref()), win_state, setup, body);
 }
 
 /// The place of a guest picture in a window of `size` points. A picture with the pixels of the screen

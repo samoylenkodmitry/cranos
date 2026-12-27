@@ -834,10 +834,6 @@ impl DoubleBufferedTarget {
         self.flips += 1;
     }
 
-    pub fn flip(&mut self, present_gop: bool) -> Result<Option<crate::nvgpu_ui::PresentStats>, String> {
-        self.flip_paced(present_gop, false)
-    }
-
     pub fn flip_paced(&mut self, present_gop: bool, pace_vsync: bool) -> Result<Option<crate::nvgpu_ui::PresentStats>, String> {
         let completed = self.back_idx;
         if !present_gop {

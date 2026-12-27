@@ -6,6 +6,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::kernel_audio_acpi_native_hotpath::{
+    extract_http_body_in_place, parse_http_response_head, truncate_utf8_chars_prefix,
+};
 use cranos_runtime::kernel_aux_hotpath::{
     SearchResultView, contains_ascii_ignore_case, extract_html_attr_into, html_to_markdown_into,
     strip_tags_plain_into, write_search_results_json_into, write_search_results_text_into,
@@ -109,81 +112,53 @@ pub async fn fetch_url_async(
 ) -> Result<HttpResponse, String> {
     let max_raw = max_bytes.clamp(1024, 512 * 1024);
     let mut current = String::from(url.trim());
-    let mut next_url = String::new();
-    let mut req = String::new();
+    let mut next_url = String::with_capacity(128);
+    let mut req = String::with_capacity(256);
     for _hop in 0..=4 {
         let pu = parse_http_url(&current).map_err(|err| {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(48 + current.len());
             write_http_url_error_into(err, &current, &mut msg);
             msg
         })?;
         let ip = net::dns_resolve_async(pu.host).await.map_err(|e| {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(48 + pu.host.len() + e.len());
             write_web_dns_err_into(pu.host, &e, &mut msg);
             msg
         })?;
         write_http_get_request_into(pu.path, pu.host, &mut req);
-        let raw = if pu.https {
+        let mut raw = if pu.https {
             tls::https_exchange_async(ip, pu.host, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms).await?
         } else {
             http_plain_exchange_async(ip, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms).await?
         };
-        let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            let mut msg = String::new();
+        let Some(head) = parse_http_response_head(&raw) else {
+            let mut msg = String::with_capacity(32 + current.len());
             write_storage_text_parts_into("malformed HTTP response from ", &current, "", &mut msg);
             return Err(msg);
         };
-        let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
-        let mut lines = hdr_str.lines();
-        let status_line = lines.next().unwrap_or("");
-        let status = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-
-        let mut location: Option<&str> = None;
-        let mut content_type = String::new();
-        let mut chunked = false;
-        let mut content_len: Option<usize> = None;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let kl = k.trim();
-                let vv = v.trim();
-                if kl.eq_ignore_ascii_case("location") {
-                    location = Some(vv);
-                } else if kl.eq_ignore_ascii_case("content-type") {
-                    content_type.clear();
-                    content_type.push_str(vv);
-                } else if kl.eq_ignore_ascii_case("transfer-encoding")
-                    && contains_ascii_ignore_case(vv, "chunked")
-                {
-                    chunked = true;
-                } else if kl.eq_ignore_ascii_case("content-length") {
-                    content_len = vv.parse::<usize>().ok();
-                }
-            }
-        }
-
+        let status = head.status;
         if matches!(status, 301 | 302 | 303 | 307 | 308)
-            && let Some(loc) = location
+            && let Some(loc) = head.location
         {
             resolve_http_redirect_into(&pu, loc, &mut next_url);
             core::mem::swap(&mut current, &mut next_url);
             continue;
         }
+        let content_type = head.content_type.map(String::from).unwrap_or_default();
+        let body_offset = head.body_offset;
+        let chunked = head.chunked;
+        let content_len = head.content_len;
 
-        let body_raw = &raw[hdr_end + 4..];
-        let mut body = if chunked {
-            decode_chunked(body_raw)
-        } else if let Some(cl) = content_len {
-            body_raw[..cl.min(body_raw.len())].to_vec()
+        let body = if chunked {
+            let mut dec = decode_chunked(&raw[body_offset..]);
+            if dec.len() > max_raw {
+                dec.truncate(max_raw);
+            }
+            dec
         } else {
-            body_raw.to_vec()
+            extract_http_body_in_place(&mut raw, body_offset, content_len, max_raw);
+            raw
         };
-        if body.len() > max_raw {
-            body.truncate(max_raw);
-        }
         return Ok(HttpResponse {
             status,
             final_url: current,
@@ -482,7 +457,7 @@ pub async fn web_fetch_markdown_async(
     let body = if is_html {
         html_to_markdown(&raw_text, lim)
     } else {
-        raw_text.chars().take(lim).collect()
+        String::from(truncate_utf8_chars_prefix(&raw_text, lim))
     };
     Ok((resp.status, resp.final_url, body))
 }

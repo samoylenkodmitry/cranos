@@ -2,22 +2,26 @@
 //! owner-authorized autonomous policy gate (`GET /drivers/policy/status`,
 //! `POST /drivers/policy/evaluate`, `POST /drivers/policy/selftest`).
 
-use alloc::format;
 use alloc::string::String;
 
 use cranos_runtime::boot_driver_guard::{
-    AdmissionOperation, AdmissionRequest, BOOT_DRIVER_GUARD_ABI_VERSION, BootCriticalRegistry,
-    BootGuardSelftestReport, DriverAdmissionGuard, KernelBootGeneration, KernelPipelineState,
-    OwnerAuthorization, PciBdf, PciDeviceDescriptor, PlatformDeviceRole, TestReceiptPayload,
-    VerifiedTestReceipt, run_selftest,
+    AdmissionRequest, BOOT_DRIVER_GUARD_ABI_VERSION, BootCriticalRegistry, BootGuardSelftestReport,
+    DriverAdmissionGuard, KernelPipelineState, OwnerAuthorization, PciBdf, PciDeviceDescriptor,
+    PlatformDeviceRole, TestReceiptPayload, VerifiedTestReceipt, run_selftest,
+};
+use cranos_runtime::kernel_audio_acpi_native_hotpath::{
+    parse_boot_guard_generation, parse_boot_guard_operation, parse_boot_guard_platform_role,
+    write_unsupported_operation_err_into,
 };
 use cranos_runtime::kernel_policy_endpoints_hotpath::{
     BootGuardHardwareView, parse_hex_32, write_boot_driver_guard_eval_json_into,
     write_boot_driver_guard_selftest_json_into, write_boot_driver_guard_status_json_into,
 };
+use cranos_runtime::tool_json_hotpath::{
+    extract_json_bool, extract_json_str_cow, extract_json_u64,
+};
 
 use crate::sync::SpinMutex;
-use crate::tools::{extract_json_bool, extract_json_str, extract_json_u64};
 
 const DEFAULT_OWNER_SESSION_SECRET: [u8; 32] = [0x63; 32];
 const DEFAULT_VERIFIER_SECRET: [u8; 32] = [0x36; 32];
@@ -55,38 +59,6 @@ impl BootDriverGuardState {
 }
 
 static STATE: SpinMutex<BootDriverGuardState> = SpinMutex::new(BootDriverGuardState::new());
-
-fn parse_operation(name: &str) -> Option<AdmissionOperation> {
-    match name {
-        "driver.trial" => Some(AdmissionOperation::DriverTrial),
-        "driver.install" => Some(AdmissionOperation::DriverInstall),
-        "kernel.trial" => Some(AdmissionOperation::KernelTrial),
-        "kernel.promote" => Some(AdmissionOperation::KernelPromote),
-        _ => None,
-    }
-}
-
-fn parse_platform_role(name: &str) -> PlatformDeviceRole {
-    match name {
-        "boot_volume_host" => PlatformDeviceRole::BootVolumeHost,
-        "esp_or_recovery_host" => PlatformDeviceRole::EspOrRecoveryHost,
-        "iommu_hardware" => PlatformDeviceRole::IommuHardware,
-        "hardware_watchdog" => PlatformDeviceRole::HardwareWatchdog,
-        "platform_interrupt_fabric" => PlatformDeviceRole::PlatformInterruptFabric,
-        "secondary_data_storage" => PlatformDeviceRole::SecondaryDataStorage,
-        "discrete_accelerator" => PlatformDeviceRole::DiscreteAccelerator,
-        "hot_pluggable_usb_peripheral" => PlatformDeviceRole::HotPluggableUsbPeripheral,
-        _ => PlatformDeviceRole::General,
-    }
-}
-
-fn parse_generation(name: &str) -> KernelBootGeneration {
-    match name {
-        "candidate" | "B" | "b" => KernelBootGeneration::Candidate,
-        "recovery" | "R" | "r" => KernelBootGeneration::Recovery,
-        _ => KernelBootGeneration::Stable,
-    }
-}
 
 /// JSON telemetry payload for `GET /drivers/policy/status`.
 pub fn status_json() -> String {
@@ -132,10 +104,13 @@ pub fn status_json() -> String {
 /// Evaluate a JSON admission request against the live boot-driver safety envelope for
 /// `POST /drivers/policy/evaluate`.
 pub fn evaluate_json(body: &str) -> Result<String, String> {
-    let op_str = extract_json_str(body, "operation")
+    let op_str = extract_json_str_cow(body, "operation")
         .ok_or_else(|| String::from("missing field 'operation'"))?;
-    let operation =
-        parse_operation(&op_str).ok_or_else(|| format!("unsupported operation '{op_str}'"))?;
+    let operation = parse_boot_guard_operation(&op_str).ok_or_else(|| {
+        let mut msg = String::with_capacity(24 + op_str.len());
+        write_unsupported_operation_err_into(&mut msg, &op_str);
+        msg
+    })?;
 
     let bus = u8::try_from(extract_json_u64(body, "bus").unwrap_or(0))
         .map_err(|_| String::from("invalid PCI bus"))?;
@@ -156,9 +131,9 @@ pub fn evaluate_json(body: &str) -> Result<String, String> {
     let prog_if = u8::try_from(extract_json_u64(body, "prog_if").unwrap_or(0))
         .map_err(|_| String::from("invalid prog_if"))?;
     let dma_capable = extract_json_bool(body, "dma_capable").unwrap_or(true);
-    let platform_role = extract_json_str(body, "platform_role")
+    let platform_role = extract_json_str_cow(body, "platform_role")
         .as_deref()
-        .map(parse_platform_role)
+        .map(parse_boot_guard_platform_role)
         .unwrap_or(PlatformDeviceRole::General);
 
     let device = PciDeviceDescriptor {
@@ -172,10 +147,10 @@ pub fn evaluate_json(body: &str) -> Result<String, String> {
         platform_role,
     };
 
-    let artifact_sha256 = extract_json_str(body, "artifact_sha256")
+    let artifact_sha256 = extract_json_str_cow(body, "artifact_sha256")
         .and_then(|s| parse_hex_32(&s))
         .unwrap_or([0u8; 32]);
-    let source_sha256 = extract_json_str(body, "source_sha256")
+    let source_sha256 = extract_json_str_cow(body, "source_sha256")
         .and_then(|s| parse_hex_32(&s))
         .unwrap_or([0u8; 32]);
     let abi_version =
@@ -188,10 +163,10 @@ pub fn evaluate_json(body: &str) -> Result<String, String> {
     let iommu_available = crate::iommu::hw_present() && crate::iommu::pci_isolatable();
     let active_slot = crate::boot_slots::active_slot_label();
     let pipeline = KernelPipelineState {
-        active_generation: extract_json_str(body, "active_generation")
+        active_generation: extract_json_str_cow(body, "active_generation")
             .as_deref()
-            .map(parse_generation)
-            .unwrap_or_else(|| parse_generation(active_slot)),
+            .map(parse_boot_guard_generation)
+            .unwrap_or_else(|| parse_boot_guard_generation(active_slot)),
         candidate_armed: extract_json_bool(body, "candidate_armed").unwrap_or(false),
         stable_intact: extract_json_bool(body, "stable_intact")
             .unwrap_or_else(crate::boot_slots::mounted),
@@ -204,7 +179,7 @@ pub fn evaluate_json(body: &str) -> Result<String, String> {
             && extract_json_bool(body, "iommu_active_for_target").unwrap_or(false),
     };
 
-    let test_receipt = extract_json_str(body, "receipt_hash")
+    let test_receipt = extract_json_str_cow(body, "receipt_hash")
         .and_then(|s| parse_hex_32(&s))
         .map(|receipt_hash| VerifiedTestReceipt {
             payload: TestReceiptPayload {
@@ -232,7 +207,7 @@ pub fn evaluate_json(body: &str) -> Result<String, String> {
             receipt_hash,
         });
 
-    let owner_auth = extract_json_str(body, "owner_auth_tag")
+    let owner_auth = extract_json_str_cow(body, "owner_auth_tag")
         .and_then(|s| parse_hex_32(&s))
         .map(|tag_sha256| OwnerAuthorization {
             nonce: extract_json_u64(body, "owner_auth_nonce").unwrap_or(0),

@@ -77,6 +77,12 @@ pub const MAX_HTTP_REQUEST_BYTES: usize = 32 * 1024;
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 48 * 1024;
 /// Maximum byte capacity of one `ScopedStorage` handle.
 pub const MAX_STORAGE_OBJECT_BYTES: usize = 56 * 1024;
+/// Maximum total bytes allowed inside one `ScopedStorageNamespace` capability.
+pub const MAX_STORAGE_NAMESPACE_BYTES: usize = 256 * 1024;
+/// Maximum key count allowed per `ScopedStorageNamespace`.
+pub const MAX_STORAGE_NAMESPACE_KEYS: usize = MAX_PREFS_NAMESPACE_KEYS;
+/// Maximum simultaneously stored `ScopedStorageNamespace` namespaces.
+pub const MAX_STORAGE_NAMESPACES: usize = MAX_PREFS_NAMESPACES;
 
 /// Maximum capability grants held concurrently by one process.
 pub const MAX_GRANTS_PER_PROCESS: usize = 64;
@@ -114,6 +120,10 @@ const OP_STORAGE_STAT: u16 = 1;
 const OP_STORAGE_READ: u16 = 2;
 const OP_STORAGE_WRITE: u16 = 3;
 const OP_STORAGE_TRUNCATE: u16 = 4;
+const OP_STORAGE_NS_READ: u16 = 5;
+const OP_STORAGE_NS_WRITE: u16 = 6;
+const OP_STORAGE_NS_DELETE: u16 = 7;
+const OP_STORAGE_NS_LIST: u16 = 8;
 
 /// Capability domain selector for Ring-3 service IPC.
 #[repr(u16)]
@@ -374,6 +384,22 @@ pub enum ServiceRequest {
         handle_id: u64,
         new_len: u32,
     },
+    StorageNsRead {
+        namespace: String,
+        key: String,
+    },
+    StorageNsWrite {
+        namespace: String,
+        key: String,
+        data: Vec<u8>,
+    },
+    StorageNsDelete {
+        namespace: String,
+        key: String,
+    },
+    StorageNsList {
+        namespace: String,
+    },
 }
 
 /// Exact encoded wire byte length for `req`.
@@ -456,6 +482,18 @@ pub fn encoded_request_ref_len(req: &ServiceRequestRef<'_>) -> Result<usize, Ipc
         ServiceRequestRef::StorageWrite { data, .. } => {
             12usize.saturating_add(checked_len32_field(data.len())?)
         }
+        ServiceRequestRef::StorageNsRead { namespace, key }
+        | ServiceRequestRef::StorageNsDelete { namespace, key } => {
+            checked_len16_field(namespace.len())?.saturating_add(checked_len16_field(key.len())?)
+        }
+        ServiceRequestRef::StorageNsWrite {
+            namespace,
+            key,
+            data,
+        } => checked_len16_field(namespace.len())?
+            .saturating_add(checked_len16_field(key.len())?)
+            .saturating_add(checked_len32_field(data.len())?),
+        ServiceRequestRef::StorageNsList { namespace } => checked_len16_field(namespace.len())?,
     };
     if payload_len > SERVICE_IPC_MAX_PAYLOAD {
         return Err(IpcCodecError::PayloadTooLarge(payload_len));
@@ -492,6 +530,10 @@ fn encoded_response_ref_len(resp: &ServiceResponseRef<'_>) -> Result<usize, IpcC
                 .saturating_add(checked_len32_field(body.len())?)
         }
         ServiceResponseRef::StorageInfo { .. } => 17,
+        ServiceResponseRef::StorageBlob(None) => 1,
+        ServiceResponseRef::StorageBlob(Some(b)) => {
+            1usize.saturating_add(checked_len32_field(b.len())?)
+        }
     };
     if payload_len > SERVICE_IPC_MAX_PAYLOAD {
         return Err(IpcCodecError::PayloadTooLarge(payload_len));
@@ -535,6 +577,10 @@ fn encoded_response_len(resp: &ServiceResponse) -> Result<usize, IpcCodecError> 
             n.saturating_add(checked_len32_field(body.len())?)
         }
         ServiceResponse::StorageInfo { .. } => 17,
+        ServiceResponse::StorageBlob(None) => 1,
+        ServiceResponse::StorageBlob(Some(b)) => {
+            1usize.saturating_add(checked_len32_field(b.len())?)
+        }
     };
     if payload_len > SERVICE_IPC_MAX_PAYLOAD {
         return Err(IpcCodecError::PayloadTooLarge(payload_len));
@@ -760,6 +806,22 @@ pub enum ServiceRequestRef<'a> {
         handle_id: u64,
         new_len: u32,
     },
+    StorageNsRead {
+        namespace: &'a str,
+        key: &'a str,
+    },
+    StorageNsWrite {
+        namespace: &'a str,
+        key: &'a str,
+        data: &'a [u8],
+    },
+    StorageNsDelete {
+        namespace: &'a str,
+        key: &'a str,
+    },
+    StorageNsList {
+        namespace: &'a str,
+    },
 }
 
 impl<'a> ServiceRequestRef<'a> {
@@ -784,7 +846,11 @@ impl<'a> ServiceRequestRef<'a> {
             Self::StorageStat { .. }
             | Self::StorageRead { .. }
             | Self::StorageWrite { .. }
-            | Self::StorageTruncate { .. } => ServiceKind::ScopedStorage,
+            | Self::StorageTruncate { .. }
+            | Self::StorageNsRead { .. }
+            | Self::StorageNsWrite { .. }
+            | Self::StorageNsDelete { .. }
+            | Self::StorageNsList { .. } => ServiceKind::ScopedStorage,
         }
     }
 
@@ -810,6 +876,10 @@ impl<'a> ServiceRequestRef<'a> {
             Self::StorageRead { .. } => OP_STORAGE_READ,
             Self::StorageWrite { .. } => OP_STORAGE_WRITE,
             Self::StorageTruncate { .. } => OP_STORAGE_TRUNCATE,
+            Self::StorageNsRead { .. } => OP_STORAGE_NS_READ,
+            Self::StorageNsWrite { .. } => OP_STORAGE_NS_WRITE,
+            Self::StorageNsDelete { .. } => OP_STORAGE_NS_DELETE,
+            Self::StorageNsList { .. } => OP_STORAGE_NS_LIST,
         }
     }
 
@@ -918,6 +988,26 @@ impl<'a> ServiceRequestRef<'a> {
                 handle_id: *handle_id,
                 new_len: *new_len,
             },
+            Self::StorageNsRead { namespace, key } => ServiceRequest::StorageNsRead {
+                namespace: String::from(*namespace),
+                key: String::from(*key),
+            },
+            Self::StorageNsWrite {
+                namespace,
+                key,
+                data,
+            } => ServiceRequest::StorageNsWrite {
+                namespace: String::from(*namespace),
+                key: String::from(*key),
+                data: data.to_vec(),
+            },
+            Self::StorageNsDelete { namespace, key } => ServiceRequest::StorageNsDelete {
+                namespace: String::from(*namespace),
+                key: String::from(*key),
+            },
+            Self::StorageNsList { namespace } => ServiceRequest::StorageNsList {
+                namespace: String::from(*namespace),
+            },
         }
     }
 }
@@ -955,6 +1045,7 @@ pub enum ServiceResponseRef<'a> {
         capacity: u64,
         writable: bool,
     },
+    StorageBlob(Option<&'a [u8]>),
 }
 
 impl<'a> ServiceResponseRef<'a> {
@@ -1015,6 +1106,7 @@ impl<'a> ServiceResponseRef<'a> {
                 capacity: *capacity,
                 writable: *writable,
             },
+            Self::StorageBlob(b) => ServiceResponse::StorageBlob(b.map(<[u8]>::to_vec)),
         }
     }
 }
@@ -1119,6 +1211,22 @@ impl ServiceRequest {
                 handle_id: *handle_id,
                 new_len: *new_len,
             },
+            Self::StorageNsRead { namespace, key } => {
+                ServiceRequestRef::StorageNsRead { namespace, key }
+            }
+            Self::StorageNsWrite {
+                namespace,
+                key,
+                data,
+            } => ServiceRequestRef::StorageNsWrite {
+                namespace,
+                key,
+                data,
+            },
+            Self::StorageNsDelete { namespace, key } => {
+                ServiceRequestRef::StorageNsDelete { namespace, key }
+            }
+            Self::StorageNsList { namespace } => ServiceRequestRef::StorageNsList { namespace },
         }
     }
 
@@ -1143,7 +1251,11 @@ impl ServiceRequest {
             Self::StorageStat { .. }
             | Self::StorageRead { .. }
             | Self::StorageWrite { .. }
-            | Self::StorageTruncate { .. } => ServiceKind::ScopedStorage,
+            | Self::StorageTruncate { .. }
+            | Self::StorageNsRead { .. }
+            | Self::StorageNsWrite { .. }
+            | Self::StorageNsDelete { .. }
+            | Self::StorageNsList { .. } => ServiceKind::ScopedStorage,
         }
     }
 
@@ -1169,6 +1281,10 @@ impl ServiceRequest {
             Self::StorageRead { .. } => OP_STORAGE_READ,
             Self::StorageWrite { .. } => OP_STORAGE_WRITE,
             Self::StorageTruncate { .. } => OP_STORAGE_TRUNCATE,
+            Self::StorageNsRead { .. } => OP_STORAGE_NS_READ,
+            Self::StorageNsWrite { .. } => OP_STORAGE_NS_WRITE,
+            Self::StorageNsDelete { .. } => OP_STORAGE_NS_DELETE,
+            Self::StorageNsList { .. } => OP_STORAGE_NS_LIST,
         }
     }
 }
@@ -1206,6 +1322,7 @@ pub enum ServiceResponse {
         capacity: u64,
         writable: bool,
     },
+    StorageBlob(Option<Vec<u8>>),
 }
 
 trait FrameSink {
@@ -1644,6 +1761,23 @@ fn encode_request_ref_payload<S: FrameSink>(
             sink.write_u64(*handle_id)?;
             sink.write_u32(*new_len)?;
         }
+        ServiceRequestRef::StorageNsRead { namespace, key }
+        | ServiceRequestRef::StorageNsDelete { namespace, key } => {
+            sink.write_len16_str(namespace)?;
+            sink.write_len16_str(key)?;
+        }
+        ServiceRequestRef::StorageNsWrite {
+            namespace,
+            key,
+            data,
+        } => {
+            sink.write_len16_str(namespace)?;
+            sink.write_len16_str(key)?;
+            sink.write_len32_bytes(data)?;
+        }
+        ServiceRequestRef::StorageNsList { namespace } => {
+            sink.write_len16_str(namespace)?;
+        }
     }
     Ok(())
 }
@@ -1726,6 +1860,13 @@ fn encode_response_payload<S: FrameSink>(
             sink.write_u64(*capacity)?;
             sink.write_bool(*writable)?;
         }
+        ServiceResponse::StorageBlob(None) => {
+            sink.write_u8(0)?;
+        }
+        ServiceResponse::StorageBlob(Some(bytes)) => {
+            sink.write_u8(1)?;
+            sink.write_len32_bytes(bytes)?;
+        }
     }
     Ok(())
 }
@@ -1801,6 +1942,13 @@ fn encode_response_ref_payload<S: FrameSink>(
             sink.write_u64(*size)?;
             sink.write_u64(*capacity)?;
             sink.write_bool(*writable)?;
+        }
+        ServiceResponseRef::StorageBlob(None) => {
+            sink.write_u8(0)?;
+        }
+        ServiceResponseRef::StorageBlob(Some(bytes)) => {
+            sink.write_u8(1)?;
+            sink.write_len32_bytes(bytes)?;
         }
     }
     Ok(())
@@ -2060,6 +2208,22 @@ pub fn decode_request_ref(raw: &[u8]) -> Result<(u64, ServiceRequestRef<'_>), Ip
             handle_id: r.read_u64()?,
             new_len: r.read_u32()?,
         },
+        (ServiceKind::ScopedStorage, OP_STORAGE_NS_READ) => ServiceRequestRef::StorageNsRead {
+            namespace: r.read_len16_str_ref(MAX_PREFS_NAMESPACE_LEN)?,
+            key: r.read_len16_str_ref(MAX_PREFS_KEY_LEN)?,
+        },
+        (ServiceKind::ScopedStorage, OP_STORAGE_NS_WRITE) => ServiceRequestRef::StorageNsWrite {
+            namespace: r.read_len16_str_ref(MAX_PREFS_NAMESPACE_LEN)?,
+            key: r.read_len16_str_ref(MAX_PREFS_KEY_LEN)?,
+            data: r.read_len32_bytes_ref(SERVICE_IPC_MAX_PAYLOAD)?,
+        },
+        (ServiceKind::ScopedStorage, OP_STORAGE_NS_DELETE) => ServiceRequestRef::StorageNsDelete {
+            namespace: r.read_len16_str_ref(MAX_PREFS_NAMESPACE_LEN)?,
+            key: r.read_len16_str_ref(MAX_PREFS_KEY_LEN)?,
+        },
+        (ServiceKind::ScopedStorage, OP_STORAGE_NS_LIST) => ServiceRequestRef::StorageNsList {
+            namespace: r.read_len16_str_ref(MAX_PREFS_NAMESPACE_LEN)?,
+        },
         (kind, op) => return Err(IpcCodecError::UnsupportedOp { kind, op }),
     };
     r.finish()?;
@@ -2306,14 +2470,18 @@ pub fn decode_response_ref(
             )),
             _ => return Err(IpcCodecError::MalformedPayload),
         },
-        (ServiceKind::Preferences, OP_PREFS_KEYS) => {
+        (ServiceKind::Preferences, OP_PREFS_KEYS)
+        | (ServiceKind::ScopedStorage, OP_STORAGE_NS_LIST) => {
             ServiceResponseRef::PreferencesKeys(r.read_pref_keys_ref()?)
         }
         (ServiceKind::Preferences, OP_PREFS_SET | OP_PREFS_REMOVE)
         | (ServiceKind::AudioPlayback, OP_AUDIO_CLOSE)
         | (ServiceKind::MicStream, OP_MIC_CLOSE)
         | (ServiceKind::CameraLease, OP_CAM_RELEASE_FRAME | OP_CAM_RELEASE_LEASE)
-        | (ServiceKind::ScopedStorage, OP_STORAGE_TRUNCATE) => ServiceResponseRef::Ack,
+        | (
+            ServiceKind::ScopedStorage,
+            OP_STORAGE_TRUNCATE | OP_STORAGE_NS_WRITE | OP_STORAGE_NS_DELETE,
+        ) => ServiceResponseRef::Ack,
         (ServiceKind::AudioPlayback, OP_AUDIO_OPEN) | (ServiceKind::MicStream, OP_MIC_OPEN) => {
             ServiceResponseRef::StreamOpened {
                 lease_id: r.read_u64()?,
@@ -2351,6 +2519,13 @@ pub fn decode_response_ref(
             size: r.read_u64()?,
             capacity: r.read_u64()?,
             writable: r.read_bool()?,
+        },
+        (ServiceKind::ScopedStorage, OP_STORAGE_NS_READ) => match r.read_u8()? {
+            0 => ServiceResponseRef::StorageBlob(None),
+            1 => ServiceResponseRef::StorageBlob(Some(
+                r.read_len32_bytes_ref(SERVICE_IPC_MAX_PAYLOAD)?,
+            )),
+            _ => return Err(IpcCodecError::MalformedPayload),
         },
         (kind, op) => return Err(IpcCodecError::UnsupportedOp { kind, op }),
     };
@@ -2401,7 +2576,14 @@ const fn is_valid_op(kind: ServiceKind, op: u16) -> bool {
         ) | (ServiceKind::TlsHttp, OP_TLS_HTTP_REQUEST)
             | (
                 ServiceKind::ScopedStorage,
-                OP_STORAGE_STAT | OP_STORAGE_READ | OP_STORAGE_WRITE | OP_STORAGE_TRUNCATE
+                OP_STORAGE_STAT
+                    | OP_STORAGE_READ
+                    | OP_STORAGE_WRITE
+                    | OP_STORAGE_TRUNCATE
+                    | OP_STORAGE_NS_READ
+                    | OP_STORAGE_NS_WRITE
+                    | OP_STORAGE_NS_DELETE
+                    | OP_STORAGE_NS_LIST
             )
     )
 }
@@ -2479,8 +2661,16 @@ const fn response_ref_matches_op(
             ServiceResponseRef::BytesTransferred(_)
         ) | (
             ServiceKind::ScopedStorage,
-            OP_STORAGE_TRUNCATE,
+            OP_STORAGE_TRUNCATE | OP_STORAGE_NS_WRITE | OP_STORAGE_NS_DELETE,
             ServiceResponseRef::Ack
+        ) | (
+            ServiceKind::ScopedStorage,
+            OP_STORAGE_NS_READ,
+            ServiceResponseRef::StorageBlob(_)
+        ) | (
+            ServiceKind::ScopedStorage,
+            OP_STORAGE_NS_LIST,
+            ServiceResponseRef::PreferencesKeys(_)
         )
     )
 }
@@ -2558,8 +2748,18 @@ const fn response_matches_op(kind: ServiceKind, op: u16, resp: &ServiceResponse)
             )
             | (
                 ServiceKind::ScopedStorage,
-                OP_STORAGE_TRUNCATE,
+                OP_STORAGE_TRUNCATE | OP_STORAGE_NS_WRITE | OP_STORAGE_NS_DELETE,
                 ServiceResponse::Ack
+            )
+            | (
+                ServiceKind::ScopedStorage,
+                OP_STORAGE_NS_READ,
+                ServiceResponse::StorageBlob(_)
+            )
+            | (
+                ServiceKind::ScopedStorage,
+                OP_STORAGE_NS_LIST,
+                ServiceResponse::PreferencesKeys(_)
             )
     )
 }
@@ -2608,9 +2808,28 @@ pub enum ServiceCapability {
         allow_write: bool,
         initial_data: Vec<u8>,
     },
+    ScopedStorageNamespace {
+        namespace: String,
+        max_bytes: usize,
+        max_keys: usize,
+        allow_write: bool,
+    },
 }
 
-/// Single captured camera frame returned to an authorized [`CameraLease`] holder.
+/// Authorized outbound TLS HTTP request validated by [`ServiceBroker`] for lock-free async execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorizedTlsHttp {
+    pub req_id: u64,
+    pub method: HttpMethod,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub max_response_bytes: usize,
+}
+
+/// Single captured camera frame returned to an authorized [`ServiceCapability::CameraLease`] holder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraFrame {
     pub width: u32,
@@ -2628,6 +2847,16 @@ pub struct TlsHttpReply {
 
 /// Pluggable host/device backend invoked by [`ServiceBroker`] after capability checks pass.
 pub trait ServiceProvider {
+    fn on_audio_open(
+        &mut self,
+        _proc_id: u64,
+        _lease_id: u64,
+        _sample_rate_hz: u32,
+        _channels: u8,
+    ) -> Result<(), i64> {
+        Ok(())
+    }
+
     fn on_audio_write(
         &mut self,
         _proc_id: u64,
@@ -2641,11 +2870,26 @@ pub trait ServiceProvider {
 
     fn on_audio_close(&mut self, _proc_id: u64, _lease_id: u64) {}
 
+    fn on_mic_open(&mut self, _proc_id: u64, _lease_id: u64) -> Result<(), i64> {
+        Ok(())
+    }
+
     fn on_mic_fill(
         &mut self,
         _proc_id: u64,
         _lease_id: u64,
         _buf: &mut MicBuffer,
+    ) -> Result<(), i64> {
+        Ok(())
+    }
+
+    fn on_mic_close(&mut self, _proc_id: u64, _lease_id: u64) {}
+
+    fn on_camera_lease_acquired(
+        &mut self,
+        _proc_id: u64,
+        _lease_id: u64,
+        _device_id: u32,
     ) -> Result<(), i64> {
         Ok(())
     }
@@ -2785,6 +3029,25 @@ enum NormalizedCapability {
         allow_write_methods: bool,
     },
     ScopedStorage,
+    ScopedStorageNamespace {
+        namespace: String,
+        max_bytes: usize,
+        max_keys: usize,
+        allow_write: bool,
+    },
+}
+
+impl NormalizedCapability {
+    const fn kind(&self) -> ServiceKind {
+        match self {
+            Self::Preferences { .. } => ServiceKind::Preferences,
+            Self::AudioPlayback { .. } => ServiceKind::AudioPlayback,
+            Self::MicStream { .. } => ServiceKind::MicStream,
+            Self::CameraLease { .. } => ServiceKind::CameraLease,
+            Self::TlsHttp { .. } => ServiceKind::TlsHttp,
+            Self::ScopedStorage | Self::ScopedStorageNamespace { .. } => ServiceKind::ScopedStorage,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2796,6 +3059,12 @@ struct ActiveGrant {
 #[derive(Default)]
 struct ScopedPrefsNamespace {
     entries: BTreeMap<String, String>,
+    total_bytes: usize,
+}
+
+#[derive(Default)]
+struct ScopedBlobNamespace {
+    entries: BTreeMap<String, Vec<u8>>,
     total_bytes: usize,
 }
 
@@ -2938,6 +3207,7 @@ pub struct ServiceBroker {
     recycled_camera_bufs: Vec<Vec<u8>>,
     tls_reply_scratch: TlsHttpReply,
     storage_objects: SortedSmallMap<u64, ScopedStorageState>,
+    storage_namespaces: BTreeMap<String, ScopedBlobNamespace>,
     requests_handled: u64,
     unauthorized_attempts: u64,
     grants_issued: u64,
@@ -2973,6 +3243,7 @@ impl ServiceBroker {
                 body: Vec::new(),
             },
             storage_objects: SortedSmallMap::new(),
+            storage_namespaces: BTreeMap::new(),
             requests_handled: 0,
             unauthorized_attempts: 0,
             grants_issued: 0,
@@ -3190,6 +3461,44 @@ impl ServiceBroker {
                     }),
                 ))
             }
+            ServiceCapability::ScopedStorageNamespace {
+                namespace,
+                max_bytes,
+                max_keys,
+                allow_write,
+            } => {
+                if !is_valid_namespace(&namespace)
+                    || max_bytes == 0
+                    || max_bytes > MAX_STORAGE_NAMESPACE_BYTES
+                    || max_keys == 0
+                    || max_keys > MAX_STORAGE_NAMESPACE_KEYS
+                {
+                    return Err(EINVAL);
+                }
+                if !self.storage_namespaces.contains_key(&namespace)
+                    && self.storage_namespaces.len() >= MAX_STORAGE_NAMESPACES
+                {
+                    return Err(ENOSPC);
+                }
+                let duplicate = self.proc_grant_ids(proc_id).any(|gid| {
+                    matches!(
+                        self.grants.get(&gid).map(|g| &g.cap),
+                        Some(NormalizedCapability::ScopedStorageNamespace { namespace: ns, .. }) if ns == &namespace
+                    )
+                });
+                if duplicate {
+                    return Err(EEXIST);
+                }
+                Ok((
+                    NormalizedCapability::ScopedStorageNamespace {
+                        namespace,
+                        max_bytes,
+                        max_keys,
+                        allow_write,
+                    },
+                    None,
+                ))
+            }
         }
     }
 
@@ -3238,6 +3547,195 @@ impl ServiceBroker {
         };
         self.reclaim_resources_matching(proc_id, Some(grant_id.0), &mut summary, provider);
         summary
+    }
+
+    /// Revokes every grant of `kind` owned by `proc_id` with [`NoopServiceProvider`].
+    pub fn revoke_domain(&mut self, proc_id: u64, kind: ServiceKind) -> RevocationSummary {
+        let mut provider = NoopServiceProvider;
+        self.revoke_domain_with(proc_id, kind, &mut provider)
+    }
+
+    /// Revokes every grant of `kind` owned by `proc_id` and atomically reclaims all derived
+    /// leases, streams, buffers, and handles while invoking `provider` teardown hooks.
+    pub fn revoke_domain_with(
+        &mut self,
+        proc_id: u64,
+        kind: ServiceKind,
+        provider: &mut dyn ServiceProvider,
+    ) -> RevocationSummary {
+        let mut matching = [0u64; MAX_GRANTS_PER_PROCESS];
+        let mut count = 0usize;
+        for gid in self.proc_grant_ids(proc_id) {
+            if self.grants.get(&gid).is_some_and(|g| g.cap.kind() == kind) && count < matching.len()
+            {
+                matching[count] = gid;
+                count += 1;
+            }
+        }
+        let mut total = RevocationSummary::default();
+        for &gid in &matching[..count] {
+            let sub = self.revoke_grant_with(proc_id, GrantId(gid), provider);
+            total.grants_revoked += sub.grants_revoked;
+            total.audio_streams_closed += sub.audio_streams_closed;
+            total.mic_streams_closed += sub.mic_streams_closed;
+            total.camera_leases_closed += sub.camera_leases_closed;
+            total.camera_frames_reclaimed += sub.camera_frames_reclaimed;
+            total.storage_handles_closed += sub.storage_handles_closed;
+        }
+        total
+    }
+
+    /// Returns `true` when at least one Ring-3 process holds an active microphone stream lease.
+    pub fn has_active_mic_capture(&self) -> bool {
+        !self.mic_streams.is_empty()
+    }
+
+    /// Returns all active microphone lease IDs owned by `proc_id`.
+    pub fn active_mic_leases_for_proc(&self, proc_id: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        for (&id, s) in self.mic_streams.iter() {
+            if s.proc_id == proc_id {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Pushes captured S16LE microphone PCM to every active microphone stream owned by `proc_id`,
+    /// returning the number of streams fed (0 when none are open or after revocation).
+    pub fn push_mic_pcm_for_proc(&mut self, proc_id: u64, pcm: &[u8]) -> usize {
+        let mut fed = 0usize;
+        for (_, stream) in self.mic_streams.0.iter_mut() {
+            if stream.proc_id == proc_id {
+                push_bounded_mic(&mut stream.buffer, stream.buffer_capacity_bytes, pcm);
+                fed += 1;
+            }
+        }
+        fed
+    }
+
+    /// Returns the number of populated scoped-storage binary namespaces.
+    pub fn storage_namespace_count(&self) -> usize {
+        self.storage_namespaces.len()
+    }
+
+    /// Validates an encoded `TlsHttp` request against `proc_id`'s grants without invoking network
+    /// I/O, returning `Ok(Some(AuthorizedTlsHttp))` when authorized or `Ok(None)` when `raw` is
+    /// not a `TlsHttp` frame, or `Err(Result<Vec<u8>, IpcCodecError>)` on codec/policy denial.
+    pub fn prepare_external_tls_http(
+        &mut self,
+        proc_id: u64,
+        raw: &[u8],
+    ) -> Result<Option<AuthorizedTlsHttp>, Result<Vec<u8>, IpcCodecError>> {
+        let (req_id, req) = match decode_request_ref(raw) {
+            Ok(v) => v,
+            Err(err) => return Err(Err(err)),
+        };
+        let ServiceRequestRef::TlsHttpRequest {
+            method,
+            host,
+            port,
+            path,
+            headers,
+            body,
+        } = req
+        else {
+            return Ok(None);
+        };
+        if proc_id == 0 {
+            self.unauthorized_attempts = self.unauthorized_attempts.saturating_add(1);
+            return Err(encode_response_frame(
+                req_id,
+                ServiceKind::TlsHttp,
+                OP_TLS_HTTP_REQUEST,
+                &Err(EACCES),
+            ));
+        }
+        let mut host_buf = [0u8; MAX_HTTP_HOST_LEN];
+        match self.authorize_tls_http_request(
+            proc_id,
+            method,
+            host,
+            port,
+            path,
+            None,
+            headers,
+            body,
+            usize::MAX,
+            &mut host_buf,
+        ) {
+            Ok((norm_host_len, max_response_bytes)) => {
+                let norm_host = match core::str::from_utf8(&host_buf[..norm_host_len]) {
+                    Ok(h) => String::from(h),
+                    Err(_) => {
+                        return Err(encode_response_frame(
+                            req_id,
+                            ServiceKind::TlsHttp,
+                            OP_TLS_HTTP_REQUEST,
+                            &Err(EINVAL),
+                        ));
+                    }
+                };
+                Ok(Some(AuthorizedTlsHttp {
+                    req_id,
+                    method,
+                    host: norm_host,
+                    port,
+                    path: String::from(path),
+                    headers: headers.to_vec(),
+                    body: body.to_vec(),
+                    max_response_bytes,
+                }))
+            }
+            Err(DispatchIntoErr::Errno(e)) => {
+                if e == EACCES {
+                    self.unauthorized_attempts = self.unauthorized_attempts.saturating_add(1);
+                }
+                Err(encode_response_frame(
+                    req_id,
+                    ServiceKind::TlsHttp,
+                    OP_TLS_HTTP_REQUEST,
+                    &Err(e),
+                ))
+            }
+            Err(DispatchIntoErr::Ipc(err)) => Err(Err(err)),
+        }
+    }
+
+    /// Finalizes and encodes a completed external [`AuthorizedTlsHttp`] reply with strict header
+    /// and response-size validation.
+    pub fn finish_external_tls_http(
+        &mut self,
+        req_id: u64,
+        max_response_bytes: usize,
+        outcome: Result<TlsHttpReply, i64>,
+    ) -> Result<Vec<u8>, IpcCodecError> {
+        let final_res = match outcome {
+            Ok(reply) => match validate_tls_reply(&reply, max_response_bytes) {
+                Ok(()) => {
+                    self.requests_handled = self.requests_handled.saturating_add(1);
+                    Ok(ServiceResponse::TlsHttpResponse {
+                        status_code: reply.status_code,
+                        headers: reply.headers,
+                        body: reply.body,
+                    })
+                }
+                Err(DispatchIntoErr::Errno(e)) => Err(e),
+                Err(DispatchIntoErr::Ipc(err)) => return Err(err),
+            },
+            Err(e) => {
+                if e == EACCES {
+                    self.unauthorized_attempts = self.unauthorized_attempts.saturating_add(1);
+                }
+                Err(e)
+            }
+        };
+        encode_response_frame(
+            req_id,
+            ServiceKind::TlsHttp,
+            OP_TLS_HTTP_REQUEST,
+            &final_res,
+        )
     }
 
     /// Atomically revokes every grant, stream lease, camera lease, frame lease, and storage handle
@@ -3313,6 +3811,7 @@ impl ServiceBroker {
                 if let Some(mut stream) = self.mic_streams.remove(&lease_id) {
                     stream.buffer.clear();
                     summary.mic_streams_closed += 1;
+                    provider.on_mic_close(proc_id, lease_id);
                 }
             }
         }
@@ -3594,7 +4093,13 @@ impl ServiceBroker {
                 sample_rate_hz,
                 channels,
             } => {
-                match self.exec_audio_open_checked(proc_id, sample_rate_hz, channels, usize::MAX) {
+                match self.exec_audio_open_checked(
+                    proc_id,
+                    sample_rate_hz,
+                    channels,
+                    provider,
+                    usize::MAX,
+                ) {
                     Ok(resp) => encode_scalar_ok(self, resp, out),
                     Err(DispatchIntoErr::Errno(e)) => encode_err(self, e, out),
                     Err(DispatchIntoErr::Ipc(err)) => {
@@ -3620,7 +4125,7 @@ impl ServiceBroker {
                 }
             }
             ServiceRequestRef::MicOpenStream => {
-                match self.exec_mic_open_checked(proc_id, usize::MAX) {
+                match self.exec_mic_open_checked(proc_id, provider, usize::MAX) {
                     Ok(resp) => encode_scalar_ok(self, resp, out),
                     Err(DispatchIntoErr::Errno(e)) => encode_err(self, e, out),
                     Err(DispatchIntoErr::Ipc(err)) => {
@@ -3679,13 +4184,18 @@ impl ServiceBroker {
                 Ok(())
             }
             ServiceRequestRef::MicCloseStream { lease_id } => {
-                match self.exec_mic_close(proc_id, lease_id) {
+                match self.exec_mic_close(proc_id, lease_id, provider) {
                     Ok(_) => encode_scalar_ok(self, ServiceResponseRef::Ack, out),
                     Err(e) => encode_err(self, e, out),
                 }
             }
             ServiceRequestRef::CameraAcquireLease { device_id } => {
-                match self.exec_camera_acquire_lease_checked(proc_id, device_id, usize::MAX) {
+                match self.exec_camera_acquire_lease_checked(
+                    proc_id,
+                    device_id,
+                    provider,
+                    usize::MAX,
+                ) {
                     Ok(resp) => encode_scalar_ok(self, resp, out),
                     Err(DispatchIntoErr::Errno(e)) => encode_err(self, e, out),
                     Err(DispatchIntoErr::Ipc(err)) => {
@@ -3842,6 +4352,75 @@ impl ServiceBroker {
                     Err(e) => encode_err(self, e, out),
                 }
             }
+            ServiceRequestRef::StorageNsRead { namespace, key } => {
+                match self.lookup_storage_ns_val(proc_id, namespace, key) {
+                    Ok(val) => {
+                        let res = encode_response_ref_vec_into(
+                            req_id,
+                            kind,
+                            op,
+                            &Ok(ServiceResponseRef::StorageBlob(val)),
+                            out,
+                        );
+                        if res.is_ok() {
+                            self.requests_handled = self.requests_handled.saturating_add(1);
+                        }
+                        res
+                    }
+                    Err(e) => encode_err(self, e, out),
+                }
+            }
+            ServiceRequestRef::StorageNsWrite {
+                namespace,
+                key,
+                data,
+            } => match self.exec_storage_ns_write(proc_id, namespace, key, data) {
+                Ok(_) => encode_scalar_ok(self, ServiceResponseRef::Ack, out),
+                Err(e) => encode_err(self, e, out),
+            },
+            ServiceRequestRef::StorageNsDelete { namespace, key } => {
+                match self.exec_storage_ns_delete(proc_id, namespace, key) {
+                    Ok(_) => encode_scalar_ok(self, ServiceResponseRef::Ack, out),
+                    Err(e) => encode_err(self, e, out),
+                }
+            }
+            ServiceRequestRef::StorageNsList { namespace } => {
+                if let Err(e) = self.find_storage_ns_grant(proc_id, namespace) {
+                    return encode_err(self, e, out);
+                }
+                let mut sink = VecRefSink(out);
+                let header = ServiceIpcHeader {
+                    magic: CRANOS_ABI_IPC_MAGIC,
+                    version: CRANOS_ABI_IPC_VERSION,
+                    kind,
+                    op,
+                    flags: SERVICE_IPC_FLAG_RESPONSE,
+                    reserved: 0,
+                    req_id,
+                    status: 0,
+                    payload_len: 0,
+                };
+                if let Err(err) = encode_frame_into_sink(&mut sink, header, |s| {
+                    match self.storage_namespaces.get(namespace) {
+                        Some(ns) => {
+                            if ns.entries.len() > MAX_STORAGE_NAMESPACE_KEYS {
+                                return Err(IpcCodecError::PayloadTooLarge(ns.entries.len()));
+                            }
+                            s.write_u32(ns.entries.len() as u32)?;
+                            for key in ns.entries.keys() {
+                                s.write_len16_str(key)?;
+                            }
+                            Ok(())
+                        }
+                        None => s.write_u32(0),
+                    }
+                }) {
+                    sink.0.clear();
+                    return Err(err);
+                }
+                self.requests_handled = self.requests_handled.saturating_add(1);
+                Ok(())
+            }
         }
     }
 
@@ -3966,6 +4545,27 @@ impl ServiceBroker {
                 ),
                 Err(e) => return self.encode_dispatch_err(req_id, kind, op, e, out),
             },
+            ServiceRequestRef::StorageNsRead { namespace, key } => {
+                match self.lookup_storage_ns_val(proc_id, namespace, key) {
+                    Ok(val) => encode_response_ref_into(
+                        req_id,
+                        kind,
+                        op,
+                        &Ok(ServiceResponseRef::StorageBlob(val)),
+                        out,
+                    ),
+                    Err(e) => return self.encode_dispatch_err(req_id, kind, op, e, out),
+                }
+            }
+            ServiceRequestRef::StorageNsList { namespace } => {
+                match self.write_storage_ns_keys_into(proc_id, req_id, kind, op, namespace, out) {
+                    Ok(len) => Ok(len),
+                    Err(DispatchIntoErr::Ipc(err)) => return Err(err),
+                    Err(DispatchIntoErr::Errno(e)) => {
+                        return self.encode_dispatch_err(req_id, kind, op, e, out);
+                    }
+                }
+            }
             _ => {
                 return self
                     .execute_scalar_or_alloc(proc_id, &req, provider, req_id, kind, op, out);
@@ -4041,23 +4641,23 @@ impl ServiceBroker {
             ServiceRequestRef::AudioOpenStream {
                 sample_rate_hz,
                 channels,
-            } => self.exec_audio_open(proc_id, *sample_rate_hz, *channels),
+            } => self.exec_audio_open(proc_id, *sample_rate_hz, *channels, provider),
             ServiceRequestRef::AudioWritePcm { lease_id, pcm } => {
                 self.exec_audio_write(proc_id, *lease_id, pcm, provider)
             }
             ServiceRequestRef::AudioCloseStream { lease_id } => {
                 self.exec_audio_close(proc_id, *lease_id, provider)
             }
-            ServiceRequestRef::MicOpenStream => self.exec_mic_open(proc_id),
+            ServiceRequestRef::MicOpenStream => self.exec_mic_open(proc_id, provider),
             ServiceRequestRef::MicReadPcm {
                 lease_id,
                 max_bytes,
             } => self.exec_mic_read(proc_id, *lease_id, *max_bytes, provider),
             ServiceRequestRef::MicCloseStream { lease_id } => {
-                self.exec_mic_close(proc_id, *lease_id)
+                self.exec_mic_close(proc_id, *lease_id, provider)
             }
             ServiceRequestRef::CameraAcquireLease { device_id } => {
-                self.exec_camera_acquire_lease(proc_id, *device_id)
+                self.exec_camera_acquire_lease(proc_id, *device_id, provider)
             }
             ServiceRequestRef::CameraAcquireFrame { lease_id } => {
                 self.exec_camera_acquire_frame(proc_id, *lease_id, provider)
@@ -4108,6 +4708,20 @@ impl ServiceBroker {
             ServiceRequestRef::StorageTruncate { handle_id, new_len } => {
                 self.exec_storage_truncate(proc_id, *handle_id, *new_len)
             }
+            ServiceRequestRef::StorageNsRead { namespace, key } => {
+                self.exec_storage_ns_read(proc_id, namespace, key)
+            }
+            ServiceRequestRef::StorageNsWrite {
+                namespace,
+                key,
+                data,
+            } => self.exec_storage_ns_write(proc_id, namespace, key, data),
+            ServiceRequestRef::StorageNsDelete { namespace, key } => {
+                self.exec_storage_ns_delete(proc_id, namespace, key)
+            }
+            ServiceRequestRef::StorageNsList { namespace } => {
+                self.exec_storage_ns_list(proc_id, namespace)
+            }
         };
         match &res {
             Ok(_) => self.requests_handled = self.requests_handled.saturating_add(1),
@@ -4149,7 +4763,13 @@ impl ServiceBroker {
             ServiceRequestRef::AudioOpenStream {
                 sample_rate_hz,
                 channels,
-            } => Some(self.exec_audio_open_checked(proc_id, *sample_rate_hz, *channels, out_len)),
+            } => Some(self.exec_audio_open_checked(
+                proc_id,
+                *sample_rate_hz,
+                *channels,
+                provider,
+                out_len,
+            )),
             ServiceRequestRef::AudioWritePcm { lease_id, pcm } => {
                 Some(self.exec_audio_write_checked(proc_id, *lease_id, pcm, provider, out_len))
             }
@@ -4158,14 +4778,16 @@ impl ServiceBroker {
                     .map(|_| ServiceResponseRef::Ack)
                     .map_err(DispatchIntoErr::Errno),
             ),
-            ServiceRequestRef::MicOpenStream => Some(self.exec_mic_open_checked(proc_id, out_len)),
+            ServiceRequestRef::MicOpenStream => {
+                Some(self.exec_mic_open_checked(proc_id, provider, out_len))
+            }
             ServiceRequestRef::MicCloseStream { lease_id } => Some(
-                self.exec_mic_close(proc_id, *lease_id)
+                self.exec_mic_close(proc_id, *lease_id, provider)
                     .map(|_| ServiceResponseRef::Ack)
                     .map_err(DispatchIntoErr::Errno),
             ),
             ServiceRequestRef::CameraAcquireLease { device_id } => {
-                Some(self.exec_camera_acquire_lease_checked(proc_id, *device_id, out_len))
+                Some(self.exec_camera_acquire_lease_checked(proc_id, *device_id, provider, out_len))
             }
             ServiceRequestRef::CameraReleaseFrame { lease_id, frame_id } => Some(
                 self.exec_camera_release_frame(proc_id, *lease_id, *frame_id, provider)
@@ -4188,6 +4810,20 @@ impl ServiceBroker {
             } => Some(self.exec_storage_write_checked(proc_id, *handle_id, *offset, data, out_len)),
             ServiceRequestRef::StorageTruncate { handle_id, new_len } => Some(
                 self.exec_storage_truncate(proc_id, *handle_id, *new_len)
+                    .map(|_| ServiceResponseRef::Ack)
+                    .map_err(DispatchIntoErr::Errno),
+            ),
+            ServiceRequestRef::StorageNsWrite {
+                namespace,
+                key,
+                data,
+            } => Some(
+                self.exec_storage_ns_write(proc_id, namespace, key, data)
+                    .map(|_| ServiceResponseRef::Ack)
+                    .map_err(DispatchIntoErr::Errno),
+            ),
+            ServiceRequestRef::StorageNsDelete { namespace, key } => Some(
+                self.exec_storage_ns_delete(proc_id, namespace, key)
                     .map(|_| ServiceResponseRef::Ack)
                     .map_err(DispatchIntoErr::Errno),
             ),
@@ -4436,8 +5072,10 @@ impl ServiceBroker {
         proc_id: u64,
         sample_rate_hz: u32,
         channels: u8,
+        provider: &mut dyn ServiceProvider,
     ) -> Result<ServiceResponse, i64> {
-        match self.exec_audio_open_checked(proc_id, sample_rate_hz, channels, usize::MAX) {
+        match self.exec_audio_open_checked(proc_id, sample_rate_hz, channels, provider, usize::MAX)
+        {
             Ok(ServiceResponseRef::StreamOpened {
                 lease_id,
                 max_chunk_bytes,
@@ -4456,6 +5094,7 @@ impl ServiceBroker {
         proc_id: u64,
         sample_rate_hz: u32,
         channels: u8,
+        provider: &mut dyn ServiceProvider,
         out_len: usize,
     ) -> Result<ServiceResponseRef<'static>, DispatchIntoErr> {
         if !matches!(channels, 1 | 2) || !(8_000..=192_000).contains(&sample_rate_hz) {
@@ -4507,6 +5146,9 @@ impl ServiceBroker {
             }));
         }
         let lease_id = self.alloc_id().map_err(DispatchIntoErr::Errno)?;
+        provider
+            .on_audio_open(proc_id, lease_id, sample_rate_hz, channels)
+            .map_err(DispatchIntoErr::Errno)?;
         self.audio_streams.insert(
             lease_id,
             AudioStreamState {
@@ -4596,8 +5238,12 @@ impl ServiceBroker {
         Ok(ServiceResponse::Ack)
     }
 
-    fn exec_mic_open(&mut self, proc_id: u64) -> Result<ServiceResponse, i64> {
-        match self.exec_mic_open_checked(proc_id, usize::MAX) {
+    fn exec_mic_open(
+        &mut self,
+        proc_id: u64,
+        provider: &mut dyn ServiceProvider,
+    ) -> Result<ServiceResponse, i64> {
+        match self.exec_mic_open_checked(proc_id, provider, usize::MAX) {
             Ok(ServiceResponseRef::StreamOpened {
                 lease_id,
                 max_chunk_bytes,
@@ -4614,6 +5260,7 @@ impl ServiceBroker {
     fn exec_mic_open_checked(
         &mut self,
         proc_id: u64,
+        provider: &mut dyn ServiceProvider,
         out_len: usize,
     ) -> Result<ServiceResponseRef<'static>, DispatchIntoErr> {
         let mut any_grant = false;
@@ -4659,6 +5306,9 @@ impl ServiceBroker {
             }));
         }
         let lease_id = self.alloc_id().map_err(DispatchIntoErr::Errno)?;
+        provider
+            .on_mic_open(proc_id, lease_id)
+            .map_err(DispatchIntoErr::Errno)?;
         self.mic_streams.insert(
             lease_id,
             MicStreamState {
@@ -4782,7 +5432,12 @@ impl ServiceBroker {
         Ok(ServiceResponse::DataChunk(out))
     }
 
-    fn exec_mic_close(&mut self, proc_id: u64, lease_id: u64) -> Result<ServiceResponse, i64> {
+    fn exec_mic_close(
+        &mut self,
+        proc_id: u64,
+        lease_id: u64,
+        provider: &mut dyn ServiceProvider,
+    ) -> Result<ServiceResponse, i64> {
         let Some(stream) = self.mic_streams.get(&lease_id) else {
             return Err(EACCES);
         };
@@ -4791,6 +5446,7 @@ impl ServiceBroker {
         }
         if let Some(mut stream) = self.mic_streams.remove(&lease_id) {
             stream.buffer.clear();
+            provider.on_mic_close(proc_id, lease_id);
         }
         Ok(ServiceResponse::Ack)
     }
@@ -4799,8 +5455,9 @@ impl ServiceBroker {
         &mut self,
         proc_id: u64,
         device_id: u32,
+        provider: &mut dyn ServiceProvider,
     ) -> Result<ServiceResponse, i64> {
-        match self.exec_camera_acquire_lease_checked(proc_id, device_id, usize::MAX) {
+        match self.exec_camera_acquire_lease_checked(proc_id, device_id, provider, usize::MAX) {
             Ok(ServiceResponseRef::CameraLeaseAcquired {
                 lease_id,
                 max_frame_bytes,
@@ -4818,6 +5475,7 @@ impl ServiceBroker {
         &mut self,
         proc_id: u64,
         device_id: u32,
+        provider: &mut dyn ServiceProvider,
         out_len: usize,
     ) -> Result<ServiceResponseRef<'static>, DispatchIntoErr> {
         let mut device_granted = false;
@@ -4866,6 +5524,9 @@ impl ServiceBroker {
             }));
         }
         let lease_id = self.alloc_id().map_err(DispatchIntoErr::Errno)?;
+        provider
+            .on_camera_lease_acquired(proc_id, lease_id, device_id)
+            .map_err(DispatchIntoErr::Errno)?;
         self.camera_leases.insert(
             lease_id,
             CameraLeaseState {
@@ -5378,6 +6039,195 @@ impl ServiceBroker {
         }
         obj.data.resize(new_len, 0);
         Ok(ServiceResponse::Ack)
+    }
+
+    fn find_storage_ns_grant(
+        &self,
+        proc_id: u64,
+        namespace: &str,
+    ) -> Result<(usize, usize, bool), i64> {
+        if !is_valid_namespace(namespace) {
+            return Err(EINVAL);
+        }
+        for gid in self.proc_grant_ids(proc_id) {
+            if let Some(ActiveGrant {
+                cap:
+                    NormalizedCapability::ScopedStorageNamespace {
+                        namespace: ns,
+                        max_bytes,
+                        max_keys,
+                        allow_write,
+                    },
+                ..
+            }) = self.grants.get(&gid)
+                && ns == namespace
+            {
+                return Ok((*max_bytes, *max_keys, *allow_write));
+            }
+        }
+        Err(EACCES)
+    }
+
+    fn lookup_storage_ns_val(
+        &self,
+        proc_id: u64,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Option<&[u8]>, i64> {
+        let _ = self.find_storage_ns_grant(proc_id, namespace)?;
+        if !is_valid_pref_key(key) {
+            return Err(EINVAL);
+        }
+        Ok(self
+            .storage_namespaces
+            .get(namespace)
+            .and_then(|ns| ns.entries.get(key))
+            .map(Vec::as_slice))
+    }
+
+    fn write_storage_ns_keys_into(
+        &self,
+        proc_id: u64,
+        req_id: u64,
+        kind: ServiceKind,
+        op: u16,
+        namespace: &str,
+        out: &mut [u8],
+    ) -> Result<usize, DispatchIntoErr> {
+        self.find_storage_ns_grant(proc_id, namespace)
+            .map_err(DispatchIntoErr::Errno)?;
+        let mut sink = SliceSink { buf: out, pos: 0 };
+        let header = ServiceIpcHeader {
+            magic: CRANOS_ABI_IPC_MAGIC,
+            version: CRANOS_ABI_IPC_VERSION,
+            kind,
+            op,
+            flags: SERVICE_IPC_FLAG_RESPONSE,
+            reserved: 0,
+            req_id,
+            status: 0,
+            payload_len: 0,
+        };
+        encode_frame_into_sink(&mut sink, header, |s| {
+            match self.storage_namespaces.get(namespace) {
+                Some(ns) => {
+                    if ns.entries.len() > MAX_STORAGE_NAMESPACE_KEYS {
+                        return Err(IpcCodecError::PayloadTooLarge(ns.entries.len()));
+                    }
+                    s.write_u32(ns.entries.len() as u32)?;
+                    for key in ns.entries.keys() {
+                        s.write_len16_str(key)?;
+                    }
+                    Ok(())
+                }
+                None => s.write_u32(0),
+            }
+        })
+        .map_err(DispatchIntoErr::Ipc)
+    }
+
+    fn exec_storage_ns_read(
+        &self,
+        proc_id: u64,
+        namespace: &str,
+        key: &str,
+    ) -> Result<ServiceResponse, i64> {
+        let val = self.lookup_storage_ns_val(proc_id, namespace, key)?;
+        Ok(ServiceResponse::StorageBlob(val.map(<[u8]>::to_vec)))
+    }
+
+    fn exec_storage_ns_write(
+        &mut self,
+        proc_id: u64,
+        namespace: &str,
+        key: &str,
+        data: &[u8],
+    ) -> Result<ServiceResponse, i64> {
+        let (max_bytes, max_keys, allow_write) = self.find_storage_ns_grant(proc_id, namespace)?;
+        if !allow_write {
+            return Err(EACCES);
+        }
+        if !is_valid_pref_key(key) {
+            return Err(EINVAL);
+        }
+        if data.len() > MAX_STORAGE_OBJECT_BYTES {
+            return Err(ENOSPC);
+        }
+        if !self.storage_namespaces.contains_key(namespace)
+            && self.storage_namespaces.len() >= MAX_STORAGE_NAMESPACES
+        {
+            return Err(ENOSPC);
+        }
+        let entry_bytes = key.len().checked_add(data.len()).ok_or(ENOSPC)?;
+        let current = self.storage_namespaces.get(namespace);
+        let current_bytes = current.map_or(0, |ns| ns.total_bytes);
+        let current_keys = current.map_or(0, |ns| ns.entries.len());
+        let old_entry = current.and_then(|ns| ns.entries.get(key));
+        let old_bytes = old_entry.map_or(0, |prev| key.len() + prev.len());
+        if old_entry.is_none() && current_keys >= max_keys {
+            return Err(ENOSPC);
+        }
+        let next_bytes = current_bytes
+            .saturating_sub(old_bytes)
+            .checked_add(entry_bytes)
+            .ok_or(ENOSPC)?;
+        if next_bytes > max_bytes {
+            return Err(ENOSPC);
+        }
+        let ns_store = if let Some(ns) = self.storage_namespaces.get_mut(namespace) {
+            ns
+        } else {
+            self.storage_namespaces
+                .entry(String::from(namespace))
+                .or_default()
+        };
+        if let Some(existing) = ns_store.entries.get_mut(key) {
+            existing.clear();
+            existing.extend_from_slice(data);
+        } else {
+            ns_store.entries.insert(String::from(key), data.to_vec());
+        }
+        ns_store.total_bytes = next_bytes;
+        Ok(ServiceResponse::Ack)
+    }
+
+    fn exec_storage_ns_delete(
+        &mut self,
+        proc_id: u64,
+        namespace: &str,
+        key: &str,
+    ) -> Result<ServiceResponse, i64> {
+        let (_, _, allow_write) = self.find_storage_ns_grant(proc_id, namespace)?;
+        if !allow_write {
+            return Err(EACCES);
+        }
+        if !is_valid_pref_key(key) {
+            return Err(EINVAL);
+        }
+        if let Some(ns_store) = self.storage_namespaces.get_mut(namespace)
+            && let Some(prev) = ns_store.entries.remove(key)
+        {
+            ns_store.total_bytes = ns_store.total_bytes.saturating_sub(key.len() + prev.len());
+            if ns_store.entries.is_empty() {
+                self.storage_namespaces.remove(namespace);
+            }
+        }
+        Ok(ServiceResponse::Ack)
+    }
+
+    fn exec_storage_ns_list(&self, proc_id: u64, namespace: &str) -> Result<ServiceResponse, i64> {
+        let _ = self.find_storage_ns_grant(proc_id, namespace)?;
+        let keys = match self.storage_namespaces.get(namespace) {
+            Some(ns) => {
+                let mut out = Vec::with_capacity(ns.entries.len());
+                for k in ns.entries.keys() {
+                    out.push(String::from(k.as_str()));
+                }
+                out
+            }
+            None => Vec::new(),
+        };
+        Ok(ServiceResponse::PreferencesKeys(keys))
     }
 }
 

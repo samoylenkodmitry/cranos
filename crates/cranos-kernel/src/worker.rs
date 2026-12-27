@@ -19,7 +19,9 @@ use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::{
 };
 use cranos_runtime::kernel_tools_devloop_zim_hotpath::fill_worker_input_pattern;
 use cranos_runtime::process::BASE;
-use cranos_runtime::service_ipc::{SERVICE_IPC_HEADER_LEN, SERVICE_IPC_MAX_FRAME};
+use cranos_runtime::service_ipc::{
+    AuthorizedTlsHttp, SERVICE_IPC_HEADER_LEN, SERVICE_IPC_MAX_FRAME,
+};
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     write_storage_text_parts_into, write_worker_cancelled_json_into,
     write_worker_cancelled_status_json_into, write_worker_mem_limit_err_into,
@@ -171,6 +173,7 @@ pub struct HeadlessProcess {
     pci_binding: Option<crate::driver_host::PciDriverBinding>,
     service_ipc: Option<ServiceChannel>,
     service_proc_id: u64,
+    pending_tls: Option<(AuthorizedTlsHttp, u64, usize)>,
     yield_slice: bool,
     readonly: bool,
 }
@@ -279,6 +282,7 @@ impl HeadlessProcess {
             pci_binding: None,
             service_ipc: None,
             service_proc_id: crate::services::allocate_ipc_proc_id(),
+            pending_tls: None,
             yield_slice: false,
             readonly: false,
         })
@@ -404,6 +408,18 @@ impl HeadlessProcess {
     #[allow(dead_code)]
     pub fn service_proc_id(&self) -> u64 {
         self.service_proc_id
+    }
+
+    fn take_pending_tls(&mut self) -> Option<(AuthorizedTlsHttp, u64, usize)> {
+        self.pending_tls.take()
+    }
+
+    fn write_user_reply(&mut self, out_ptr: u64, bytes: &[u8]) -> bool {
+        self.space.write_user(out_ptr, bytes)
+    }
+
+    fn complete_pending_tls(&mut self, ret: i64) {
+        self.context.set_syscall_return(ret);
     }
 
     pub fn bytes(&self) -> usize {
@@ -844,7 +860,7 @@ impl HeadlessProcess {
                 ),
                 None => EACCES,
             },
-            SYS_SERVICE_IPC => self.handle_service_ipc(a0, a1, a2, a3),
+            SYS_SERVICE_IPC => self.handle_service_ipc(a0, a1, a2, a3)?,
             SYS_FSTAT => match self.fds.fstat(workspace, a0) {
                 Ok(info) => {
                     if self.space.write_user(a1, &info.encode()) {
@@ -1003,49 +1019,60 @@ impl HeadlessProcess {
         req_len: u64,
         out_ptr: u64,
         out_cap: u64,
-    ) -> i64 {
+    ) -> Option<i64> {
         let Ok(req_len) = usize::try_from(req_len) else {
-            return EINVAL;
+            return Some(EINVAL);
         };
         if !(SERVICE_IPC_HEADER_LEN..=SERVICE_IPC_MAX_FRAME).contains(&req_len) {
-            return EINVAL;
+            return Some(EINVAL);
         }
         let Ok(out_cap) = usize::try_from(out_cap) else {
-            return EINVAL;
+            return Some(EINVAL);
         };
         if out_ptr == 0 || out_cap < SERVICE_IPC_HEADER_LEN {
-            return ENOSPC;
+            return Some(ENOSPC);
         }
         if !self
             .space
             .user_writable(out_ptr, out_cap.min(SERVICE_IPC_MAX_FRAME))
         {
-            return EFAULT;
+            return Some(EFAULT);
         }
         if !self
             .space
             .read_user_into(req_ptr, req_len, &mut self.io_scratch)
         {
-            return EFAULT;
+            return Some(EFAULT);
         }
-        let reply =
-            match crate::services::dispatch_ring3_ipc(self.service_proc_id, &self.io_scratch) {
-                Ok(reply) => {
-                    self.trim_io_scratch();
-                    reply
+        let step = match crate::services::dispatch_ring3_ipc_step(
+            self.service_proc_id,
+            &self.io_scratch,
+        ) {
+            Ok(step) => {
+                self.trim_io_scratch();
+                step
+            }
+            Err(err) => {
+                self.trim_io_scratch();
+                return Some(err.as_errno());
+            }
+        };
+        match step {
+            crate::services::Ring3IpcStep::Reply(reply) => {
+                if reply.len() > out_cap {
+                    return Some(ENOSPC);
                 }
-                Err(err) => {
-                    self.trim_io_scratch();
-                    return err.as_errno();
+                if !self.space.write_user(out_ptr, &reply) {
+                    return Some(EFAULT);
                 }
-            };
-        if reply.len() > out_cap {
-            return ENOSPC;
+                Some(reply.len() as i64)
+            }
+            crate::services::Ring3IpcStep::PendingTls(auth) => {
+                self.pending_tls = Some((auth, out_ptr, out_cap));
+                self.yield_slice = true;
+                None
+            }
         }
-        if !self.space.write_user(out_ptr, &reply) {
-            return EFAULT;
-        }
-        reply.len() as i64
     }
 
     fn handle_mmap(&mut self, pages: u64) -> i64 {
@@ -1205,6 +1232,20 @@ pub async fn run_loaded_worker(
     mut workspace: Workspace,
 ) -> Result<(WorkerOutcome, Workspace), String> {
     loop {
+        if let Some((auth, out_ptr, out_cap)) = proc.take_pending_tls() {
+            let ret = match crate::services::execute_pending_tls_http(auth) {
+                Ok(reply) if reply.len() <= out_cap => {
+                    if proc.write_user_reply(out_ptr, &reply) {
+                        reply.len() as i64
+                    } else {
+                        EFAULT
+                    }
+                }
+                Ok(_) => ENOSPC,
+                Err(err) => err.as_errno(),
+            };
+            proc.complete_pending_tls(ret);
+        }
         if let Some((exit_code, fault_vector, fault_rip)) =
             proc.step(&mut workspace, WORKER_SLICE_MS)?
         {
@@ -1309,8 +1350,25 @@ impl WorkerSource {
     }
 }
 
+fn push_u64_ascii(out: &mut String, mut val: u64) {
+    let mut digits = [0u8; 20];
+    let mut idx = digits.len();
+    loop {
+        idx -= 1;
+        digits[idx] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&digits[idx..]) {
+        out.push_str(s);
+    }
+}
+
 pub fn start_json(body: &str) -> Result<String, String> {
     let parsed = scan_worker_start_json(body)?;
+    let service_grants = crate::services::parse_worker_service_grants(body)?;
     let inputs = parsed
         .toolchain_raw
         .map(crate::toolchain::Selection::parse_json)
@@ -1379,7 +1437,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
                         time_budget_ns,
                         depth: 0,
                     };
-                    let proc = if seed_self {
+                    let mut proc = if seed_self {
                         workspace.insert("bin/worker.elf", elf).map_err(|e| {
                             let mut msg = String::new();
                             write_worker_seed_err_into("bin/worker.elf", e, &mut msg);
@@ -1392,6 +1450,23 @@ pub fn start_json(body: &str) -> Result<String, String> {
                     } else {
                         HeadlessProcess::load(&elf, cfg)?
                     };
+                    crate::services::set_active_worker_ipc_proc(proc.service_proc_id());
+                    if let Some(ref grant_spec) = service_grants {
+                        let storage_handle = crate::services::apply_worker_service_grants(
+                            proc.service_proc_id(),
+                            grant_spec,
+                        )?;
+                        let mut proc_id_str = String::new();
+                        push_u64_ascii(&mut proc_id_str, proc.service_proc_id());
+                        proc.env
+                            .push((String::from("CRANOS_IPC_PROC_ID"), proc_id_str));
+                        if let Some(hid) = storage_handle {
+                            let mut hid_str = String::new();
+                            push_u64_ascii(&mut hid_str, hid);
+                            proc.env
+                                .push((String::from("CRANOS_STORAGE_HANDLE"), hid_str));
+                        }
+                    }
                     run_loaded_worker(proc, workspace).await
                 }
                 .await;

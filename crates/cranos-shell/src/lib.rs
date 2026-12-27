@@ -16,6 +16,7 @@ pub mod link;
 pub mod menu;
 pub mod notices;
 pub mod picture;
+pub mod services_ipc;
 pub mod shell;
 pub mod text_mouse;
 pub mod text_page;

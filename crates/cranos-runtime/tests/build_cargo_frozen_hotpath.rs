@@ -896,6 +896,11 @@ where
     F1: FnMut() -> usize,
     F2: FnMut() -> usize,
 {
+    let iters = if cfg!(debug_assertions) {
+        iters.min(16)
+    } else {
+        iters
+    };
     let mut warmup = 0usize;
     for _ in 0..2 {
         warmup ^= legacy();

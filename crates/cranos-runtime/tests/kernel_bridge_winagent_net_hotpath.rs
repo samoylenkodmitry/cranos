@@ -594,7 +594,11 @@ fn paired_release_abab_benchmarks() {
     }
 
     // 1. US HID char lookup
-    let iters_hid = 20_000usize;
+    let iters_hid = if cfg!(debug_assertions) {
+        200usize
+    } else {
+        20_000usize
+    };
     bench_pair(
         "input_us_hid_lookup",
         iters_hid * sample_chars.len(),
@@ -624,7 +628,11 @@ fn paired_release_abab_benchmarks() {
     );
 
     // 2. Sandbox 64 KiB qword non-zero scan (all-zero hot path)
-    let iters_sbx = 4_000usize;
+    let iters_sbx = if cfg!(debug_assertions) {
+        64usize
+    } else {
+        4_000usize
+    };
     let mut sbx_scratch = Vec::new();
     bench_pair(
         "sandbox_64k_zero_scan",
@@ -656,7 +664,11 @@ fn paired_release_abab_benchmarks() {
     );
 
     // 3. WinAgent reconnect slice projection (stack vs 2x Vec::collect)
-    let iters_win = 25_000usize;
+    let iters_win = if cfg!(debug_assertions) {
+        250usize
+    } else {
+        25_000usize
+    };
     bench_pair(
         "win_agent_reconnect_stack",
         iters_win,
@@ -694,7 +706,11 @@ fn paired_release_abab_benchmarks() {
     );
 
     // 4. Ring queue index arithmetic (`QUEUE_CAP = 768`)
-    let iters_ring = 500_000usize;
+    let iters_ring = if cfg!(debug_assertions) {
+        2_000usize
+    } else {
+        500_000usize
+    };
     let cap = black_box(768usize);
     bench_pair(
         "input_ring_768_arith",
@@ -724,7 +740,11 @@ fn paired_release_abab_benchmarks() {
     );
 
     // 5. Lock-screen hotkey lookup (`hotkey_name` String alloc vs `hotkey_name_str` zero-alloc)
-    let iters_hotkey = 100_000usize;
+    let iters_hotkey = if cfg!(debug_assertions) {
+        500usize
+    } else {
+        100_000usize
+    };
     let hotkey_chars = ['k', ' ', 'a', '1', 'x', 'z', 'c', 'v'];
     bench_pair(
         "lockscreen_hotkey_lookup",
@@ -754,7 +774,11 @@ fn paired_release_abab_benchmarks() {
     );
 
     // 6. WinAgent / Listener vector drain reuse (`mem::take` vs `drain(..)`)
-    let iters_drain = 50_000usize;
+    let iters_drain = if cfg!(debug_assertions) {
+        500usize
+    } else {
+        50_000usize
+    };
     let mut vec_take: Vec<(u32, u64)> = Vec::with_capacity(16);
     let mut vec_drain: Vec<(u32, u64)> = Vec::with_capacity(16);
     bench_pair(

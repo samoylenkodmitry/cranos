@@ -543,7 +543,11 @@ fn paired_release_abab_benchmarks() {
         "preset_value_003",
         "preset_value_004",
     ];
-    let iters_pref = 60_000usize;
+    let iters_pref = if cfg!(debug_assertions) {
+        256usize
+    } else {
+        60_000usize
+    };
     bench_pair(
         "prefs_upsert_reuse",
         iters_pref,
@@ -574,7 +578,11 @@ fn paired_release_abab_benchmarks() {
         "Movie_03.MKV",
         "Clip_04.mp4",
     ];
-    let iters_ext = 100_000usize;
+    let iters_ext = if cfg!(debug_assertions) {
+        256usize
+    } else {
+        100_000usize
+    };
     bench_pair(
         "capture_compact_ext_stack",
         iters_ext,
@@ -604,7 +612,11 @@ fn paired_release_abab_benchmarks() {
 
     // 3. `interactive::Windows` 4-slot inline list vs Vec::with_capacity when allocation is not DCE'd
     let app_names = ["ButtonApp", "CounterApp", "TimerApp", "NotesApp"];
-    let iters_win = 40_000usize;
+    let iters_win = if cfg!(debug_assertions) {
+        256usize
+    } else {
+        40_000usize
+    };
     bench_pair(
         "interactive_inline_4slots",
         iters_win,
@@ -647,7 +659,11 @@ fn paired_release_abab_benchmarks() {
         })
         .collect();
     let match_indices = [0usize, 3, 7, 12, 18, 25, 33, 41];
-    let iters_move = 20_000usize;
+    let iters_move = if cfg!(debug_assertions) {
+        128usize
+    } else {
+        20_000usize
+    };
     bench_pair(
         "launcher_move_matched_items",
         iters_move,
@@ -703,7 +719,11 @@ fn paired_release_abab_benchmarks() {
         "win_work.img",
         "  vol0:/cranos/win.img  ",
     ];
-    let iters_norm = 80_000usize;
+    let iters_norm = if cfg!(debug_assertions) {
+        256usize
+    } else {
+        80_000usize
+    };
     bench_pair(
         "registry_win_image_norm_reuse",
         iters_norm,
@@ -734,7 +754,11 @@ fn paired_release_abab_benchmarks() {
     );
 
     // 6. `trim_string_in_place` vs `String::from(s.trim())`
-    let iters_trim = 80_000usize;
+    let iters_trim = if cfg!(debug_assertions) {
+        256usize
+    } else {
+        80_000usize
+    };
     bench_pair(
         "registry_trim_in_place",
         iters_trim,

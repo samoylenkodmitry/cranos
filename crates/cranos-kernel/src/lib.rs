@@ -8,7 +8,10 @@ mod ahci;
 mod app_catalog_policy;
 mod app_installer;
 mod app_registry;
+mod app_views;
 mod app_watchdog_policy;
+mod app_window;
+mod applications;
 mod audio;
 mod audio_router_status;
 mod battery;
@@ -21,12 +24,10 @@ mod boot_driver_guard;
 mod boot_slots;
 mod boot_trace;
 mod brightness;
-mod buttons;
-mod start_reads;
-mod startup;
 mod build_graph;
 mod build_job;
 mod build_service;
+mod buttons;
 mod capability_broker;
 mod capture_pipeline;
 mod card_test;
@@ -34,11 +35,6 @@ mod chunk_reader;
 mod chunk_writer;
 mod clipboard;
 mod color_management_policy;
-mod launcher;
-mod last_save;
-mod live_window;
-mod keyboard;
-mod local_time;
 mod compiler_differential;
 mod compose_rt;
 mod config_backup_policy;
@@ -49,10 +45,13 @@ mod core_tls;
 mod cow_snapshot_pool;
 mod cpu;
 mod cpu_topology_policy;
+mod crandesk_app;
+mod crangram_app;
 mod cranpose_host;
 mod cranpose_platform;
 pub mod cranpose_services_host;
 mod cranscript;
+mod cranvr_ui;
 mod crash_log;
 mod ddc_bootstrap;
 #[cfg(feature = "desktop-demo")]
@@ -60,15 +59,22 @@ mod demo_host;
 mod desktop;
 mod desktop_apps;
 mod desktop_bridge;
+mod dev_acceptance;
+mod dev_loop;
+mod disk_look;
+mod disk_space;
 mod display_text_policy;
 mod display_topology;
-mod disk_space;
 mod dnd_transfer_policy;
 mod dock_ui;
+mod documents;
+mod driver_host;
+mod driver_service;
 mod elf_loader;
 mod elf_loader_policy;
 mod elf_store;
 pub mod embedded_apps;
+mod ended_programs;
 mod exfat;
 mod ext4;
 mod fat32;
@@ -79,38 +85,46 @@ mod file_ops;
 mod files_ui;
 mod flight_recorder;
 mod forensics;
+mod frame_pacer;
 mod gdt;
 mod gpu_bridge;
+mod gpu_compositor;
+mod gpu_driver_sdk;
 mod gpu_fault_recovery;
-mod guest_clock;
-mod vr_games;
 mod gpu_hal;
 mod gpu_queue_arbiter;
 mod gpu_status;
 mod gsp_autostart;
-mod hda;
-mod home_mark;
-mod kept_cards;
-mod hw_watchdog;
-mod hwids;
-mod idt;
-mod i2c_hid;
-mod input;
-mod input_device_policy;
+mod guest_clock;
 mod guest_requests;
 mod guest_room;
+mod guest_volume;
+mod hda;
+mod home_mark;
+mod hw_watchdog;
+mod hwids;
+mod i2c_hid;
+mod idt;
+mod input;
+mod input_device_policy;
 mod intents;
-mod links;
-mod documents;
+mod interactive;
 mod io_qos_scheduler;
 mod iommu;
 mod iso9660;
+mod kept_cards;
+mod keyboard;
 mod kvm;
 mod lan_discovery_policy;
+mod last_save;
+mod launcher;
+mod links;
+mod live_window;
 mod llm_agent_sandbox;
 mod llm_runtime_policy;
 mod llm_session;
 mod llm_worker;
+mod local_time;
 mod lock_screen;
 mod maintenance_sched_policy;
 mod measured_boot_policy;
@@ -121,13 +135,15 @@ mod memory_check;
 mod memory_pressure_policy;
 mod model_loader;
 mod model_stream;
+mod native;
 mod net;
 mod net_driver_sdk;
 mod net_route_policy;
 mod net_tasks;
+mod notices;
+mod notification_dnd_policy;
 mod npt;
 mod ntfs;
-mod notices;
 mod nvgpu;
 mod nvgpu_3d;
 mod nvgpu_3d_shaders;
@@ -140,15 +156,14 @@ mod nvgpu_qwen4;
 mod nvgpu_qwen4_b_kernels;
 mod nvgpu_qwen4_cache;
 mod nvgpu_qwen4_v2_kernels;
-mod gpu_compositor;
 mod nvgpu_ui;
 mod nvgpu_ui_kernels;
 mod nvme;
 mod nvme_health_policy;
 mod old_memory;
 mod open_wait;
-mod own_core;
 mod openai;
+mod own_core;
 mod package_update_policy;
 mod pal;
 mod pass_time;
@@ -159,100 +174,79 @@ mod persist;
 mod power;
 mod prepare;
 mod print_spool_policy;
+mod private_volume;
 mod proc_macro_sandbox;
+mod process;
+mod program_icons;
 mod ps2;
+mod read_later;
 mod remote_access_policy;
+mod remote_window;
+#[cfg(feature = "wgpu-custom")]
+mod render_bench;
 mod resource_quota;
 mod ring0;
 mod s3_device_policy;
 mod s3_sleep;
-mod svm;
-mod svm_mmio;
-mod svm_smp;
-mod svm_uefi;
-mod win_agent_host;
-mod workspace_window_policy;
 mod sandbox;
 mod screen_share_portal;
 mod search_index;
 mod secret_vault_policy;
 mod serial;
 mod service_supervisor;
+mod services;
+mod session_end;
+mod session_idle_policy;
 mod shader_pack_store;
+mod shell_ui;
 mod smp;
 mod smp_selftest;
 mod snapshot_retention_policy;
 mod spare_work;
+mod start_reads;
+mod startup;
 mod sticks;
 mod storage_bridge;
 mod storage_driver_sdk;
 mod store_key;
-mod vm_snapshot_host;
-mod vm_snapshot_store;
-mod volume_health_status;
-mod zygote_bridge;
+mod svm;
+mod svm_mmio;
+mod svm_smp;
+mod svm_uefi;
 mod sync;
 mod system_config;
 mod system_tray;
 mod system_ui;
-mod crandesk_app;
-mod crangram_app;
-mod cranvr_ui;
-mod vr_spatial_workspace;
-mod vr_stream_policy;
+mod tasks;
 mod time_sync_policy;
 mod tls;
-mod tasks;
-mod interactive;
-mod app_window;
-mod applications;
-mod frame_pacer;
-mod notification_dnd_policy;
-mod native;
-mod private_volume;
-mod guest_volume;
-mod services;
-mod ended_programs;
-mod session_end;
-mod session_idle_policy;
-mod process;
-mod program_icons;
-mod work_state;
-mod worker;
-mod dev_acceptance;
-mod dev_loop;
-mod disk_look;
+mod toolchain;
+mod toolchain_bootstrap;
+mod tools;
 mod tools_look;
+mod trash_retention_policy;
+mod triage_look;
+mod ui;
+mod ui_kit;
 mod unsaved_files;
 mod url_scheme_router;
 mod usb_device_policy;
 mod usb_serial;
-mod triage_look;
-mod driver_host;
-mod driver_service;
-mod gpu_driver_sdk;
-mod toolchain;
-mod toolchain_bootstrap;
-mod tools;
-mod trash_retention_policy;
-mod shell_ui;
-mod ui;
-mod ui_kit;
-mod app_views;
-mod read_later;
-mod remote_window;
-#[cfg(feature = "wgpu-custom")]
-mod render_bench;
-mod virtio_gpu;
-mod vtx;
 mod vfs_ro;
-mod wifi;
+mod virtio_gpu;
+mod vm_snapshot_host;
+mod vm_snapshot_store;
+mod volume_health_status;
 mod vr_bench;
 mod vr_captures;
+mod vr_games;
 mod vr_host;
 mod vr_menu;
 mod vr_runtime;
+mod vr_spatial_workspace;
+mod vr_stream_policy;
 mod vram_arbiter;
+mod vtx;
 mod vulkan_host;
 pub mod warm_handoff;
 mod warm_handoff_quiesce;
@@ -261,9 +255,15 @@ mod web;
 mod wgpu_custom;
 #[cfg(feature = "wgpu-custom")]
 mod wgpu_host;
+mod wifi;
+mod win_agent_host;
+mod work_state;
+mod worker;
+mod workspace_window_policy;
 mod xapian;
 mod xhci;
 mod zim;
+mod zygote_bridge;
 
 use alloc::rc::Rc;
 use core::arch::asm;
@@ -276,28 +276,28 @@ use cranos_runtime::kernel_core_loop_hotpath::{
     ScreenControlJsonView, SessionSummaryView, write_cranscript_ok_json_into,
     write_input_summary_into, write_json_err_into, write_json_err_strict_into,
     write_json_ok_message_into, write_llm_finished_meta_into, write_llm_stream_meta_into,
-    write_llm_thinking_meta_into, write_screen_control_json_into,
-    write_session_model_detail_into, write_session_model_name_into, write_tool_outcome_json_into,
+    write_llm_thinking_meta_into, write_screen_control_json_into, write_session_model_detail_into,
+    write_session_model_name_into, write_tool_outcome_json_into,
 };
 use cranos_runtime::kernel_lib_npt_pass2_hotpath::{
     FaultInfoView, SandboxErrorView, SandboxFaultView, StackPanicBuf, compute_sse_max_hold,
     compute_sse_safe_emit_end, find_stop_sequence_incremental, format_panic_banner_into,
     write_sandbox_error_debug_into,
 };
-#[cfg(feature = "desktop-demo")]
-use cranos_runtime::kernel_lib_spine_hotpath::{
-    write_demo_mode_err_json_into, write_demo_mode_ok_json_into,
-};
 use cranos_runtime::kernel_lib_spine_hotpath::{
     format_apply_display_toast, format_audio_toast, format_bare_json_error, format_clipboard_sent,
     format_dims_x, format_editor_ai_prompt, format_pcap_headers, format_prefix_u64,
     format_ram_target, format_saved_ram_toast, format_triage_llm_prompt, format_u64_wrapped,
-    join2, join3, join_parts, parse_app_install_cancel_json, parse_display_set_mode_json,
+    join_parts, join2, join3, parse_app_install_cancel_json, parse_display_set_mode_json,
     parse_vm_snapshot_capture_json, parse_vm_snapshot_restore_json, parse_vm_uefi_boot_json,
     parse_vr_launch_game_json, sanitize_hk_app_id, write_app_install_cancel_ok_json_into,
     write_asm_output_into, write_display_set_mode_ok_json_into, write_join2_into,
     write_json_debug_error_into, write_saved_default_status_into, write_script_output_into,
     write_u64_wrapped_into,
+};
+#[cfg(feature = "desktop-demo")]
+use cranos_runtime::kernel_lib_spine_hotpath::{
+    write_demo_mode_err_json_into, write_demo_mode_ok_json_into,
 };
 use cranos_runtime::session_end::{Goal, Origin};
 use cranos_runtime::tool_json_hotpath::extract_json_str_cow;
@@ -310,14 +310,19 @@ use crate::cranpose_host::{
 
 use crate::input::{InputEvent, KeyCode};
 use crate::llm_session::{LlmSession, PerfMetrics, SessionPhase};
-use crate::ui::{
-    ChatMessage, CranosApp, SystemSummary, UiAction, UiHandle, UiShared,
-};
+use crate::ui::{ChatMessage, CranosApp, SystemSummary, UiAction, UiHandle, UiShared};
 
-/// The version of the workspace without its last part, for the pages and the API.
-pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
-pub(crate) const RELEASE: &str =
-    concat!("CranOS v", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
+pub(crate) const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR")
+);
+pub(crate) const RELEASE: &str = concat!(
+    "CranOS v",
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR")
+);
 
 /// Generic entrypoint allowing an external Cranpose application crate to boot
 /// directly on bare-metal CranOS without linking into the desktop shell crate.
@@ -364,7 +369,6 @@ trait InteractiveHost {
     fn pointer_move(&mut self, x: f32, y: f32) -> bool;
     fn pointer_button(&mut self, button: PointerButton, pressed: bool) -> bool;
     fn pointer_wheel(&mut self, dx: f32, dy: f32, uptime_ms: u64) -> bool;
-    /// `shortcut` is the same key with its Latin letter.
     fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool;
 }
 
@@ -436,11 +440,7 @@ impl InteractiveHost for wgpu_host::CranposeWgpuHost {
 enum RoutedInput {
     Consumed(bool),
     WheelConsumed(bool),
-    UnhandledKeyDown {
-        key: KeyCode,
-        ctrl: bool,
-        alt: bool,
-    },
+    UnhandledKeyDown { key: KeyCode, ctrl: bool, alt: bool },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -555,7 +555,6 @@ fn render_cranpose_frame(
     painted
 }
 
-/// Opens or closes the lock screen or the black picture over the desktop. Returns `true` after a change.
 fn sync_cover(
     cover: &mut Option<lock_screen::Cover>,
     ui: &mut CranposeHost,
@@ -570,7 +569,11 @@ fn sync_cover(
     }
     if shown {
         // A click that began on the desktop ends here. Events from before the lock reach nobody.
-        for button in [PointerButton::Primary, PointerButton::Secondary, PointerButton::Middle] {
+        for button in [
+            PointerButton::Primary,
+            PointerButton::Secondary,
+            PointerButton::Middle,
+        ] {
             ui.pointer_button(button, false);
         }
         while input::pop().is_some() {}
@@ -582,7 +585,6 @@ fn sync_cover(
     true
 }
 
-/// `GET /desktop/controls`: the visible controls, front to back, in desktop units.
 fn write_controls_json_into(out: &mut String, controls: &[cranpose_host::ScreenControl]) {
     out.clear();
     out.reserve(controls.len() * 160 + 24);
@@ -659,8 +661,7 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
             match keyed.event {
                 // The key that opened the picture can still be down.
                 InputEvent::KeyDown { .. } if keyed.repeat => {}
-                InputEvent::KeyDown { .. }
-                | InputEvent::MouseButton { pressed: true, .. } => {
+                InputEvent::KeyDown { .. } | InputEvent::MouseButton { pressed: true, .. } => {
                     exit = true;
                 }
                 _ => {}
@@ -739,8 +740,12 @@ fn run_cranpose_host_selftest(hw_fb: &mut fb::Framebuffer) {
                                 .await_pointer_event_scope(|a| async move {
                                     loop {
                                         match a.await_pointer_event().await.kind {
-                                            PointerEventKind::Enter => ev_p.borrow_mut().push("p:in"),
-                                            PointerEventKind::Exit => ev_p.borrow_mut().push("p:out"),
+                                            PointerEventKind::Enter => {
+                                                ev_p.borrow_mut().push("p:in")
+                                            }
+                                            PointerEventKind::Exit => {
+                                                ev_p.borrow_mut().push("p:out")
+                                            }
                                             _ => {}
                                         }
                                     }
@@ -788,7 +793,11 @@ fn run_cranpose_host_selftest(hw_fb: &mut fb::Framebuffer) {
                         RowSpec::default(),
                         move || {
                             // Leave local (0..16, 0..32) unpainted to verify transparent clear alpha.
-                            Box(Modifier::empty().size_points(16.0, 32.0), BoxSpec::default(), || {});
+                            Box(
+                                Modifier::empty().size_points(16.0, 32.0),
+                                BoxSpec::default(),
+                                || {},
+                            );
                             let e0 = Rc::clone(&e0);
                             let e1 = Rc::clone(&e1);
                             let eh = Rc::clone(&eh);
@@ -886,7 +895,8 @@ fn run_cranpose_host_selftest(hw_fb: &mut fb::Framebuffer) {
             let pane_state = rememberWindowStateAt(740.0, 120.0, 140.0, 90.0);
             let mut pane_mod = Modifier::empty();
             if pane_detached.get() {
-                pane_mod = pane_mod.window(WindowConfig::borderless_for_state("STPane", pane_state));
+                pane_mod =
+                    pane_mod.window(WindowConfig::borderless_for_state("STPane", pane_state));
             }
             let pc_c = Rc::clone(&pc_r);
             Box(
@@ -1010,7 +1020,8 @@ fn run_cranpose_host_selftest(hw_fb: &mut fb::Framebuffer) {
     let alpha_ok = corner_rgb == bg_rgb;
     let screen_pos_ok =
         sp_before == Some(Point::new(400.0, 96.0)) && sp_after == Some(Point::new(460.0, 136.0));
-    let tearoff_ok = tearoff_count == 3 && tearoff_val == 42 && redock_count == 2 && redock_val == 42;
+    let tearoff_ok =
+        tearoff_count == 3 && tearoff_val == 42 && redock_count == 2 && redock_val == 42;
     let vis_ok = focused_ok && hidden_evicted && shown_restored;
     let ok = initial_count == 2
         && final_count == 1
@@ -1101,7 +1112,6 @@ fn apply_session_summary(sys: &mut SystemSummary, session: Option<&LlmSession>) 
     }
 }
 
-/// The model computes with the driver of CranOS, or beside the programs through the graphics service.
 fn model_has_gpu() -> bool {
     nvgpu::is_ready() || nvgpu_exec::is_shared_compute_ready()
 }
@@ -1113,7 +1123,10 @@ fn effective_gpu_status_str(model_has_gpu: bool, venus_gpu: gpu_status::GpuStatu
         "The graphics card starts"
     } else if matches!(venus_gpu, gpu_status::GpuStatus::Venus(0)) {
         "Shared graphics card ready"
-    } else if !matches!(venus_gpu, gpu_status::GpuStatus::Idle | gpu_status::GpuStatus::Failed) {
+    } else if !matches!(
+        venus_gpu,
+        gpu_status::GpuStatus::Idle | gpu_status::GpuStatus::Failed
+    ) {
         "An app uses the graphics card"
     } else if nvgpu::has_supported_gpu() {
         "The graphics card is free"
@@ -1146,7 +1159,10 @@ fn init_gpu_and_update_ui(
     if iommu::is_gpu_assigned() {
         let mut s = shared.borrow_mut();
         s.gpu_ready = false;
-        set_str_in_place(&mut s.gpu_status, effective_gpu_status_str(false, gpu_bridge::desktop_status()));
+        set_str_in_place(
+            &mut s.gpu_status,
+            effective_gpu_status_str(false, gpu_bridge::desktop_status()),
+        );
         if record_error {
             let msg = cranos_runtime::user_message::gpu_busy_notice();
             s.desktop.show_toast(msg.clone(), cpu::now_nanos());
@@ -1168,7 +1184,10 @@ fn init_gpu_and_update_ui(
             kprintln!("[nvgpu] {}", msg);
             let mut s = shared.borrow_mut();
             s.gpu_ready = true;
-            set_str_in_place(&mut s.gpu_status, effective_gpu_status_str(true, gpu_bridge::desktop_status()));
+            set_str_in_place(
+                &mut s.gpu_status,
+                effective_gpu_status_str(true, gpu_bridge::desktop_status()),
+            );
             s.load_error = None;
             s.notify();
             true
@@ -1185,7 +1204,10 @@ fn init_gpu_and_update_ui(
             set_str_in_place(&mut s.gpu_status, next_status);
             if record_error {
                 s.desktop.show_toast(
-                    join2("The graphics card did not start. The processor does its work: ", &e),
+                    join2(
+                        "The graphics card did not start. The processor does its work: ",
+                        &e,
+                    ),
                     cpu::now_nanos(),
                 );
                 s.load_error = Some(e);
@@ -1259,7 +1281,10 @@ fn ensure_gpu_compute_for_llm(
             }
             let deadline = cpu::now_nanos().saturating_add(SHARED_GPU_SERVICE_READY_TIMEOUT_NS);
             while !gpu_bridge::is_card_service_ready()
-                && matches!(gpu_bridge::desktop_status(), gpu_status::GpuStatus::Starting)
+                && matches!(
+                    gpu_bridge::desktop_status(),
+                    gpu_status::GpuStatus::Starting
+                )
                 && cpu::now_nanos() < deadline
             {
                 cpu::poll_rate();
@@ -1272,9 +1297,15 @@ fn ensure_gpu_compute_for_llm(
                 kprintln!("[llm] shared gpu-service compute attached: ready={ready}");
                 let mut s = shared.borrow_mut();
                 s.gpu_ready = ready;
-                set_str_in_place(&mut s.gpu_status, effective_gpu_status_str(ready, gpu_bridge::desktop_status()));
+                set_str_in_place(
+                    &mut s.gpu_status,
+                    effective_gpu_status_str(ready, gpu_bridge::desktop_status()),
+                );
                 if !ready {
-                    s.desktop.show_toast(cranos_runtime::user_message::gpu_busy_notice(), cpu::now_nanos());
+                    s.desktop.show_toast(
+                        cranos_runtime::user_message::gpu_busy_notice(),
+                        cpu::now_nanos(),
+                    );
                 }
                 s.notify();
                 return ready;
@@ -1299,12 +1330,20 @@ fn ensure_gpu_compute_for_llm(
                     }
                     Err(reason) => {
                         let ready = nvgpu_exec::try_attach_shared_compute();
-                        kprintln!("[llm] keeping the graphics service: {reason}. The model shares the card: {ready}");
+                        kprintln!(
+                            "[llm] keeping the graphics service: {reason}. The model shares the card: {ready}"
+                        );
                         let mut s = shared.borrow_mut();
                         s.gpu_ready = ready;
-                        set_str_in_place(&mut s.gpu_status, effective_gpu_status_str(ready, gpu_bridge::desktop_status()));
+                        set_str_in_place(
+                            &mut s.gpu_status,
+                            effective_gpu_status_str(ready, gpu_bridge::desktop_status()),
+                        );
                         if !ready {
-                            s.desktop.show_toast(cranos_runtime::user_message::gpu_busy_notice(), cpu::now_nanos());
+                            s.desktop.show_toast(
+                                cranos_runtime::user_message::gpu_busy_notice(),
+                                cpu::now_nanos(),
+                            );
                         }
                         s.notify();
                         return ready;
@@ -1361,7 +1400,6 @@ fn close_demo_session(
     repaint_full_cranpose(ui, hw_fb, cursor_moved);
 }
 
-/// Every session publishes the same model, capability and resource state.
 fn activate_session(
     s: &mut UiShared,
     sess: &LlmSession,
@@ -1391,9 +1429,14 @@ fn activate_session(
     let (backend, reason) = sess.inference().current();
     let ready_ms = cpu::now_nanos() / 1_000_000;
     net::record_model_ready(ready_ms, s.tools_enabled);
-    kprintln!("[MODEL_READY] boot_ms={} model='{}' backend={} tools={} fallback_reason={}",
-        ready_ms, sess.model_name(), backend, s.tools_enabled,
-        reason.unwrap_or("none"));
+    kprintln!(
+        "[MODEL_READY] boot_ms={} model='{}' backend={} tools={} fallback_reason={}",
+        ready_ms,
+        sess.model_name(),
+        backend,
+        s.tools_enabled,
+        reason.unwrap_or("none")
+    );
     if s.tools_enabled {
         kprintln!("[TOOLS_READY] boot_ms={}", ready_ms);
     }
@@ -1406,18 +1449,13 @@ fn show_chat(s: &mut UiShared) {
     s.notify();
 }
 
-/// Who gets a key that a person pressed.
 #[derive(PartialEq)]
 enum KeyReader {
-    /// The built-in window in front, for its text field or for the list of Files.
     Window,
-    /// The control or the window that has the focus of Cranpose.
     Cranpose,
     Nobody,
 }
 
-/// Return opens, sends and presses only once, like Space on a control with the ring. In the editor Return
-/// makes a new line for each repeat.
 fn takes_repeat(s: &ui::UiShared, key: KeyCode) -> bool {
     match key {
         KeyCode::Enter => s.desktop.active_input == desktop::InputTarget::EditorBody,
@@ -1426,11 +1464,6 @@ fn takes_repeat(s: &ui::UiShared, key: KeyCode) -> bool {
     }
 }
 
-/// Finds the reader of `key`.
-///
-/// Cranpose would move its own focus with an arrow key. It would press the control that the Tab key
-/// reached last with Return or Space. A click hides the ring of that control, but the control keeps
-/// the focus. So these keys press a control only while it shows the ring.
 fn key_reader(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> KeyReader {
     if cranpose_ui::keyboard_focus_visible() {
         return KeyReader::Cranpose;
@@ -1449,16 +1482,27 @@ fn key_reader(ui: &CranposeHost, s: &ui::UiShared, key: KeyCode) -> KeyReader {
     if s.desktop.is_focused(desktop::AppId::ComposeApp) {
         return KeyReader::Cranpose;
     }
-    let in_front = |id| ui.active_window_state().is_some_and(|state| desktop_apps::is_builtin_window_state(id, state));
+    let in_front = |id| {
+        ui.active_window_state()
+            .is_some_and(|state| desktop_apps::is_builtin_window_state(id, state))
+    };
     let reads = match key {
         KeyCode::Tab => input == desktop::InputTarget::EditorBody,
         KeyCode::Up | KeyCode::Down if s.desktop.is_focused(desktop::AppId::Files) => true,
         _ => presses || typing,
     };
-    if reads && s.desktop.focused().is_some_and(in_front) { KeyReader::Window } else { KeyReader::Cranpose }
+    if reads && s.desktop.focused().is_some_and(in_front) {
+        KeyReader::Window
+    } else {
+        KeyReader::Cranpose
+    }
 }
 
-fn is_builtin_window(id: desktop::AppId, title: &str, state: Option<cranpose::WindowState>) -> bool {
+fn is_builtin_window(
+    id: desktop::AppId,
+    title: &str,
+    state: Option<cranpose::WindowState>,
+) -> bool {
     if let Some(st) = state {
         if desktop_apps::is_builtin_window_state(id, st) {
             return true;
@@ -1477,8 +1521,11 @@ fn raise_builtin_window(ui: &mut CranposeHost, id: desktop::AppId) -> bool {
     ui.raise_window_matching(|title, state| is_builtin_window(id, title, state))
 }
 
-/// Opens the window of a built-in app and brings it to the front.
-fn open_builtin_window(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: desktop::AppId) {
+fn open_builtin_window(
+    ui: &mut CranposeHost,
+    shared: &Rc<core::cell::RefCell<ui::UiShared>>,
+    id: desktop::AppId,
+) {
     let opened = {
         let mut s = shared.borrow_mut();
         let opened = s.desktop.open_or_focus(id);
@@ -1490,7 +1537,6 @@ fn open_builtin_window(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui
     }
 }
 
-/// Opens the page with all containers in the common window of the guests.
 fn open_containers(ui: &mut CranposeHost, shared: &Rc<core::cell::RefCell<ui::UiShared>>) {
     live_window::show_containers();
     {
@@ -1587,7 +1633,6 @@ impl BootAutostart {
         }
     }
 
-    /// The programs of the person come before the prepared ones.
     fn is_done(&self) -> bool {
         self.prepare_linux && self.pending.is_empty()
     }
@@ -1619,10 +1664,10 @@ impl BootAutostart {
         if !self.prewarmed_gpu && !net::is_airgap() {
             let needs_venus = self.pending.iter().any(|app| {
                 matches!(app, cranos_runtime::system_config::BootApp::Container(key)
-                    if catalog.iter().any(|e| {
-                        cranos_runtime::system_config::container_key(e) == *key
-                            && e.render == Some(cranos_runtime::render::Backend::Venus)
-                    }))
+                if catalog.iter().any(|e| {
+                    cranos_runtime::system_config::container_key(e) == *key
+                        && e.render == Some(cranos_runtime::render::Backend::Venus)
+                }))
             });
             if needs_venus {
                 self.prewarmed_gpu = true;
@@ -1638,8 +1683,13 @@ impl BootAutostart {
             cranos_runtime::system_config::BootApp::Builtin(_) => false,
             cranos_runtime::system_config::BootApp::App(_) => true,
             cranos_runtime::system_config::BootApp::Container(key) => {
-                let mut own = catalog.iter().filter(|e| cranos_runtime::system_config::container_key(e) == *key);
-                own.any(|entry| entry.keep_memory && vm_snapshot_store::may_have_slot(&session_end::memory_name(entry)))
+                let mut own = catalog
+                    .iter()
+                    .filter(|e| cranos_runtime::system_config::container_key(e) == *key);
+                own.any(|entry| {
+                    entry.keep_memory
+                        && vm_snapshot_store::may_have_slot(&session_end::memory_name(entry))
+                })
             }
         };
         for app in self.scratch.drain(..) {
@@ -1825,7 +1875,10 @@ fn unload_active_model_async(
     s.active_model_idx = None;
     let gpu_ready = model_has_gpu();
     s.gpu_ready = gpu_ready;
-    set_str_in_place(&mut s.gpu_status, effective_gpu_status_str(gpu_ready, gpu_bridge::desktop_status()));
+    set_str_in_place(
+        &mut s.gpu_status,
+        effective_gpu_status_str(gpu_ready, gpu_bridge::desktop_status()),
+    );
     s.messages.clear();
     s.draft.clear();
     s.perf = PerfMetrics::default();
@@ -1854,12 +1907,8 @@ fn finish_active_api(mut api: ActiveApiStream, sess: &mut LlmSession) {
         };
         let vis_tail = vis_owned.as_deref().unwrap_or(tail);
         if !vis_tail.is_empty() {
-            let ev = openai::format_sse_content_chunk(
-                &api.req_id,
-                api.created,
-                &api.model,
-                vis_tail,
-            );
+            let ev =
+                openai::format_sse_content_chunk(&api.req_id, api.created, &api.model, vis_tail);
             net::push_api_sse_chunk(api.conn_idx, ev.as_bytes());
         }
         api.tool_calls.extend(extra_calls);
@@ -1969,7 +2018,8 @@ fn apply_tool_completions(
                     let _ = (tab, gpu);
                 }
                 cranos_runtime::tool_completion::ToolUiEffect::OpenComposeApp => {
-                    s.actions.push(UiAction::WinOpen(desktop::AppId::ComposeApp));
+                    s.actions
+                        .push(UiAction::WinOpen(desktop::AppId::ComposeApp));
                     s.notify();
                     *force_render = true;
                 }
@@ -2170,7 +2220,9 @@ fn run_external_app(
     let _ = app.shader_pack;
 
     #[cfg(feature = "wgpu-custom")]
-    if app.prefer_gpu && !power::snapshot().is_hypervisor && nvgpu::has_supported_gpu()
+    if app.prefer_gpu
+        && !power::snapshot().is_hypervisor
+        && nvgpu::has_supported_gpu()
         && !nvgpu::is_ready()
     {
         match nvgpu::init_gsp() {
@@ -2197,7 +2249,11 @@ fn run_external_app(
                     Some(ExternalHost::Gpu(h))
                 }
                 Err(err) => {
-                    kprintln!("[app] GPU host unavailable for {} ({}); using CPU", app.name, err);
+                    kprintln!(
+                        "[app] GPU host unavailable for {} ({}); using CPU",
+                        app.name,
+                        err
+                    );
                     None
                 }
             }
@@ -2222,7 +2278,11 @@ fn run_external_app(
             ExternalHost::Cpu(h)
         })
     };
-    kprintln!("[CRANOS_READY] boot={}ms app={}", cpu::now_nanos() / 1_000_000, app.name);
+    kprintln!(
+        "[CRANOS_READY] boot={}ms app={}",
+        cpu::now_nanos() / 1_000_000,
+        app.name
+    );
     loop {
         i2c_hid::poll();
         input::poll_serial();
@@ -2258,7 +2318,9 @@ fn run_external_app(
             match &host {
                 ExternalHost::Cpu(_) => hw_fb.draw_cursor(cursor_x as u32, cursor_y as u32),
                 #[cfg(feature = "wgpu-custom")]
-                ExternalHost::Gpu(_) => hw_fb.draw_cursor_direct(cursor_x as u32, cursor_y as u32, false),
+                ExternalHost::Gpu(_) => {
+                    hw_fb.draw_cursor_direct(cursor_x as u32, cursor_y as u32, false)
+                }
             }
         }
         power::tick(false);
@@ -2296,19 +2358,24 @@ fn kernel_main(
 
     if has_update {
         // SAFETY: the loader gives this page to the kernel, and nobody reads it yet.
-        store_key::take(unsafe { &mut (*(boot_info_ptr as *mut cranos_boot_info::slots::BootInfoV2)).board_key });
+        store_key::take(unsafe {
+            &mut (*(boot_info_ptr as *mut cranos_boot_info::slots::BootInfoV2)).board_key
+        });
     }
 
     // Old loaders only provide the BootInfo prefix. The V2 entry tag
     // explicitly grants access to the initialized tail in the same page.
-    let extended = has_update.then(|| unsafe {
-        &*(boot_info_ptr as *const cranos_boot_info::slots::BootInfoV2)
-    });
+    let extended = has_update
+        .then(|| unsafe { &*(boot_info_ptr as *const cranos_boot_info::slots::BootInfoV2) });
     trace.set_loader_timing(extended.and_then(|b| b.loader_timing.get()));
     trace.firmware_exit = extended.and_then(|b| b.firmware_exit.get());
     let update = extended.map(|b| b.update);
     boot_slots::init(boot_info.active_slot, boot_info.watchdog_secs, extended);
-    pal::seed_random(extended.and_then(|b| b.firmware_random.bytes()).map_or(&[], |bytes| &bytes[..]));
+    pal::seed_random(
+        extended
+            .and_then(|b| b.firmware_random.bytes())
+            .map_or(&[], |bytes| &bytes[..]),
+    );
     let trial_watchdog_secs =
         cranos_boot_info::watchdog::decode_trial_watchdog_word(boot_info.trial_watchdog_tagged);
     let initial_watchdog_secs = cranos_boot_info::watchdog::WatchdogPolicy::new(
@@ -2430,7 +2497,11 @@ fn kernel_main(
     trace.mark("i2c");
     let (devices, pci_buses) = pci::discover(roots);
     trace.mark("pci");
-    nvme::init(boot_info.pml4_phys_addr, devices, extended.map_or([0; 16], |b| b.esp_guid));
+    nvme::init(
+        boot_info.pml4_phys_addr,
+        devices,
+        extended.map_or([0; 16], |b| b.esp_guid),
+    );
     trace.mark("nvme");
     ring0::init(boot_info.pml4_phys_addr);
     let is_trial_boot = update.is_some_and(|u| u.trial_boot != 0);
@@ -2440,7 +2511,10 @@ fn kernel_main(
     // Read one byte beyond the expected value. An invalid or truncated
     // diagnostic request must not start benchmarks on an ordinary boot.
     let diagnostics = esp_vols > 0
-        && matches!(fat32::read_file("/esp/EFI/cranos/SELFTEST", 3).as_deref(), Ok(b"1\n"));
+        && matches!(
+            fat32::read_file("/esp/EFI/cranos/SELFTEST", 3).as_deref(),
+            Ok(b"1\n")
+        );
     trace.mark("esp");
 
     smp::finish_init(pending_smp, boot_info.pml4_phys_addr);
@@ -2549,7 +2623,9 @@ fn kernel_main(
             && acpi_s.contains("checksum errors")
             && grep_ok
         {
-            kprintln!("[selftest] Rescue+Forensics verified (SMART+ErrLog+MCA+PCIe+SMBIOS+ACPI+grep)");
+            kprintln!(
+                "[selftest] Rescue+Forensics verified (SMART+ErrLog+MCA+PCIe+SMBIOS+ACPI+grep)"
+            );
         } else {
             kprintln!(
                 "[selftest] Rescue detail: smart={} gpt={} err={} mca={} pcie={} smbios={} acpi={} grep={}",
@@ -2731,8 +2807,19 @@ fn kernel_main(
     trace.mark("ui_tests");
     let mut cover = None;
     let (mut idle, mut dark) = (Idle::new(), false);
-    sync_cover(&mut cover, &mut ui, &hw_fb, ui_scale, &ui_fonts, idle.is_dark());
-    repaint_full_cranpose(cover.as_mut().map_or(&mut ui, lock_screen::Cover::host), &mut hw_fb, cursor_moved);
+    sync_cover(
+        &mut cover,
+        &mut ui,
+        &hw_fb,
+        ui_scale,
+        &ui_fonts,
+        idle.is_dark(),
+    );
+    repaint_full_cranpose(
+        cover.as_mut().map_or(&mut ui, lock_screen::Cover::host),
+        &mut hw_fb,
+        cursor_moved,
+    );
     trace.mark("frame");
     if power::snapshot().is_hypervisor {
         kprintln!("[cranpose-host] desktop {}", ui.debug_summary());
@@ -2750,7 +2837,10 @@ fn kernel_main(
         && model_cfg.is_some();
     if !start_gpu {
         let mut s = shared.borrow_mut();
-        set_str_in_place(&mut s.gpu_status, effective_gpu_status_str(model_has_gpu(), gpu_bridge::desktop_status()));
+        set_str_in_place(
+            &mut s.gpu_status,
+            effective_gpu_status_str(model_has_gpu(), gpu_bridge::desktop_status()),
+        );
     }
     if !startup.pending() && start_gpu {
         start_boot_gpu_by_policy(&shared, &mut ui, &mut hw_fb, cursor_moved);
@@ -2766,7 +2856,10 @@ fn kernel_main(
             if profile.backend != cranos_runtime::boot_profile::PreferredBackend::Cpu {
                 let _ = ensure_gpu_compute_for_llm(&shared, &mut ui, &mut hw_fb, cursor_moved);
             }
-            kprintln!("[llm] Parsing preloaded GGUF '{}'", boot_info.model_name_str());
+            kprintln!(
+                "[llm] Parsing preloaded GGUF '{}'",
+                boot_info.model_name_str()
+            );
             match unsafe {
                 LlmSession::load_from_phys_with_profile(
                     boot_info.model_phys_addr,
@@ -2785,7 +2878,7 @@ fn kernel_main(
                     post_frame_ui_dirty = true;
                     None
                 }
-                Err(err) => Some(join2("Preloaded GGUF failed: ", &err)),
+                Err(err) => Some(join2("Preloaded GGUF failed: ", err)),
             }
         }
         Ok(BootModelPlan::Discovered { index, profile }) => {
@@ -2923,7 +3016,7 @@ fn kernel_main(
         }
         if deferred.is_none() {
             vr_host::poll();
-        crandesk_app::poll();
+            crandesk_app::poll();
             svm_uefi::poll();
             gpu_bridge::present_drm_displays_if_active(cpu::now_nanos());
             let disp_epoch = gpu_bridge::display_inventory_epoch();
@@ -2953,7 +3046,10 @@ fn kernel_main(
             if let Some(msg) = app_installer::poll_install_completion() {
                 program_icons::look_again();
                 let mut s = shared.borrow_mut();
-                s.desktop.show_toast(cranos_runtime::user_message::install_notice(&msg), cpu::now_nanos());
+                s.desktop.show_toast(
+                    cranos_runtime::user_message::install_notice(&msg),
+                    cpu::now_nanos(),
+                );
                 s.notify();
             } else if app_installer::poll_progress_ui_tick(cpu::now_nanos()) {
                 shared.borrow_mut().notify();
@@ -2961,7 +3057,10 @@ fn kernel_main(
             net_tasks.poll(&shared);
         }
 
-        if defer_zims && deferred.is_none() && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix) {
+        if defer_zims
+            && deferred.is_none()
+            && shared.borrow().desktop.is_visible(desktop::AppId::Kiwix)
+        {
             defer_zims = false;
             tools_look::kiwix_discover(&shared, false);
         }
@@ -2974,7 +3073,10 @@ fn kernel_main(
         fat32::poll();
         while let Some((path, why)) = fat32::take_failure() {
             let mut s = shared.borrow_mut();
-            s.desktop.show_toast(cranos_runtime::user_message::file_not_saved(&path, why), cpu::now_nanos());
+            s.desktop.show_toast(
+                cranos_runtime::user_message::file_not_saved(&path, why),
+                cpu::now_nanos(),
+            );
             s.notify();
         }
         guest_volume::poll_closing();
@@ -2983,7 +3085,8 @@ fn kernel_main(
         if let Some(done) = storage_bridge::poll_user_eject() {
             let mut s = shared.borrow_mut();
             if done.notify_ui {
-                s.desktop.show_toast(storage_bridge::eject_toast(done.result), cpu::now_nanos());
+                s.desktop
+                    .show_toast(storage_bridge::eject_toast(done.result), cpu::now_nanos());
             }
             s.notify();
         } else if storage_ui_changed && shared.borrow().desktop.is_visible(desktop::AppId::Triage) {
@@ -3005,7 +3108,10 @@ fn kernel_main(
             false
         };
         let (triage_busy, triage_for_llm) = triage_look::poll(&shared);
-        let guest_busy = tools::poll_guest() | worker::poll_worker() | drivers_busy | files_ui::poll(&shared)
+        let guest_busy = tools::poll_guest()
+            | worker::poll_worker()
+            | drivers_busy
+            | files_ui::poll(&shared)
             | disk_look::poll(&shared)
             | triage_busy
             | memory_check::poll()
@@ -3036,8 +3142,11 @@ fn kernel_main(
         {
             shared.borrow_mut().notify();
         }
-        if terminal_build.as_ref().is_some_and(tools::is_build_complete)
-            && let Some((inv, outcome)) = terminal_build.take().and_then(tools::take_completed_build)
+        if terminal_build
+            .as_ref()
+            .is_some_and(tools::is_build_complete)
+            && let Some((inv, outcome)) =
+                terminal_build.take().and_then(tools::take_completed_build)
         {
             let _ = tools::commit_outcome(inv, &outcome);
             let mut s = shared.borrow_mut();
@@ -3071,12 +3180,19 @@ fn kernel_main(
                         warm_handoff::start_http(client, req);
                     }
                 }
-                net::PendingHttpAction::DevKernelOp { conn_idx, caller, body } => {
+                net::PendingHttpAction::DevKernelOp {
+                    conn_idx,
+                    caller,
+                    body,
+                } => {
                     if let Some(client) = net::HttpClient::new(conn_idx) {
                         dev_loop::start_kernel_op_http(client, caller, body);
                     }
                 }
-                net::PendingHttpAction::Pcap { conn_idx, duration_ms } => match net::capture_pcap(duration_ms) {
+                net::PendingHttpAction::Pcap {
+                    conn_idx,
+                    duration_ms,
+                } => match net::capture_pcap(duration_ms) {
                     Ok((pcap, count)) => {
                         let extra = format_pcap_headers(count);
                         net::finish_http_response_extra(
@@ -3089,35 +3205,51 @@ fn kernel_main(
                     }
                     Err(e) => {
                         let body = format_bare_json_error(e);
-                        net::finish_http_response(conn_idx, "500 Internal Server Error", "application/json", body.as_bytes());
+                        net::finish_http_response(
+                            conn_idx,
+                            "500 Internal Server Error",
+                            "application/json",
+                            body.as_bytes(),
+                        );
                     }
                 },
-                net::PendingHttpAction::Tool { conn_idx, name, payload, as_llm } => {
+                net::PendingHttpAction::Tool {
+                    conn_idx,
+                    name,
+                    payload,
+                    as_llm,
+                } => {
                     let caller = if as_llm {
                         cranos_runtime::dev_loop::DevCaller::Llm
                     } else {
                         cranos_runtime::dev_loop::DevCaller::User
                     };
                     let loopcd_label = shared.borrow().loopcd_label;
-                    let (model_name, model_size_mib, kv_pos, is_looped, prefill_cores, decode_cores) =
-                        match session.as_ref() {
-                            Some(s) => (
-                                s.model_name(),
-                                s.model_size_mib(),
-                                s.metrics.kv_pos,
-                                s.is_looped(),
-                                s.worker_count(),
-                                s.decode_worker_count(),
-                            ),
-                            None => (
-                                "none",
-                                0,
-                                0,
-                                false,
-                                smp::physical_cores(),
-                                smp::physical_cores(),
-                            ),
-                        };
+                    let (
+                        model_name,
+                        model_size_mib,
+                        kv_pos,
+                        is_looped,
+                        prefill_cores,
+                        decode_cores,
+                    ) = match session.as_ref() {
+                        Some(s) => (
+                            s.model_name(),
+                            s.model_size_mib(),
+                            s.metrics.kv_pos,
+                            s.is_looped(),
+                            s.worker_count(),
+                            s.decode_worker_count(),
+                        ),
+                        None => (
+                            "none",
+                            0,
+                            0,
+                            false,
+                            smp::physical_cores(),
+                            smp::physical_cores(),
+                        ),
+                    };
                     let ctx = tools::ToolContext {
                         model_name,
                         model_size_mib,
@@ -3174,34 +3306,36 @@ fn kernel_main(
                     let _ = tools::commit_outcome(invocation, &outcome);
                     finish_tool_http(&mut http_resp_scratch, conn_idx, &outcome);
                 }
-                net::PendingHttpAction::Script { conn_idx, code, arg } => {
-                    match cranscript::run_script(&code, arg.as_deref()) {
-                        Ok(r) => {
-                            write_cranscript_ok_json_into(
-                                &mut http_resp_scratch,
-                                &r.return_val,
-                                &r.output,
-                                r.steps as u64,
-                                r.elapsed_us,
-                                r.drew_canvas,
-                            );
-                            net::finish_http_response(
-                                conn_idx,
-                                "200 OK",
-                                "application/json",
-                                http_resp_scratch.as_bytes(),
-                            );
-                        }
-                        Err(e) => {
-                            send_json_err(
-                                &mut http_resp_scratch,
-                                conn_idx,
-                                "400 Bad Request",
-                                &e.message,
-                            );
-                        }
+                net::PendingHttpAction::Script {
+                    conn_idx,
+                    code,
+                    arg,
+                } => match cranscript::run_script(&code, arg.as_deref()) {
+                    Ok(r) => {
+                        write_cranscript_ok_json_into(
+                            &mut http_resp_scratch,
+                            &r.return_val,
+                            &r.output,
+                            r.steps as u64,
+                            r.elapsed_us,
+                            r.drew_canvas,
+                        );
+                        net::finish_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            http_resp_scratch.as_bytes(),
+                        );
                     }
-                }
+                    Err(e) => {
+                        send_json_err(
+                            &mut http_resp_scratch,
+                            conn_idx,
+                            "400 Bad Request",
+                            &e.message,
+                        );
+                    }
+                },
                 net::PendingHttpAction::Sandbox {
                     conn_idx,
                     code,
@@ -3219,7 +3353,12 @@ fn kernel_main(
                         Err(sandbox::SandboxError::NotReady(_)) => "503 Service Unavailable",
                     };
                     let body = sandbox::format_result_json(&res);
-                    net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                    net::finish_http_response(
+                        conn_idx,
+                        status,
+                        "application/json",
+                        body.as_bytes(),
+                    );
                 }
                 net::PendingHttpAction::LoadModel {
                     conn_idx,
@@ -3370,7 +3509,12 @@ fn kernel_main(
                         &mut active_api,
                         &shared,
                     );
-                    net::finish_http_response(conn_idx, "200 OK", "application/json", b"{\"ok\":true,\"unloaded\":true}\n");
+                    net::finish_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        b"{\"ok\":true,\"unloaded\":true}\n",
+                    );
                 }
                 net::PendingHttpAction::WebSearch {
                     conn_idx,
@@ -3406,10 +3550,19 @@ fn kernel_main(
                     }
                     shared.borrow_mut().notify();
                 }
-                net::PendingHttpAction::WriteText { conn_idx, path, text } => {
+                net::PendingHttpAction::WriteText {
+                    conn_idx,
+                    path,
+                    text,
+                } => {
                     net_tasks.spawn_http(conn_idx, storage_bridge::write_text(path, text));
                 }
-                net::PendingHttpAction::Files { conn_idx, action, path, dst } => {
+                net::PendingHttpAction::Files {
+                    conn_idx,
+                    action,
+                    path,
+                    dst,
+                } => {
                     net_tasks.spawn_http(conn_idx, storage_bridge::host_vfs_op(action, path, dst));
                 }
                 net::PendingHttpAction::ZimList { conn_idx, rescan } => {
@@ -3447,8 +3600,12 @@ fn kernel_main(
                             && surface != live_window::surface()
                             && surface != live_window::common_surface()
                         {
-                            net::finish_http_response(conn_idx, "409 Conflict", "application/json",
-                                br#"{"error":"missing or expired surface_id"}"#);
+                            net::finish_http_response(
+                                conn_idx,
+                                "409 Conflict",
+                                "application/json",
+                                br#"{"error":"missing or expired surface_id"}"#,
+                            );
                             continue;
                         }
                         if act.eq_ignore_ascii_case("open") || act.eq_ignore_ascii_case("focus") {
@@ -3466,11 +3623,14 @@ fn kernel_main(
                                     tools::extract_json_u64(&payload, "w"),
                                     tools::extract_json_u64(&payload, "h"),
                                 ) {
-                                    s.desktop.set_rect(id, x as f32, y as f32, w as f32, h as f32);
+                                    s.desktop
+                                        .set_rect(id, x as f32, y as f32, w as f32, h as f32);
                                 }
                                 s.notify();
                             }
-                        } else if act.eq_ignore_ascii_case("close") || act.eq_ignore_ascii_case("quit") {
+                        } else if act.eq_ignore_ascii_case("close")
+                            || act.eq_ignore_ascii_case("quit")
+                        {
                             if let Some(id) = app_opt {
                                 let close = if act.eq_ignore_ascii_case("quit") {
                                     live_window::quit
@@ -3533,10 +3693,9 @@ fn kernel_main(
                                 s.notify();
                             }
                         } else if act.eq_ignore_ascii_case("move_ws") {
-                            if let (Some(id), Some(ws_num)) = (
-                                app_opt,
-                                tools::extract_json_u64(&payload, "id"),
-                            ) {
+                            if let (Some(id), Some(ws_num)) =
+                                (app_opt, tools::extract_json_u64(&payload, "id"))
+                            {
                                 let ws = ws_num.saturating_sub(1).min(1) as u8;
                                 let mut s = shared.borrow_mut();
                                 s.desktop.move_to_workspace(id, ws);
@@ -3572,8 +3731,10 @@ fn kernel_main(
                                 s.notify();
                             }
                         } else if act.eq_ignore_ascii_case("kiwix_open") {
-                            let arch = tools::extract_json_str(&payload, "archive").unwrap_or_default();
-                            let path = tools::extract_json_str(&payload, "path").unwrap_or_default();
+                            let arch =
+                                tools::extract_json_str(&payload, "archive").unwrap_or_default();
+                            let path =
+                                tools::extract_json_str(&payload, "path").unwrap_or_default();
                             {
                                 let mut s = shared.borrow_mut();
                                 s.desktop.open_or_focus(desktop::AppId::Kiwix);
@@ -3591,7 +3752,8 @@ fn kernel_main(
                             s.actions.push(UiAction::TerminalExec(cmd));
                             s.notify();
                         } else if act.eq_ignore_ascii_case("files_cd") {
-                            let path = tools::extract_json_str(&payload, "path").unwrap_or_else(|| String::from("vol0:/"));
+                            let path = tools::extract_json_str(&payload, "path")
+                                .unwrap_or_else(|| String::from("vol0:/"));
                             let mut s = shared.borrow_mut();
                             s.desktop.open_or_focus(desktop::AppId::Files);
                             s.actions.push(UiAction::FilesNavigate(path));
@@ -3599,13 +3761,15 @@ fn kernel_main(
                         } else if act.eq_ignore_ascii_case("files_change") {
                             match file_ops::api(&payload) {
                                 Ok(body) => {
-                                    let mut out = body.to_string();
-                                    out.push('\n');
+                                    http_resp_scratch.clear();
+                                    http_resp_scratch.reserve(body.len() + 1);
+                                    http_resp_scratch.push_str(&body);
+                                    http_resp_scratch.push('\n');
                                     net::finish_http_response(
                                         conn_idx,
                                         "200 OK",
                                         "application/json",
-                                        out.as_bytes(),
+                                        http_resp_scratch.as_bytes(),
                                     );
                                 }
                                 Err(why) => {
@@ -3622,13 +3786,15 @@ fn kernel_main(
                         } else if act.eq_ignore_ascii_case("editor_open") {
                             let name = tools::extract_json_str(&payload, "name")
                                 .unwrap_or_else(|| String::from("scratch.cs"));
-                            let code = tools::extract_json_str(&payload, "code").unwrap_or_default();
+                            let code =
+                                tools::extract_json_str(&payload, "code").unwrap_or_default();
                             let is_asm = payload.contains("\"asm\":true")
                                 || payload.contains("\"asm\": true")
                                 || name.ends_with(".asm")
                                 || name.ends_with(".s");
                             let mut s = shared.borrow_mut();
-                            s.actions.push(UiAction::OpenSnippetInEditor { name, code, is_asm });
+                            s.actions
+                                .push(UiAction::OpenSnippetInEditor { name, code, is_asm });
                             s.notify();
                         } else if act.eq_ignore_ascii_case("editor_save") {
                             let mut s = shared.borrow_mut();
@@ -3695,8 +3861,7 @@ fn kernel_main(
                             if tab == system_ui::SystemTab::Network {
                                 match input_opt.as_deref() {
                                     Some(v) if v.eq_ignore_ascii_case("wifi_ssid") => {
-                                        s.desktop.active_input =
-                                            desktop::InputTarget::WifiSsid;
+                                        s.desktop.active_input = desktop::InputTarget::WifiSsid;
                                     }
                                     Some(v) if v.eq_ignore_ascii_case("wifi_passphrase") => {
                                         s.desktop.active_input =
@@ -3714,22 +3879,38 @@ fn kernel_main(
                             let _ = raise_builtin_window(&mut ui, desktop::AppId::Triage);
                             s.notify();
                         } else if act.eq_ignore_ascii_case("rtx_aurora") {
-                            let frame = tools::extract_json_u64(&payload, "frame").unwrap_or(24) as u32;
+                            let frame =
+                                tools::extract_json_u64(&payload, "frame").unwrap_or(24) as u32;
                             let _ = nvgpu_ui::render_aurora_frame(frame, true);
                             let body = desktop::format_desktop_state_json(&shared.borrow());
-                            net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                body.as_bytes(),
+                            );
                             continue;
                         } else if act.eq_ignore_ascii_case("repaint") {
                             let target = cover.as_mut().map_or(&mut ui, lock_screen::Cover::host);
                             repaint_full_cranpose(target, &mut hw_fb, false);
                             let body = desktop::format_desktop_state_json(&shared.borrow());
-                            net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                body.as_bytes(),
+                            );
                             continue;
                         }
                         input_triggered_render = true;
                     }
                     let body = desktop::format_desktop_state_json(&shared.borrow());
-                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                    net::finish_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        body.as_bytes(),
+                    );
                 }
                 net::PendingHttpAction::DesktopControls { conn_idx } => {
                     // List what is on the screen, not what the last request changed.
@@ -3747,7 +3928,12 @@ fn kernel_main(
                     match vr_host::approve_pending_pairing(code) {
                         Ok(msg) => send_json_ok_message(&mut http_resp_scratch, conn_idx, &msg),
                         Err(err) => {
-                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
+                            send_json_err(
+                                &mut http_resp_scratch,
+                                conn_idx,
+                                "400 Bad Request",
+                                &err,
+                            );
                         }
                     }
                 }
@@ -3755,15 +3941,27 @@ fn kernel_main(
                     match vr_host::deny_pending_pairing() {
                         Ok(msg) => send_json_ok_message(&mut http_resp_scratch, conn_idx, &msg),
                         Err(err) => {
-                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
+                            send_json_err(
+                                &mut http_resp_scratch,
+                                conn_idx,
+                                "400 Bad Request",
+                                &err,
+                            );
                         }
                     }
                 }
                 net::PendingHttpAction::VrSetStream { conn_idx, payload } => {
                     match vr_host::update_stream_config(&payload) {
-                        Ok([saved, not_saved]) => net::finish_http_change(conn_idx, &saved, not_saved),
+                        Ok([saved, not_saved]) => {
+                            net::finish_http_change(conn_idx, &saved, not_saved)
+                        }
                         Err(err) => {
-                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
+                            send_json_err(
+                                &mut http_resp_scratch,
+                                conn_idx,
+                                "400 Bad Request",
+                                &err,
+                            );
                         }
                     }
                 }
@@ -3794,7 +3992,12 @@ fn kernel_main(
                             );
                         }
                         Err(err) => {
-                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
+                            send_json_err(
+                                &mut http_resp_scratch,
+                                conn_idx,
+                                "400 Bad Request",
+                                &err,
+                            );
                         }
                     }
                 }
@@ -3881,7 +4084,9 @@ fn kernel_main(
                         }
                     }
                 }
-                net::PendingHttpAction::ConfigStatus { conn_idx } => net_tasks.spawn_http(conn_idx, system_config::status_reply()),
+                net::PendingHttpAction::ConfigStatus { conn_idx } => {
+                    net_tasks.spawn_http(conn_idx, system_config::status_reply())
+                }
                 net::PendingHttpAction::SystemConfig { conn_idx, payload } => {
                     match system_config::apply_json_patch(&payload) {
                         Ok(()) => {
@@ -3889,13 +4094,23 @@ fn kernel_main(
                             net_tasks.spawn_http(conn_idx, system_config::status_reply());
                         }
                         Err(err) => {
-                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
+                            send_json_err(
+                                &mut http_resp_scratch,
+                                conn_idx,
+                                "400 Bad Request",
+                                &err,
+                            );
                         }
                     }
                 }
                 net::PendingHttpAction::EndSession { conn_idx, request } => {
                     let body = session_end::remote(request);
-                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                    net::finish_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        body.as_bytes(),
+                    );
                 }
                 net::PendingHttpAction::ContainersConfig { conn_idx, payload } => {
                     match system_config::apply_container_json(&payload) {
@@ -3905,7 +4120,12 @@ fn kernel_main(
                             net_tasks.spawn_http(conn_idx, system_config::status_reply());
                         }
                         Err(err) => {
-                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
+                            send_json_err(
+                                &mut http_resp_scratch,
+                                conn_idx,
+                                "400 Bad Request",
+                                &err,
+                            );
                         }
                     }
                 }
@@ -3915,7 +4135,8 @@ fn kernel_main(
                             {
                                 let mut s = shared.borrow_mut();
                                 if !s.files.selected_path.is_empty() {
-                                    let res = intents::resolve_for_path(&s.files.selected_path, None);
+                                    let res =
+                                        intents::resolve_for_path(&s.files.selected_path, None);
                                     s.files.intent_resolution = Some(res);
                                 }
                                 s.notify();
@@ -3929,7 +4150,12 @@ fn kernel_main(
                             );
                         }
                         Err(err) => {
-                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
+                            send_json_err(
+                                &mut http_resp_scratch,
+                                conn_idx,
+                                "400 Bad Request",
+                                &err,
+                            );
                         }
                     }
                 }
@@ -3945,7 +4171,12 @@ fn kernel_main(
                             );
                         }
                         Err(err) => {
-                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
+                            send_json_err(
+                                &mut http_resp_scratch,
+                                conn_idx,
+                                "400 Bad Request",
+                                &err,
+                            );
                         }
                     }
                 }
@@ -4047,16 +4278,18 @@ fn kernel_main(
                 }
                 net::PendingHttpAction::VrLaunchGame { conn_idx, payload } => {
                     let status = match parse_vr_launch_game_json(&payload) {
-                        Ok(req) => match vr_games::launch_vr_game(req.app_id.as_str(), req.eye_per_pass) {
-                            Ok(msg) => {
-                                write_json_ok_message_into(&mut http_resp_scratch, &msg);
-                                "200 OK"
+                        Ok(req) => {
+                            match vr_games::launch_vr_game(req.app_id.as_str(), req.eye_per_pass) {
+                                Ok(msg) => {
+                                    write_json_ok_message_into(&mut http_resp_scratch, &msg);
+                                    "200 OK"
+                                }
+                                Err(e) => {
+                                    write_json_err_into(&mut http_resp_scratch, &e);
+                                    "400 Bad Request"
+                                }
                             }
-                            Err(e) => {
-                                write_json_err_into(&mut http_resp_scratch, &e);
-                                "400 Bad Request"
-                            }
-                        },
+                        }
                         Err(e) => {
                             write_json_err_into(&mut http_resp_scratch, e);
                             "400 Bad Request"
@@ -4077,83 +4310,82 @@ fn kernel_main(
         if active_api.is_none()
             && session.as_ref().is_some_and(|s| !s.is_busy())
             && let Some((conn_idx, req)) = net::take_pending_api_prompt()
+            && let Some(sess) = session.as_mut()
         {
-            if let Some(sess) = session.as_mut() {
-                let (default_think, default_max) = {
-                    let s = shared.borrow();
-                    (s.thinking, s.max_gen_tokens)
-                };
-                let max_tok = req.max_tokens.unwrap_or(default_max).clamp(1, 4096);
-                let (prompt_tokens, cached_tokens) =
-                    sess.start_openai_chat(&req, default_think, max_tok);
-                let preview = req
-                    .messages
-                    .into_iter()
-                    .rev()
-                    .find(|m| !m.content.is_empty())
-                    .map(|m| m.content)
-                    .unwrap_or_default();
-                {
-                    let mut s = shared.borrow_mut();
-                    if req.clear {
-                        s.messages.clear();
-                    }
-                    s.desktop.open_or_focus(desktop::AppId::Chat);
-                    s.messages.push(ChatMessage {
-                        is_user: true,
-                        text: preview,
-                        meta: String::new(),
-                    });
-                    s.messages.push(ChatMessage {
-                        is_user: false,
-                        text: String::new(),
-                        meta: String::from("prefilling..."),
-                    });
-                    s.phase = sess.phase();
-                    s.perf = sess.metrics;
-                    s.request_scroll_to_bottom(true);
-                    s.notify();
+            let (default_think, default_max) = {
+                let s = shared.borrow();
+                (s.thinking, s.max_gen_tokens)
+            };
+            let max_tok = req.max_tokens.unwrap_or(default_max).clamp(1, 4096);
+            let (prompt_tokens, cached_tokens) =
+                sess.start_openai_chat(&req, default_think, max_tok);
+            let preview = req
+                .messages
+                .into_iter()
+                .rev()
+                .find(|m| !m.content.is_empty())
+                .map(|m| m.content)
+                .unwrap_or_default();
+            {
+                let mut s = shared.borrow_mut();
+                if req.clear {
+                    s.messages.clear();
                 }
-                api_req_seq = api_req_seq.wrapping_add(1);
-                let req_id = format_prefix_u64("chatcmpl-cranos-", api_req_seq);
-                let created = local_time::unix_or_built();
-                let model = String::from(sess.model_name());
-                let external_tools = matches!(req.tool_mode, openai::ToolMode::External { .. });
-                let stream_ok = if req.stream {
-                    if net::begin_api_sse(conn_idx) {
-                        let role_ev = openai::format_sse_role_chunk(&req_id, created, &model);
-                        net::push_api_sse_chunk(conn_idx, role_ev.as_bytes());
-                        true
-                    } else {
-                        false
-                    }
-                } else {
+                s.desktop.open_or_focus(desktop::AppId::Chat);
+                s.messages.push(ChatMessage {
+                    is_user: true,
+                    text: preview,
+                    meta: String::new(),
+                });
+                s.messages.push(ChatMessage {
+                    is_user: false,
+                    text: String::new(),
+                    meta: String::from("prefilling..."),
+                });
+                s.phase = sess.phase();
+                s.perf = sess.metrics;
+                s.request_scroll_to_bottom(true);
+                s.notify();
+            }
+            api_req_seq = api_req_seq.wrapping_add(1);
+            let req_id = format_prefix_u64("chatcmpl-cranos-", api_req_seq);
+            let created = local_time::unix_or_built();
+            let model = String::from(sess.model_name());
+            let external_tools = matches!(req.tool_mode, openai::ToolMode::External { .. });
+            let stream_ok = if req.stream {
+                if net::begin_api_sse(conn_idx) {
+                    let role_ev = openai::format_sse_role_chunk(&req_id, created, &model);
+                    net::push_api_sse_chunk(conn_idx, role_ev.as_bytes());
                     true
-                };
-                if stream_ok {
-                    let max_stop_hold = compute_sse_max_hold(&req.stop, external_tools);
-                    active_api = Some(ActiveApiStream {
-                        conn_idx,
-                        req_id,
-                        req_seq: api_req_seq,
-                        created,
-                        model,
-                        stream: req.stream,
-                        include_usage: req.include_usage,
-                        return_token_ids: req.return_token_ids,
-                        external_tools,
-                        max_stop_hold,
-                        stop: req.stop,
-                        prompt_tokens,
-                        cached_tokens,
-                        raw_text: String::new(),
-                        emitted_bytes: 0,
-                        tool_calls: Vec::new(),
-                        sent_tc_count: 0,
-                    });
                 } else {
-                    sess.stop();
+                    false
                 }
+            } else {
+                true
+            };
+            if stream_ok {
+                let max_stop_hold = compute_sse_max_hold(&req.stop, external_tools);
+                active_api = Some(ActiveApiStream {
+                    conn_idx,
+                    req_id,
+                    req_seq: api_req_seq,
+                    created,
+                    model,
+                    stream: req.stream,
+                    include_usage: req.include_usage,
+                    return_token_ids: req.return_token_ids,
+                    external_tools,
+                    max_stop_hold,
+                    stop: req.stop,
+                    prompt_tokens,
+                    cached_tokens,
+                    raw_text: String::new(),
+                    emitted_bytes: 0,
+                    tool_calls: Vec::new(),
+                    sent_tc_count: 0,
+                });
+            } else {
+                sess.stop();
             }
         }
 
@@ -4164,11 +4396,13 @@ fn kernel_main(
             let active_watchdog_secs = hw_watchdog::active_timeout_secs();
             if active_watchdog_secs > 0 {
                 watchdog_activity_ns = watchdog_activity_ns.max(net::last_remote_activity_ns());
-                if session.as_ref().is_some_and(LlmSession::is_busy) || active_model_load.is_active()
+                if session.as_ref().is_some_and(LlmSession::is_busy)
+                    || active_model_load.is_active()
                 {
                     watchdog_activity_ns = now_net;
                 }
-                let elapsed_s = (now_net.saturating_sub(watchdog_activity_ns) / 1_000_000_000) as u32;
+                let elapsed_s =
+                    (now_net.saturating_sub(watchdog_activity_ns) / 1_000_000_000) as u32;
                 match hw_watchdog::check_elapsed(elapsed_s) {
                     cranos_boot_info::watchdog::WatchdogDeadline::Expired => {
                         if !session_end::is_active() {
@@ -4177,7 +4411,10 @@ fn kernel_main(
                                 active_watchdog_secs
                             );
                             hda::stop();
-                            let _ = session_end::request(Goal::Restart { entry: None }, Origin::Watchdog);
+                            let _ = session_end::request(
+                                Goal::Restart { entry: None },
+                                Origin::Watchdog,
+                            );
                         }
                         hw_watchdog::pet();
                     }
@@ -4253,7 +4490,9 @@ fn kernel_main(
         let now_guest_target = if let Some(v2_wid) = v2_active_wid {
             Some(v2_wid)
         } else if cover.is_none()
-            && ui.active_window_state().is_some_and(live_window::is_dedicated_guest_window)
+            && ui
+                .active_window_state()
+                .is_some_and(live_window::is_dedicated_guest_window)
             && shared.borrow().desktop.is_focused(desktop::AppId::Guest)
             && !shared.borrow().desktop.has_popover()
         {
@@ -4266,8 +4505,12 @@ fn kernel_main(
         // The guest window of a drag keeps the focus until the release, also when a panel opens
         // above it. A guest releases its buttons when it loses the focus. The release of the drag
         // would then reach the window a second time.
-        let dragged = ui.pressed_window_state().and_then(live_window::v2_host_id_for_state);
-        if was_guest_target != now_guest_target && (dragged.is_none() || dragged != was_guest_target) {
+        let dragged = ui
+            .pressed_window_state()
+            .and_then(live_window::v2_host_id_for_state);
+        if was_guest_target != now_guest_target
+            && (dragged.is_none() || dragged != was_guest_target)
+        {
             if let Some(old_wid) = was_guest_target {
                 for (key, _) in key_tracker.release_for_blur(old_wid) {
                     if old_wid.0 >= 1000 {
@@ -4296,7 +4539,10 @@ fn kernel_main(
             }
             watchdog_activity_ns = cpu::now_nanos();
             // The first key or click only turns the display on.
-            let presses = matches!(ev, InputEvent::KeyDown { .. } | InputEvent::MouseButton { pressed: true, .. });
+            let presses = matches!(
+                ev,
+                InputEvent::KeyDown { .. } | InputEvent::MouseButton { pressed: true, .. }
+            );
             if idle.used(cpu::now_nanos()) && presses {
                 input::stop_repeat();
                 continue;
@@ -4306,17 +4552,19 @@ fn kernel_main(
                     input_triggered_render = true;
                     continue;
                 }
-                if let RoutedInput::Consumed(true) | RoutedInput::WheelConsumed(true) = route_host_input(
-                    cover.host(),
-                    &keyed,
-                    boot_info.fb.width,
-                    boot_info.fb.height,
-                    ui_scale,
-                    &mut cursor_x,
-                    &mut cursor_y,
-                    &mut cursor_moved,
-                    &mut pointer_dirty,
-                ) {
+                if let RoutedInput::Consumed(true) | RoutedInput::WheelConsumed(true) =
+                    route_host_input(
+                        cover.host(),
+                        &keyed,
+                        boot_info.fb.width,
+                        boot_info.fb.height,
+                        ui_scale,
+                        &mut cursor_x,
+                        &mut cursor_y,
+                        &mut cursor_moved,
+                        &mut pointer_dirty,
+                    )
+                {
                     input_triggered_render = true;
                 }
                 continue;
@@ -4359,20 +4607,31 @@ fn kernel_main(
             }
             let delete_was_held = delete_held;
             match ev {
-                InputEvent::KeyDown { key: KeyCode::Delete, .. } => delete_held = true,
-                InputEvent::KeyUp { key: KeyCode::Delete } => delete_held = false,
+                InputEvent::KeyDown {
+                    key: KeyCode::Delete,
+                    ..
+                } => delete_held = true,
+                InputEvent::KeyUp {
+                    key: KeyCode::Delete,
+                } => delete_held = false,
                 _ => {}
             }
-            if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev {
+            if let InputEvent::KeyDown {
+                key,
+                shift,
+                ctrl,
+                alt,
+            } = ev
+            {
                 let asked = shared.borrow().desktop.end_dialog;
                 if key == KeyCode::Delete && ctrl && alt {
                     // Each new press goes one step on, so a computer without a pointer can do it. A
                     // held key repeats its down event. Such a repeat confirms nothing.
                     let next = match asked {
-                        Some(goal) => Some(UiAction::EndSession(goal)).filter(|_| !delete_was_held),
+                        Some(goal) => (!delete_was_held).then_some(UiAction::EndSession(goal)),
                         None if session_end::is_active() => {
                             let next = UiAction::EndAnyway(session_end::SESSION);
-                            Some(next).filter(|_| !delete_was_held && session_end::panel_was_read())
+                            (!delete_was_held && session_end::panel_was_read()).then_some(next)
                         }
                         None => Some(UiAction::AskEnd(Goal::Restart { entry: None })),
                     };
@@ -4380,7 +4639,9 @@ fn kernel_main(
                     input_triggered_render = true;
                     continue;
                 }
-                let waits = |d: &desktop::DesktopState| d.link_question.is_some() || d.memory_question.is_some();
+                let waits = |d: &desktop::DesktopState| {
+                    d.link_question.is_some() || d.memory_question.is_some()
+                };
                 if asked.is_some() || waits(&shared.borrow().desktop) {
                     // Only Escape has a meaning here. No other key reaches a program.
                     if key == KeyCode::Escape {
@@ -4397,7 +4658,10 @@ fn kernel_main(
                         continue;
                     }
                     if key == KeyCode::Escape {
-                        shared.borrow_mut().actions.push(UiAction::HotkeyCancelRecord);
+                        shared
+                            .borrow_mut()
+                            .actions
+                            .push(UiAction::HotkeyCancelRecord);
                         input_triggered_render = true;
                         continue;
                     }
@@ -4408,7 +4672,8 @@ fn kernel_main(
                             shift,
                             meta: input::meta_pressed(),
                         };
-                        if let Ok(chord) = cranos_runtime::hotkeys::HotkeyChord::new(mods, key_tok) {
+                        if let Ok(chord) = cranos_runtime::hotkeys::HotkeyChord::new(mods, key_tok)
+                        {
                             let hks = system_config::effective_hotkeys();
                             if let Some(mut cur) = hks.into_iter().find(|h| h.id == rec_id) {
                                 cur.chord = chord;
@@ -4487,7 +4752,9 @@ fn kernel_main(
                             },
                             &focus_snap,
                         );
-                        if decision == cranos_runtime::focus_contract::KeyDownDecision::InvokeHostGlobal {
+                        if decision
+                            == cranos_runtime::focus_contract::KeyDownDecision::InvokeHostGlobal
+                        {
                             let mut s = shared.borrow_mut();
                             match binding.action {
                                 cranos_runtime::hotkeys::HotkeyAction::Screenshot => {
@@ -4522,7 +4789,9 @@ fn kernel_main(
                             }
                             input_triggered_render = true;
                             continue;
-                        } else if decision == cranos_runtime::focus_contract::KeyDownDecision::Swallow {
+                        } else if decision
+                            == cranos_runtime::focus_contract::KeyDownDecision::Swallow
+                        {
                             continue;
                         }
                     }
@@ -4553,13 +4822,16 @@ fn kernel_main(
                             },
                             &focus_snap,
                         );
-                        if decision == cranos_runtime::focus_contract::KeyDownDecision::InvokeHostGlobal
+                        if decision
+                            == cranos_runtime::focus_contract::KeyDownDecision::InvokeHostGlobal
                             && cranpose::menu_host::dispatch_shortcut(sc)
                         {
                             shared.borrow_mut().notify();
                             input_triggered_render = true;
                             continue;
-                        } else if decision == cranos_runtime::focus_contract::KeyDownDecision::Swallow {
+                        } else if decision
+                            == cranos_runtime::focus_contract::KeyDownDecision::Swallow
+                        {
                             continue;
                         }
                     }
@@ -4611,24 +4883,29 @@ fn kernel_main(
                     );
                 }
             }
-            if let InputEvent::KeyUp { .. } = ev {
-                if key_code != 0 {
-                    match key_tracker.on_key_up(key_code) {
-                        cranos_runtime::focus_contract::KeyUpDecision::Swallow => continue,
-                        cranos_runtime::focus_contract::KeyUpDecision::DeliverToGuest(wid) => {
-                            if wid.0 >= 1000 {
-                                live_window::release_v2_key(wid, key_code);
-                            } else {
-                                live_window::release_guest_key(key_code);
-                            }
-                            continue;
+            if let InputEvent::KeyUp { .. } = ev
+                && key_code != 0
+            {
+                match key_tracker.on_key_up(key_code) {
+                    cranos_runtime::focus_contract::KeyUpDecision::Swallow => continue,
+                    cranos_runtime::focus_contract::KeyUpDecision::DeliverToGuest(wid) => {
+                        if wid.0 >= 1000 {
+                            live_window::release_v2_key(wid, key_code);
+                        } else {
+                            live_window::release_guest_key(key_code);
                         }
-                        cranos_runtime::focus_contract::KeyUpDecision::DeliverToNative(_) => {}
+                        continue;
                     }
+                    cranos_runtime::focus_contract::KeyUpDecision::DeliverToNative(_) => {}
                 }
             }
             // The open launcher takes the keys before every window.
-            if let InputEvent::KeyDown { key, shift, ctrl, alt } = ev
+            if let InputEvent::KeyDown {
+                key,
+                shift,
+                ctrl,
+                alt,
+            } = ev
                 && !(repeat && key == KeyCode::Enter)
                 && launcher::key(&shared, key, shift, ctrl, alt)
             {
@@ -4681,7 +4958,10 @@ fn kernel_main(
                 ..
             } = ev
             {
-                shared.borrow_mut().actions.push(UiAction::WinOpen(desktop::AppId::Terminal));
+                shared
+                    .borrow_mut()
+                    .actions
+                    .push(UiAction::WinOpen(desktop::AppId::Terminal));
                 input_triggered_render = true;
                 continue;
             }
@@ -4731,18 +5011,40 @@ fn kernel_main(
             };
             if let InputEvent::KeyDown { .. } | InputEvent::MouseButton { .. } = ev {
                 // The key can open the menu of this control. The pointer can be far away from it.
-                let presses = matches!(ev, InputEvent::KeyDown { key: KeyCode::Enter | KeyCode::Char(' '), .. })
-                    && reader == KeyReader::Cranpose
+                let presses = matches!(
+                    ev,
+                    InputEvent::KeyDown {
+                        key: KeyCode::Enter | KeyCode::Char(' '),
+                        ..
+                    }
+                ) && reader == KeyReader::Cranpose
                     && cranpose_ui::keyboard_focus_visible();
-                let ring = if presses { ui.controls().into_iter().find(|control| control.focused) } else { None };
-                shared.borrow_mut().ring_place = ring.map(|control| (control.x, control.y + control.h));
+                let ring = if presses {
+                    ui.controls().into_iter().find(|control| control.focused)
+                } else {
+                    None
+                };
+                shared.borrow_mut().ring_place =
+                    ring.map(|control| (control.x, control.y + control.h));
             }
             let routed = match ev {
-                InputEvent::KeyDown { key, shift, ctrl, alt } if reader == KeyReader::Window => {
-                    ui.set_modifiers(Modifiers { shift, ctrl, alt, meta: ui.modifiers().meta });
+                InputEvent::KeyDown {
+                    key,
+                    shift,
+                    ctrl,
+                    alt,
+                } if reader == KeyReader::Window => {
+                    ui.set_modifiers(Modifiers {
+                        shift,
+                        ctrl,
+                        alt,
+                        meta: ui.modifiers().meta,
+                    });
                     RoutedInput::UnhandledKeyDown { key, ctrl, alt }
                 }
-                InputEvent::KeyDown { .. } if reader == KeyReader::Nobody => RoutedInput::Consumed(false),
+                InputEvent::KeyDown { .. } if reader == KeyReader::Nobody => {
+                    RoutedInput::Consumed(false)
+                }
                 _ => route_host_input(
                     &mut ui,
                     &keyed,
@@ -4794,11 +5096,15 @@ fn kernel_main(
                         )
                     };
                     let in_triage_text = in_triage && active_input != desktop::InputTarget::None;
-                    let moves = matches!(key, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown);
+                    let moves = matches!(
+                        key,
+                        KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+                    );
                     // A field gets the typed letter. The shortcuts below compare the Latin one.
                     match keyed.shortcut(key) {
                         // Files knows Enter and Escape for a name.
-                        _ if (moves || !repeat) && files_ui::key(&shared, key, ctrl, alt, ui.modifiers().shift) => {}
+                        _ if (moves || !repeat)
+                            && files_ui::key(&shared, key, ctrl, alt, ui.modifiers().shift) => {}
                         // The field with the focus comes first. The page gets Home and End only without one.
                         _ if fields::key(&shared, key, ui.modifiers().shift, ctrl, alt) => {}
                         _ if repeat && !moves => {}
@@ -4843,12 +5149,16 @@ fn kernel_main(
                             shared.borrow_mut().scroll_to_top();
                         }
                         KeyCode::End if in_triage && !in_triage_text => {
-                            shared.borrow_mut().scroll_app_to_end(desktop::AppId::Triage);
+                            shared
+                                .borrow_mut()
+                                .scroll_app_to_end(desktop::AppId::Triage);
                         }
                         KeyCode::Escape if in_triage && !in_triage_text => {
                             shared.borrow_mut().actions.push(UiAction::ToggleTriage);
                         }
-                        KeyCode::Char('r' | 'R') if in_triage && !in_triage_text && !ctrl && !alt => {
+                        KeyCode::Char('r' | 'R')
+                            if in_triage && !in_triage_text && !ctrl && !alt =>
+                        {
                             shared.borrow_mut().actions.push(UiAction::RefreshTriage);
                         }
                         _ if in_triage && !in_triage_text => {}
@@ -4876,14 +5186,20 @@ fn kernel_main(
                                 shared.borrow_mut().actions.push(UiAction::StopGeneration);
                             }
                         }
-                        KeyCode::Char('f' | 'F') if ctrl && shared.borrow().desktop.is_focused(desktop::AppId::Files) => {
+                        KeyCode::Char('f' | 'F')
+                            if ctrl
+                                && shared.borrow().desktop.is_focused(desktop::AppId::Files) =>
+                        {
                             let mut s = shared.borrow_mut();
                             s.desktop.active_input = desktop::InputTarget::FilesSearch;
                             s.notify();
                         }
                         KeyCode::Char(c) if ctrl && (c == 'l' || c == 'L') => {
                             if active_input == desktop::InputTarget::TerminalCmd {
-                                shared.borrow_mut().actions.push(UiAction::TerminalExec(String::from("clear")));
+                                shared
+                                    .borrow_mut()
+                                    .actions
+                                    .push(UiAction::TerminalExec(String::from("clear")));
                             } else {
                                 shared.borrow_mut().actions.push(UiAction::ClearChat);
                             }
@@ -4907,7 +5223,10 @@ fn kernel_main(
                             desktop::InputTarget::ChatDraft => {
                                 let draft = shared.borrow().draft.clone();
                                 if !draft.trim().is_empty() {
-                                    shared.borrow_mut().actions.push(UiAction::SendPrompt(draft));
+                                    shared
+                                        .borrow_mut()
+                                        .actions
+                                        .push(UiAction::SendPrompt(draft));
                                 }
                             }
                             desktop::InputTarget::KiwixQuery => {
@@ -4936,7 +5255,10 @@ fn kernel_main(
                                 shared.borrow_mut().actions.push(UiAction::WifiConnect);
                             }
                             desktop::InputTarget::ContainerLabel => {
-                                shared.borrow_mut().actions.push(UiAction::SaveContainerDraft);
+                                shared
+                                    .borrow_mut()
+                                    .actions
+                                    .push(UiAction::SaveContainerDraft);
                             }
                             desktop::InputTarget::InstallerQuery => {
                                 shared.borrow_mut().actions.push(UiAction::InstallerSearch);
@@ -5044,7 +5366,12 @@ fn kernel_main(
                     if let Some(src) = cranscript::ram_read(&path) {
                         match cranscript::run_script(&src, None) {
                             Ok(r) => {
-                                kprintln!("[ram-app] {} -> {} ({}us)", path, r.return_val, r.elapsed_us);
+                                kprintln!(
+                                    "[ram-app] {} -> {} ({}us)",
+                                    path,
+                                    r.return_val,
+                                    r.elapsed_us
+                                );
                                 if r.drew_canvas {
                                     need_full_repaint = true;
                                     hold_static_canvas = !r.interactive_canvas;
@@ -5062,7 +5389,10 @@ fn kernel_main(
                 }
                 UiAction::SendPrompt(text) => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) {
-                        shared.borrow_mut().desktop.open_or_focus(desktop::AppId::Chat);
+                        shared
+                            .borrow_mut()
+                            .desktop
+                            .open_or_focus(desktop::AppId::Chat);
                         let _ = raise_builtin_window(&mut ui, desktop::AppId::Chat);
                         let max_tok = shared.borrow().max_gen_tokens;
                         start_prompt(&shared, &mut session, text, false, false, max_tok);
@@ -5100,10 +5430,8 @@ fn kernel_main(
                     let now = cpu::now_nanos();
                     if clipboard::select_history(generation).is_some() {
                         let mut sh = shared.borrow_mut();
-                        sh.desktop.show_toast(
-                            String::from("The clipboard holds this text again"),
-                            now,
-                        );
+                        sh.desktop
+                            .show_toast(String::from("The clipboard holds this text again"), now);
                         sh.notify();
                     }
                 }
@@ -5116,7 +5444,8 @@ fn kernel_main(
                     let now = cpu::now_nanos();
                     clipboard::clear_history();
                     let mut sh = shared.borrow_mut();
-                    sh.desktop.show_toast(String::from("Clipboard cleared"), now);
+                    sh.desktop
+                        .show_toast(String::from("Clipboard cleared"), now);
                     sh.notify();
                 }
                 UiAction::SetAudioConfig(audio_cfg) => {
@@ -5126,10 +5455,7 @@ fn kernel_main(
                             let label = if applied.muted {
                                 String::from("Audio muted")
                             } else {
-                                format_audio_toast(
-                                    applied.volume_pct,
-                                    applied.output_sink.label(),
-                                )
+                                format_audio_toast(applied.volume_pct, applied.output_sink.label())
                             };
                             let mut sh = shared.borrow_mut();
                             sh.desktop.show_toast(label, now);
@@ -5137,10 +5463,8 @@ fn kernel_main(
                         }
                         Err(err) => {
                             let mut sh = shared.borrow_mut();
-                            sh.desktop.show_toast(
-                                join2("The sound setting did not change: ", &err),
-                                now,
-                            );
+                            sh.desktop
+                                .show_toast(join2("The sound setting did not change: ", &err), now);
                             sh.notify();
                         }
                     }
@@ -5309,13 +5633,18 @@ fn kernel_main(
                             let msg = if sess.is_gpu() {
                                 String::from("Cranpose Demo on RTX GPU (Esc to exit)")
                             } else if gpu && nvgpu_exec::is_compute_ready() {
-                                String::from("Cranpose Demo on CPU (unload LLM for RTX GPU, Esc exits)")
+                                String::from(
+                                    "Cranpose Demo on CPU (unload LLM for RTX GPU, Esc exits)",
+                                )
                             } else {
                                 String::from("Cranpose Demo on CPU (Esc to exit)")
                             };
                             kprintln!("[demo] {}", msg);
                             demo_ui = Some(sess);
-                            shared.borrow_mut().desktop.show_toast(msg, cpu::now_nanos());
+                            shared
+                                .borrow_mut()
+                                .desktop
+                                .show_toast(msg, cpu::now_nanos());
                         }
                         Err(err) => {
                             let mut s = shared.borrow_mut();
@@ -5412,11 +5741,10 @@ fn kernel_main(
                         millihz,
                         layout,
                     };
-                    let save_err =
-                        system_config::apply_change(system_config::ConfigChange::SetDisplayMode(
-                            pref,
-                        ))
-                        .err();
+                    let save_err = system_config::apply_change(
+                        system_config::ConfigChange::SetDisplayMode(pref),
+                    )
+                    .err();
                     let msg = match gpu_bridge::request_display_mode(
                         &name, enabled, width, height, millihz, layout,
                     ) {
@@ -5466,7 +5794,10 @@ fn kernel_main(
                     let msg = app_installer::install_selected(confirmed);
                     let mut s = shared.borrow_mut();
                     if let Some(msg) = msg {
-                        s.desktop.show_toast(cranos_runtime::user_message::install_notice(&msg), cpu::now_nanos());
+                        s.desktop.show_toast(
+                            cranos_runtime::user_message::install_notice(&msg),
+                            cpu::now_nanos(),
+                        );
                     }
                     s.notify();
                 }
@@ -5505,20 +5836,22 @@ fn kernel_main(
                         Ok(ok) => ok,
                         Err(err) => {
                             kprintln!("[net] DHCP refresh failed: {err}");
-                            cranos_runtime::user_message::network_refresh_failure(&err)
+                            cranos_runtime::user_message::network_refresh_failure(err)
                         }
                     };
                     let mut s = shared.borrow_mut();
-                    s.wifi.notice = cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
+                    s.wifi.notice =
+                        cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
                     s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
                 }
                 UiAction::WifiScan => {
                     let notice = match wifi::request_scan() {
                         Ok(()) => cranos_runtime::wifi::notice::WifiUiNotice::Scanning,
-                        Err(err) => cranos_runtime::wifi::notice::WifiUiNotice::Message(
-                            join2("Wi-Fi scan failed: ", &err),
-                        ),
+                        Err(err) => cranos_runtime::wifi::notice::WifiUiNotice::Message(join2(
+                            "Wi-Fi scan failed: ",
+                            &err,
+                        )),
                     };
                     let mut s = shared.borrow_mut();
                     s.wifi.notice = notice;
@@ -5613,7 +5946,8 @@ fn kernel_main(
                     };
                     let mut s = shared.borrow_mut();
                     s.wifi.clear_passphrase();
-                    s.wifi.notice = cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
+                    s.wifi.notice =
+                        cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
                     s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
                 }
@@ -5624,7 +5958,8 @@ fn kernel_main(
                         Err(err) => join2("Forget failed: ", &err),
                     };
                     let mut s = shared.borrow_mut();
-                    s.wifi.notice = cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
+                    s.wifi.notice =
+                        cranos_runtime::wifi::notice::WifiUiNotice::Message(msg.clone());
                     s.desktop.show_toast(msg, cpu::now_nanos());
                     s.notify();
                 }
@@ -5667,7 +6002,8 @@ fn kernel_main(
                 UiAction::StopStorageService => {
                     let mut s = shared.borrow_mut();
                     if let Some(result) = storage_bridge::start_ui_eject() {
-                        s.desktop.show_toast(storage_bridge::eject_toast(result), cpu::now_nanos());
+                        s.desktop
+                            .show_toast(storage_bridge::eject_toast(result), cpu::now_nanos());
                     }
                     s.notify();
                 }
@@ -5695,11 +6031,7 @@ fn kernel_main(
                 } => {
                     let mut s = shared.borrow_mut();
                     s.container_editor = Some(ui::ContainerEditorDraft::new_discovered(
-                        image,
-                        program,
-                        has_venus,
-                        has_audio,
-                        has_vfs_ro,
+                        image, program, has_venus, has_audio, has_vfs_ro,
                     ));
                     s.desktop.active_input = desktop::InputTarget::ContainerLabel;
                     s.notify();
@@ -5712,9 +6044,8 @@ fn kernel_main(
                             .map(|draft| (draft.index, draft.into_entry().map_err(String::from)))
                     };
                     if let Some((index, res)) = prepared {
-                        let res = res.and_then(|entry| {
-                            system_config::upsert_container_entry(index, entry)
-                        });
+                        let res = res
+                            .and_then(|entry| system_config::upsert_container_entry(index, entry));
                         match res {
                             Ok(()) => {
                                 disk_look::start();
@@ -5741,29 +6072,31 @@ fn kernel_main(
                         }
                     }
                 }
-                UiAction::RemoveContainer(idx) => match system_config::remove_container_entry(idx) {
-                    Ok(()) => {
-                        disk_look::start();
-                        let mut s = shared.borrow_mut();
-                        s.container_editor = None;
-                        if s.desktop.active_input == desktop::InputTarget::ContainerLabel {
-                            s.desktop.active_input = desktop::InputTarget::None;
+                UiAction::RemoveContainer(idx) => {
+                    match system_config::remove_container_entry(idx) {
+                        Ok(()) => {
+                            disk_look::start();
+                            let mut s = shared.borrow_mut();
+                            s.container_editor = None;
+                            if s.desktop.active_input == desktop::InputTarget::ContainerLabel {
+                                s.desktop.active_input = desktop::InputTarget::None;
+                            }
+                            s.desktop.show_toast(
+                                String::from("Removed the container"),
+                                cpu::now_nanos(),
+                            );
+                            s.notify();
                         }
-                        s.desktop.show_toast(
-                            String::from("Removed the container"),
-                            cpu::now_nanos(),
-                        );
-                        s.notify();
+                        Err(err) => {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.show_toast(
+                                join2("The container was not removed: ", &err),
+                                cpu::now_nanos(),
+                            );
+                            s.notify();
+                        }
                     }
-                    Err(err) => {
-                        let mut s = shared.borrow_mut();
-                        s.desktop.show_toast(
-                            join2("The container was not removed: ", &err),
-                            cpu::now_nanos(),
-                        );
-                        s.notify();
-                    }
-                },
+                }
                 UiAction::CancelContainerEditor => {
                     let mut s = shared.borrow_mut();
                     s.container_editor = None;
@@ -5808,9 +6141,7 @@ fn kernel_main(
                             false
                         }
                     };
-                    if opened
-                        && let Some(state) = applications::window_state(handle)
-                    {
+                    if opened && let Some(state) = applications::window_state(handle) {
                         let _ = ui.raise_window_by_state(state);
                     }
                 }
@@ -5843,7 +6174,9 @@ fn kernel_main(
                     let top = ui
                         .top_normal_window()
                         .is_some_and(|(title, state)| is_builtin_window(id, title, state));
-                    if live_window::shows_guest() || !(dock && top && shared.borrow().desktop.is_focused(id)) {
+                    if live_window::shows_guest()
+                        || !(dock && top && shared.borrow().desktop.is_focused(id))
+                    {
                         open_containers(&mut ui, &shared);
                     } else {
                         shared.borrow_mut().actions.push(UiAction::WinMinimize(id));
@@ -5864,7 +6197,8 @@ fn kernel_main(
                     }
                 }
                 UiAction::StartGuest(entry, temporary) => {
-                    if entry.is_some_and(|app| live_window::open_after_close(app, temporary, None)) {
+                    if entry.is_some_and(|app| live_window::open_after_close(app, temporary, None))
+                    {
                         continue;
                     }
                     if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
@@ -5877,7 +6211,9 @@ fn kernel_main(
                     {
                         continue;
                     }
-                    if let Some(text) = tools::start_error(entry, &tools::start_guest(entry, temporary)) {
+                    if let Some(text) =
+                        tools::start_error(entry, &tools::start_guest(entry, temporary))
+                    {
                         let mut s = shared.borrow_mut();
                         s.desktop.show_toast(text, cpu::now_nanos());
                         s.notify();
@@ -5923,13 +6259,27 @@ fn kernel_main(
                     let quits = matches!(action, UiAction::QuitGuest(_));
                     #[cfg(feature = "wgpu-custom")]
                     crate::wgpu_custom::revoke_surface_shaders(surface);
-                    live_window::close_and_show_next(surface, if quits { live_window::quit } else { live_window::close });
+                    live_window::close_and_show_next(
+                        surface,
+                        if quits {
+                            live_window::quit
+                        } else {
+                            live_window::close
+                        },
+                    );
                     shared.borrow_mut().notify();
                 }
-                UiAction::ShowGuest { binding, launch, dock } => {
-                    let hides = live_window::common_guests()
-                        .iter()
-                        .any(|guest| guest.binding == binding && guest.launch == launch && guest.shown && guest.hides);
+                UiAction::ShowGuest {
+                    binding,
+                    launch,
+                    dock,
+                } => {
+                    let hides = live_window::common_guests().iter().any(|guest| {
+                        guest.binding == binding
+                            && guest.launch == launch
+                            && guest.shown
+                            && guest.hides
+                    });
                     let next = if dock && hides {
                         live_window::use_guest(binding);
                         UiAction::WinDockClick(desktop::AppId::Guest)
@@ -5970,7 +6320,11 @@ fn kernel_main(
                 }
                 UiAction::ZoomV2Window(host_id) => {
                     let mut s = shared.borrow_mut();
-                    live_window::toggle_v2_window_maximize(host_id, s.desktop.workspace_w(), s.desktop.workspace_h());
+                    live_window::toggle_v2_window_maximize(
+                        host_id,
+                        s.desktop.workspace_w(),
+                        s.desktop.workspace_h(),
+                    );
                     s.notify();
                 }
                 UiAction::WinMinimizeAll => {
@@ -6026,7 +6380,9 @@ fn kernel_main(
                     s.scroll_app_to_top(desktop::AppId::Files);
                     s.notify();
                 }
-                UiAction::FilesStep(step) => files_ui::step(&ui::UiHandle(Rc::clone(&shared)), step),
+                UiAction::FilesStep(step) => {
+                    files_ui::step(&ui::UiHandle(Rc::clone(&shared)), step)
+                }
                 UiAction::FilesSelect(path) => files_ui::select(&path, &shared),
                 UiAction::FilesOpen(path) => {
                     if let Err(e) = intents::dispatch_open(&path, None, None, &shared) {
@@ -6042,7 +6398,9 @@ fn kernel_main(
                     shared.borrow_mut().notify();
                 }
                 UiAction::OpenLink { question, allow } => links::open(&shared, &question, allow),
-                UiAction::OldMemory { question, answer } => old_memory::answer(&shared, question, answer),
+                UiAction::OldMemory { question, answer } => {
+                    old_memory::answer(&shared, question, answer)
+                }
                 UiAction::FilesOpenWith { path, target } => {
                     if let Err(e) = intents::dispatch_open(&path, None, Some(target), &shared) {
                         let mut s = shared.borrow_mut();
@@ -6092,7 +6450,11 @@ fn kernel_main(
                                     intents::resolve_for_path(&s.files.selected_path, Some(verb));
                                 s.files.intent_resolution = Some(res);
                             }
-                            write_join2_into(&mut s.files.status, "Reset default for ", media.mime());
+                            write_join2_into(
+                                &mut s.files.status,
+                                "Reset default for ",
+                                media.mime(),
+                            );
                             s.notify();
                         }
                         Err(e) => {
@@ -6150,8 +6512,16 @@ fn kernel_main(
                     let mut s = shared.borrow_mut();
                     let is_asm = s.editor.is_asm;
                     s.open_in_editor(
-                        if is_asm { "untitled.asm" } else { "untitled.cs" },
-                        if is_asm { "mov rax, 42\nret" } else { "return 42;" },
+                        if is_asm {
+                            "untitled.asm"
+                        } else {
+                            "untitled.cs"
+                        },
+                        if is_asm {
+                            "mov rax, 42\nret"
+                        } else {
+                            "return 42;"
+                        },
                         is_asm,
                     );
                     work_state::editor_open_unsaved();
@@ -6201,10 +6571,8 @@ fn kernel_main(
                             s.editor.status.clear();
                             s.editor.status.push_str("Saved, ");
                             cranos_shell::files::bytes_text_into(n as u64, &mut s.editor.status);
-                            s.desktop.show_toast(
-                                format_saved_ram_toast(&target),
-                                cpu::now_nanos(),
-                            );
+                            s.desktop
+                                .show_toast(format_saved_ram_toast(&target), cpu::now_nanos());
                             s.notify();
                         }
                         Err(e) => {
@@ -6343,7 +6711,10 @@ fn kernel_main(
                         };
                         let lang = if is_asm { "asm" } else { "cranscript" };
                         let prompt = format_editor_ai_prompt(fix_mode, &fname, lang, &src, &err);
-                        shared.borrow_mut().desktop.open_or_focus(desktop::AppId::Chat);
+                        shared
+                            .borrow_mut()
+                            .desktop
+                            .open_or_focus(desktop::AppId::Chat);
                         let _ = raise_builtin_window(&mut ui, desktop::AppId::Chat);
                         start_prompt(&shared, &mut session, prompt, false, false, max_tok);
                     }
@@ -6351,9 +6722,12 @@ fn kernel_main(
                 UiAction::OpenSnippetInEditor { name, code, is_asm } => {
                     {
                         let mut s = shared.borrow_mut();
-                        let is_template = desktop::EDITOR_TEMPLATES
-                            .iter()
-                            .any(|&(tname, tasm, tsrc)| tname == name && tasm == is_asm && tsrc == code);
+                        let is_template =
+                            desktop::EDITOR_TEMPLATES
+                                .iter()
+                                .any(|&(tname, tasm, tsrc)| {
+                                    tname == name && tasm == is_asm && tsrc == code
+                                });
                         s.open_in_editor(&name, &code, is_asm);
                         if is_template {
                             work_state::editor_open_clean();
@@ -6407,7 +6781,10 @@ fn kernel_main(
                 UiAction::TerminalOverflow => {
                     {
                         let mut s = shared.borrow_mut();
-                        s.terminal.push(3, String::from("error: terminal command exceeds 2048-byte limit"));
+                        s.terminal.push(
+                            3,
+                            String::from("error: terminal command exceeds 2048-byte limit"),
+                        );
                         s.scroll_app_to_end(desktop::AppId::Terminal);
                         s.notify();
                     }
@@ -6424,7 +6801,9 @@ fn kernel_main(
                             let mut s = shared.borrow_mut();
                             s.terminal.push(1, join2("> ", trimmed));
                         }
-                        if let Some((kind, out)) = tools::terminal_command(trimmed, &mut terminal_build) {
+                        if let Some((kind, out)) =
+                            tools::terminal_command(trimmed, &mut terminal_build)
+                        {
                             let mut s = shared.borrow_mut();
                             if !out.is_empty() {
                                 s.terminal.push(kind, out);
@@ -6453,7 +6832,10 @@ fn kernel_main(
                 }
                 UiAction::AskAiAbout { title, excerpt } => {
                     if !session.as_ref().is_some_and(LlmSession::is_busy) && session.is_some() {
-                        shared.borrow_mut().desktop.open_or_focus(desktop::AppId::Chat);
+                        shared
+                            .borrow_mut()
+                            .desktop
+                            .open_or_focus(desktop::AppId::Chat);
                         let _ = raise_builtin_window(&mut ui, desktop::AppId::Chat);
                         let prompt = join_parts(&[
                             "Summarize the key points from `",
@@ -6481,7 +6863,13 @@ fn kernel_main(
                         }
                     }
                 }
-                UiAction::RefreshApps(tell) => if tell { disk_look::find_programs() } else { disk_look::start() },
+                UiAction::RefreshApps(tell) => {
+                    if tell {
+                        disk_look::find_programs()
+                    } else {
+                        disk_look::start()
+                    }
+                }
                 UiAction::CancelWindowsLaunch(run) => {
                     let msg = if win_agent_host::cancel_launch(run) {
                         "Launch cancelled"
@@ -6542,9 +6930,9 @@ fn kernel_main(
                         .find(|h| h.id == id)
                     {
                         cur.intercept_in_guest = !cur.intercept_in_guest;
-                        let _ = system_config::apply_change(system_config::ConfigChange::SetHotkey(
-                            cur,
-                        ));
+                        let _ = system_config::apply_change(
+                            system_config::ConfigChange::SetHotkey(cur),
+                        );
                         shared.borrow_mut().notify();
                     }
                 }
@@ -6762,8 +7150,9 @@ fn kernel_main(
                 force_render = true;
             } else {
                 let chat_win = &s.desktop.windows[desktop::AppId::Chat.index()];
-                let chat_visible =
-                    chat_win.open && !chat_win.minimized && chat_win.workspace == s.desktop.active_ws;
+                let chat_visible = chat_win.open
+                    && !chat_win.minimized
+                    && chat_win.workspace == s.desktop.active_ws;
                 let cadence_ns = if active_api.is_some() && !chat_visible {
                     250_000_000
                 } else {
@@ -6828,9 +7217,14 @@ fn kernel_main(
             &mut force_render,
         );
 
-        force_render |= old_memory::poll(&shared) | links::poll(&shared) | documents::poll(&shared) | intents::poll_kept_opens(&shared);
-        force_render |= open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
-        force_render |= disk_space::poll(&shared) | unsaved_files::poll(&shared) | last_save::poll(&shared);
+        force_render |= old_memory::poll(&shared)
+            | links::poll(&shared)
+            | documents::poll(&shared)
+            | intents::poll_kept_opens(&shared);
+        force_render |=
+            open_wait::poll(&shared) | notices::poll(&shared) | local_time::poll(&shared);
+        force_render |=
+            disk_space::poll(&shared) | unsaved_files::poll(&shared) | last_save::poll(&shared);
 
         // 4. Sync LLM-created `/ram/*.cs` apps + thermal/P-state/fan tick
         let cur_ram_rev = cranscript::ram_files_rev();
@@ -6896,7 +7290,10 @@ fn kernel_main(
             Some(Event::Brighter) => brightness_key = Some(true),
             Some(Event::Darker) => brightness_key = Some(false),
             Some(Event::PowerButton) if !lock_screen::is_shown() => {
-                shared.borrow_mut().actions.push(UiAction::AskEnd(Goal::PowerOff));
+                shared
+                    .borrow_mut()
+                    .actions
+                    .push(UiAction::AskEnd(Goal::PowerOff));
             }
             Some(Event::SleepButton) => {
                 if let Err(err) = s3_sleep::enter_s3() {
@@ -6918,7 +7315,8 @@ fn kernel_main(
             need_full_repaint = true;
             force_render = true;
         }
-        let looks_at_brightness = shared.borrow().desktop.power_menu_open || brightness_key.is_some();
+        let looks_at_brightness =
+            shared.borrow().desktop.power_menu_open || brightness_key.is_some();
         let new_brightness = brightness::poll(cpu::now_nanos(), looks_at_brightness, dark);
         // The first press waits until the GPU has told its brightness.
         if let Some(percent) = brightness_key.and_then(brightness::step) {
@@ -6936,7 +7334,8 @@ fn kernel_main(
         if let Some(change) = battery::poll(cpu::now_nanos()) {
             let mut s = shared.borrow_mut();
             if let Some(warning) = change.warning {
-                s.desktop.show_toast_for(warning, cpu::now_nanos(), 12_000_000_000);
+                s.desktop
+                    .show_toast_for(warning, cpu::now_nanos(), 12_000_000_000);
             }
             s.notify();
         }
@@ -6947,7 +7346,10 @@ fn kernel_main(
         let pill_changed = power::tick(busy_session || busy_loading);
         // Poll the sensor while a reply waits, but give the desktop its normal idle loop.
         let busy_streaming = session.as_ref().is_some_and(LlmSession::can_step);
-        let cooling = busy_session && session.as_ref().is_some_and(|s| s.inference().gpu_cooling());
+        let cooling = busy_session
+            && session
+                .as_ref()
+                .is_some_and(|s| s.inference().gpu_cooling());
         if shared.borrow().llm_gpu_cooling != cooling {
             let mut s = shared.borrow_mut();
             s.llm_gpu_cooling = cooling;
@@ -6968,7 +7370,8 @@ fn kernel_main(
         let checks_password = lock_screen::work();
         let when = system_config::idle();
         // A person with a film or a headset does not use the keyboard.
-        let watches = hda::is_playing() || vr_host::is_busy() || live_window::has_fullscreen_v2_window();
+        let watches =
+            hda::is_playing() || vr_host::is_busy() || live_window::has_fullscreen_v2_window();
         if idle.poll(cpu::now_nanos(), when, watches) && when.lock {
             lock_screen::lock();
         }
@@ -7211,7 +7614,10 @@ fn kernel_main(
             let mut s = shared.borrow_mut();
             let gpu_ready = model_has_gpu();
             s.gpu_ready = gpu_ready;
-            set_str_in_place(&mut s.gpu_status, effective_gpu_status_str(gpu_ready, gpu_bridge::desktop_status()));
+            set_str_in_place(
+                &mut s.gpu_status,
+                effective_gpu_status_str(gpu_ready, gpu_bridge::desktop_status()),
+            );
             s.notify();
         }
         if warm_handoff::is_ready_to_execute() {
@@ -7223,7 +7629,11 @@ fn kernel_main(
         }
         session_end::poll_quits();
         if let Some(goal) = session_end::poll(idle.rests_ns(cpu::now_nanos())) {
-            let how = if goal == Goal::PowerOff { "power off" } else { "reboot" };
+            let how = if goal == Goal::PowerOff {
+                "power off"
+            } else {
+                "reboot"
+            };
             kprintln!("[cranos] Clean teardown and {how}...");
             interactive::checkpoint();
             active_model_load.cancel(&shared, "System shutting down");
@@ -7270,7 +7680,9 @@ fn kernel_main(
         } else if !guest_busy
             && !checks_password
             && !active_model_load.wants_immediate_poll()
-            && !session.as_ref().is_some_and(LlmSession::wants_bg_upload_poll)
+            && !session
+                .as_ref()
+                .is_some_and(LlmSession::wants_bg_upload_poll)
             && !net::has_pending_tx()
             && !warm_handoff::has_pending()
             && !vr_host::is_busy()

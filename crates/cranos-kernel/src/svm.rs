@@ -19,16 +19,16 @@ use crate::mem;
 use crate::read_later::read_later;
 use crate::ring0;
 use crate::storage_bridge::{Service, main_service, stick_service};
-pub(crate) use cranos_runtime::guest::Window;
 use cranos_runtime::close_wait::{Order, SaveOrder};
+use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
+pub(crate) use cranos_runtime::guest::Window;
 use cranos_runtime::guest::{Budget, Exhausted};
 use cranos_runtime::guest_kernel;
-use cranos_runtime::frame_pool::{ContiguousLease, SparseVmId};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
 use cranos_runtime::guest_room;
-use cranos_runtime::home_mark::Folder;
 use cranos_runtime::guest_user::{self, CopyError, PageFault};
+use cranos_runtime::home_mark::Folder;
 use cranos_runtime::kernel_svm_smp_uefi_hotpath::{
     BootLinuxJsonView, SerialChunkBuf, ServiceExitStatsSnap, ServiceExitsSnap,
     SnapshotCaptureJsonView, SnapshotRestoreJsonView, SvmProbeJsonView, SvmStatusView,
@@ -65,7 +65,6 @@ pub(crate) const HC_WINDOW_PRESENT: u64 = 0xC4A0_0001;
 pub(crate) const HC_WINDOW_POLL_EVENT: u64 = 0xC4A0_0002;
 pub(crate) const HC_SHUTDOWN: u64 = 0xC4A0_0003;
 pub(crate) const HC_WINDOW_PRESENT_GVA: u64 = 0xC4A0_0004;
-/// The time of CranOS or its look (`local_time::guest_answer`). RCX holds the question.
 pub(crate) const HC_CLOCK: u64 = 0xC4A0_0005;
 pub(crate) const HC_NET_SEND: u64 = 0xC4A0_0006;
 pub(crate) const HC_NET_RECV: u64 = 0xC4A0_0007;
@@ -89,7 +88,8 @@ pub(crate) const HC_CLIPBOARD_GET: u64 = 0xC4A0_001E;
 pub(crate) const HC_SURFACE_META: u64 = 0xC4A0_0021;
 pub(crate) const HC_WINDOW_META_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_META_V2;
 pub(crate) const HC_WINDOW_POLL_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_POLL_V2;
-pub(crate) const HC_WINDOW_PRESENT_V2: u64 = cranos_runtime::window_protocol_v2::HC_WINDOW_PRESENT_V2;
+pub(crate) const HC_WINDOW_PRESENT_V2: u64 =
+    cranos_runtime::window_protocol_v2::HC_WINDOW_PRESENT_V2;
 pub(crate) use cranos_runtime::surface::{
     MAX_SURFACE_H as MAX_VM_WINDOW_H, MAX_SURFACE_W as MAX_VM_WINDOW_W,
 };
@@ -126,7 +126,7 @@ pub(crate) const VMCB_CLEAN_ALL: u32 = 0x0FFF;
 
 // VMCB State Save Area base and offsets (AMD APM Vol 2, Table B-2).
 const SAVE: usize = 0x400;
-pub(crate) const SAVE_ES: usize = SAVE + 0x000;
+pub(crate) const SAVE_ES: usize = SAVE;
 pub(crate) const SAVE_CS: usize = SAVE + 0x010;
 pub(crate) const SAVE_SS: usize = SAVE + 0x020;
 pub(crate) const SAVE_DS: usize = SAVE + 0x030;
@@ -171,16 +171,16 @@ pub(crate) const VMEXIT_NPF: u64 = 0x400;
 static SINGLE_VCPU_SNAP_SURFACE: AtomicU64 = AtomicU64::new(0);
 static SINGLE_VCPU_SAVE_ORDER: SaveOrder = SaveOrder::new();
 
-/// Gives an order to the supervisor of the active 1-vCPU app that owns `surface_id`.
 pub(crate) fn give_order(surface_id: u64, order: Order) -> bool {
-    save_order(surface_id).inspect(|save| save.give(order)).is_some()
+    save_order(surface_id)
+        .inspect(|save| save.give(order))
+        .is_some()
 }
 
 pub(crate) fn save_order(surface_id: u64) -> Option<&'static SaveOrder> {
     (active_single_vcpu_surface() == Some(surface_id)).then_some(&SINGLE_VCPU_SAVE_ORDER)
 }
 
-/// Returns the surface of the active 1-vCPU app VM.
 pub(crate) fn active_single_vcpu_surface() -> Option<u64> {
     Some(SINGLE_VCPU_SNAP_SURFACE.load(Ordering::Acquire)).filter(|sid| *sid != 0)
 }
@@ -266,7 +266,11 @@ pub(crate) unsafe fn handle_gpu_svc_recv(
 ) -> Option<u64> {
     crate::gpu_bridge::enable_service_hypercall();
     if flags == 1 && cap == 0 {
-        return Some(if crate::gpu_bridge::arm_service_hypercall_wake() { 0 } else { 1 });
+        return Some(if crate::gpu_bridge::arm_service_hypercall_wake() {
+            0
+        } else {
+            1
+        });
     }
     if flags != 0 {
         return None;
@@ -308,15 +312,12 @@ pub(crate) unsafe fn handle_gpu_svc_recv(
 
 pub(crate) fn fill_alpha_opaque_swar(pixels: &mut [u8]) {
     const ALPHA_MASK_2PX: u64 = 0xFF00_0000_FF00_0000;
-    let mut chunks = pixels.chunks_exact_mut(8);
-    for chunk in &mut chunks {
-        let mut word = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        word |= ALPHA_MASK_2PX;
-        chunk.copy_from_slice(&word.to_ne_bytes());
+    let (chunks, rem) = pixels.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk) | ALPHA_MASK_2PX;
+        *chunk = word.to_ne_bytes();
     }
-    for px in chunks.into_remainder().chunks_exact_mut(4) {
+    for px in rem.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
 }
@@ -339,8 +340,6 @@ unsafe fn write_guest_user_bytes(
     unsafe { guest_user::write(mem, cr3, gva, src) }.ok()
 }
 
-/// Raises `fault` at the current instruction of a guest program. The guest kernel resolves it and
-/// the program runs the same hypercall again. Returns `false` when the guest cannot take the fault.
 pub(crate) unsafe fn inject_user_page_fault(vmcb_pa: u64, fault: PageFault) -> bool {
     const VALID: u64 = 1 << 31;
     let from_program = unsafe { rd_u8(vmcb_pa, SAVE_CPL) } == 3;
@@ -389,41 +388,41 @@ pub(crate) unsafe fn decode_vfs_ro_hypercall(
     } else {
         cranos_runtime::vfs_bridge::VFS_MAGIC
     };
-    let req_payload_len = u32::from_le_bytes([hdr_in[20], hdr_in[21], hdr_in[22], hdr_in[23]]) as usize;
+    let req_payload_len =
+        u32::from_le_bytes([hdr_in[20], hdr_in[21], hdr_in[22], hdr_in[23]]) as usize;
     let req_total = cranos_runtime::vfs_bridge::HEADER_BYTES.saturating_add(req_payload_len);
 
-    let decoded = if req_payload_len <= cranos_runtime::vfs_bridge::MAX_VFS_PATH_BYTES
-        && req_total <= len
-    {
-        let mut stack_buf = [0u8; cranos_runtime::vfs_bridge::HEADER_BYTES
-            + cranos_runtime::vfs_bridge::MAX_VFS_PATH_BYTES];
-        stack_buf[..cranos_runtime::vfs_bridge::HEADER_BYTES].copy_from_slice(&hdr_in);
-        if req_payload_len > 0 {
+    let decoded =
+        if req_payload_len <= cranos_runtime::vfs_bridge::MAX_VFS_PATH_BYTES && req_total <= len {
+            let mut stack_buf = [0u8; cranos_runtime::vfs_bridge::HEADER_BYTES
+                + cranos_runtime::vfs_bridge::MAX_VFS_PATH_BYTES];
+            stack_buf[..cranos_runtime::vfs_bridge::HEADER_BYTES].copy_from_slice(&hdr_in);
+            if req_payload_len > 0 {
+                unsafe {
+                    read_guest_user_bytes(
+                        mem,
+                        cr3,
+                        gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
+                        &mut stack_buf[cranos_runtime::vfs_bridge::HEADER_BYTES..req_total],
+                    )?;
+                }
+            }
+            cranos_runtime::vfs_bridge::decode_request_v2(&stack_buf[..req_total], max_payload)
+        } else if req_payload_len <= max_payload && req_total <= len {
+            let mut heap_buf = alloc::vec![0u8; req_total];
+            heap_buf[..cranos_runtime::vfs_bridge::HEADER_BYTES].copy_from_slice(&hdr_in);
             unsafe {
                 read_guest_user_bytes(
                     mem,
                     cr3,
                     gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
-                    &mut stack_buf[cranos_runtime::vfs_bridge::HEADER_BYTES..req_total],
+                    &mut heap_buf[cranos_runtime::vfs_bridge::HEADER_BYTES..req_total],
                 )?;
             }
-        }
-        cranos_runtime::vfs_bridge::decode_request_v2(&stack_buf[..req_total], max_payload)
-    } else if req_payload_len <= max_payload && req_total <= len {
-        let mut heap_buf = alloc::vec![0u8; req_total];
-        heap_buf[..cranos_runtime::vfs_bridge::HEADER_BYTES].copy_from_slice(&hdr_in);
-        unsafe {
-            read_guest_user_bytes(
-                mem,
-                cr3,
-                gva + cranos_runtime::vfs_bridge::HEADER_BYTES as u64,
-                &mut heap_buf[cranos_runtime::vfs_bridge::HEADER_BYTES..req_total],
-            )?;
-        }
-        cranos_runtime::vfs_bridge::decode_request_v2(&heap_buf, max_payload)
-    } else {
-        Err(cranos_runtime::vfs_bridge::STATUS_EINVAL)
-    };
+            cranos_runtime::vfs_bridge::decode_request_v2(&heap_buf, max_payload)
+        } else {
+            Err(cranos_runtime::vfs_bridge::STATUS_EINVAL)
+        };
     Some(DecodedVfsHypercall {
         max_payload,
         reply_magic,
@@ -551,7 +550,11 @@ pub(crate) unsafe fn handle_storage_svc_send(
         Err(CopyError::Address) => None,
         Ok(reply) => Some(reply),
     };
-    if service.handle_send(reply) { Ok(0) } else { Err(CopyError::Address) }
+    if service.handle_send(reply) {
+        Ok(0)
+    } else {
+        Err(CopyError::Address)
+    }
 }
 
 unsafe fn read_storage_svc_reply(
@@ -747,7 +750,12 @@ pub(crate) fn handle_window_present_v2(
                 return u64::MAX;
             };
             if unsafe {
-                read_guest_user_bytes(mem, cr3, row_gva, &mut buf[y * row_bytes..(y + 1) * row_bytes])
+                read_guest_user_bytes(
+                    mem,
+                    cr3,
+                    row_gva,
+                    &mut buf[y * row_bytes..(y + 1) * row_bytes],
+                )
             }
             .is_none()
             {
@@ -800,12 +808,19 @@ pub(crate) unsafe fn handle_clipboard_get(
     Some(chunk.len() as u64)
 }
 
-pub(crate) fn pending_device_irq(bus: &crate::svm_mmio::MmioBus<'_>, pic_imr: u8, next: &mut usize) -> Option<u8> {
+pub(crate) fn pending_device_irq(
+    bus: &crate::svm_mmio::MmioBus<'_>,
+    pic_imr: u8,
+    next: &mut usize,
+) -> Option<u8> {
     let lines = [
         (VIRTIO_BLK_PIC_IRQ, bus.blk_irq_pending()),
         (VIRTIO_BLK_RW_PIC_IRQ, bus.blk_rw_irq_pending()),
         (7, bus.render_irq_pending()),
-        (3, bus.volume_irq_pending() || bus.gpu_ctrl_irq_pending() || bus.balloon_irq_pending()),
+        (
+            3,
+            bus.volume_irq_pending() || bus.gpu_ctrl_irq_pending() || bus.balloon_irq_pending(),
+        ),
     ];
     for _ in 0..lines.len() {
         let (line, pending) = lines[*next];
@@ -828,9 +843,6 @@ pub struct VmExecOutput {
 }
 const DEFAULT_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1";
 pub(crate) const GPU_SERVICE_LINUX_CMDLINE: &str = "console=ttyS0,115200 loglevel=5 nokaslr acpi=off noapic pci=conf1 io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
-/// A guest of a program. Its kernel changes its mounts several times at a start. It then waits until no processor
-/// uses the old ones, and a normal wait takes up to 30 ms of ticks. `rcu_expedited` asks the busy processors at once.
-/// A sleeping processor of the guest stays asleep.
 const PROGRAM_LINUX_CMDLINE: &str = "console=ttyS0,115200 quiet loglevel=1 noreplace-smp nokaslr acpi=off noapic pci=off io_delay=none reboot=t tsc=reliable no_timer_check rcupdate.rcu_expedited=1 panic=-1 printk.devkmsg=on";
 const PROGRAM_LINUX_CMDLINE_ONE_CPU: &str = "console=ttyS0,115200 quiet loglevel=1 noreplace-smp nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t tsc=reliable no_timer_check rcupdate.rcu_expedited=1 panic=-1 printk.devkmsg=on";
 
@@ -975,8 +987,7 @@ static PROBE_RUNS: AtomicU64 = AtomicU64::new(0);
 static LAST_EXIT_CODE: AtomicU64 = AtomicU64::new(0);
 static LAST_GUEST_RAX: AtomicU64 = AtomicU64::new(0);
 
-static ACTIVE_VR_GUESTS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_VR_GUESTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// Returns `true` while any VR-bus (`vrbus`) container guest is actively running.
 pub fn has_active_vr_guest() -> bool {
@@ -1338,9 +1349,7 @@ unsafe fn configure_gpu_service_screen_info(
         return;
     };
     let ram_bytes = mem.ram_bytes();
-    if boot_params_gpa == 0
-        || (boot_params_gpa as usize).saturating_add(4096) > ram_bytes
-    {
+    if boot_params_gpa == 0 || (boot_params_gpa as usize).saturating_add(4096) > ram_bytes {
         return;
     }
     let bp = unsafe { core::slice::from_raw_parts_mut((gbase + boot_params_gpa) as *mut u8, 4096) };
@@ -1348,11 +1357,16 @@ unsafe fn configure_gpu_service_screen_info(
         crate::kprintln!("[gpu-service] EFI screen_info write skipped: {}", err);
         return;
     }
-    let cmdline_gpa = u64::from(u32::from_le_bytes([bp[0x228], bp[0x229], bp[0x22A], bp[0x22B]]));
+    let cmdline_gpa = u64::from(u32::from_le_bytes([
+        bp[0x228], bp[0x229], bp[0x22A], bp[0x22B],
+    ]));
     if cmdline_gpa != 0 && (cmdline_gpa as usize).saturating_add(1024) <= ram_bytes {
         let cmd_buf =
             unsafe { core::slice::from_raw_parts_mut((gbase + cmdline_gpa) as *mut u8, 1024) };
-        let len = cmd_buf.iter().position(|&b| b == 0).unwrap_or(cmd_buf.len());
+        let len = cmd_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(cmd_buf.len());
         let arg = cranos_runtime::bar1_console::SYSFB_BLACKLIST_ARG.as_bytes();
         let existing = core::str::from_utf8(&cmd_buf[..len]).unwrap_or("");
         if !existing.contains(cranos_runtime::bar1_console::SYSFB_BLACKLIST_ARG)
@@ -1409,7 +1423,14 @@ pub(crate) unsafe fn read_seg(
     }
 }
 
-pub(crate) unsafe fn write_seg(vmcb: u64, off: usize, selector: u16, attrib: u16, limit: u32, base: u64) {
+pub(crate) unsafe fn write_seg(
+    vmcb: u64,
+    off: usize,
+    selector: u16,
+    attrib: u16,
+    limit: u32,
+    base: u64,
+) {
     unsafe {
         wr_u16(vmcb, off, selector);
         wr_u16(vmcb, off + 2, attrib);
@@ -1454,8 +1475,6 @@ struct Xcr0Pair {
     guest: u64,
 }
 
-/// Probes whether the current physical core supports standard 832-byte `XSAVE64`/`XRSTOR64`
-/// with `x87 | SSE | AVX` enabled in host `XCR0`.
 pub(crate) fn probe_host_xsave_avx() -> Option<HostXsaveCaps> {
     let (_, _, c1, _) = ring0::cpuid_read(1, 0);
     let required = (1u32 << 26) | (1u32 << 27) | (1u32 << 28); // XSAVE | OSXSAVE | AVX
@@ -1493,8 +1512,6 @@ pub(crate) fn probe_host_xsave_avx() -> Option<HostXsaveCaps> {
     })
 }
 
-/// Handles `VMEXIT_XSETBV` (`0x8D`), validating the guest `XCR0` value and injecting `#GP(0)`
-/// on privilege, `CR4.OSXSAVE`, or invalid-bit violations.
 pub(crate) unsafe fn handle_guest_xsetbv(
     vmcb_pa: u64,
     regs: &GuestRegs,
@@ -1526,12 +1543,16 @@ pub(crate) unsafe fn handle_guest_xsetbv(
         unsafe { wr_u64(vmcb_pa, SAVE_RIP, next) };
     } else {
         // Inject #GP(0): Valid | ErrorCodeValid | Exception (3) | Vector 13.
-        unsafe { wr_u64(vmcb_pa, VMCB_EVENTINJ, (1u64 << 31) | (1u64 << 11) | (3u64 << 8) | 13) };
+        unsafe {
+            wr_u64(
+                vmcb_pa,
+                VMCB_EVENTINJ,
+                (1u64 << 31) | (1u64 << 11) | (3u64 << 8) | 13,
+            )
+        };
     }
 }
 
-/// Executes one AMD `SVM` `VMRUN` entry/exit cycle, preserving host and guest GPRs, x87/SSE
-/// (`FXSAVE64`/`FXRSTOR64`), and `VMLOAD`/`VMSAVE` hidden segment bases.
 #[inline(never)]
 pub(crate) unsafe fn execute_vmrun_regs(
     vmcb_pa: u64,
@@ -1768,7 +1789,6 @@ macro_rules! define_vmrun_xsave_fn {
 define_vmrun_xsave_fn!(execute_vmrun_regs_xsave, "xsave64");
 define_vmrun_xsave_fn!(execute_vmrun_regs_xsaveopt, "xsaveopt64");
 
-/// Dispatches `XSAVEOPT64`/`XSAVE64` when host XSAVE+AVX is available, else `FXSAVE64`.
 #[inline]
 pub(crate) unsafe fn run_vmrun_with_state(
     vmcb_pa: u64,
@@ -1809,7 +1829,6 @@ pub(crate) unsafe fn run_vmrun_with_state(
     unsafe { crate::guest_clock::with_rate(vmcb_pa, run) }
 }
 
-/// Reusable physical control structures (`HSAVE`, `VMCB`, host save `VMCB`, `IOPM`, `MSRPM`, `NPT`).
 pub(crate) struct SvmProbePages {
     pub(crate) hsave_pa: u64,
     pub(crate) vmcb_pa: u64,
@@ -1835,15 +1854,15 @@ pub(crate) struct ControlPagesLease {
 
 impl ControlPagesLease {
     pub(crate) fn acquire() -> Result<Self, String> {
-        for slot in 0..SLOTS {
-            if CONTROL_BUSY[slot]
+        for (slot, busy) in CONTROL_BUSY.iter().enumerate() {
+            if busy
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 match get_or_alloc_pages(slot) {
                     Ok(pages) => return Ok(Self { slot, pages }),
                     Err(err) => {
-                        CONTROL_BUSY[slot].store(false, Ordering::Release);
+                        busy.store(false, Ordering::Release);
                         return Err(err);
                     }
                 }
@@ -1863,7 +1882,11 @@ pub(crate) fn get_or_alloc_pages(slot: usize) -> Result<&'static SvmProbePages, 
     let cell = &CONTROL[slot];
     if cell.get().is_none() {
         let probe = slot == SLOTS;
-        let size = if probe { 4 << 20 } else { (10 + MAX_NPT_PD_PAGES) * 4096 };
+        let size = if probe {
+            4 << 20
+        } else {
+            (10 + MAX_NPT_PD_PAGES) * 4096
+        };
         let align = if probe { 2 << 20 } else { 4096 };
         let base = mem::alloc_dma_zeroed(size, align).ok_or("alloc SVM control pages failed")?;
         let page = |i: usize| base + (i * 4096) as u64;
@@ -1871,7 +1894,7 @@ pub(crate) fn get_or_alloc_pages(slot: usize) -> Result<&'static SvmProbePages, 
             hsave_pa: page(0),
             vmcb_pa: page(1),
             host_vmcb_pa: page(2),
-            iopm_pa: page(3), // three pages
+            iopm_pa: page(3),  // three pages
             msrpm_pa: page(6), // two pages
             npt_pml4_pa: page(8),
             npt_pdpt_pa: page(9),
@@ -1901,11 +1924,7 @@ pub(crate) fn require_svm_caps() -> Result<SvmCaps, String> {
     Ok(caps)
 }
 
-unsafe fn write_linux_e820(
-    mem: &GuestMemTable,
-    boot_params_gpa: u64,
-    include_ecam: bool,
-) {
+unsafe fn write_linux_e820(mem: &GuestMemTable, boot_params_gpa: u64, include_ecam: bool) {
     let layout = mem.layout();
     let mut entries = [0u8; 20 * 4];
     let mut count = 0u8;
@@ -1917,7 +1936,11 @@ unsafe fn write_linux_e820(
         count += 1;
     };
     push(0, 0x0009_FC00, 1);
-    push(0x0010_0000, layout.low_bytes().saturating_sub(0x0010_0000), 1);
+    push(
+        0x0010_0000,
+        layout.low_bytes().saturating_sub(0x0010_0000),
+        1,
+    );
     if include_ecam {
         push(
             crate::pci_passthrough::VIRTUAL_ECAM_BASE,
@@ -1972,10 +1995,8 @@ pub fn run_vmrun_probe() -> Result<String, String> {
         //   vmmcall        (0F 01 D9)
         //   hlt            (F4)
         const GUEST_CODE: [u8; 16] = [
-            0x66, 0xB8, 0x13, 0x00, 0x00, 0x00,
-            0x66, 0x05, 0x17, 0x00, 0x00, 0x00,
-            0x0F, 0x01, 0xD9,
-            0xF4,
+            0x66, 0xB8, 0x13, 0x00, 0x00, 0x00, 0x66, 0x05, 0x17, 0x00, 0x00, 0x00, 0x0F, 0x01,
+            0xD9, 0xF4,
         ];
         core::ptr::copy_nonoverlapping(
             GUEST_CODE.as_ptr(),
@@ -1986,7 +2007,11 @@ pub fn run_vmrun_probe() -> Result<String, String> {
         let v = pages.vmcb_pa;
         wr_u32(v, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8); // #DF safety guard
         // INTR (0) | NMI (1) | HLT (24) | SHUTDOWN (31): keep physical host IRQs on the host.
-        wr_u32(v, VMCB_INTERCEPT_MISC1, (1 << 0) | (1 << 1) | (1 << 24) | (1 << 31));
+        wr_u32(
+            v,
+            VMCB_INTERCEPT_MISC1,
+            (1 << 0) | (1 << 1) | (1 << 24) | (1 << 31),
+        );
         wr_u32(v, VMCB_INTERCEPT_MISC2, (1 << 0) | (1 << 1)); // INTERCEPT_VMRUN (mandatory) | VMMCALL
         wr_u32(v, VMCB_GUEST_ASID, 1);
         wr_u8(v, VMCB_TLB_CONTROL, 1); // Flush TLB for clean ASID entry
@@ -2021,7 +2046,13 @@ pub fn run_vmrun_probe() -> Result<String, String> {
         let tls_sentinel = crate::smp_selftest::set_bsp_tls_sentinel(0x564D_5255_4E5F_544C);
         wrmsr(MSR_EFER, orig_efer | EFER_SVME);
         wrmsr(MSR_VM_HSAVE_PA, pages.hsave_pa);
-        execute_vmrun_regs(v, pages.host_vmcb_pa, &mut regs, &mut host_fx, &mut guest_fx);
+        execute_vmrun_regs(
+            v,
+            pages.host_vmcb_pa,
+            &mut regs,
+            &mut host_fx,
+            &mut guest_fx,
+        );
         wrmsr(MSR_VM_HSAVE_PA, 0);
         wrmsr(MSR_EFER, orig_efer);
         let host_fs_after = crate::core_tls::current_fs_base();
@@ -2095,7 +2126,13 @@ impl Uart16550 {
         let dlab = (self.lcr & 0x80) != 0;
         match port {
             0x3F8 => 0,
-            0x3F9 => if dlab { 0 } else { self.ier as u64 },
+            0x3F9 => {
+                if dlab {
+                    0
+                } else {
+                    self.ier as u64
+                }
+            }
             0x3FA => 0x01, // no pending interrupt
             0x3FB => self.lcr as u64,
             0x3FC => self.mcr as u64,
@@ -2185,10 +2222,17 @@ impl Uart16550 {
 
 enum PciPassthroughMode<'a> {
     BareMetal(&'a [crate::iommu::PciFuncInfo]),
-    /// The guest can also reset the card. See [`TestCard::WithReset`].
     BareMetalWithReset(&'a [crate::iommu::PciFuncInfo]),
     Synthetic(Vec<cranos_runtime::pci_passthrough::PassthroughFuncSpec>),
 }
+
+type LocalVenusPump<'a> = dyn FnMut(&mut cranos_runtime::venus_bridge::VenusBridge) + Send + 'a;
+type LocalVenusConfig<'a> = (
+    cranos_runtime::gpu_service::ClientGrant,
+    cranos_runtime::gpu_service::ShmWindow,
+    &'a mut cranos_runtime::venus_bridge::VenusBridge,
+    &'a mut LocalVenusPump<'a>,
+);
 
 struct GuestLaunch<'a> {
     mem_mib: usize,
@@ -2210,14 +2254,12 @@ struct GuestLaunch<'a> {
     gpu_service_ctrl: bool,
     direct_gpu: bool,
     dedicated_ap: Option<(u32, crate::svm_mmio::GuestDiskFile)>,
-    smp_vcpus: Option<(crate::svm_smp::SmpVcpuReservation, Option<crate::svm_mmio::GuestDiskFile>)>,
-    venus_lease: Option<crate::gpu_bridge::VenusClientLease>,
-    local_venus: Option<(
-        cranos_runtime::gpu_service::ClientGrant,
-        cranos_runtime::gpu_service::ShmWindow,
-        &'a mut cranos_runtime::venus_bridge::VenusBridge,
-        &'a mut (dyn FnMut(&mut cranos_runtime::venus_bridge::VenusBridge) + Send),
+    smp_vcpus: Option<(
+        crate::svm_smp::SmpVcpuReservation,
+        Option<crate::svm_mmio::GuestDiskFile>,
     )>,
+    venus_lease: Option<crate::gpu_bridge::VenusClientLease>,
+    local_venus: Option<LocalVenusConfig<'a>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2234,9 +2276,6 @@ enum StepOutcome {
     Exit,
 }
 
-/// RAII join guard ensuring the dedicated AP core has stopped `VMRUN`, restored
-/// `EFER`/`HSAVE`, disabled its local timer, and acknowledged shutdown before BSP
-/// drops `VmExecState`, `pci_rt`, `dynamic_npt`, `iommu_guard`, or guest RAM.
 struct DedicatedApGuard;
 
 impl Drop for DedicatedApGuard {
@@ -2257,17 +2296,12 @@ impl Drop for DedicatedApGuard {
     }
 }
 
-/// Execution state for one 64-bit AMD `SVM` guest, shared verbatim between the
-/// cooperative BSP loop and dedicated AP-core `gpu_service` execution.
-///
-/// Field declaration order enforces safe drop ordering on cancellation:
-/// `display_inner_guard` -> `pci_rt` -> `dynamic_npt`.
 struct VmExecState<'a> {
     display_inner_guard: Option<DisplayBar1InnerGuard>,
     pci_rt: Option<crate::pci_passthrough::GpuPassthroughRuntime>,
     dynamic_npt: Option<crate::npt::NptTable>,
     mmio_bus: crate::svm_mmio::MmioBus<'a>,
-    local_venus_pump: Option<&'a mut (dyn FnMut(&mut cranos_runtime::venus_bridge::VenusBridge) + Send)>,
+    local_venus_pump: Option<&'a mut LocalVenusPump<'a>>,
     pages: &'static SvmProbePages,
     mem: Arc<GuestMemTable>,
     sparse_vm_id: Option<SparseVmId>,
@@ -2599,7 +2633,8 @@ impl VmExecState<'_> {
                     // Race-free idle wait: STI interrupt shadow guarantees any IPI (0x42),
                     // physical GPU MSI (0x50..0x5F), or 1 kHz AP timer latched in IRR wakes HLT.
                     unsafe { asm!("sti; hlt; cli", options(nomem, nostack)) };
-                    let block_cycles = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(block_start);
+                    let block_cycles =
+                        unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(block_start);
                     self.halt_poll.record_block(block_cycles);
                     return StepOutcome::Continue;
                 }
@@ -2669,13 +2704,11 @@ impl VmExecState<'_> {
                 if !unsafe { self.deliver_due_pit() }
                     && !unsafe { self.inject_gpu_msi() }
                     && unsafe { (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0 }
-                {
-                    if let Some(irq) =
+                    && let Some(irq) =
                         pending_device_irq(&self.mmio_bus, self.pic_imr, &mut self.next_device_irq)
                             .or_else(|| (!self.pit.configured()).then_some(0))
-                    {
-                        let _ = unsafe { self.inject_pic_irq(irq) };
-                    }
+                {
+                    let _ = unsafe { self.inject_pic_irq(irq) };
                 }
             }
             VMEXIT_IOIO => {
@@ -2758,7 +2791,8 @@ impl VmExecState<'_> {
                                         crate::gpu_bridge::update_service_bar1(
                                             pci.primary_bar1_mapping(),
                                         );
-                                    } else if self.direct_gpu && pci.npt_sync_count() != prev_syncs {
+                                    } else if self.direct_gpu && pci.npt_sync_count() != prev_syncs
+                                    {
                                         crate::gpu_bridge::update_direct_gpu_bar1(
                                             pci.primary_bar1_mapping(),
                                             !dedicated_ap,
@@ -2863,7 +2897,8 @@ impl VmExecState<'_> {
                 let msr = self.regs.rcx as u32;
                 let is_write = (self.exit_info1 & 1) != 0;
                 if is_write {
-                    let val = (unsafe { rd_u64(v, SAVE_RAX) } & 0xFFFF_FFFF) | (self.regs.rdx << 32);
+                    let val =
+                        (unsafe { rd_u64(v, SAVE_RAX) } & 0xFFFF_FFFF) | (self.regs.rdx << 32);
                     unsafe {
                         match msr {
                             MSR_EFER => {
@@ -2964,11 +2999,15 @@ impl VmExecState<'_> {
                                 return unsafe { crate::hda::stream::packet(id, host, len) };
                             }
                             if hc == HC_AUDIO_RECV {
-                                let dst = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
+                                let dst = unsafe {
+                                    core::slice::from_raw_parts_mut(host as *mut u8, len)
+                                };
                                 return Some(crate::audio::read_mic_pcm(id.surface, dst) as u64);
                             }
-                            let page = unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
-                            crate::net::guest::transfer(id, page, hc == HC_NET_SEND).map(|n| n as u64)
+                            let page =
+                                unsafe { core::slice::from_raw_parts_mut(host as *mut u8, len) };
+                            crate::net::guest::transfer(id, page, hc == HC_NET_SEND)
+                                .map(|n| n as u64)
                         })();
                         unsafe {
                             wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
@@ -3029,9 +3068,8 @@ impl VmExecState<'_> {
                             {
                                 crate::xhci::poll_transfers_only();
                             }
-                            let res =
-                                crate::net::usb::transfer(id, page, hc == HC_USB_NET_SEND)
-                                    .map(|n| n as u64);
+                            let res = crate::net::usb::transfer(id, page, hc == HC_USB_NET_SEND)
+                                .map(|n| n as u64);
                             if hc == HC_USB_NET_SEND && matches!(res, Some(n) if n > 0) {
                                 crate::xhci::pump_usb_net();
                             }
@@ -3050,10 +3088,8 @@ impl VmExecState<'_> {
                         let row_bytes = (w as usize).saturating_mul(4);
                         let span = stride.checked_mul(h as usize);
                         let backed = span.is_some_and(|s| self.mem.is_range_backed(gpa, s));
-                        let valid = w >= 1
-                            && w <= MAX_VM_WINDOW_W
-                            && h >= 1
-                            && h <= MAX_VM_WINDOW_H
+                        let valid = (1..=MAX_VM_WINDOW_W).contains(&w)
+                            && (1..=MAX_VM_WINDOW_H).contains(&h)
                             && stride >= row_bytes;
                         let mut copied = false;
                         if valid && backed {
@@ -3175,7 +3211,11 @@ impl VmExecState<'_> {
                     HC_OPEN_INBOX_POLL => {
                         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                         let val = if let Some(Window::Application(id, ..)) = self.window {
-                            self.ensure_user_writable(cr3, self.regs.rbx, (self.regs.rcx as usize).min(256));
+                            self.ensure_user_writable(
+                                cr3,
+                                self.regs.rbx,
+                                (self.regs.rcx as usize).min(256),
+                            );
                             unsafe {
                                 handle_open_inbox_poll(
                                     id,
@@ -3199,7 +3239,11 @@ impl VmExecState<'_> {
                         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                         let val = if let Some(Window::Application(id, ..)) = self.window {
                             if self.regs.rcx != u64::MAX {
-                                self.ensure_user_writable(cr3, self.regs.rbx, (self.regs.rdx as usize).min(65_536));
+                                self.ensure_user_writable(
+                                    cr3,
+                                    self.regs.rbx,
+                                    (self.regs.rdx as usize).min(65_536),
+                                );
                             }
                             unsafe {
                                 handle_open_inbox_read(
@@ -3242,7 +3286,8 @@ impl VmExecState<'_> {
                         }
                     }
                     HC_SURFACE_META => {
-                        let val = if self.regs.rbx == cranos_runtime::window_protocol_v2::WM_V2_PROBE_RBX
+                        let val = if self.regs.rbx
+                            == cranos_runtime::window_protocol_v2::WM_V2_PROBE_RBX
                             && self.regs.rcx == cranos_runtime::window_protocol_v2::WM_V2_PROBE_RCX
                         {
                             cranos_runtime::window_protocol_v2::WM_V2_MAGIC
@@ -3341,7 +3386,11 @@ impl VmExecState<'_> {
                         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                         let val = if let Some(Window::Application(id, ..)) = self.window {
                             if self.regs.rcx != u64::MAX {
-                                self.ensure_user_writable(cr3, self.regs.rbx, (self.regs.rdx as usize).min(65_536));
+                                self.ensure_user_writable(
+                                    cr3,
+                                    self.regs.rbx,
+                                    (self.regs.rdx as usize).min(65_536),
+                                );
                             }
                             unsafe {
                                 handle_clipboard_get(
@@ -3368,18 +3417,22 @@ impl VmExecState<'_> {
                             _ => None,
                         };
                         let order = id.and_then(|id| save_order(id.surface));
-                        let val = crate::home_mark::guest_asks(id, order, self.regs.rbx, self.regs.rcx);
+                        let val =
+                            crate::home_mark::guest_asks(id, order, self.regs.rbx, self.regs.rcx);
                         unsafe {
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);
                         }
                     }
                     cranos_runtime::vm_snapshot::HC_SNAPSHOT_READY
-                        if !crate::gpu_bridge::parking::may_copy(self.regs.rcx, self.venus_grant) =>
+                        if !crate::gpu_bridge::parking::may_copy(
+                            self.regs.rcx,
+                            self.venus_grant,
+                        ) =>
                     unsafe {
                         wr_u64(v, SAVE_RAX, cranos_runtime::vm_snapshot::SNAPSHOT_CARD_BUSY);
                         wr_u64(v, SAVE_RIP, next_pc);
-                    }
+                    },
                     cranos_runtime::vm_snapshot::HC_SNAPSHOT_READY => {
                         let flags = self.regs.rcx;
                         let with_card = flags & cranos_runtime::vm_snapshot::SNAP_FLAG_CARD != 0;
@@ -3397,10 +3450,9 @@ impl VmExecState<'_> {
                                 .snapshot_capture_name
                                 .as_deref()
                                 .ok_or_else(|| String::from("snapshot capture not armed"))?;
-                            let npt = self
-                                .dynamic_npt
-                                .as_ref()
-                                .ok_or_else(|| String::from("snapshot capture requires dynamic NPT"))?;
+                            let npt = self.dynamic_npt.as_ref().ok_or_else(|| {
+                                String::from("snapshot capture requires dynamic NPT")
+                            })?;
                             let cookie_gpa = if cookie_gva != 0 {
                                 let gpa = unsafe {
                                     crate::svm_mmio::packet_page(&self.mem, cr3, cookie_gva)
@@ -3428,7 +3480,8 @@ impl VmExecState<'_> {
                                     1,
                                 )
                             };
-                            let (uart_ier, uart_lcr, uart_mcr, uart_scr) = self.uart.snapshot_state();
+                            let (uart_ier, uart_lcr, uart_mcr, uart_scr) =
+                                self.uart.snapshot_state();
                             let dev_snap = cranos_runtime::vm_snapshot::DeviceSnapshot {
                                 pic_master_imr: self.pic_imr,
                                 pic_slave_imr: 0xFF,
@@ -3438,10 +3491,13 @@ impl VmExecState<'_> {
                                 uart_lcr,
                             };
                             let (pit_access, pit_periodic, pit_period) = self.pit.snapshot_state();
-                            let capture_tsc =
-                                unsafe { crate::guest_clock::guest_tsc(v, core::arch::x86_64::_rdtsc()) };
+                            let capture_tsc = unsafe {
+                                crate::guest_clock::guest_tsc(v, core::arch::x86_64::_rdtsc())
+                            };
                             let home = match self.window {
-                                Some(Window::Application(_, _, Some(_))) => Some(self.mmio_bus.home_fingerprint()),
+                                Some(Window::Application(_, _, Some(_))) => {
+                                    Some(self.mmio_bus.home_fingerprint())
+                                }
                                 Some(Window::Application(id, _, None)) => {
                                     crate::home_mark::keep(id.surface)
                                 }
@@ -3452,11 +3508,16 @@ impl VmExecState<'_> {
                                 .snapshot_app_cfg
                                 .as_ref()
                                 .map_or_else(String::new, |c| c.app_key.clone());
-                            let image = self.snapshot_app_cfg.as_ref()
-                                .map(|c| c.image).unwrap_or_default();
+                            let image = self
+                                .snapshot_app_cfg
+                                .as_ref()
+                                .map(|c| c.image)
+                                .unwrap_or_default();
                             let mut virtio_devs = self.mmio_bus.snapshot_virtio();
                             // The guest gave the card back, and the next start brings another one.
-                            virtio_devs.retain(|d| with_card || d.base_gpa != crate::svm_mmio::RENDER_BASE);
+                            virtio_devs.retain(|d| {
+                                with_card || d.base_gpa != crate::svm_mmio::RENDER_BASE
+                            });
                             let platform_snap = cranos_runtime::vm_snapshot::PlatformSnapshot {
                                 pic_icw_step: self.pic_icw_step,
                                 pic_has_icw4: self.pic_has_icw4,
@@ -3477,18 +3538,20 @@ impl VmExecState<'_> {
                             };
                             // See the capture in svm_smp.rs. This processor does not run the guest again.
                             let ended = self.sparse_vm_id.filter(|_| {
-                                flags & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE != 0
+                                flags & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE
+                                    != 0
                                     && self.pci_rt.is_none()
                             });
-                            let snap = crate::vm_snapshot_host::LiveVmSnapshot::capture_from_npt_v2(
-                                snap_name,
-                                npt,
-                                unsafe { crate::guest_clock::guest_hz(v) },
-                                alloc::vec![vcpu_snap],
-                                dev_snap,
-                                Some(platform_snap),
-                                ended,
-                            )?;
+                            let snap =
+                                crate::vm_snapshot_host::LiveVmSnapshot::capture_from_npt_v2(
+                                    snap_name,
+                                    npt,
+                                    unsafe { crate::guest_clock::guest_hz(v) },
+                                    alloc::vec![vcpu_snap],
+                                    dev_snap,
+                                    Some(platform_snap),
+                                    ended,
+                                )?;
                             let dt_us = ((unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0)
                                 as u128)
                                 * 1_000_000u128
@@ -3507,18 +3570,21 @@ impl VmExecState<'_> {
                                 return Ok(dt_us);
                             }
                             if let Some(client) = self.venus_grant
-                                && let Some(token) = snap.manifest.card(crate::svm_mmio::RENDER_BASE)
+                                && let Some(token) =
+                                    snap.manifest.card(crate::svm_mmio::RENDER_BASE)
                             {
                                 crate::gpu_bridge::parking::expect(client.grant, token);
                             }
                             if let Some(ref cfg) = self.snapshot_app_cfg {
-                                crate::vm_snapshot_host::keep(crate::vm_snapshot_store::save::Copy {
-                                    snap,
-                                    key: cfg.app_key.clone(),
-                                    image_size: cfg.image.size,
-                                    home_write_seq,
-                                    prepared: false,
-                                });
+                                crate::vm_snapshot_host::keep(
+                                    crate::vm_snapshot_store::save::Copy {
+                                        snap,
+                                        key: cfg.app_key.clone(),
+                                        image_size: cfg.image.size,
+                                        home_write_seq,
+                                        prepared: false,
+                                    },
+                                );
                             } else {
                                 crate::vm_snapshot_host::insert_snapshot(snap);
                             }
@@ -3532,7 +3598,10 @@ impl VmExecState<'_> {
                                     wr_u64(v, SAVE_RAX, 0);
                                     wr_u64(v, SAVE_RIP, next_pc);
                                 }
-                                if (flags & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE) != 0 {
+                                if (flags
+                                    & cranos_runtime::vm_snapshot::SNAP_FLAG_EXIT_AFTER_CAPTURE)
+                                    != 0
+                                {
                                     self.shutdown = Some(0);
                                     return StepOutcome::Exit;
                                 }
@@ -3610,10 +3679,8 @@ impl VmExecState<'_> {
                         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                         let dims_ok = (hc != HC_WINDOW_XRGB_GVA
                             || matches!(self.window, Some(Window::Application(..))))
-                            && w >= 1
-                            && w <= MAX_VM_WINDOW_W
-                            && h >= 1
-                            && h <= MAX_VM_WINDOW_H
+                            && (1..=MAX_VM_WINDOW_W).contains(&w)
+                            && (1..=MAX_VM_WINDOW_H).contains(&h)
                             && stride >= row_bytes
                             && stride.checked_mul(h as usize).is_some();
                         let mut copied = false;
@@ -3654,7 +3721,9 @@ impl VmExecState<'_> {
                                 }
                             }
                             if ok_rows {
-                                if hc == HC_WINDOW_XRGB_GVA && let Some(id) = self.surface {
+                                if hc == HC_WINDOW_XRGB_GVA
+                                    && let Some(id) = self.surface
+                                {
                                     crate::live_window::import_xrgb(
                                         id,
                                         w,
@@ -3697,7 +3766,11 @@ impl VmExecState<'_> {
             }
             VMEXIT_NPF => {
                 if let Some(npt) = self.dynamic_npt.as_mut()
-                    && self.mem.layout().gpa_to_offset(self.exit_info2, 1).is_some()
+                    && self
+                        .mem
+                        .layout()
+                        .gpa_to_offset(self.exit_info2, 1)
+                        .is_some()
                 {
                     if (self.exit_info1 & 0x03) == 0x03
                         && npt.is_cow_gpa(self.exit_info2)
@@ -3819,7 +3892,8 @@ impl VmExecState<'_> {
                                         unsafe { wr_u8(v, VMCB_TLB_CONTROL, 1) };
                                         *vmcb_clean &= !VMCB_CLEAN_NP;
                                     },
-                                ).is_ok()
+                                )
+                                .is_ok()
                             })
                         };
                         unsafe {
@@ -4012,7 +4086,10 @@ impl VmExecState<'_> {
             wrmsr(MSR_VM_HSAVE_PA, self.pages.hsave_pa);
             crate::power::sync_current_core_policy(&mut self.policy_epoch);
             self.slice_start = core::arch::x86_64::_rdtsc();
-            while matches!(self.run_one_exit(true, Some(ap_stop)), StepOutcome::Continue) {}
+            while matches!(
+                self.run_one_exit(true, Some(ap_stop)),
+                StepOutcome::Continue
+            ) {}
             self.flush_service_exits();
             wrmsr(MSR_VM_HSAVE_PA, orig_hsave);
             wrmsr(MSR_EFER, orig_efer);
@@ -4040,35 +4117,30 @@ unsafe fn run_guest_64_ex(
     // Only workspace jobs can suspend. Keep one implementation of the exit
     // loop for the direct-boot, probe and workspace paths.
     cranos_runtime::drive(
-        unsafe { run_guest_sliced(launch, setup_hook, inspect_hook, false, None) },
+        async {
+            unsafe { run_guest_sliced(launch, setup_hook, inspect_hook, false, None) }
+                .await
+                .map(alloc::boxed::Box::new)
+        },
         || Ok(()),
     )
+    .map(|r| *r)
 }
 
+#[derive(Default)]
 struct RunGuestExtras {
-    /// The begin of the work for this guest. 0: nobody waits for a picture.
     asked_ns: u64,
     demand_premap: Option<(u64, usize)>,
-    storage_service: Option<(&'static Service, Vec<cranos_runtime::storage_service::LeasedPartitionSlot>)>,
+    storage_service: Option<(
+        &'static Service,
+        Vec<cranos_runtime::storage_service::LeasedPartitionSlot>,
+    )>,
     snapshot_capture: Option<String>,
     smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
     snapshot_restore: Option<(
         Arc<crate::vm_snapshot_host::LiveVmSnapshot>,
         cranos_runtime::vm_snapshot::SnapshotCookie,
     )>,
-}
-
-impl Default for RunGuestExtras {
-    fn default() -> Self {
-        Self {
-            asked_ns: 0,
-            demand_premap: None,
-            storage_service: None,
-            snapshot_capture: None,
-            smp_snapshot_capture: None,
-            snapshot_restore: None,
-        }
-    }
 }
 
 async unsafe fn run_guest_sliced(
@@ -4081,8 +4153,18 @@ async unsafe fn run_guest_sliced(
     unsafe {
         run_guest_sliced_ex(
             launch,
-            |mem| setup_hook(mem.linear_base().expect("contiguous guest RAM"), mem.ram_bytes()),
-            |mem| inspect_hook(mem.linear_base().expect("contiguous guest RAM"), mem.ram_bytes()),
+            |mem| {
+                setup_hook(
+                    mem.linear_base().expect("contiguous guest RAM"),
+                    mem.ram_bytes(),
+                )
+            },
+            |mem| {
+                inspect_hook(
+                    mem.linear_base().expect("contiguous guest RAM"),
+                    mem.ram_bytes(),
+                )
+            },
             cooperative,
             window,
             RunGuestExtras::default(),
@@ -4134,63 +4216,71 @@ async unsafe fn run_guest_sliced_ex(
     // Keep immutable snapshot Arc alive strictly longer than `dynamic_npt` and `ram` (reverse drop order).
     let restore_snap_keep = snapshot_restore.as_ref().map(|(s, _)| Arc::clone(s));
     let mut fork_us = 0u64;
-    let (
-        bytes,
-        use_demand_ram,
-        use_sparse_ram,
-        control_lease,
-        ram,
-        mut restored_npt_opt,
-    ) = if let Some((ref snap, _)) = snapshot_restore {
-        let control_lease = ControlPagesLease::acquire()?;
-        let t_fork0 = unsafe { core::arch::x86_64::_rdtsc() };
-        let (npt, clone_vm_id) = snap.fork_cow_npt()?;
-        let tsc_hz = crate::cpu::tsc_hz().max(1);
-        fork_us = ((unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t_fork0) as u128)
-            * 1_000_000u128
-            / (tsc_hz as u128)) as u64;
-        crate::kprintln!(
-            "[vm-snapshot] forked '{}' ({} vcpus, cookie_v={}) in {} us",
-            snap.name,
-            snap.manifest.vcpus.len(),
-            snap.cookie_version(),
-            fork_us,
-        );
-        let ram = GuestRamBacking::Sparse {
-            vm_id: clone_vm_id,
-            size_bytes: snap.guest_ram_bytes,
-        };
-        (snap.guest_ram_bytes, true, true, control_lease, ram, Some(npt))
-    } else {
-        let bytes = (mem_mib.clamp(4, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB) << 20)
-            .div_ceil(2 << 20)
-            * (2 << 20);
-        let use_demand_ram = gpu_iommu.is_none()
-            && (demand_premap.is_some()
-                || snapshot_capture.is_some()
-                || smp_snapshot_capture.is_some())
-            && bytes > cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES;
-        let use_sparse_ram =
-            use_demand_ram || snapshot_capture.is_some() || smp_snapshot_capture.is_some();
-        let control_lease = ControlPagesLease::acquire()?;
-        let ram = if use_sparse_ram {
-            GuestRamBacking::Sparse {
-                vm_id: mem::next_sparse_vm_id(),
-                size_bytes: bytes,
-            }
+    let (bytes, use_demand_ram, use_sparse_ram, control_lease, ram, mut restored_npt_opt) =
+        if let Some((ref snap, _)) = snapshot_restore {
+            let control_lease = ControlPagesLease::acquire()?;
+            let t_fork0 = unsafe { core::arch::x86_64::_rdtsc() };
+            let (npt, clone_vm_id) = snap.fork_cow_npt()?;
+            let tsc_hz = crate::cpu::tsc_hz().max(1);
+            fork_us = ((unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t_fork0) as u128)
+                * 1_000_000u128
+                / (tsc_hz as u128)) as u64;
+            crate::kprintln!(
+                "[vm-snapshot] forked '{}' ({} vcpus, cookie_v={}) in {} us",
+                snap.name,
+                snap.manifest.vcpus.len(),
+                snap.cookie_version(),
+                fork_us,
+            );
+            let ram = GuestRamBacking::Sparse {
+                vm_id: clone_vm_id,
+                size_bytes: snap.guest_ram_bytes,
+            };
+            (
+                snap.guest_ram_bytes,
+                true,
+                true,
+                control_lease,
+                ram,
+                Some(npt),
+            )
         } else {
-            GuestRamBacking::Contiguous(DisposableGuestRam::allocate(bytes)?)
+            let bytes = (mem_mib.clamp(4, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB) << 20)
+                .div_ceil(2 << 20)
+                * (2 << 20);
+            let use_demand_ram = gpu_iommu.is_none()
+                && (demand_premap.is_some()
+                    || snapshot_capture.is_some()
+                    || smp_snapshot_capture.is_some())
+                && bytes > cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES;
+            let use_sparse_ram =
+                use_demand_ram || snapshot_capture.is_some() || smp_snapshot_capture.is_some();
+            let control_lease = ControlPagesLease::acquire()?;
+            let ram = if use_sparse_ram {
+                GuestRamBacking::Sparse {
+                    vm_id: mem::next_sparse_vm_id(),
+                    size_bytes: bytes,
+                }
+            } else {
+                GuestRamBacking::Contiguous(DisposableGuestRam::allocate(bytes)?)
+            };
+            (
+                bytes,
+                use_demand_ram,
+                use_sparse_ram,
+                control_lease,
+                ram,
+                None,
+            )
         };
-        (bytes, use_demand_ram, use_sparse_ram, control_lease, ram, None)
-    };
     let _ = bytes;
     let pages = control_lease.pages;
     let ram_size = ram.size_bytes();
     let ram_layout = GuestRamLayout::new(ram_size);
     let sparse_vm_id = ram.sparse_vm_id();
     let initial_scrub_bytes = if use_demand_ram {
-        (cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES as u64)
-            .min(ram_layout.low_bytes()) as usize
+        (cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES as u64).min(ram_layout.low_bytes())
+            as usize
     } else {
         ram_size
     };
@@ -4201,9 +4291,17 @@ async unsafe fn run_guest_sliced_ex(
     // For CoW snapshot restores, zero bytes are scrubbed (0 ms).
     let scrub_start_ns = crate::cpu::now_nanos();
     let phys_cores = crate::smp::physical_cores();
-    let scrub_workers = if phys_cores >= 2 { phys_cores.min(16) } else { 1 };
+    let scrub_workers = if phys_cores >= 2 {
+        phys_cores.min(16)
+    } else {
+        1
+    };
     if let Some((phys_base, _)) = ram.contiguous_lease() {
-        let chunk: usize = if scrub_workers >= 2 { 64 << 20 } else { 8 << 20 };
+        let chunk: usize = if scrub_workers >= 2 {
+            64 << 20
+        } else {
+            8 << 20
+        };
         // Avoid yielding 48 times during multi-core GPU-service pre-warm scrub (~60 ms total on
         // 13+ cores), otherwise synchronous BSP boot probes (xHCI + Wi-Fi) delay launching the
         // GPU-service APs by >1 s instead of overlapping nvidia.ko init with xHCI.
@@ -4238,9 +4336,13 @@ async unsafe fn run_guest_sliced_ex(
     // runtime (unless NVIDIA console preservation is verified), and FLR teardown, then restores
     // only after `iommu_guard` completes FLR without quarantine and physical BAR1 is verified.
     let bare_metal_func0 = match pci_passthrough {
-        Some(PciPassthroughMode::BareMetal(funcs) | PciPassthroughMode::BareMetalWithReset(funcs)) => {
-            funcs.iter().copied().find(|f| f.func == 0).or_else(|| funcs.first().copied())
-        }
+        Some(
+            PciPassthroughMode::BareMetal(funcs) | PciPassthroughMode::BareMetalWithReset(funcs),
+        ) => funcs
+            .iter()
+            .copied()
+            .find(|f| f.func == 0)
+            .or_else(|| funcs.first().copied()),
         _ => None,
     };
     let mut display_outer_guard =
@@ -4250,12 +4352,14 @@ async unsafe fn run_guest_sliced_ex(
             let (phys_base, lease) = ram
                 .contiguous_lease()
                 .ok_or_else(|| String::from("IOMMU passthrough requires contiguous guest RAM"))?;
-            Some(crate::iommu::GpuIsolationGuard::attach_active_with_quarantine(
-                info,
-                phys_base,
-                ram_size,
-                move |_, _, _| mem::quarantine_vm_arena(lease),
-            )?)
+            Some(
+                crate::iommu::GpuIsolationGuard::attach_active_with_quarantine(
+                    info,
+                    phys_base,
+                    ram_size,
+                    move |_, _, _| mem::quarantine_vm_arena(lease),
+                )?,
+            )
         }
         None => None,
     };
@@ -4314,29 +4418,34 @@ async unsafe fn run_guest_sliced_ex(
     let mut pci_rt = match (pci_passthrough, dynamic_npt.as_mut()) {
         (
             Some(
-                mode @ (PciPassthroughMode::BareMetal(funcs) | PciPassthroughMode::BareMetalWithReset(funcs)),
+                mode @ (PciPassthroughMode::BareMetal(funcs)
+                | PciPassthroughMode::BareMetalWithReset(funcs)),
             ),
             Some(npt),
         ) => {
             if iommu_guard.is_none() {
-                return Err(String::from("bare-metal PCI passthrough requires an active AMD-Vi domain"));
+                return Err(String::from(
+                    "bare-metal PCI passthrough requires an active AMD-Vi domain",
+                ));
             }
-            Some(crate::pci_passthrough::GpuPassthroughRuntime::attach_bare_metal(
-                funcs,
-                matches!(mode, PciPassthroughMode::BareMetalWithReset(_)),
-                ram_size as u64,
-                npt,
-                || {},
-            )?)
+            Some(
+                crate::pci_passthrough::GpuPassthroughRuntime::attach_bare_metal(
+                    funcs,
+                    matches!(mode, PciPassthroughMode::BareMetalWithReset(_)),
+                    ram_size as u64,
+                    npt,
+                    || {},
+                )?,
+            )
         }
-        (Some(PciPassthroughMode::Synthetic(specs)), Some(npt)) => {
-            Some(crate::pci_passthrough::GpuPassthroughRuntime::new_synthetic(
+        (Some(PciPassthroughMode::Synthetic(specs)), Some(npt)) => Some(
+            crate::pci_passthrough::GpuPassthroughRuntime::new_synthetic(
                 specs,
                 ram_size as u64,
                 npt,
                 || {},
-            )?)
-        }
+            )?,
+        ),
         _ => None,
     };
     let mut exact_bar1_overlap = None;
@@ -4360,25 +4469,33 @@ async unsafe fn run_guest_sliced_ex(
         }
         exact_bar1_overlap = Some(overlap);
     }
-    let display_inner_guard = display_outer_guard.as_ref().map(|outer| DisplayBar1InnerGuard {
-        generation: outer.generation,
-    });
+    let display_inner_guard = display_outer_guard
+        .as_ref()
+        .map(|outer| DisplayBar1InnerGuard {
+            generation: outer.generation,
+        });
 
     let arena_bytes_during = ram_size;
     if snapshot_restore.is_none()
-        && (load_gpa < 0x8000 || load_gpa.saturating_add(image.len() as u64) > ram_layout.low_bytes())
+        && (load_gpa < 0x8000
+            || load_gpa.saturating_add(image.len() as u64) > ram_layout.low_bytes())
     {
-        return Err(String::from("64-bit guest image out of disposable RAM bounds"));
+        return Err(String::from(
+            "64-bit guest image out of disposable RAM bounds",
+        ));
     }
 
     let mut mmio_bus = crate::svm_mmio::MmioBus::new_with_rw(blk_ro, blk_rw, console_rx);
-    if smp_snapshot_capture.as_ref().is_some_and(|cfg| cfg.app_key == cranos_runtime::linux_base::KEY) {
+    if smp_snapshot_capture
+        .as_ref()
+        .is_some_and(|cfg| cfg.app_key == cranos_runtime::linux_base::KEY)
+    {
         mmio_bus.hide_disks_before_fork();
     }
     if use_demand_ram {
         mmio_bus.enable_balloon(ram_size, initial_scrub_bytes);
     }
-    let mut local_venus_pump: Option<&mut (dyn FnMut(&mut cranos_runtime::venus_bridge::VenusBridge) + Send)> = None;
+    let mut local_venus_pump: Option<&mut LocalVenusPump<'_>> = None;
     let _service_backing_guard = if gpu_service_ctrl {
         mmio_bus.enable_gpu_ctrl();
         let (phys_base, _) = ram
@@ -4400,7 +4517,9 @@ async unsafe fn run_guest_sliced_ex(
         .as_ref()
         .is_some_and(|(snap, _)| snap.manifest.card(crate::svm_mmio::RENDER_BASE).is_some());
     if copy_has_card != venus_grant.is_some_and(|client| client.kept) {
-        return Err(String::from("the graphics card does not belong to this copy"));
+        return Err(String::from(
+            "the graphics card does not belong to this copy",
+        ));
     }
     if let Some(ref mut vlease) = venus_lease {
         if let Some(npt) = dynamic_npt.as_mut() {
@@ -4433,7 +4552,8 @@ async unsafe fn run_guest_sliced_ex(
             if let Some((ref res, _)) = smp_vcpus
                 && let crate::svm_smp::SmpSlot::App(slot_idx) = res.slot()
             {
-                mmio_bus.attach_volume_proxy(vol.len, &crate::svm_smp::SMP_APP_VOL_CHANNELS[slot_idx]);
+                mmio_bus
+                    .attach_volume_proxy(vol.len, &crate::svm_smp::SMP_APP_VOL_CHANNELS[slot_idx]);
                 bsp_volume = Some(vol);
             } else {
                 mmio_bus.attach_volume(vol);
@@ -4494,7 +4614,13 @@ async unsafe fn run_guest_sliced_ex(
         wr_u32(
             v,
             VMCB_INTERCEPT_MISC2,
-            (1 << 0) | (1 << 1) | if host_xsave.is_some() { INTERCEPT_XSETBV } else { 0 },
+            (1 << 0)
+                | (1 << 1)
+                | if host_xsave.is_some() {
+                    INTERCEPT_XSETBV
+                } else {
+                    0
+                },
         ); // VMRUN | VMMCALL [| XSETBV]
         if (cooperative || pci_rt.is_some()) && crate::smp::lapic_timer_ready() {
             wr_u32(v, VMCB_INT_CTL, V_INTR_MASKING);
@@ -4846,7 +4972,9 @@ async unsafe fn run_guest_sliced_ex(
             let state_ptr = (&mut *state as *mut VmExecState<'_>) as *mut ();
             if unsafe { crate::smp::spawn_dedicated_ap(ap_svm_entry, state_ptr) }.is_none() {
                 crate::gpu_bridge::set_service_dedicated_ap(false);
-                return Err(String::from("failed to spawn dedicated AP for GPU-service VM"));
+                return Err(String::from(
+                    "failed to spawn dedicated AP for GPU-service VM",
+                ));
             }
             // `ap_guard` is declared AFTER `state` so even if this future is cancelled at
             // `.await`, `DedicatedApGuard::drop` stops and joins the AP before `state`,
@@ -4926,9 +5054,11 @@ async unsafe fn run_guest_sliced_ex(
                                     state.last_nvenc_frames = nvenc_frames;
                                 }
                                 let has_output = state.window_presents != 0 || nvenc_active;
-                                state
-                                    .budget
-                                    .suspend(elapsed, idle_poll || nvenc_progressed, has_output);
+                                state.budget.suspend(
+                                    elapsed,
+                                    idle_poll || nvenc_progressed,
+                                    has_output,
+                                );
                             }
                             state.yield_reason = YieldReason::None;
                             // VMEXIT has already restored host FP state. Never suspend
@@ -4984,20 +5114,19 @@ async unsafe fn run_guest_sliced_ex(
                             let _ = state.deliver_due_pit();
                             // Offer one coalesced timer tick on wake while respecting guest PIC,
                             // interrupt shadow, and any already pending device event.
-                            if (idle_poll && resumed.wrapping_sub(state.last_tick) >= state.tick_cycles
+                            if (idle_poll
+                                && resumed.wrapping_sub(state.last_tick) >= state.tick_cycles
                                 || state.mmio_bus.gpu_ctrl_irq_pending()
                                 || state.mmio_bus.render_irq_pending())
                                 && (rd_u64(v, VMCB_INT_SHADOW) & 1) == 0
-                            {
-                                if let Some(irq) = pending_device_irq(
+                                && let Some(irq) = pending_device_irq(
                                     &state.mmio_bus,
                                     state.pic_imr,
                                     &mut state.next_device_irq,
                                 )
                                 .or_else(|| (!state.pit.configured()).then_some(0))
-                                {
-                                    let _ = state.inject_pic_irq(irq);
-                                }
+                            {
+                                let _ = state.inject_pic_irq(irq);
                             }
                             state.slice_start = resumed;
                         }
@@ -5054,34 +5183,31 @@ async unsafe fn run_guest_sliced_ex(
 
     // Re-suspend host BAR1 writes before PCI teardown and FLR.
     drop(display_inner_guard.take());
-    let (pci_npt_syncs, pci_msix_traps, pci_msix_vector0) = if let (Some(pci), Some(npt)) =
-        (pci_rt.as_mut(), dynamic_npt.as_mut())
-    {
-        let stats = (
-            pci.npt_sync_count(),
-            pci.msix_trap_exits(),
-            pci.msix_route(0, 0)
-                .filter(|r| r.enabled && !r.masked)
-                .map(|r| r.vector),
-        );
-        pci.teardown(npt, || unsafe { wr_u8(pages.vmcb_pa, VMCB_TLB_CONTROL, 1) });
-        stats
-    } else {
-        (0, 0, None)
-    };
+    let (pci_npt_syncs, pci_msix_traps, pci_msix_vector0) =
+        if let (Some(pci), Some(npt)) = (pci_rt.as_mut(), dynamic_npt.as_mut()) {
+            let stats = (
+                pci.npt_sync_count(),
+                pci.msix_trap_exits(),
+                pci.msix_route(0, 0)
+                    .filter(|r| r.enabled && !r.masked)
+                    .map(|r| r.vector),
+            );
+            pci.teardown(npt, || unsafe { wr_u8(pages.vmcb_pa, VMCB_TLB_CONTROL, 1) });
+            stats
+        } else {
+            (0, 0, None)
+        };
     if let (Some(lease), Some(npt)) = (venus_lease.as_mut(), dynamic_npt.as_mut()) {
         lease.detach_with_npt(npt, || unsafe { wr_u8(pages.vmcb_pa, VMCB_TLB_CONTROL, 1) });
     }
     drop(pci_rt.take());
-    let (cow_faults, demand_faults) = dynamic_npt
-        .as_ref()
-        .map_or((0u64, 0u64), |npt| (npt.cow_fault_count(), npt.demand_fault_count()));
+    let (cow_faults, demand_faults) = dynamic_npt.as_ref().map_or((0u64, 0u64), |npt| {
+        (npt.cow_fault_count(), npt.demand_fault_count())
+    });
     if let Some(ref snap) = restore_snap_keep {
         snap.record_cow_faults(cow_faults);
     }
-    if use_demand_ram
-        && let Some(ref npt) = dynamic_npt
-    {
+    if use_demand_ram && let Some(ref npt) = dynamic_npt {
         let faults = npt.demand_fault_count();
         let reclaimed = mmio_bus.balloon_reclaimed_2m_chunks();
         if faults > 0 || reclaimed > 0 {
@@ -5119,7 +5245,9 @@ async unsafe fn run_guest_sliced_ex(
         summary
     });
     if let Some(outer) = display_outer_guard {
-        let flr_ok = iommu_summary.as_ref().is_none_or(|s| s.flr_ok && s.cmd_restored);
+        let flr_ok = iommu_summary
+            .as_ref()
+            .is_none_or(|s| s.flr_ok && s.cmd_restored);
         outer.finish(flr_ok);
     }
     let contiguous_lease = ram.contiguous_lease().map(|(_, l)| l);
@@ -5379,6 +5507,10 @@ pub enum TestCard {
 /// Direct-boots a Linux x86-64 `bzImage` (with optional initramfs `initrd_path`) read-only
 /// from ext4 into `startup_64` (`0x0100_0200`) inside a disposable upper-arena AMD `SVM`
 /// micro-VM, captures `COM1` early console output, and reclaims 100% of guest RAM on return.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public kernel entry called from net.rs, tools.rs, and card_test.rs"
+)]
 pub fn boot_linux_bzimage_from_ext4(
     path: &str,
     initrd_path: Option<&str>,
@@ -5421,7 +5553,10 @@ pub fn boot_linux_bzimage_from_ext4(
     let bzimage = if path == guest_kernel::OWN {
         own_kernel()?
     } else {
-        KernelImage::Read(alloc::sync::Arc::new(read_vm_file(path, MAX_BZIMAGE_BYTES)?))
+        KernelImage::Read(alloc::sync::Arc::new(read_vm_file(
+            path,
+            MAX_BZIMAGE_BYTES,
+        )?))
     };
     let initrd = match initrd_path {
         Some(p) if !p.is_empty() => read_vm_file(p, MAX_INITRD_BYTES)?,
@@ -5442,20 +5577,37 @@ pub fn boot_linux_bzimage_from_ext4(
     };
     let blk_bytes = blk_backing.len();
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
-        return Err(String::from("invalid Linux bzImage (missing HdrS signature at 0x202)"));
+        return Err(String::from(
+            "invalid Linux bzImage (missing HdrS signature at 0x202)",
+        ));
     }
-    let setup_sects = if bzimage[0x1F1] == 0 { 4 } else { bzimage[0x1F1] as usize };
+    let setup_sects = if bzimage[0x1F1] == 0 {
+        4
+    } else {
+        bzimage[0x1F1] as usize
+    };
     let boot_proto = u16::from_le_bytes([bzimage[0x206], bzimage[0x207]]);
-    let initrd_addr_max = u32::from_le_bytes([bzimage[0x22C], bzimage[0x22D], bzimage[0x22E], bzimage[0x22F]]) as u64;
+    let initrd_addr_max = u32::from_le_bytes([
+        bzimage[0x22C],
+        bzimage[0x22D],
+        bzimage[0x22E],
+        bzimage[0x22F],
+    ]) as u64;
     let payload_off = (setup_sects + 1) * 512;
     if payload_off + 0x200 >= bzimage.len() {
-        return Err(String::from("truncated Linux bzImage protected-mode payload"));
+        return Err(String::from(
+            "truncated Linux bzImage protected-mode payload",
+        ));
     }
     let payload = &bzimage[payload_off..];
     let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
     let mem_mib = mem_mib.clamp(min_mib, 2048);
     let max_exits = max_exits.clamp(64, 4_000_000);
-    let given = cmdline.unwrap_or(if gpu_passthrough { GPU_SERVICE_LINUX_CMDLINE } else { DEFAULT_LINUX_CMDLINE });
+    let given = cmdline.unwrap_or(if gpu_passthrough {
+        GPU_SERVICE_LINUX_CMDLINE
+    } else {
+        DEFAULT_LINUX_CMDLINE
+    });
     let command_line = guest_kernel::command_line(path, given)?;
     let cmd = command_line.as_bytes();
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
@@ -5469,7 +5621,9 @@ pub fn boot_linux_bzimage_from_ext4(
         None => None,
     };
     let mut placed_initrd_gpa = 0u64;
-    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
+    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize)
+        .clamp(0x268, 0x290)
+        .min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
     let res = unsafe {
         run_guest_64_ex(
@@ -5487,7 +5641,8 @@ pub fn boot_linux_bzimage_from_ext4(
                 blk_rw: crate::svm_mmio::BlkBacking::Slice(&[]),
                 console_rx: &[],
                 max_exits,
-                deadline_ns: max_seconds.map(|s| crate::cpu::now_nanos() + s.min(3600) * 1_000_000_000),
+                deadline_ns: max_seconds
+                    .map(|s| crate::cpu::now_nanos() + s.min(3600) * 1_000_000_000),
                 gpu_iommu: iommu_info.as_ref(),
                 pci_passthrough: passthrough_funcs
                     .as_deref()
@@ -5516,32 +5671,54 @@ pub fn boot_linux_bzimage_from_ext4(
                 wr_u16(gbase + BOOT_PARAMS_GPA, 0x224, 0xFE00); // heap_end_ptr
                 wr_u32(gbase + BOOT_PARAMS_GPA, 0x228, CMDLINE_GPA as u32);
                 if !initrd.is_empty() {
-                    let cap = GuestRamLayout::new(ram_bytes).low_bytes().min(if initrd_addr_max != 0 { initrd_addr_max + 1 } else { 0x37FF_FFFF });
+                    let cap =
+                        GuestRamLayout::new(ram_bytes)
+                            .low_bytes()
+                            .min(if initrd_addr_max != 0 {
+                                initrd_addr_max + 1
+                            } else {
+                                0x37FF_FFFF
+                            });
                     let gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
                     if gpa > LOAD_GPA + payload.len() as u64 {
-                        core::ptr::copy_nonoverlapping(initrd.as_ptr(), (gbase + gpa) as *mut u8, initrd.len());
+                        core::ptr::copy_nonoverlapping(
+                            initrd.as_ptr(),
+                            (gbase + gpa) as *mut u8,
+                            initrd.len(),
+                        );
                         wr_u32(gbase + BOOT_PARAMS_GPA, 0x218, gpa as u32);
                         wr_u32(gbase + BOOT_PARAMS_GPA, 0x21C, initrd.len() as u32);
                         wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C0, (gpa >> 32) as u32);
-                        wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C4, (initrd.len() as u64 >> 32) as u32);
+                        wr_u32(
+                            gbase + BOOT_PARAMS_GPA,
+                            0x0C4,
+                            (initrd.len() as u64 >> 32) as u32,
+                        );
                         placed_initrd_gpa = gpa;
                     }
                 }
                 let lin = GuestMemTable::linear(gbase, ram_bytes);
                 write_linux_e820(&lin, BOOT_PARAMS_GPA, gpu_passthrough);
                 let clen = cmd.len().min(1023);
-                core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
+                core::ptr::copy_nonoverlapping(
+                    cmd.as_ptr(),
+                    (gbase + CMDLINE_GPA) as *mut u8,
+                    clen,
+                );
                 wr_u8(gbase + CMDLINE_GPA, clen, 0);
             },
             |_, _| {},
         )?
     };
     let arena_bytes_after = mem::vm_arena_used_bytes();
-    let ok = !res.serial_out.is_empty() && arena_bytes_after == baseline && (initrd.is_empty() || placed_initrd_gpa != 0);
-    let (iommu_flr_ok, iommu_cmd_restored, iommu_evt_count, iommu_first_evt) = match res.iommu_summary.as_ref() {
-        Some(s) => (s.flr_ok, s.cmd_restored, s.evt_count, s.first_evt),
-        None => (false, false, 0, None),
-    };
+    let ok = !res.serial_out.is_empty()
+        && arena_bytes_after == baseline
+        && (initrd.is_empty() || placed_initrd_gpa != 0);
+    let (iommu_flr_ok, iommu_cmd_restored, iommu_evt_count, iommu_first_evt) =
+        match res.iommu_summary.as_ref() {
+            Some(s) => (s.flr_ok, s.cmd_restored, s.evt_count, s.first_evt),
+            None => (false, false, 0, None),
+        };
     let mut out = String::with_capacity(1024 + res.serial_out.len().min(6144));
     write_boot_linux_json_into(
         &mut out,
@@ -5604,7 +5781,9 @@ fn pack_crws_disk(files: &[(&str, &[u8])], disk: &mut [u8]) -> Result<(), String
         return Err(String::from("workspace disk too small"));
     }
     disk[..8].copy_from_slice(WORKSPACE_MAGIC);
-    if files.len() > 128 { return Err(String::from("workspace exceeds 128 input files")); }
+    if files.len() > 128 {
+        return Err(String::from("workspace exceeds 128 input files"));
+    }
     let count = files.len() as u32;
     disk[8..12].copy_from_slice(&count.to_le_bytes());
     let mut pos = 12usize;
@@ -5635,7 +5814,7 @@ fn pack_crws_disk(files: &[(&str, &[u8])], disk: &mut [u8]) -> Result<(), String
 /// Boots a disposable AMD `SVM` Linux micro-VM with a read-write `CRWS0001` workspace block disk
 /// at `0xD000_2000` (IRQ 6), passes `files` into `/work`, executes `/work/.cmd.sh`, collects
 /// files written to `/work/out`, and reclaims 100% of guest RAM on return.
-#[expect(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub fn exec_workspace_in_linux_vm(
     kernel_path: &str,
     initrd_path: &str,
@@ -5647,7 +5826,16 @@ pub fn exec_workspace_in_linux_vm(
 ) -> Result<VmExecOutput, String> {
     crate::input::clear_live_cancel();
     cranos_runtime::drive(
-        workspace_job(kernel_path, initrd_path, blk_ro_path, mem_mib, disk_mib, max_exits, files, None),
+        workspace_job(
+            kernel_path,
+            initrd_path,
+            blk_ro_path,
+            mem_mib,
+            disk_mib,
+            max_exits,
+            files,
+            None,
+        ),
         || {
             crate::fb::pump_live_without_net();
             crate::input::poll_serial();
@@ -5671,13 +5859,6 @@ pub enum OpenHandoff {
     LiveGrant(crate::vfs_ro::PendingGrant),
     /// The address of a page or a mail.
     Link(String),
-}
-
-pub async fn run_installed(
-    target: &cranos_runtime::linux_app::Entry,
-    id: cranos_runtime::surface::Binding,
-) -> Result<(), String> {
-    run_installed_with_handoff(target, id, None).await
 }
 
 pub async fn run_installed_with_handoff(
@@ -5704,7 +5885,10 @@ pub async fn run_installed_with_handoff_mode(
     }
     let app_key = crate::session_end::memory_name(target);
     let hidden = crate::live_window::is_hidden(id.surface);
-    let in_ram = || crate::vm_snapshot_host::get_snapshot(&cranos_runtime::vm_snapshot::cache_name(&app_key)).is_some();
+    let in_ram = || {
+        crate::vm_snapshot_host::get_snapshot(&cranos_runtime::vm_snapshot::cache_name(&app_key))
+            .is_some()
+    };
     if !ephemeral && target.keep_memory && !in_ram() {
         let key = crate::vm_snapshot_store::key_comes(&app_key).await;
         key.inspect_err(|why| crate::old_memory::start_waits(target, &app_key, why))?;
@@ -5712,9 +5896,16 @@ pub async fn run_installed_with_handoff_mode(
     // The guest continues with its own copy or with a clone of the common system. A copy on the disk
     // needs its place in the memory first.
     let goes_on = !ephemeral && target.keep_memory && crate::vm_snapshot_host::has_copy(&app_key);
-    let copy = if goes_on { app_key.as_str() } else { cranos_runtime::linux_base::KEY };
+    let copy = if goes_on {
+        app_key.as_str()
+    } else {
+        cranos_runtime::linux_base::KEY
+    };
     let start = guest_room::LINUX_START + crate::vm_snapshot_host::bytes_on_disk(copy);
-    let need = guest_room::Need { start, ..guest_room::Need::LINUX };
+    let need = guest_room::Need {
+        start,
+        ..guest_room::Need::LINUX
+    };
     // A refusal comes here, before this start changes anything.
     let room = crate::guest_room::claim(id.instance, need, &[copy], !hidden).await?;
     let _audio = if target.audio {
@@ -5733,19 +5924,26 @@ pub async fn run_installed_with_handoff_mode(
     let _vr_guest_guard = ActiveVrGuestGuard::new(target.vrbus);
     let disk_path_check = target.disk();
     // A silent disk ends the start with its name. Programs of the other disks go on.
-    for path in [Some(disk_path_check.as_str()), target.home_dir.as_deref()].into_iter().flatten() {
-        if let Some((vol, _)) = cranos_runtime::vfs_bridge::parse_host_path(path).ok().and_then(|path| path.service_path()) {
+    for path in [Some(disk_path_check.as_str()), target.home_dir.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some((vol, _)) = cranos_runtime::vfs_bridge::parse_host_path(path)
+            .ok()
+            .and_then(|path| path.service_path())
+        {
             crate::storage_bridge::disk_answers(&vol).await?;
         }
     }
-    let needs_storage_image =
-        !disk_path_check.is_empty() && read_later(|| crate::ext4::OpenFile::open(&disk_path_check).is_err()).await;
+    let needs_storage_image = !disk_path_check.is_empty()
+        && read_later(|| crate::ext4::OpenFile::open(&disk_path_check).is_err()).await;
     let needs_storage_rw = target.writes_to_folders();
     if needs_storage_rw || needs_storage_image {
         let storage_ready = crate::storage_bridge::ensure_service_ready().await;
         if needs_storage_image {
             let error = storage_ready.as_ref().err().map(String::as_str);
-            read_later(|| crate::svm_mmio::GuestDiskFile::open_checked(&disk_path_check, error)).await?;
+            read_later(|| crate::svm_mmio::GuestDiskFile::open_checked(&disk_path_check, error))
+                .await?;
         }
         if needs_storage_rw {
             storage_ready?;
@@ -5782,11 +5980,14 @@ pub async fn run_installed_with_handoff_mode(
             return Err(crate::storage_bridge::why_read_only(&vol));
         };
         let svc_path = format_vol_rel_path(&vol, &rel);
-        let folder = Folder { vol, path: svc_path };
+        let folder = Folder {
+            vol,
+            path: svc_path,
+        };
         crate::vm_snapshot_store::opened().await;
-    if !crate::boot_trace::snapshot_store_recorded() && crate::vm_snapshot_store::is_open() {
-        crate::boot_trace::record_snapshot_store_ready();
-    }
+        if !crate::boot_trace::snapshot_store_recorded() && crate::vm_snapshot_store::is_open() {
+            crate::boot_trace::record_snapshot_store_ready();
+        }
         // A program that keeps no memory has no old one to miss.
         home_number = Some(match target.keep_memory {
             true => crate::home_mark::start(&app_key, &folder, &target.label).await,
@@ -5845,7 +6046,9 @@ pub async fn run_installed_with_handoff_mode(
     };
     let direct_gpu_hw = if direct_gpu_lease.is_some() {
         if crate::iommu::is_quarantined() {
-            return Err(String::from("AMD-Vi GPU domain is quarantined until reboot"));
+            return Err(String::from(
+                "AMD-Vi GPU domain is quarantined until reboot",
+            ));
         }
         let info = crate::iommu::probe_ivrs()?;
         await_gsp_init_idle().await;
@@ -5855,7 +6058,10 @@ pub async fn run_installed_with_handoff_mode(
         let _ = crate::nvgpu::unload_gsp()?;
         if was_native {
             let unload_ms = crate::cpu::now_nanos().saturating_sub(t_unload) / 1_000_000;
-            crate::kprintln!("[gpu-handoff] target=direct native_gsp_unload_ms={}", unload_ms);
+            crate::kprintln!(
+                "[gpu-handoff] target=direct native_gsp_unload_ms={}",
+                unload_ms
+            );
         }
         crate::vram_arbiter::reset_gop_scratch();
         #[cfg(feature = "wgpu-custom")]
@@ -5869,11 +6075,12 @@ pub async fn run_installed_with_handoff_mode(
     let new_card =
         || crate::gpu_bridge::acquire_venus_client(id, 1280, 720, target.nvenc, target.vrbus);
     // The program can have its own card from the last time. A Temporary start leaves it to the saved one.
-    let mut venus_lease = if wants_card && (ephemeral || !crate::gpu_bridge::parking::waits_for(&app_key)) {
-        Some(new_card().await?)
-    } else {
-        None
-    };
+    let mut venus_lease =
+        if wants_card && (ephemeral || !crate::gpu_bridge::parking::waits_for(&app_key)) {
+            Some(new_card().await?)
+        } else {
+            None
+        };
     let is_gpu_heavy = wants_card || direct_gpu_lease.is_some();
     let (_, arena_cap) = crate::mem::model_arena_cap_range();
     let avail_aps = crate::smp::guest_aps();
@@ -5891,7 +6098,11 @@ pub async fn run_installed_with_handoff_mode(
         target.memory_mib,
         desired_vcpus,
     );
-    let guest_kernel = if direct_gpu_hw.is_none() { guest_kernel::OWN } else { GRAPHICS_KERNEL_PATH };
+    let guest_kernel = if direct_gpu_hw.is_none() {
+        guest_kernel::OWN
+    } else {
+        GRAPHICS_KERNEL_PATH
+    };
     let prior = (sized.virtual_ram_mib, sized.vcpus);
     let layout = crate::tools::template_size();
     // Every new clone has the CPU topology and physical address map of the same system.
@@ -5917,7 +6128,8 @@ pub async fn run_installed_with_handoff_mode(
     };
     // An ephemeral Temporary session of a persistent-home app must never delete or overwrite
     // the Saved session's kept memory on Quit or close.
-    let _kept_memory = (!ephemeral).then(|| crate::session_end::KeptMemory::new(id.surface, &app_key));
+    let _kept_memory =
+        (!ephemeral).then(|| crate::session_end::KeptMemory::new(id.surface, &app_key));
     #[cfg(feature = "wgpu-custom")]
     let _shader_surface_guard = crate::wgpu_custom::SurfaceShaderGuard(id.surface);
     let (mut opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
@@ -5932,7 +6144,13 @@ pub async fn run_installed_with_handoff_mode(
     };
     // The proof that nobody changed the home since the copy of the memory. 0 never proves it.
     let home_proof = if let Some(home_id) = target.home {
-        Some(crate::guest_volume::ready(home_id).await?.read_fingerprint().await.unwrap_or(0))
+        Some(
+            crate::guest_volume::ready(home_id)
+                .await?
+                .read_fingerprint()
+                .await
+                .unwrap_or(0),
+        )
     } else {
         home_number
     };
@@ -5949,12 +6167,16 @@ pub async fn run_installed_with_handoff_mode(
     crate::vm_snapshot_host::make_room(&[copy], room.room).await;
     // A kept program continues with the size that it has, unless its guest gets another chosen size.
     let kept = |(mem_mib, vcpus), is_common| {
-        (cranos_runtime::vm_snapshot::kept_size(target.memory_mib, mem_mib, is_common), vcpus)
+        (
+            cranos_runtime::vm_snapshot::kept_size(target.memory_mib, mem_mib, is_common),
+            vcpus,
+        )
     };
-    let (size, before) = (kept((guest_mem_mib, requested_vcpus), common), kept(prior, false));
-    let app_snap_candidate = if allow_app_snap
-        && let Some(image) = snapshot_image
-    {
+    let (size, before) = (
+        kept((guest_mem_mib, requested_vcpus), common),
+        kept(prior, false),
+    );
+    let app_snap_candidate = if allow_app_snap && let Some(image) = snapshot_image {
         crate::vm_snapshot_host::load_or_get_app_snapshot_checked(
             &app_key,
             image,
@@ -5982,8 +6204,9 @@ pub async fn run_installed_with_handoff_mode(
     // From here on this start uses up the copy of the program, so a refusal comes before.
     crate::vm_snapshot_host::has_room_for_linux(guest_mem_mib)?;
     // The card exists one time, so no other start can use this copy.
-    let token =
-        app_snap_candidate.as_ref().and_then(|s| s.manifest.card(crate::svm_mmio::RENDER_BASE));
+    let token = app_snap_candidate
+        .as_ref()
+        .and_then(|s| s.manifest.card(crate::svm_mmio::RENDER_BASE));
     let kept_card = token.map(|token| {
         with_app_snap_key(&app_key, |k| {
             let _ = crate::vm_snapshot_host::delete_snapshot(k);
@@ -5991,7 +6214,9 @@ pub async fn run_installed_with_handoff_mode(
         if wants_card {
             crate::gpu_bridge::parking::take(id, &token)
         } else {
-            Err(String::from("this program does not use the graphics card any more"))
+            Err(String::from(
+                "this program does not use the graphics card any more",
+            ))
         }
     });
     // The program changes its home without a trace in the proof. After a loss of power the same
@@ -6064,9 +6289,17 @@ pub async fn run_installed_with_handoff_mode(
         if snap_vcpus == 1 || smp_vcpus.is_some() {
             let mut ws_disk = alloc::vec![0u8; 8 << 20];
             let restore_gen = snap.clones_spawned.load(Ordering::Relaxed) + 1;
-            let group = snap.manifest.platform.as_ref().and_then(|p| p.group.as_ref());
+            let group = snap
+                .manifest
+                .platform
+                .as_ref()
+                .and_then(|p| p.group.as_ref());
             let before = group.and_then(|group| {
-                crate::zygote_bridge::continue_from(id, group, snap.prepared.load(Ordering::Acquire))
+                crate::zygote_bridge::continue_from(
+                    id,
+                    group,
+                    snap.prepared.load(Ordering::Acquire),
+                )
             });
             if let Some((handoff, path)) = handoff.zip(open_path_arg).filter(|_| !is_group) {
                 crate::live_window::expect_kept_open(id, handoff, path);
@@ -6184,9 +6417,12 @@ pub async fn run_installed_with_handoff_mode(
             }
         }
     }
-    if venus_lease.as_ref().is_some_and(|lease| lease.guest_info().kept) {
+    if venus_lease
+        .as_ref()
+        .is_some_and(|lease| lease.guest_info().kept)
+    {
         // No place was free for the copy, so the program starts new with a new card.
-        venus_lease = None;
+        drop(venus_lease.take());
         venus_lease = Some(new_card().await?);
     }
     if !ephemeral && (target.has_persistent_home() || (!allow_app_snap && !is_zygote)) {
@@ -6195,7 +6431,8 @@ pub async fn run_installed_with_handoff_mode(
         });
         let _ = crate::vm_snapshot_store::forget(&app_key).await;
     }
-    let raw_script = crate::local_time::zone().guest_script(target.script_with_open_file(open_path_arg));
+    let raw_script =
+        crate::local_time::zone().guest_script(target.script_with_open_file(open_path_arg));
     let needs_live_snap = direct_gpu_hw.is_none()
         && target.program() != "zygote"
         && target.program() != "pkgbuilder"
@@ -6245,7 +6482,8 @@ pub async fn run_installed_with_handoff_mode(
         smp_snap_cfg,
         capture_command.as_deref(),
         Some(&target.label),
-    ).await;
+    )
+    .await;
     drop(direct_gpu_lease);
     let result = res?;
     application_result(
@@ -6257,7 +6495,6 @@ pub async fn run_installed_with_handoff_mode(
     )
 }
 
-/// Reports an application guest that ended with an error.
 fn application_result(
     target: &cranos_runtime::linux_app::Entry,
     out_files: &[(String, Vec<u8>)],
@@ -6283,7 +6520,8 @@ fn application_result(
             vm_log.trim_end(),
             serial_tail.trim_end(),
         );
-        if let Some(reason) = cranos_runtime::builder::application_failure(&target.label, out_files) {
+        if let Some(reason) = cranos_runtime::builder::application_failure(&target.label, out_files)
+        {
             return Err(reason);
         }
         if target.has_persistent_home() {
@@ -6293,16 +6531,12 @@ fn application_result(
     Ok(())
 }
 
-/// The modules in the images with a graphics driver fit only to this kernel. The next images bring
-/// their own one (point 104 of issue 415).
 pub(crate) const GRAPHICS_KERNEL_PATH: &str = "vol0:/boot/vmlinuz-linux-lts";
 
 pub(crate) const GRAPHICS_IMAGE: &str = "vol0:/cranos/gpu-service.img";
 
-/// The Linux kernel of all other guests.
 static OWN_KERNEL: &[u8] = include_bytes!(env!("CRANOS_GUEST_KERNEL_FILE"));
 
-/// Checksum of [`OWN_KERNEL`] from the build. It is a part of the identity of the common Linux.
 const OWN_KERNEL_ID: &str = env!("CRANOS_GUEST_KERNEL_ID");
 
 enum KernelImage {
@@ -6322,10 +6556,13 @@ impl core::ops::Deref for KernelImage {
 }
 
 fn own_kernel() -> Result<KernelImage, String> {
-    if OWN_KERNEL.is_empty() { Err(guest_kernel::MISSING.into()) } else { Ok(KernelImage::Own(OWN_KERNEL)) }
+    if OWN_KERNEL.is_empty() {
+        Err(guest_kernel::MISSING.into())
+    } else {
+        Ok(KernelImage::Own(OWN_KERNEL))
+    }
 }
 
-/// The kernel `name` for a guest, and true when it was already in the memory.
 async fn read_guest_kernel(name: &str) -> Result<(KernelImage, bool), String> {
     if name == guest_kernel::OWN {
         return own_kernel().map(|kernel| (kernel, true));
@@ -6346,15 +6583,23 @@ fn is_cacheable_boot_asset(path: &str) -> bool {
     path == GRAPHICS_KERNEL_PATH || path.ends_with("/CRANOSBL.CPO")
 }
 
-async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<Vec<u8>>, bool), String> {
+async fn read_vm_boot_asset(
+    path: &str,
+    max: usize,
+) -> Result<(alloc::sync::Arc<Vec<u8>>, bool), String> {
     let cacheable = is_cacheable_boot_asset(path);
     if cacheable {
         let guard = BOOT_ASSET_CACHE.lock();
-        if let Some(hit) = guard.iter().find(|e| e.path == path && e.bytes.len() <= max) {
+        if let Some(hit) = guard
+            .iter()
+            .find(|e| e.path == path && e.bytes.len() <= max)
+        {
             return Ok((alloc::sync::Arc::clone(&hit.bytes), true));
         }
     }
-    let esp_path = path.strip_prefix("esp:").or_else(|| path.strip_prefix("esp0:"));
+    let esp_path = path
+        .strip_prefix("esp:")
+        .or_else(|| path.strip_prefix("esp0:"));
     let bytes = if esp_path.is_some() || !path.contains(':') {
         crate::fat32::read_complete_later(esp_path.unwrap_or(path), max)
             .await
@@ -6380,8 +6625,6 @@ async fn read_vm_boot_asset(path: &str, max: usize) -> Result<(alloc::sync::Arc<
     Ok((arc, false))
 }
 
-/// The graphics service for a computer without a card that CranOS can pass on. Its Vulkan driver uses the
-/// processor. The emulator tests draw with it.
 const SOFTWARE_GPU_SERVICE: &str = "vol0:/cranos/software-gpu-service.img";
 
 async fn await_gsp_init_idle() {
@@ -6403,10 +6646,14 @@ async fn await_gsp_init_idle() {
 /// slot via AMD-Vi + PCIe passthrough + `0xD000_5000` (`virtio-console`, IRQ 3).
 pub async fn run_gpu_service_vm() -> Result<(), String> {
     if !crate::smp::lapic_timer_ready() {
-        return Err(String::from("GPU-service micro-VM requires host LAPIC preemption timer"));
+        return Err(String::from(
+            "GPU-service micro-VM requires host LAPIC preemption timer",
+        ));
     }
     if crate::iommu::is_quarantined() {
-        return Err(String::from("AMD-Vi GPU domain is quarantined until reboot"));
+        return Err(String::from(
+            "AMD-Vi GPU domain is quarantined until reboot",
+        ));
     }
     // An image with a processor driver works without a card.
     let software = || crate::ext4::OpenFile::open(SOFTWARE_GPU_SERVICE).ok();
@@ -6422,7 +6669,10 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         let _ = crate::nvgpu::unload_gsp()?;
         if was_native {
             let unload_ms = crate::cpu::now_nanos().saturating_sub(t_unload) / 1_000_000;
-            crate::kprintln!("[gpu-handoff] target=gpu-service native_gsp_unload_ms={}", unload_ms);
+            crate::kprintln!(
+                "[gpu-handoff] target=gpu-service native_gsp_unload_ms={}",
+                unload_ms
+            );
         }
         crate::vram_arbiter::reset_gop_scratch();
         #[cfg(feature = "wgpu-custom")]
@@ -6431,7 +6681,8 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
 
     let assets_start_ns = crate::cpu::now_nanos();
     let (bzimage, k_cached) = read_guest_kernel(GRAPHICS_KERNEL_PATH).await?;
-    let (initrd, i_cached) = read_vm_boot_asset("/EFI/cranos/CRANOSBL.CPO", MAX_INITRD_BYTES).await?;
+    let (initrd, i_cached) =
+        read_vm_boot_asset("/EFI/cranos/CRANOSBL.CPO", MAX_INITRD_BYTES).await?;
     let assets_ms = crate::cpu::now_nanos().saturating_sub(assets_start_ns) / 1_000_000;
     crate::kprintln!(
         "[guest-boot-ms] role=gpu-service assets_ms={} kernel_cached={} initrd_cached={}",
@@ -6451,9 +6702,17 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage"));
     }
-    let setup_sects = if bzimage[0x1F1] == 0 { 4 } else { bzimage[0x1F1] as usize };
-    let initrd_addr_max =
-        u32::from_le_bytes([bzimage[0x22C], bzimage[0x22D], bzimage[0x22E], bzimage[0x22F]]) as u64;
+    let setup_sects = if bzimage[0x1F1] == 0 {
+        4
+    } else {
+        bzimage[0x1F1] as usize
+    };
+    let initrd_addr_max = u32::from_le_bytes([
+        bzimage[0x22C],
+        bzimage[0x22D],
+        bzimage[0x22E],
+        bzimage[0x22F],
+    ]) as u64;
     let payload_off = (setup_sects + 1) * 512;
     if payload_off + 0x200 >= bzimage.len() {
         return Err(String::from("truncated Linux bzImage payload"));
@@ -6466,7 +6725,9 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
         .as_ref()
         .map(|info| cranos_runtime::iommu_domain::primary_flr_passthrough_funcs(&info.gpu_funcs))
         .transpose()?;
-    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
+    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize)
+        .clamp(0x268, 0x290)
+        .min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
     let arena_cap = crate::mem::model_arena_cap_range().1;
     let service_mem_mib = if arena_cap >= (16 << 30) {
@@ -6591,7 +6852,9 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 max_exits: 8_000_000,
                 deadline_ns: None,
                 gpu_iommu: card.as_ref(),
-                pci_passthrough: passthrough_funcs.as_ref().map(|funcs| PciPassthroughMode::BareMetal(funcs)),
+                pci_passthrough: passthrough_funcs
+                    .as_ref()
+                    .map(|funcs| PciPassthroughMode::BareMetal(funcs)),
                 gpu_service_ctrl: true,
                 direct_gpu: false,
                 dedicated_ap,
@@ -6613,14 +6876,26 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 wr_u32(gbase + BOOT_PARAMS_GPA, 0x228, CMDLINE_GPA as u32);
                 let cap = GuestRamLayout::new(ram_bytes)
                     .low_bytes()
-                    .min(if initrd_addr_max != 0 { initrd_addr_max + 1 } else { 0x37FF_FFFF });
+                    .min(if initrd_addr_max != 0 {
+                        initrd_addr_max + 1
+                    } else {
+                        0x37FF_FFFF
+                    });
                 let gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
                 if gpa > LOAD_GPA + payload.len() as u64 {
-                    core::ptr::copy_nonoverlapping(initrd.as_ptr(), (gbase + gpa) as *mut u8, initrd.len());
+                    core::ptr::copy_nonoverlapping(
+                        initrd.as_ptr(),
+                        (gbase + gpa) as *mut u8,
+                        initrd.len(),
+                    );
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x218, gpa as u32);
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x21C, initrd.len() as u32);
                     wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C0, (gpa >> 32) as u32);
-                    wr_u32(gbase + BOOT_PARAMS_GPA, 0x0C4, (initrd.len() as u64 >> 32) as u32);
+                    wr_u32(
+                        gbase + BOOT_PARAMS_GPA,
+                        0x0C4,
+                        (initrd.len() as u64 >> 32) as u32,
+                    );
                 }
                 let lin = GuestMemTable::linear(gbase, ram_bytes);
                 if let Some(ref mp) = mp_tables {
@@ -6628,7 +6903,11 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
                 }
                 write_linux_e820(&lin, BOOT_PARAMS_GPA, true);
                 let clen = cmd.len().min(1023);
-                core::ptr::copy_nonoverlapping(cmd.as_ptr(), (gbase + CMDLINE_GPA) as *mut u8, clen);
+                core::ptr::copy_nonoverlapping(
+                    cmd.as_ptr(),
+                    (gbase + CMDLINE_GPA) as *mut u8,
+                    clen,
+                );
                 wr_u8(gbase + CMDLINE_GPA, clen, 0);
             },
             |_, _| {},
@@ -6681,15 +6960,16 @@ pub async fn workspace_job(
     .await
 }
 
-/// Reads the files returned by a guest on its workspace disk. The label names an
-/// installed application.
 fn workspace_files(
     ws_disk: &[u8],
     res: &GuestRunResult,
     label: Option<&str>,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     if res.captured_snapshot_us > 0 && res.shutdown == Some(0) {
-        return Ok(alloc::vec![(String::from(".vm_status.txt"), b"0\n".to_vec())]);
+        return Ok(alloc::vec![(
+            String::from(".vm_status.txt"),
+            b"0\n".to_vec()
+        )]);
     }
     match res.exhausted {
         Some(stop) => Err(stop.reason(label, crate::cpu::tsc_hz())),
@@ -6784,20 +7064,31 @@ async fn workspace_job_with_blk(
     let assets_start_ns = crate::cpu::now_nanos();
     let (bzimage, k_cached) = read_guest_kernel(kernel_path).await?;
     let (mut initrd, i_cached) = read_vm_boot_asset(initrd_path, MAX_INITRD_BYTES).await?;
-    let diskless = smp_snapshot_capture.as_ref().is_some_and(|cfg| cfg.app_key == cranos_runtime::linux_base::KEY);
-    if diskless && (window.is_some() || blk_ro_path.is_some() || direct_gpu_hw.is_some()
-        || !files.is_empty() || GUEST_TOOLS.is_empty() || requested_vcpus < 2
-        || kernel_path != guest_kernel::OWN
-        || smp_snapshot_capture.as_ref().unwrap().image != linux_base::identity(&initrd).await)
+    let diskless = smp_snapshot_capture
+        .as_ref()
+        .is_some_and(|cfg| cfg.app_key == cranos_runtime::linux_base::KEY);
+    if diskless
+        && (window.is_some()
+            || blk_ro_path.is_some()
+            || direct_gpu_hw.is_some()
+            || !files.is_empty()
+            || GUEST_TOOLS.is_empty()
+            || requested_vcpus < 2
+            || kernel_path != guest_kernel::OWN
+            || smp_snapshot_capture.as_ref().unwrap().image != linux_base::identity(&initrd).await)
     {
-        return Err(String::from("expected an empty Linux guest with matching boot files"));
+        return Err(String::from(
+            "expected an empty Linux guest with matching boot files",
+        ));
     }
     // A matching kept program has already had first choice.
     // A common checkpoint has no mounted disk, so it can use the ordinary workspace
     // protocol, including a file, a Wine command or a shared group's first launch.
     let linux_restore = if let Some(allowed) = linux_affinity {
-        if !matches!(window, Some(Window::Application(..))) || kernel_path != guest_kernel::OWN
-            || direct_gpu_hw.is_some() || diskless
+        if !matches!(window, Some(Window::Application(..)))
+            || kernel_path != guest_kernel::OWN
+            || direct_gpu_hw.is_some()
+            || diskless
         {
             return Err(String::from("invalid Linux clone request"));
         }
@@ -6813,7 +7104,11 @@ async fn workspace_job_with_blk(
     let assets_ms = crate::cpu::now_nanos().saturating_sub(assets_start_ns) / 1_000_000;
     crate::kprintln!(
         "[{}] role=app kernel={} assets_ms={} kernel_cached={} initrd_cached={}",
-        if linux_restore.is_some() { "guest-restore-ms" } else { "guest-boot-ms" },
+        if linux_restore.is_some() {
+            "guest-restore-ms"
+        } else {
+            "guest-boot-ms"
+        },
         kernel_path,
         assets_ms,
         k_cached,
@@ -6821,11 +7116,16 @@ async fn workspace_job_with_blk(
     );
     let mut opened_blk_ro = match (preopened_blk_ro, blk_ro_path) {
         (Some(file), _) => Some(file),
-        (None, Some(p)) if !p.is_empty() => Some(crate::svm_mmio::GuestDiskFile::open_later(p).await?),
+        (None, Some(p)) if !p.is_empty() => {
+            Some(crate::svm_mmio::GuestDiskFile::open_later(p).await?)
+        }
         (None, _) => None,
     };
-    if let (Some(file), Some(Window::Application(..)), Some(label)) = (&mut opened_blk_ro, &window, label) {
-        file.begin_start(cranos_runtime::start_reads::key(label)).await;
+    if let (Some(file), Some(Window::Application(..)), Some(label)) =
+        (&mut opened_blk_ro, &window, label)
+    {
+        file.begin_start(cranos_runtime::start_reads::key(label))
+            .await;
     }
     if !diskless && let Some(cfg) = &smp_snapshot_capture {
         let current = match opened_blk_ro.as_mut() {
@@ -6839,8 +7139,17 @@ async fn workspace_job_with_blk(
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage"));
     }
-    let setup_sects = if bzimage[0x1F1] == 0 { 4 } else { bzimage[0x1F1] as usize };
-    let initrd_addr_max = u32::from_le_bytes([bzimage[0x22C], bzimage[0x22D], bzimage[0x22E], bzimage[0x22F]]) as u64;
+    let setup_sects = if bzimage[0x1F1] == 0 {
+        4
+    } else {
+        bzimage[0x1F1] as usize
+    };
+    let initrd_addr_max = u32::from_le_bytes([
+        bzimage[0x22C],
+        bzimage[0x22D],
+        bzimage[0x22E],
+        bzimage[0x22F],
+    ]) as u64;
     let payload_off = (setup_sects + 1) * 512;
     if payload_off + 0x200 >= bzimage.len() {
         return Err(String::from("truncated Linux bzImage payload"));
@@ -6852,9 +7161,13 @@ async fn workspace_job_with_blk(
     let disk_bytes = disk_mib.clamp(2, 72) << 20;
     let mut ws_disk = alloc::vec![0u8; disk_bytes];
     // Only start the guest snapshot supervisor if the host can capture this image.
-    if smp_snapshot_capture.is_some() && let Some(cmd) = capture_command {
+    if smp_snapshot_capture.is_some()
+        && let Some(cmd) = capture_command
+    {
         let mut inputs = files.to_vec();
-        let (_, body) = inputs.iter_mut().find(|(path, _)| *path == ".cmd.sh")
+        let (_, body) = inputs
+            .iter_mut()
+            .find(|(path, _)| *path == ".cmd.sh")
             .ok_or("missing command for live snapshot")?;
         *body = cmd.as_bytes();
         pack_crws_disk(&inputs, &mut ws_disk)?;
@@ -6877,7 +7190,8 @@ async fn workspace_job_with_blk(
     {
         if direct_gpu {
             let avail = crate::smp::available_dedicated_aps();
-            let target_n = cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, avail);
+            let target_n =
+                cranos_runtime::mp_table::clamp_vcpu_count(requested_vcpus as usize, avail);
             let mut handles = Vec::new();
             if target_n >= 2 {
                 for _ in 0..target_n {
@@ -6918,11 +7232,17 @@ async fn workspace_job_with_blk(
                 crate::kprintln!(
                     "[guest-smp] slot={} {} {}-vCPU Linux guest on shared AP pool (pool_cap={})",
                     slot_idx,
-                    if linux_restore.is_some() { "restoring" } else { "launching" },
+                    if linux_restore.is_some() {
+                        "restoring"
+                    } else {
+                        "launching"
+                    },
                     target_n,
                     pool_cap,
                 );
-                Some(crate::svm_smp::SmpVcpuReservation::new_pooled(slot_idx, target_n))
+                Some(crate::svm_smp::SmpVcpuReservation::new_pooled(
+                    slot_idx, target_n,
+                ))
             } else {
                 crate::svm_smp::release_smp_app_slot(slot_idx);
                 None
@@ -7004,17 +7324,20 @@ async fn workspace_job_with_blk(
     const BOOT_PARAMS_GPA: u64 = 0x0001_0000;
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
-    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
+    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize)
+        .clamp(0x268, 0x290)
+        .min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
     let initrd_premap = if linux_restore.is_none() && !direct_gpu && !initrd.is_empty() {
-        let clamped_bytes =
-            mem_mib.clamp(4, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB) << 20;
+        let clamped_bytes = mem_mib.clamp(4, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB) << 20;
         let ram_bytes_est = clamped_bytes.div_ceil(2 << 20) * (2 << 20);
-        let cap = GuestRamLayout::new(ram_bytes_est).low_bytes().min(if initrd_addr_max != 0 {
-            initrd_addr_max + 1
-        } else {
-            0x37FF_FFFF
-        });
+        let cap = GuestRamLayout::new(ram_bytes_est)
+            .low_bytes()
+            .min(if initrd_addr_max != 0 {
+                initrd_addr_max + 1
+            } else {
+                0x37FF_FFFF
+            });
         let gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
         (gpa > LOAD_GPA + payload.len() as u64).then_some((gpa, initrd.len()))
     } else {
@@ -7067,7 +7390,8 @@ async fn workspace_job_with_blk(
                     let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x218, gpa as u32);
                     let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x21C, initrd.len() as u32);
                     let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C0, (gpa >> 32) as u32);
-                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C4, (initrd.len() as u64 >> 32) as u32);
+                    let _ =
+                        mem.write_u32(BOOT_PARAMS_GPA + 0x0C4, (initrd.len() as u64 >> 32) as u32);
                 }
                 if let Some(ref mp) = mp_tables {
                     write_mp_tables_to_guest(mem, mp);
@@ -7088,7 +7412,8 @@ async fn workspace_job_with_blk(
                 smp_snapshot_capture,
                 snapshot_restore: linux_restore,
             },
-        ).await?
+        )
+        .await?
     };
     let out_files = workspace_files(&ws_disk, &res, label)?;
     let arena_bytes_after = mem::vm_arena_used_bytes();
@@ -7186,7 +7511,10 @@ pub fn run_window_probe() -> Result<String, String> {
     let arena_bytes_after = mem::vm_arena_used_bytes();
     let corner = r.window_rgba.get(0..4).unwrap_or(&[0; 4]);
     let center_off = (32 * 64 + 32) * 4;
-    let center = r.window_rgba.get(center_off..center_off + 4).unwrap_or(&[0; 4]);
+    let center = r
+        .window_rgba
+        .get(center_off..center_off + 4)
+        .unwrap_or(&[0; 4]);
     let hash = crate::nvgpu_3d::fnv1a64(&r.window_rgba);
     let ok = r.exit_code == VMEXIT_VMMCALL
         && r.window_presents == 1
@@ -7203,7 +7531,7 @@ pub fn run_window_probe() -> Result<String, String> {
         && corner == [32, 160, 240, 255]
         && center == [240, 180, 48, 255]
         && arena_bytes_after == baseline;
-    let mut out = String::new();
+    let mut out = String::with_capacity(384);
     write_window_probe_json_into(
         &mut out,
         &WindowProbeJsonView {
@@ -7228,8 +7556,6 @@ pub fn run_window_probe() -> Result<String, String> {
     Ok(out)
 }
 
-/// Identity-maps the 2 MiB guest range covering `virtio-console` (`0xD000_0000`) and
-/// `virtio-blk` (`0xD000_1000`) in guest page tables while leaving it unmapped in AMD NPT.
 unsafe fn map_virtio_mmio_guest_2m(gbase: u64) {
     let base = crate::svm_mmio::VIRTIO_MMIO_BASE;
     unsafe {
@@ -7305,13 +7631,14 @@ pub fn run_virtio_probe() -> Result<String, String> {
     rd_mmio(&mut code, 12, 0x60);
     code.extend_from_slice(&[0xB8, 0x03, 0x00, 0xA0, 0xC4, 0x0F, 0x01, 0xD9, 0xF4]);
 
-    let write_desc = |gbase: u64, table: u64, idx: u64, addr: u64, len: u32, flags: u16, next: u16| unsafe {
-        let off = (table + idx * 16) as usize;
-        wr_u64(gbase, off, addr);
-        wr_u32(gbase, off + 8, len);
-        wr_u16(gbase, off + 12, flags);
-        wr_u16(gbase, off + 14, next);
-    };
+    let write_desc =
+        |gbase: u64, table: u64, idx: u64, addr: u64, len: u32, flags: u16, next: u16| unsafe {
+            let off = (table + idx * 16) as usize;
+            wr_u64(gbase, off, addr);
+            wr_u32(gbase, off + 8, len);
+            wr_u16(gbase, off + 12, flags);
+            wr_u16(gbase, off + 14, next);
+        };
 
     let mut rx_used = 0u16;
     let mut tx_used = 0u16;
@@ -7351,7 +7678,11 @@ pub fn run_virtio_probe() -> Result<String, String> {
                 map_virtio_mmio_guest_2m(gbase);
                 core::ptr::write_bytes((gbase + 0x20000) as *mut u8, 0, 0x18000);
                 // Console TX descriptor (queue 1).
-                core::ptr::copy_nonoverlapping(TX_MSG.as_ptr(), (gbase + 0x23000) as *mut u8, TX_MSG.len());
+                core::ptr::copy_nonoverlapping(
+                    TX_MSG.as_ptr(),
+                    (gbase + 0x23000) as *mut u8,
+                    TX_MSG.len(),
+                );
                 write_desc(gbase, 0x20000, 0, 0x23000, TX_MSG.len() as u32, 0, 0);
                 wr_u16(gbase, 0x21002, 1);
                 // Console RX descriptor (queue 0).
@@ -7379,8 +7710,16 @@ pub fn run_virtio_probe() -> Result<String, String> {
                 tx_used = core::ptr::read_volatile((gbase + 0x22002) as *const u16);
                 rx_used = core::ptr::read_volatile((gbase + 0x26002) as *const u16);
                 blk_used = core::ptr::read_volatile((gbase + 0x32002) as *const u16);
-                core::ptr::copy_nonoverlapping((gbase + 0x27000) as *const u8, rx_got.as_mut_ptr(), rx_got.len());
-                core::ptr::copy_nonoverlapping((gbase + 0x34000) as *const u8, blk_got.as_mut_ptr(), blk_got.len());
+                core::ptr::copy_nonoverlapping(
+                    (gbase + 0x27000) as *const u8,
+                    rx_got.as_mut_ptr(),
+                    rx_got.len(),
+                );
+                core::ptr::copy_nonoverlapping(
+                    (gbase + 0x34000) as *const u8,
+                    blk_got.as_mut_ptr(),
+                    blk_got.len(),
+                );
                 blk_st_in = core::ptr::read_volatile((gbase + 0x35000) as *const u8);
                 blk_st_out = core::ptr::read_volatile((gbase + 0x35001) as *const u8);
             },
@@ -7405,7 +7744,7 @@ pub fn run_virtio_probe() -> Result<String, String> {
         && r.guest_r11 == 1
         && r.guest_r12 == 0
         && arena_bytes_after == baseline;
-    let mut out = String::new();
+    let mut out = String::with_capacity(384);
     write_virtio_probe_json_into(
         &mut out,
         &VirtioProbeJsonView {
@@ -7439,10 +7778,10 @@ pub fn run_virtio_probe() -> Result<String, String> {
 pub fn run_long_mode_probe() -> Result<String, String> {
     let baseline = mem::vm_arena_used_bytes();
     const CODE: [u8; 54] = [
-        0x48, 0xC7, 0xC6, 0x40, 0x80, 0x00, 0x00, 0xAC, 0x84, 0xC0, 0x74, 0x14, 0x88, 0xC1,
-        0x66, 0xBA, 0xFD, 0x03, 0xEC, 0xA8, 0x20, 0x74, 0xF7, 0x66, 0xBA, 0xF8, 0x03, 0x88,
-        0xC8, 0xEE, 0xEB, 0xE7, 0x48, 0xC7, 0xC7, 0x00, 0x00, 0x10, 0x00, 0xC7, 0x07, 0x66,
-        0xCC, 0x33, 0xFF, 0xB8, 0x64, 0x00, 0xA0, 0xC4, 0x0F, 0x01, 0xD9, 0xF4,
+        0x48, 0xC7, 0xC6, 0x40, 0x80, 0x00, 0x00, 0xAC, 0x84, 0xC0, 0x74, 0x14, 0x88, 0xC1, 0x66,
+        0xBA, 0xFD, 0x03, 0xEC, 0xA8, 0x20, 0x74, 0xF7, 0x66, 0xBA, 0xF8, 0x03, 0x88, 0xC8, 0xEE,
+        0xEB, 0xE7, 0x48, 0xC7, 0xC7, 0x00, 0x00, 0x10, 0x00, 0xC7, 0x07, 0x66, 0xCC, 0x33, 0xFF,
+        0xB8, 0x64, 0x00, 0xA0, 0xC4, 0x0F, 0x01, 0xD9, 0xF4,
     ];
     const MSG: &[u8] = b"CRANOS64_OK\n\0";
     let mut img = [0u8; 0x60];
@@ -7459,7 +7798,7 @@ pub fn run_long_mode_probe() -> Result<String, String> {
         && r.shared_px == [0x66, 0xCC, 0x33, 0xFF]
         && r.arena_bytes_during == (4 << 20)
         && arena_bytes_after == baseline;
-    let mut out = String::new();
+    let mut out = String::with_capacity(384);
     write_long_mode_probe_json_into(
         &mut out,
         &LongModeProbeJsonView {
@@ -7516,8 +7855,10 @@ pub fn run_pci_passthrough_probe() -> Result<String, String> {
     cfg[MSIX_CAP_OFF as usize] = PCI_CAP_ID_MSIX;
     cfg[MSIX_CAP_OFF as usize + 1] = 0;
     cfg[MSIX_CAP_OFF as usize + 2..MSIX_CAP_OFF as usize + 4].copy_from_slice(&3u16.to_le_bytes()); // 4 entries
-    cfg[MSIX_CAP_OFF as usize + 4..MSIX_CAP_OFF as usize + 8].copy_from_slice(&0x2000u32.to_le_bytes());
-    cfg[MSIX_CAP_OFF as usize + 8..MSIX_CAP_OFF as usize + 12].copy_from_slice(&0x3000u32.to_le_bytes());
+    cfg[MSIX_CAP_OFF as usize + 4..MSIX_CAP_OFF as usize + 8]
+        .copy_from_slice(&0x2000u32.to_le_bytes());
+    cfg[MSIX_CAP_OFF as usize + 8..MSIX_CAP_OFF as usize + 12]
+        .copy_from_slice(&0x3000u32.to_le_bytes());
 
     let spec = PassthroughFuncSpec {
         guest_dev: 1,
@@ -7534,7 +7875,9 @@ pub fn run_pci_passthrough_probe() -> Result<String, String> {
         interrupt_pin: 1,
         bars: alloc::vec![BarSpec {
             index: 0,
-            kind: BarKind::Mem64 { prefetchable: false },
+            kind: BarKind::Mem64 {
+                prefetchable: false
+            },
             host_base: host_bar_pa,
             size: 65536,
         }],
@@ -7639,7 +7982,8 @@ pub fn run_pci_passthrough_probe() -> Result<String, String> {
                 // Identity-map guest 2 MiB windows covering BAR0 (0xF300_0000..0xF320_0000) and ECAM (0xF800_0000).
                 wr_u64(gbase, 0x3000 + 3 * 8, 0x7000 | 0x03);
                 let idx_bar = ((0xF300_0000u64 - 0xC000_0000u64) >> 21) as usize;
-                let idx_ecam = ((crate::pci_passthrough::VIRTUAL_ECAM_BASE - 0xC000_0000u64) >> 21) as usize;
+                let idx_ecam =
+                    ((crate::pci_passthrough::VIRTUAL_ECAM_BASE - 0xC000_0000u64) >> 21) as usize;
                 wr_u64(gbase, 0x7000 + idx_bar * 8, 0xF300_0000u64 | 0x83);
                 wr_u64(
                     gbase,
@@ -7664,7 +8008,8 @@ pub fn run_pci_passthrough_probe() -> Result<String, String> {
     {
         use cranos_runtime::pci_passthrough::AccessWidth;
         let dummy_ram = DisposableGuestRam::allocate(4 << 20)?;
-        let mut npt = crate::npt::NptTable::new_guest_ram(dummy_ram.phys_base, dummy_ram.size_bytes)?;
+        let mut npt =
+            crate::npt::NptTable::new_guest_ram(dummy_ram.phys_base, dummy_ram.size_bytes)?;
         let ram_pages = npt.table_page_count();
         let mut rt = crate::pci_passthrough::GpuPassthroughRuntime::new_synthetic(
             alloc::vec![spec2],
@@ -7709,9 +8054,27 @@ pub fn run_pci_passthrough_probe() -> Result<String, String> {
         // Program MSI-X entries 0 (vec 0x45) and 1 (vec 0x46) unmasked, enable MSI-X.
         let bar = 0x0000_0080_0000_0000u64 + 0x2000;
         for (entry, vec) in [(0u64, 0x45u32), (1u64, 0x46u32)] {
-            rt.mmio_write(bar + entry * 16, AccessWidth::Dword, 0xFEE0_0000, &mut npt, || {})?;
-            rt.mmio_write(bar + entry * 16 + 8, AccessWidth::Dword, vec, &mut npt, || {})?;
-            rt.mmio_write(bar + entry * 16 + 12, AccessWidth::Dword, 0, &mut npt, || {})?;
+            rt.mmio_write(
+                bar + entry * 16,
+                AccessWidth::Dword,
+                0xFEE0_0000,
+                &mut npt,
+                || {},
+            )?;
+            rt.mmio_write(
+                bar + entry * 16 + 8,
+                AccessWidth::Dword,
+                vec,
+                &mut npt,
+                || {},
+            )?;
+            rt.mmio_write(
+                bar + entry * 16 + 12,
+                AccessWidth::Dword,
+                0,
+                &mut npt,
+                || {},
+            )?;
         }
         rt.mmio_write(ecam + 0x6A, AccessWidth::Word, 0x8000, &mut npt, || {})?;
         let slot0 = rt.msix_slot(0, 0);
@@ -7779,7 +8142,7 @@ pub fn run_pci_passthrough_probe() -> Result<String, String> {
         && npt_reclaim_ok
         && irq_reconfig_ok
         && arena_bytes_after == baseline;
-    let mut out = String::new();
+    let mut out = String::with_capacity(512);
     write_pci_passthrough_probe_json_into(
         &mut out,
         &PciProbeJsonView {
@@ -7834,7 +8197,11 @@ pub fn run_venus_probe() -> Result<String, String> {
 
     unsafe {
         core::ptr::write_bytes(service_ram.phys_base as *mut u8, 0, service_ram.size_bytes);
-        wr_u64(service_ram.phys_base, (BLOB_PFN * PAGE_4K) as usize, INIT_MAGIC);
+        wr_u64(
+            service_ram.phys_base,
+            (BLOB_PFN * PAGE_4K) as usize,
+            INIT_MAGIC,
+        );
     }
 
     let regions = ServiceBackingRegions {
@@ -8119,7 +8486,9 @@ pub fn run_venus_probe() -> Result<String, String> {
                 out_guest_read = core::ptr::read_volatile((fb + 40) as *const u64);
                 used_idx = core::ptr::read_volatile((gbase + 0x22002) as *const u16);
                 for (i, slot) in resp_codes.iter_mut().enumerate() {
-                    *slot = core::ptr::read_volatile((gbase + 0x24000 + (i as u64) * 0x100) as *const u32);
+                    *slot = core::ptr::read_volatile(
+                        (gbase + 0x24000 + (i as u64) * 0x100) as *const u32,
+                    );
                 }
             },
         )
@@ -8141,13 +8510,14 @@ pub fn run_venus_probe() -> Result<String, String> {
         && out_capsets == 1
         && out_blob_align == 4096
         && used_idx == 5
-        && resp_codes == [
-            VIRTIO_GPU_RESP_OK_CAPSET_INFO,
-            VIRTIO_GPU_RESP_OK_NODATA,
-            VIRTIO_GPU_RESP_OK_NODATA,
-            VIRTIO_GPU_RESP_OK_MAP_INFO,
-            VIRTIO_GPU_RESP_OK_NODATA,
-        ]
+        && resp_codes
+            == [
+                VIRTIO_GPU_RESP_OK_CAPSET_INFO,
+                VIRTIO_GPU_RESP_OK_NODATA,
+                VIRTIO_GPU_RESP_OK_NODATA,
+                VIRTIO_GPU_RESP_OK_MAP_INFO,
+                VIRTIO_GPU_RESP_OK_NODATA,
+            ]
         && out_guest_read == INIT_MAGIC
         && host_read_back == WRITE_MAGIC
         && revocations_confirmed == 1
@@ -8155,7 +8525,7 @@ pub fn run_venus_probe() -> Result<String, String> {
         && pending_unmaps_after == 0
         && arena_bytes_after == baseline;
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(512);
     write_venus_probe_json_into(
         &mut out,
         &VenusProbeJsonView {
@@ -8181,7 +8551,6 @@ pub fn run_venus_probe() -> Result<String, String> {
 
 const STORAGE_GUEST_INITRD_PATH: &str = "vol0:/cranos/initrd-storage.cpio";
 const STORAGE_GUEST_INITRD_ESP_PATH: &str = "/EFI/cranos/STORAGE.CPO";
-/// Memory of the storage guest for one USB stick.
 const STICK_GUEST_MIB: usize = 256;
 
 struct StorageSessionGuard(&'static Service, u64);
@@ -8205,39 +8574,60 @@ pub enum StorageGuest {
 /// shared AP vCPU pool, leasing physical partitions exclusively and serving POSIX `VFS2` RPCs.
 pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
     if !crate::smp::lapic_timer_ready() {
-        return Err(String::from("storage-service requires host LAPIC preemption timer"));
+        return Err(String::from(
+            "storage-service requires host LAPIC preemption timer",
+        ));
     }
     let (bzimage, k_cached) = read_guest_kernel(guest_kernel::OWN).await?;
-    let (initrd, i_cached) = match read_vm_boot_asset(STORAGE_GUEST_INITRD_PATH, MAX_INITRD_BYTES).await {
-        Ok(b) => b,
-        Err(_) => read_vm_boot_asset(STORAGE_GUEST_INITRD_ESP_PATH, MAX_INITRD_BYTES).await?,
-    };
+    let (initrd, i_cached) =
+        match read_vm_boot_asset(STORAGE_GUEST_INITRD_PATH, MAX_INITRD_BYTES).await {
+            Ok(b) => b,
+            Err(_) => read_vm_boot_asset(STORAGE_GUEST_INITRD_ESP_PATH, MAX_INITRD_BYTES).await?,
+        };
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid storage-service bzImage"));
     }
-    let setup_sects = if bzimage[0x1F1] == 0 { 4 } else { bzimage[0x1F1] as usize };
-    let initrd_addr_max =
-        u32::from_le_bytes([bzimage[0x22C], bzimage[0x22D], bzimage[0x22E], bzimage[0x22F]]) as u64;
+    let setup_sects = if bzimage[0x1F1] == 0 {
+        4
+    } else {
+        bzimage[0x1F1] as usize
+    };
+    let initrd_addr_max = u32::from_le_bytes([
+        bzimage[0x22C],
+        bzimage[0x22D],
+        bzimage[0x22E],
+        bzimage[0x22F],
+    ]) as u64;
     let payload_off = (setup_sects + 1) * 512;
     if payload_off + 0x200 >= bzimage.len() {
         return Err(String::from("truncated storage-service bzImage payload"));
     }
     let payload = &bzimage[payload_off..];
-    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
+    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize)
+        .clamp(0x268, 0x290)
+        .min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
 
     // Demand paging backs only the used part of the memory. The guest of a stick gets a smaller cache,
     // because it holds the files of one slow disk.
     let (service, (generation, slots), mem_mib) = match guest {
-        StorageGuest::Computer => (main_service(), crate::storage_bridge::begin_service_session().await?, 1024usize),
-        StorageGuest::Stick { place, number } => {
-            (stick_service(place), crate::storage_bridge::begin_stick_session(place, number), STICK_GUEST_MIB)
-        }
+        StorageGuest::Computer => (
+            main_service(),
+            crate::storage_bridge::begin_service_session().await?,
+            1024usize,
+        ),
+        StorageGuest::Stick { place, number } => (
+            stick_service(place),
+            crate::storage_bridge::begin_stick_session(place, number),
+            STICK_GUEST_MIB,
+        ),
     };
     let _session_guard = StorageSessionGuard(service, generation);
     if slots.is_empty() {
         return Err(match guest {
-            StorageGuest::Computer => String::from("no eligible physical partitions for storage-service"),
+            StorageGuest::Computer => {
+                String::from("no eligible physical partitions for storage-service")
+            }
             StorageGuest::Stick { .. } => String::from("The USB stick is not there any more."),
         });
     }
@@ -8247,10 +8637,11 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
     let vcpu_count = 2usize;
     let reservation = crate::svm_smp::SmpVcpuReservation::new_pooled(slot_idx, vcpu_count);
     let leaf1 = ring0::cpuid_read(1, 0);
-    let mp_tables = cranos_runtime::mp_table::build_mp_tables(vcpu_count, leaf1.0, leaf1.3 | (1 << 9))?;
+    let mp_tables =
+        cranos_runtime::mp_table::build_mp_tables(vcpu_count, leaf1.0, leaf1.3 | (1 << 9))?;
     crate::cpu::final_rate().await;
 
-    let mut raw_cmdline = String::new();
+    let mut raw_cmdline = String::with_capacity(256);
     write_storage_service_cmdline_into(
         &mut raw_cmdline,
         crate::cpu::tsc_hz() / 1000,
@@ -8276,7 +8667,8 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
         0x37FF_FFFF
     });
     let initrd_gpa = initrd_cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
-    let initrd_premap = (initrd_gpa > LOAD_GPA + payload.len() as u64).then_some((initrd_gpa, initrd.len()));
+    let initrd_premap =
+        (initrd_gpa > LOAD_GPA + payload.len() as u64).then_some((initrd_gpa, initrd.len()));
     let cmd = command_line.as_bytes();
 
     let res = unsafe {
@@ -8318,7 +8710,8 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
                     let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x218, gpa as u32);
                     let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x21C, initrd.len() as u32);
                     let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C0, (gpa >> 32) as u32);
-                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C4, (initrd.len() as u64 >> 32) as u32);
+                    let _ =
+                        mem.write_u32(BOOT_PARAMS_GPA + 0x0C4, (initrd.len() as u64 >> 32) as u32);
                 }
                 write_mp_tables_to_guest(mem, &mp_tables);
                 write_linux_e820(mem, BOOT_PARAMS_GPA, false);
@@ -8383,7 +8776,8 @@ pub async fn run_zygote_group_vm(
     .and_then(|e| e.with_policy(true, Vec::new(), Some(String::from(group))))
     .map_err(String::from)?;
     let host_caps = cranos_runtime::zygote::ZygoteHostCaps::from_entry(&entry);
-    let _guard = crate::zygote_bridge::register_group_vm(group, image, id, host_caps, false, false)?;
+    let _guard =
+        crate::zygote_bridge::register_group_vm(group, image, id, host_caps, false, false)?;
     run_installed_with_handoff(&entry, id, None).await
 }
 
@@ -8413,7 +8807,11 @@ pub async fn capture_linux_snapshot_http(
     if bzimage.len() < 0x1000 || &bzimage[0x202..0x206] != b"HdrS" {
         return Err(String::from("invalid Linux bzImage for snapshot capture"));
     }
-    let setup_sects = if bzimage[0x1F1] == 0 { 4 } else { bzimage[0x1F1] as usize };
+    let setup_sects = if bzimage[0x1F1] == 0 {
+        4
+    } else {
+        bzimage[0x1F1] as usize
+    };
     let initrd_addr_max = u32::from_le_bytes([
         bzimage[0x22C],
         bzimage[0x22D],
@@ -8425,20 +8823,20 @@ pub async fn capture_linux_snapshot_http(
         return Err(String::from("truncated Linux bzImage payload"));
     }
     let payload = &bzimage[payload_off..];
-    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize).clamp(0x268, 0x290).min(bzimage.len());
+    let hdr_copy_end = (0x202usize + bzimage[0x201] as usize)
+        .clamp(0x268, 0x290)
+        .min(bzimage.len());
     let hdr_slice = &bzimage[0x1F1..hdr_copy_end];
     let blk_ro = match blk_ro_path {
         Some(p) if !p.is_empty() => {
-            crate::svm_mmio::BlkBacking::File(
-                crate::svm_mmio::GuestDiskFile::open_later(p).await?,
-            )
+            crate::svm_mmio::BlkBacking::File(crate::svm_mmio::GuestDiskFile::open_later(p).await?)
         }
         _ => crate::svm_mmio::BlkBacking::Slice(&[]),
     };
     let mem_mib = mem_mib.clamp(192, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB);
     crate::cpu::final_rate().await;
     let calibrated_lpj = (crate::cpu::tsc_hz() / 250).clamp(1_000_000, 100_000_000);
-    let mut raw_cmdline = String::new();
+    let mut raw_cmdline = String::with_capacity(256);
     write_snapshot_capture_cmdline_into(
         &mut raw_cmdline,
         calibrated_lpj,
@@ -8450,14 +8848,16 @@ pub async fn capture_linux_snapshot_http(
     const CMDLINE_GPA: u64 = 0x0002_0000;
     const LOAD_GPA: u64 = 0x0100_0000;
     let ram_bytes_est = (mem_mib << 20).div_ceil(2 << 20) * (2 << 20);
-    let cap = GuestRamLayout::new(ram_bytes_est).low_bytes().min(if initrd_addr_max != 0 {
-        initrd_addr_max + 1
-    } else {
-        0x37FF_FFFF
-    });
+    let cap = GuestRamLayout::new(ram_bytes_est)
+        .low_bytes()
+        .min(if initrd_addr_max != 0 {
+            initrd_addr_max + 1
+        } else {
+            0x37FF_FFFF
+        });
     let initrd_gpa = cap.saturating_sub(initrd.len() as u64) & !0xFFFu64;
-    let initrd_premap = (initrd_gpa > LOAD_GPA + payload.len() as u64)
-        .then_some((initrd_gpa, initrd.len()));
+    let initrd_premap =
+        (initrd_gpa > LOAD_GPA + payload.len() as u64).then_some((initrd_gpa, initrd.len()));
 
     let res = unsafe {
         run_guest_sliced_ex(
@@ -8501,7 +8901,8 @@ pub async fn capture_linux_snapshot_http(
                     let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x218, gpa as u32);
                     let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x21C, initrd.len() as u32);
                     let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C0, (gpa >> 32) as u32);
-                    let _ = mem.write_u32(BOOT_PARAMS_GPA + 0x0C4, (initrd.len() as u64 >> 32) as u32);
+                    let _ =
+                        mem.write_u32(BOOT_PARAMS_GPA + 0x0C4, (initrd.len() as u64 >> 32) as u32);
                 }
                 write_linux_e820(mem, BOOT_PARAMS_GPA, false);
                 let clen = cmd.len().min(1023);
@@ -8526,7 +8927,11 @@ pub async fn capture_linux_snapshot_http(
     let total_ms = crate::cpu::now_nanos().saturating_sub(t_start) / 1_000_000;
     let snap = crate::vm_snapshot_host::get_snapshot(name)
         .ok_or_else(|| format_snapshot_missing_err(name, res.exit_code, &res.serial_out))?;
-    let cookie_gpa = snap.manifest.platform.as_ref().map_or(0u64, |p| p.cookie_gpa);
+    let cookie_gpa = snap
+        .manifest
+        .platform
+        .as_ref()
+        .map_or(0u64, |p| p.cookie_gpa);
     let vcpu_rip = snap.manifest.vcpus.first().map_or(0u64, |v| v.rip);
     let mut out = String::with_capacity(256 + res.serial_out.len().min(1024));
     write_snapshot_capture_json_into(
@@ -8585,9 +8990,9 @@ pub async fn restore_linux_snapshot_http(
     let restore_gen = orig_snap.clones_spawned.load(Ordering::Relaxed) + 1;
     let cookie = crate::vm_snapshot_host::make_fresh_cookie(restore_gen, open_url, open_file);
     let blk_ro = match blk_ro_path {
-        Some(p) if !p.is_empty() => crate::svm_mmio::BlkBacking::File(
-            crate::svm_mmio::GuestDiskFile::open_later(p).await?,
-        ),
+        Some(p) if !p.is_empty() => {
+            crate::svm_mmio::BlkBacking::File(crate::svm_mmio::GuestDiskFile::open_later(p).await?)
+        }
         _ => crate::svm_mmio::BlkBacking::Slice(&[]),
     };
     let t_run0 = unsafe { core::arch::x86_64::_rdtsc() };

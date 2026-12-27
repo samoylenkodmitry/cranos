@@ -5,6 +5,7 @@
 //! unavailable native backends fail explicitly without silent fallback or guest allocation.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use cranos_runtime::kernel_driver_build_intents_hotpath::{
     MacroWorkerExecErrView, NativeLinkerOutputErrKind, NativeRustcUnitErrView,
@@ -476,7 +477,7 @@ async fn run_native_workspace(
         let (ws, sysroot) = toolchain::load_native_sysroot(pin, &commit, ws, sysroot_grant)
             .await
             .map_err(|e| join2("native sysroot load failed: ", e))?;
-        (ws, elf, sysroot)
+        (ws, Arc::<[u8]>::from(elf), sysroot)
     } else {
         toolchain::load_native_step(pin, &commit, "bin/rustc", ws, sysroot_grant)
             .await
@@ -575,7 +576,7 @@ async fn run_native_workspace(
         let (elf, sha) = pinned_native_tool_elf(ld_build_id, NativeToolRole::Linker)
             .map_err(|e| join2("self-hosted linker load failed: ", &e))?;
         append_tool_provenance(&mut provenance, "linker", ld_build_id, &sha);
-        (ws, elf)
+        (ws, Arc::<[u8]>::from(elf))
     } else {
         let (ws, ld_elf, _) = toolchain::load_native_step(
             pin,

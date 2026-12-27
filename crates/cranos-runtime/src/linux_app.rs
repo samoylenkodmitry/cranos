@@ -16,7 +16,9 @@ pub const MAX_BYTES: usize = 8192;
 pub const MAX_ENTRIES: usize = 32;
 pub const MAX_LABEL_CHARS: usize = 36;
 
-const DEVPTS_SETUP: &str = "mkdir -p /dev/pts\nif ! grep -q ' /dev/pts ' /proc/mounts 2>/dev/null; then mount -n -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts 2>/dev/null || mount -n -t devpts devpts /dev/pts 2>/dev/null || true; fi\n[ -c /dev/pts/ptmx ] && ln -sfn /dev/pts/ptmx /dev/ptmx 2>/dev/null || true\nchmod 666 /dev/ptmx /dev/pts/ptmx 2>/dev/null || true\n";
+/// An image that keeps the start script of an early builder gets its terminals here. `cranos_root` makes them
+/// in each other guest without a new process.
+const DEVPTS_SETUP: &str = "if [ ! -x /mnt/cranos_root ]; then\nmkdir -p /dev/pts\nif ! grep -q ' /dev/pts ' /proc/mounts 2>/dev/null; then mount -n -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts 2>/dev/null || mount -n -t devpts devpts /dev/pts 2>/dev/null || true; fi\n[ -c /dev/pts/ptmx ] && ln -sfn /dev/pts/ptmx /dev/ptmx 2>/dev/null || true\nchmod 666 /dev/ptmx /dev/pts/ptmx 2>/dev/null || true\nfi\n";
 
 /// OpenVR runtime layer selected inside a VR guest (`CRANVR_OPENVR`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -257,6 +257,12 @@ class Image:
         self.binary(snap_wait, "cranos_snap_wait")
         if b"cran-wait-socket-v1" in Path(snap_wait).read_bytes():
             self.write("etc/cran-wait-socket-v1", "1\n")
+        cranos_root = self._prebuilt("cranos_root")
+        if cranos_root is None:
+            cranos_root = build / "cranos_root"
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "cranos_root.c",
+                            "-o", cranos_root], check=True)
+        self.binary(cranos_root, "cranos_root")
         cranos_init = self._prebuilt("cranos_init")
         if cranos_init is None and self.prebuilt_dir is None:
             cranos_init = build / "cranos_init"
@@ -276,7 +282,7 @@ class Image:
         # An older prebuilt supervisor does not hold the name and cannot run such a group.
         if b"cran-group-home-v1" in Path(zygote).read_bytes():
             self.write("cran-group-home-v1", "1\n")
-        for program in ("bash", "cp", "cat", "chmod", "chown", "chroot", "ln", "mkdir", "mount", "umount", "rm",
+        for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb"):
             src = host_program(program)
             self.binary(str(src), f"usr/bin/{program}" if src.parent != Path("/usr/bin") else None)

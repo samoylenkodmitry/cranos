@@ -143,6 +143,16 @@ int main(void) {
         fresh();
     }
 
+    /* The tests run beside each other. This one ends only after the test of a later tool. */
+    char wait[PATH_MAX + 64], done[PATH_MAX + 64];
+    snprintf(wait, sizeof(wait), "#!/bin/sh\nuntil [ -e %s ]; do sleep .01; done\n", in("tools/seen"));
+    snprintf(done, sizeof(done), "#!/bin/sh\n: > %s\n", in("tools/seen"));
+    file("tools/x11", wait);
+    file("tools/new", done);
+    assert(run() == 0);
+    assert(!is("mnt/x11", "old x11") && is("mnt/etc/cran-x11-v2", "1") && is("mnt/etc/for-new", "1"));
+    fresh();
+
     file("tools/new", "#!/bin/sh\nexit 1\n");
     assert(run() == 0);
     assert(is("mnt/new", NULL) && is("mnt/etc/for-new", NULL) && is("mnt/etc/not-with-two", NULL));

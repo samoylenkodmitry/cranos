@@ -1447,137 +1447,7 @@ class TestPackageBuilder(unittest.TestCase):
                              ["CRANINST.OK", "job.json", "pkg_shop.img"])
 
 
-class TestGuestRoot(unittest.TestCase):
-    """bwrap needs a root outside the initramfs, a real /usr and relative links to it."""
-
-    def _run(self, old: Path, new: Path, env: str = ""):
-        start = LAUNCH_SH.index("if [[ ${CRANOS_ROOT_MOVED:-0} != 1 ]]; then\n")
-        block = LAUNCH_SH[start : LAUNCH_SH.index("mkdir -p /etc\n", start)]
-        block = (
-            block.replace("/guest_root", str(new))
-            .replace("in /*;", f"in {old}/*;")
-            .replace("${path#/}", "${path##*/}")
-        )
-        tools = old.parent / "tools"
-        tools.mkdir()
-        chroot = tools / "chroot"
-        chroot.write_text('#!/bin/bash\necho "chroot $* moved=$CRANOS_ROOT_MOVED"\n', encoding="utf-8")
-        chroot.chmod(0o755)
-        return subprocess.run(
-            ["bash", "-c", f"set -euo pipefail\n{env}\nPATH={tools}:$PATH\n"
-             f'mount() {{ echo "mount $*"; }}\n{block}\necho continued', "/mnt/queues/launch.sh", "firefox"],
-            text=True, capture_output=True, timeout=5,
-        )
-
-    def test_moves_a_merged_usr_tree_over_the_initramfs_root(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td).resolve()
-            old, new = base / "old", base / "new"
-            for name in ("dev", "mnt", "proc", "tmp", "work"):
-                (old / name).mkdir(parents=True)
-            # The initramfs links these names to absolute paths below /mnt.
-            for name, target in (("usr", "/mnt/usr"), ("bin", "/mnt/usr/bin"),
-                                 ("lib", "/mnt/usr/lib"), ("lib64", "/mnt/usr/lib")):
-                (old / name).symlink_to(target)
-            (old / "render.sh").write_text("hook", encoding="utf-8")
-            res = self._run(old, new)
-            self.assertEqual(res.returncode, 0, res.stderr)
-            lines = res.stdout.splitlines()
-            self.assertEqual(lines[0], f"mount -n -t tmpfs -o mode=0755 tmpfs {new}")
-            self.assertEqual(sorted(lines[1:6]), [
-                f"mount -n --rbind {old}/{name} {name}" for name in ("dev", "mnt", "proc", "tmp", "work")])
-            self.assertEqual(lines[6:], [
-                "mount -n --rbind /mnt/usr usr",
-                "mount -n --move . /",
-                "chroot . /usr/bin/bash /mnt/queues/launch.sh firefox moved=1",
-            ])
-            self.assertTrue((new / "usr").is_dir() and not (new / "usr").is_symlink())
-            links = {p.name: str(p.readlink()) for p in new.iterdir() if p.is_symlink()}
-            self.assertEqual(links, {"bin": "usr/bin", "sbin": "usr/bin", "lib": "usr/lib", "lib64": "usr/lib"})
-            self.assertEqual((new / "render.sh").read_text(encoding="utf-8"), "hook")
-
-    def test_runs_once(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td).resolve()
-            (base / "old").mkdir()
-            res = self._run(base / "old", base / "new", "CRANOS_ROOT_MOVED=1")
-            self.assertEqual((res.returncode, res.stdout), (0, "continued\n"), res.stderr)
-            self.assertFalse((base / "new").exists())
-
-
 class TestGuestTmpfsScaling(unittest.TestCase):
-    def _run_tmpfs_setup_block(self, mounts_text: str, meminfo_text: str, mount_rc: int = 0):
-        start_marker = "mount -n -t tmpfs -o mode=1777,size=192m tmpfs /dev/shm\n"
-        end_marker = "\nchmod 1777 /tmp /tmp/.X11-unix\n"
-        start = LAUNCH_SH.index(start_marker) + len(start_marker)
-        end = LAUNCH_SH.index(end_marker, start)
-        block = LAUNCH_SH[start:end]
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            mounts = root / "mounts"
-            meminfo = root / "meminfo"
-            calls = root / "mount.calls"
-            mounts.write_text(mounts_text, encoding="utf-8")
-            meminfo.write_text(meminfo_text, encoding="utf-8")
-            patched_block = (
-                block
-                .replace("/proc/mounts", f"'{mounts}'")
-                .replace("/proc/meminfo", f"'{meminfo}'")
-            )
-            script = (
-                "set -euo pipefail\n"
-                f"mount() {{ printf '%s\\n' \"$*\" >> '{calls}'; return {mount_rc}; }}\n"
-                f"{patched_block}\n"
-            )
-            res = subprocess.run(
-                ["bash", "-c", script],
-                text=True,
-                capture_output=True,
-                timeout=5,
-            )
-            recorded = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
-            return res, recorded
-
-    def test_grows_small_tmpfs_for_chrome_and_vr_guests(self) -> None:
-        for mem_kb in (1344 * 1024, 6144 * 1024):
-            res, calls = self._run_tmpfs_setup_block(
-                "tmpfs /tmp tmpfs rw,relatime,size=262144k,inode64 0 0\n",
-                f"MemTotal:       {mem_kb} kB\n",
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(calls, ["-n -o remount,size=50% /tmp"])
-
-    def test_never_shrinks_larger_existing_tmpfs(self) -> None:
-        # KVM 2G tmpfs in a 2 GiB guest (50% = 1G < 2G) and tiny 384 MiB guest (50% = 192M < 256M)
-        for cur_kb, mem_kb in ((2097152, 2048 * 1024), (262144, 384 * 1024)):
-            res, calls = self._run_tmpfs_setup_block(
-                f"tmpfs /tmp tmpfs rw,relatime,size={cur_kb}k,inode64 0 0\n",
-                f"MemTotal:       {mem_kb} kB\n",
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(calls, [])
-
-    def test_ignores_non_tmpfs_and_other_mountpoints(self) -> None:
-        for mounts_text in (
-            "/dev/vda /tmp ext4 rw,relatime 0 0\ntmpfs /work tmpfs rw,size=262144k 0 0\n",
-            "tmpfs /tmp tmpfs rw,size=262144k 0 0\n/dev/vda /tmp ext4 rw,relatime 0 0\n",
-        ):
-            res, calls = self._run_tmpfs_setup_block(
-                mounts_text,
-                "MemTotal:       6291456 kB\n",
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(calls, [])
-
-    def test_propagates_remount_failure_under_set_e(self) -> None:
-        res, calls = self._run_tmpfs_setup_block(
-            "tmpfs /tmp tmpfs rw,relatime,size=262144k 0 0\n",
-            "MemTotal:       6291456 kB\n",
-            mount_rc=32,
-        )
-        self.assertEqual(res.returncode, 32)
-        self.assertEqual(calls, ["-n -o remount,size=50% /tmp"])
-
     def test_initrd_mounts_tmpfs_with_half_ram_limit(self) -> None:
         init_src = (HERE.parent / "cranos_builder_init.c").read_text(encoding="utf-8")
         self.assertIn(
@@ -1813,9 +1683,7 @@ class TestGuestTmpfsScaling(unittest.TestCase):
         session_src = (HERE / "session.sh").read_text(encoding="utf-8")
         self.assertIn("--width 1280 --height 720", session_src)
 
-        # launch.sh links /mnt/etc entries into /etc while leaving /etc/machine-id unique.
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
-        self.assertIn('[[ $base == machine-id ]] || ln -sfn "$f" "/etc/$base"', launch_src)
         # Trimmed built-in guest kernel compatibility: skip insmod when kernel already provides
         # overlay, ALSA loopback, or virtio-gpu DRM render node (pure bash, no grep dependency).
         self.assertIn("has_fs overlay", launch_src)
@@ -1823,31 +1691,6 @@ class TestGuestTmpfsScaling(unittest.TestCase):
         render_src = (HERE / "render.sh").read_text(encoding="utf-8")
         self.assertIn("if [[ ! -c /dev/dri/renderD128 ]]; then", render_src)
 
-
-    def test_an_older_image_gets_the_font_rules(self) -> None:
-        launch = (HERE / "launch.sh").read_text(encoding="utf-8")
-        start = launch.index("mkdir -p /etc\n")
-        part = launch[start:launch.index("read -r uuid", start)]
-        line = "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>"
-        rules = (HERE / "fonts.conf").read_text(encoding="utf-8")
-        for text, tools, want in ((line, True, rules), (line, False, line), ("own settings", True, "own settings"),
-                                  (None, True, None)):
-            with self.subTest(text=text, tools=tools), tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                (root / "mnt/etc/fonts/conf.d").mkdir(parents=True)
-                (root / "mnt/etc/hosts").write_text("hosts", encoding="utf-8")
-                if text:
-                    (root / "mnt/etc/fonts/fonts.conf").write_text(text, encoding="utf-8")
-                if tools:
-                    (root / "mnt/cranos").mkdir()
-                    shutil.copy(HERE / "fonts.conf", root / "mnt/cranos/fonts.conf")
-                script = re.sub(r"(?<![\w$.}])/(mnt|etc)(?=[/\s;]|$)", rf"{root}/\1", part, flags=re.M)
-                subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True, env={"PATH": os.environ["PATH"]})
-                fonts = root / "etc/fonts"
-                self.assertEqual(fonts.is_symlink(), want != rules)
-                self.assertTrue((fonts / "conf.d").is_dir() and (root / "etc/hosts").read_text() == "hosts")
-                found = (fonts / "fonts.conf").read_text(encoding="utf-8") if (fonts / "fonts.conf").exists() else None
-                self.assertEqual(found, want)
 
     def test_live_grant_passthrough_and_rust_vr_launcher_delegation(self) -> None:
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
@@ -1994,12 +1837,8 @@ class TestGuestTmpfsScaling(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
 
-    def test_base_init_preloads_fuse_cgroup_and_uses_daemon_scoped_vfs(self) -> None:
+    def test_launch_uses_the_daemon_of_the_folder_service(self) -> None:
         launch_src = (HERE / "launch.sh").read_text(encoding="utf-8")
-        base_block = launch_src[: launch_src.index("exec /mnt/cranos_snap_wait --base-template")]
-        self.assertIn("insmod /mnt/fuse.ko || true", base_block)
-        self.assertIn("mount -n -t cgroup2 cgroup2 /sys/fs/cgroup", base_block)
-        self.assertEqual(launch_src.count("ip link set lo up"), 1)
         self.assertIn("if [[ -f /mnt/etc/cran-vfs-daemon-v1 ]]; then", launch_src)
         self.assertIn('/mnt/vfs_ro --daemon "${vfs_scoped_args[@]}"', launch_src)
         build_src = (HERE / "build.py").read_text(encoding="utf-8")

@@ -29,7 +29,7 @@
 #endif
 #include "host_clock.h"
 
-enum { MAX_FAILED = 8, TEST_MS = 3000 };
+enum { MAX_FAILED = 8, MAX_TESTS = 8, TEST_MS = 3000 };
 
 struct place { const char *image, *tools, *out; };
 
@@ -95,15 +95,20 @@ static int put(const struct place *at, const char *name) {
     return hide(path) || show(target, path);
 }
 
-/* Starts a tool with every symbol of its libraries. A tool that hangs fails too. */
-static int starts(const char *tool) {
+/* Starts a tool with every symbol of its libraries. */
+static pid_t start_test(const char *tool) {
     pid_t child = fork();
-    if (child < 0) return 0;
     if (child == 0) {
         setenv("LD_BIND_NOW", "1", 1);
         execl(tool, tool, "--self-test", (char *)NULL);
         _exit(127);
     }
+    return child;
+}
+
+/* Waits for the end of a test. A tool that hangs fails too. */
+static int passes(pid_t child) {
+    if (child < 0) return 0;
     for (int ms = 0;; ms++) {
         int status;
         pid_t done = waitpid(child, &status, ms < TEST_MS ? WNOHANG : 0);
@@ -114,13 +119,38 @@ static int starts(const char *tool) {
     }
 }
 
+struct test { char name[256]; pid_t child; };
+
+/* Starts the tests of all tools beside each other, because each one reads its libraries from the disk. */
+static int start_tests(const struct place *at, FILE *list, struct test *tests) {
+    char path[PATH_MAX], line[512], need[256], word[256];
+    int count = 0;
+    while (count < MAX_TESTS && fgets(line, sizeof(line), list)) {
+        struct test *test = &tests[count];
+        if (sscanf(line, "%255s %255s %255s", test->name, need, word) != 3 || strcmp(word, "test")) continue;
+        if (join(path, at->image, need) || access(path, F_OK) || join(path, at->tools, test->name)) continue;
+        test->child = start_test(path);
+        count++;
+    }
+    rewind(list);
+    return count;
+}
+
+static int starts(const struct test *tests, int count, const char *name, const char *tool) {
+    for (int i = 0; i < count; i++)
+        if (!strcmp(tests[i].name, name)) return passes(tests[i].child);
+    return passes(start_test(tool));
+}
+
 static int set_up(const struct place *at) {
     char path[PATH_MAX], line[512], name[256], need[256], word[256];
     char failed[MAX_FAILED][256];
+    struct test tests[MAX_TESTS];
     int bad = 0, failures = 0;
     if (show_all(at->image, at->out) || join(path, at->tools, "list")) return -1;
     FILE *list = fopen(path, "r");
     if (!list) return -1;
+    int count = start_tests(at, list, tests);
     /* launch.sh copies this file to the log of the program. */
     FILE *kept = join(path, at->tools, "kept") ? NULL : fopen(path, "w");
     while (!bad && fgets(line, sizeof(line), list)) {
@@ -131,7 +161,7 @@ static int set_up(const struct place *at) {
         if (skip || (strcmp(need, "-") && (join(path, at->out, need) || access(path, F_OK)))) continue;
         /* "!" names a file. A tool stays away from an image that has this file. */
         if (words == 3 && *word == '!' && (join(path, at->image, word + 1) || !access(path, F_OK))) continue;
-        if (words == 3 && !strcmp(word, "test") && (join(path, at->tools, name) || !starts(path))) {
+        if (words == 3 && !strcmp(word, "test") && (join(path, at->tools, name) || !starts(tests, count, name, path))) {
             if (kept) fprintf(kept, "CranOS keeps %s of this image. The new one does not start.\n", name);
             bad = failures == MAX_FAILED;
             if (!bad) strcpy(failed[failures++], name);

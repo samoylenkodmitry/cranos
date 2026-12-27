@@ -26,11 +26,11 @@ HERE = Path(__file__).resolve().parent
 # The oldest C library in an installed image. A tool with libraries can use nothing newer.
 IMAGE_GLIBC = (2, 38)
 # Tools without libraries. They are one program with many names.
-STATIC = ("guest_tools", "vfs_ro", "cranos_init", "cranos_snap_wait", "cranos_zygote", "xdg_open", "net",
-          "cranos_commands")
+STATIC = ("guest_tools", "vfs_ro", "cranos_root", "cranos_init", "cranos_snap_wait", "cranos_zygote", "xdg_open",
+          "net", "cranos_commands")
 # The commands of the start scripts that an image from an early builder lacks. launch.sh looks for a
 # command in the image first.
-COMMANDS = ("chroot", "insmod", "rm", "umount")
+COMMANDS = ("insmod", "rm", "umount")
 # Tools that use the libraries of the image. The guest starts each one once before it takes it.
 # Each one goes into an image that has the second file.
 BUS = "usr/bin/dbus-daemon"
@@ -168,6 +168,8 @@ def entries(programs):
     lines = []
     files = {"init": (programs["init"], 0o100755), "tools/cranos_tools": (programs["cranos_tools"], 0o100755)}
     places = {name: name for name in STATIC if name not in ("xdg_open", "cranos_commands")}
+    # The start script cannot work without this program, so each image with the script gets it.
+    places["cranos_root"] = "launch.sh"
     places |= {f"cranos/commands/{name}": "launch.sh" for name in COMMANDS} | {"cranos/bin/xdg-open": "launch.sh"}
     for path, need in places.items():
         files[f"tools/{path}"] = (b"/tools/cranos_tools", 0o120777)

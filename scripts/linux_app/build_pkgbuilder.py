@@ -84,6 +84,10 @@ def build_pkgbuilder_image(
         ], check=True)
         subprocess.run([
             "cc", "-O2", "-Wall", "-Wextra", "-Werror",
+            HERE / "cranos_root.c", "-o", prebuilt / "cranos_root",
+        ], check=True)
+        subprocess.run([
+            "cc", "-O2", "-Wall", "-Wextra", "-Werror",
             HERE / "xkbcomp_cache.c", "-o", prebuilt / "xkbcomp_cache",
         ], check=True)
         subprocess.run([
@@ -171,6 +175,8 @@ def build_pkgbuilder_image(
             "sync", "env", "uname", "realpath", "readlink", "install", "dirname",
             "basename", "sh", "rmdir", "touch", "xargs", "date", "id", "whoami",
             "glib-compile-schemas", "gdk-pixbuf-query-loaders", "update-mime-database", "unshare",
+            # build.py and aur.py run programs with the folder of the new packages as their root.
+            "chroot",
             # Draws the pictures of the programs for the dock.
             "rsvg-convert",
         ):

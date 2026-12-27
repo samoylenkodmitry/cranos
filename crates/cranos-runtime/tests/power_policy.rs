@@ -286,20 +286,20 @@ fn gpu_inference_waits_for_a_real_cool_sample() {
     }
 }
 
-/// A card with the numbers of a laptop. Full work makes it 7 C warmer within a second and 4 C more in half a minute.
-/// The controller gives a new value each 5 s. Returns the share of work, the stops, the longest time without work in
-/// ms and the highest temperature.
-fn answer_on_a_warm_card(full_c: f32, paced: bool) -> (f32, u32, u64, f32) {
+/// Full work makes the card of a laptop 7 C warmer within a second. The metal around it gets `slow_c` warmer in some
+/// multiples of `slow_s`. The controller gives a new value each 5 s. Returns the share of work, the stops, the longest
+/// time without work in ms and the highest temperature.
+fn answer_on_a_warm_card(full_c: f32, (slow_c, slow_s): (f32, f32), paced: bool) -> (f32, u32, u64, f32) {
     use cranos_runtime::power_policy::{ModelPace, gpu_cooling};
 
     const PIECE_MS: u64 = 12;
-    let (mut fast, mut slow, mut cooling) = (0.0, 0.0, false);
-    let mut controller = full_c - 11.0;
+    let cold = full_c - 7.0 - slow_c;
+    let (mut fast, mut slow, mut cooling, mut controller) = (0.0, 0.0, false, cold);
     let (mut pace, mut busy_until, mut last_work) = (ModelPace::default(), 0, 1);
     let (mut work, mut stops, mut gap, mut peak) = (0, 0, 0, 0f32);
     let total = 180_000;
     for ms in 1..=total {
-        let card = full_c - 11.0 + fast + slow;
+        let card = cold + fast + slow;
         peak = peak.max(card);
         if ms % 5000 == 1400 {
             controller = card.round();
@@ -323,27 +323,28 @@ fn answer_on_a_warm_card(full_c: f32, paced: bool) -> (f32, u32, u64, f32) {
             last_work = ms;
         }
         fast += (if works { 7.0 } else { 0.0 } - fast) / 400.0;
-        slow += (if works { 4.0 } else { 0.0 } - slow) / 8000.0;
+        slow += (if works { slow_c } else { 0.0 } - slow) / (slow_s * 1000.0);
     }
     (work as f32 / total as f32, stops, gap, peak)
 }
 
+// Nobody measured the slow part at a steady full load, so the test takes a wide range.
+const METAL: [(f32, f32); 3] = [(4.0, 8.0), (6.0, 15.0), (9.0, 30.0)];
+
 #[test]
 fn a_warm_card_gets_short_rests_and_no_stop() {
-    for full_c in [80.0, 88.0] {
-        let (work, stops, ..) = answer_on_a_warm_card(full_c, true);
-        assert!(work > 0.99 && stops == 0, "{full_c} C at full work: works {work} of the time, {stops} stops");
-    }
-    for (full_c, least) in [(89.0, 0.9), (90.0, 0.8), (90.6, 0.75)] {
-        let (work, stops, gap, peak) = answer_on_a_warm_card(full_c, true);
-        assert!(work > least && stops == 0 && gap < 100 && peak < 90.0, "{full_c} C: {work}, {stops}, {gap} ms, {peak} C");
-    }
-    // A hot room. The card stops at first, and then the rests take over.
-    for full_c in [92.0, 94.0] {
-        let (work, stops, _, peak) = answer_on_a_warm_card(full_c, true);
-        let (without, many, gap, _) = answer_on_a_warm_card(full_c, false);
-        assert!(stops <= 3 && peak < 93.0, "{full_c} C: works {work}, {stops} stops, {peak} C");
-        assert!(many > 10 && gap > 4000, "{full_c} C without rests: works {without}, {many} stops, {gap} ms");
+    for metal in METAL {
+        for full_c in [80.0, 88.0] {
+            let (work, stops, ..) = answer_on_a_warm_card(full_c, metal, true);
+            assert!(work > 0.97 && stops == 0, "{full_c} C, {metal:?}: works {work} of the time, {stops} stops");
+        }
+        let (work, stops, gap, peak) = answer_on_a_warm_card(90.0, metal, true);
+        assert!(work > 0.75 && stops == 0 && gap < 100 && peak < 90.0, "{metal:?}: {work}, {stops}, {gap} ms, {peak} C");
+        // A warmer room. The first rise can stop the card once, and then the rests take over.
+        let (work, stops, _, peak) = answer_on_a_warm_card(92.0, metal, true);
+        let (without, many, gap, _) = answer_on_a_warm_card(92.0, metal, false);
+        assert!(work > 0.55 && stops <= 1 && peak < 91.0, "{metal:?}: works {work}, {stops} stops, {peak} C");
+        assert!(many > stops + 5 && gap > 4000, "{metal:?} without rests: works {without}, {many} stops, {gap} ms");
     }
 }
 
@@ -356,14 +357,14 @@ fn the_share_follows_the_temperature() {
     let share = |pace: &ModelPace| (pace.share_and_rests().0 * 100.0).round() as i32;
     for (at, card_c, expected) in [
         (10, Some(87.0), 100),
-        (11, Some(89.0), 95),
-        (12, Some(89.0), 95),
-        (13, None, 95),
-        (16, Some(89.0), 90),
-        (17, Some(90.0), 60),
-        (22, Some(88.0), 62),
-        (27, Some(84.0), 72),
-        (28, Some(84.0), 72),
+        (11, Some(89.0), 85),
+        (12, Some(89.0), 85),
+        (13, None, 85),
+        (16, Some(89.0), 70),
+        (17, Some(90.0), 40),
+        (22, Some(88.0), 40),
+        (27, Some(84.0), 45),
+        (28, Some(84.0), 45),
     ] {
         pace.look(at * S, card_c);
         assert_eq!(share(&pace), expected, "{card_c:?} at {at} s");

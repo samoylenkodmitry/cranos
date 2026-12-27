@@ -130,7 +130,7 @@ static POLICY_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LAST_TEMP_C: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_TEMP_C: AtomicU8 = AtomicU8::new(0);
 /// The share of the time for the model in percent, and the time of its rests on a warm card in ms.
-pub(crate) static MODEL_PACE: (AtomicU8, AtomicU64) = (AtomicU8::new(100), AtomicU64::new(0));
+static MODEL_PACE: (AtomicU8, AtomicU64) = (AtomicU8::new(100), AtomicU64::new(0));
 static GPU_COOLING: AtomicBool = AtomicBool::new(false);
 static LAST_CPU_DUTY: AtomicU8 = AtomicU8::new(0);
 static LAST_GPU_DUTY: AtomicU8 = AtomicU8::new(0);
@@ -647,6 +647,16 @@ pub fn thermal_tier() -> u8 {
 /// See [`is_too_warm_for_extra_work`].
 pub fn is_too_warm() -> bool {
     TOO_WARM.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_model_pace(share: f32, rests_ns: u64) {
+    MODEL_PACE.0.store((share * 100.0 + 0.5) as u8, Ordering::Relaxed);
+    MODEL_PACE.1.store(rests_ns / 1_000_000, Ordering::Relaxed);
+}
+
+/// The share of the time for the model in percent, and the time of its rests in ms.
+pub(crate) fn model_pace() -> (u8, u64) {
+    (MODEL_PACE.0.load(Ordering::Relaxed), MODEL_PACE.1.load(Ordering::Relaxed))
 }
 
 /// The last temperature of the card, see [`card_temperature`].

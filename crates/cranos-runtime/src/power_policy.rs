@@ -346,7 +346,7 @@ impl ModelPace {
     /// The controller of a laptop gives a new value each 5 s.
     const STEP_NS: u64 = 5_000_000_000;
     /// The change of the share below 88 C, at 88 C, at 89 C and from 90 C on.
-    const STEPS: [f32; 4] = [0.1, 0.02, -0.05, -0.3];
+    const STEPS: [f32; 4] = [0.05, 0.0, -0.15, -0.3];
 
     /// True when the next piece of work may begin. The caller asks only while the card has no work of the model.
     pub fn may_begin(&mut self, now_ns: u64, card_c: impl FnOnce() -> Option<f32>) -> bool {

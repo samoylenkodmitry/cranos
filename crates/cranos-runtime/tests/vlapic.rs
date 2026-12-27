@@ -92,8 +92,6 @@ fn periodic_and_oneshot_lapic_timer_advance_cleanly_on_tsc() {
     assert_eq!(lapic.poll_timer(10_000 + 6_000_000), Some(0xEC));
 }
 
-/// OVMF asks for 10 ms with 10 million ticks. Windows reads the rate from a register. Both must
-/// describe the same timer.
 #[test]
 fn a_pc_firmware_waits_as_long_as_it_asked_for() {
     let tsc_hz = 3_000_000_000u64;
@@ -105,7 +103,10 @@ fn a_pc_firmware_waits_as_long_as_it_asked_for() {
     assert_eq!(lapic.next_timer_deadline(), Some(tsc_hz / 100));
 
     let hyperv = HyperVState::new(0, tsc_hz);
-    assert_eq!(hyperv.read_msr(HV_X64_MSR_APIC_FREQUENCY, 0, 0), Some(PC_LAPIC_BUS_HZ));
+    assert_eq!(
+        hyperv.read_msr(HV_X64_MSR_APIC_FREQUENCY, 0, 0),
+        Some(PC_LAPIC_BUS_HZ)
+    );
 }
 
 #[test]
@@ -136,8 +137,14 @@ fn sub_millisecond_timer_deadline_and_host_oneshot_ticks() {
 
     // Overdue deadline returns Some(0) cycles and clamps to 1 host tick (never 0).
     assert_eq!(lapic.remaining_timer_cycles(2_000_000), Some(0));
-    assert_eq!(oneshot_host_lapic_ticks(0, tsc_hz, host_ticks_per_ms, 16), Some(1));
-    assert_eq!(oneshot_host_lapic_ticks(1, tsc_hz, host_ticks_per_ms, 16), Some(1));
+    assert_eq!(
+        oneshot_host_lapic_ticks(0, tsc_hz, host_ticks_per_ms, 16),
+        Some(1)
+    );
+    assert_eq!(
+        oneshot_host_lapic_ticks(1, tsc_hz, host_ticks_per_ms, 16),
+        Some(1)
+    );
 
     // 8.33 ms (120 Hz frame) fits cleanly inside a 16 ms one-shot without 1 kHz interruptions.
     assert_eq!(
@@ -153,9 +160,15 @@ fn sub_millisecond_timer_deadline_and_host_oneshot_ticks() {
         oneshot_host_lapic_ticks(3_500_000, tsc_hz, host_ticks_per_ms, 1),
         Some(host_ticks_per_ms)
     );
-    assert_eq!(oneshot_host_lapic_ticks(100, 0, host_ticks_per_ms, 16), None);
+    assert_eq!(
+        oneshot_host_lapic_ticks(100, 0, host_ticks_per_ms, 16),
+        None
+    );
     assert_eq!(oneshot_host_lapic_ticks(100, tsc_hz, 0, 16), None);
-    assert_eq!(oneshot_host_lapic_ticks(100, tsc_hz, host_ticks_per_ms, 0), None);
+    assert_eq!(
+        oneshot_host_lapic_ticks(100, tsc_hz, host_ticks_per_ms, 0),
+        None
+    );
 }
 
 #[test]
@@ -176,11 +189,20 @@ fn x2apic_msr_interface_handles_id_ldr_eoi_icr_self_ipi_timer_and_topology() {
     assert!(!lapic.matches_dest(IpiDest::LogicalX2((1 << 16) | (1 << 3)), 0));
 
     // Enable SVR + arm one-shot timer via x2APIC MSRs (0x80F, 0x83E, 0x832, 0x838).
-    assert_eq!(lapic.x2apic_write_msr(0x80F, 0x01FF, 0), Some(IcrAction::None));
+    assert_eq!(
+        lapic.x2apic_write_msr(0x80F, 0x01FF, 0),
+        Some(IcrAction::None)
+    );
     assert_eq!(lapic.x2apic_write_msr(0x83E, 0xB, 0), Some(IcrAction::None));
-    assert_eq!(lapic.x2apic_write_msr(0x832, 0xEC, 0), Some(IcrAction::None));
-    let ticks_1ms = (VLAPIC_BUS_HZ / 1000) as u64;
-    assert_eq!(lapic.x2apic_write_msr(0x838, ticks_1ms, 1_000), Some(IcrAction::None));
+    assert_eq!(
+        lapic.x2apic_write_msr(0x832, 0xEC, 0),
+        Some(IcrAction::None)
+    );
+    let ticks_1ms = VLAPIC_BUS_HZ / 1000;
+    assert_eq!(
+        lapic.x2apic_write_msr(0x838, ticks_1ms, 1_000),
+        Some(IcrAction::None)
+    );
     assert_eq!(lapic.next_timer_deadline(), Some(1_000 + 3_000_000));
     assert_eq!(lapic.poll_timer(1_000 + 3_000_000), Some(0xEC));
 

@@ -1,6 +1,3 @@
-//! Integration and corner-case tests for `/cranos/snapshots.img` sizing, validation, and
-//! chunked zero-write planning.
-
 use cranos_runtime::snapshot_store_init::{
     ChunkStep, CreateActivity, CreatePacer, CreateStep, GuestSample, MAX_AUTO_CAP_BYTES,
     MIN_AUTO_CAP_BYTES, MIN_FREE_RESERVE_BYTES, MIN_STORE_BYTES, PACED_STEP_PAUSE_NS,
@@ -58,10 +55,16 @@ fn planned_size_fits_free_space_respects_reserve_and_aligns_to_2_mib() {
     assert!(513 * MIB + 4096 - size >= MIN_FREE_RESERVE_BYTES);
 
     // 4 GiB RAM VM with 10 GiB disk (8 GiB free) caps at MIN_AUTO_CAP_BYTES (1 GiB).
-    assert_eq!(plan_store_size(8 * GIB, 10 * GIB, 4 * GIB).unwrap(), MIN_AUTO_CAP_BYTES);
+    assert_eq!(
+        plan_store_size(8 * GIB, 10 * GIB, 4 * GIB).unwrap(),
+        MIN_AUTO_CAP_BYTES
+    );
 
     // 16 GiB host with 100 GiB disk (50 GiB free) gets 4 GiB.
-    assert_eq!(plan_store_size(50 * GIB, 100 * GIB, 16 * GIB).unwrap(), 4 * GIB);
+    assert_eq!(
+        plan_store_size(50 * GIB, 100 * GIB, 16 * GIB).unwrap(),
+        4 * GIB
+    );
 
     // 64 GiB host with 1 TiB disk (400 GiB free) caps at MAX_AUTO_CAP_BYTES (8 GiB).
     assert_eq!(
@@ -75,13 +78,19 @@ fn planned_size_fits_free_space_respects_reserve_and_aligns_to_2_mib() {
 
 #[test]
 fn existing_store_validation_never_accepts_directories_links_or_tiny_files() {
-    assert_eq!(validate_existing_store(false, false, 128 * MIB + 4096).unwrap(), 128 * MIB);
+    assert_eq!(
+        validate_existing_store(false, false, 128 * MIB + 4096).unwrap(),
+        128 * MIB
+    );
     let dir_err = validate_existing_store(true, false, 128 * MIB).unwrap_err();
     assert!(dir_err.user_message().contains("left it untouched"));
     let link_err = validate_existing_store(false, true, 128 * MIB).unwrap_err();
     assert!(link_err.user_message().contains("left it untouched"));
     let small_err = validate_existing_store(false, false, 16 * MIB).unwrap_err();
-    assert!(small_err.user_message().contains("16 MB") && small_err.user_message().contains("left it untouched"));
+    assert!(
+        small_err.user_message().contains("16 MB")
+            && small_err.user_message().contains("left it untouched")
+    );
 }
 
 #[test]
@@ -127,7 +136,10 @@ fn human_size_formatting_is_readable() {
 #[test]
 fn pacer_defers_for_starting_programs_paces_running_ones_and_speeds_up_when_idle_or_ending() {
     let mut now = 100_000_000_000u64;
-    let existing = GuestSample { id: (1, 1), open: true };
+    let existing = GuestSample {
+        id: (1, 1),
+        open: true,
+    };
     let mut pacer = CreatePacer::with_initial_guests(&[existing], now);
 
     // An already-open program starts directly in steady ProgramRunning mode (no 15s stall).
@@ -137,37 +149,68 @@ fn pacer_defers_for_starting_programs_paces_running_ones_and_speeds_up_when_idle
     );
     assert_eq!(
         pacer.next_step(0, 8 * MIB, 0, CreateActivity::ProgramRunning, now),
-        CreateStep::Write { offset: 0, len: PACED_WRITE_CHUNK_BYTES }
+        CreateStep::Write {
+            offset: 0,
+            len: PACED_WRITE_CHUNK_BYTES
+        }
     );
     pacer.note_io_done(now);
 
     // Immediately after a paced I/O, the pacer pauses for the remaining 100 ms gap.
     now += 40_000_000;
     assert_eq!(
-        pacer.next_step(PACED_WRITE_CHUNK_BYTES as u64, 8 * MIB, PACED_WRITE_CHUNK_BYTES as u64, CreateActivity::ProgramRunning, now),
-        CreateStep::Pause { wait_ns: PACED_STEP_PAUSE_NS - 40_000_000 }
+        pacer.next_step(
+            PACED_WRITE_CHUNK_BYTES as u64,
+            8 * MIB,
+            PACED_WRITE_CHUNK_BYTES as u64,
+            CreateActivity::ProgramRunning,
+            now
+        ),
+        CreateStep::Pause {
+            wait_ns: PACED_STEP_PAUSE_NS - 40_000_000
+        }
     );
 
     // Once 100 ms passes, the next 128 KiB piece runs; at 2 MiB dirty it fsyncs.
     now += PACED_STEP_PAUSE_NS;
     assert_eq!(
-        pacer.next_step(PACED_SYNC_INTERVAL_BYTES, 8 * MIB, PACED_SYNC_INTERVAL_BYTES, CreateActivity::ProgramRunning, now),
+        pacer.next_step(
+            PACED_SYNC_INTERVAL_BYTES,
+            8 * MIB,
+            PACED_SYNC_INTERVAL_BYTES,
+            CreateActivity::ProgramRunning,
+            now
+        ),
         CreateStep::Sync
     );
 
     // A newly launched program (not yet open) pauses all creation writes completely.
-    let newcomer = GuestSample { id: (2, 1), open: false };
+    let newcomer = GuestSample {
+        id: (2, 1),
+        open: false,
+    };
     assert_eq!(
         pacer.classify(&[existing, newcomer], false, false, false, now),
         CreateActivity::ProgramStarting
     );
     assert_eq!(
-        pacer.next_step(PACED_SYNC_INTERVAL_BYTES, 8 * MIB, 0, CreateActivity::ProgramStarting, now),
-        CreateStep::Pause { wait_ns: START_PAUSE_NS }
+        pacer.next_step(
+            PACED_SYNC_INTERVAL_BYTES,
+            8 * MIB,
+            0,
+            CreateActivity::ProgramStarting,
+            now
+        ),
+        CreateStep::Pause {
+            wait_ns: START_PAUSE_NS
+        }
     );
 
     // Once the newcomer opens its first window, it keeps startup deferral for STARTUP_QUIET_NS.
-    let newcomer_open = GuestSample { id: (2, 1), open: true };
+    let newcomer_open = GuestSample {
+        id: (2, 1),
+        open: true,
+    };
     assert_eq!(
         pacer.classify(&[existing, newcomer_open], false, false, false, now),
         CreateActivity::ProgramStarting
@@ -194,7 +237,10 @@ fn pacer_defers_for_starting_programs_paces_running_ones_and_speeds_up_when_idle
     );
     assert_eq!(
         pacer.next_step(0, 8 * MIB, 0, CreateActivity::IdleOrEnding, now),
-        CreateStep::Write { offset: 0, len: WRITE_CHUNK_BYTES }
+        CreateStep::Write {
+            offset: 0,
+            len: WRITE_CHUNK_BYTES
+        }
     );
 
     // When all programs close, creation immediately runs at full speed with zero pause.
@@ -204,22 +250,44 @@ fn pacer_defers_for_starting_programs_paces_running_ones_and_speeds_up_when_idle
     );
     pacer.note_io_done(now);
     assert_eq!(
-        pacer.next_step(WRITE_CHUNK_BYTES as u64, 8 * MIB, WRITE_CHUNK_BYTES as u64, CreateActivity::IdleOrEnding, now),
-        CreateStep::Write { offset: WRITE_CHUNK_BYTES as u64, len: WRITE_CHUNK_BYTES }
+        pacer.next_step(
+            WRITE_CHUNK_BYTES as u64,
+            8 * MIB,
+            WRITE_CHUNK_BYTES as u64,
+            CreateActivity::IdleOrEnding,
+            now
+        ),
+        CreateStep::Write {
+            offset: WRITE_CHUNK_BYTES as u64,
+            len: WRITE_CHUNK_BYTES
+        }
     );
 }
 
 #[test]
 fn phase_details_report_progress_and_paused_state_clearly() {
-    let start = StoreInitPhase::Creating { done_bytes: 0, total_bytes: 512 * MIB, paused: false };
+    let start = StoreInitPhase::Creating {
+        done_bytes: 0,
+        total_bytes: 512 * MIB,
+        paused: false,
+    };
     assert_eq!(start.percent(), Some(0));
     assert_eq!(start.detail(), "Preparing file (0 MB of 512 MB, 0%)");
 
-    let mid = StoreInitPhase::Creating { done_bytes: 256 * MIB, total_bytes: 512 * MIB, paused: true };
+    let mid = StoreInitPhase::Creating {
+        done_bytes: 256 * MIB,
+        total_bytes: 512 * MIB,
+        paused: true,
+    };
     assert_eq!(mid.percent(), Some(50));
-    assert_eq!(mid.detail(), "Paused while a program starts (256 MB of 512 MB, 50%)");
+    assert_eq!(
+        mid.detail(),
+        "Paused while a program starts (256 MB of 512 MB, 50%)"
+    );
 
-    let ready = StoreInitPhase::Ready { capacity_bytes: 2 * GIB };
+    let ready = StoreInitPhase::Ready {
+        capacity_bytes: 2 * GIB,
+    };
     assert_eq!(ready.percent(), None);
     assert_eq!(ready.detail(), "2 GB on disk");
 }
@@ -230,12 +298,27 @@ fn an_old_store_gets_the_size_of_a_new_one() {
     let grown = plan_growth(4 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB);
     assert_eq!(grown, Some(8 * GIB));
     assert_eq!(plan_growth(8 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB), None);
-    assert_eq!(plan_growth(16 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB), None, "a person made it larger");
-    assert_eq!(plan_growth(8 * GIB - 256 * MIB, 1200 * GIB, 3725 * GIB, 64 * GIB), None, "not worth it");
+    assert_eq!(
+        plan_growth(16 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB),
+        None,
+        "a person made it larger"
+    );
+    assert_eq!(
+        plan_growth(8 * GIB - 256 * MIB, 1200 * GIB, 3725 * GIB, 64 * GIB),
+        None,
+        "not worth it"
+    );
 
     // Half of the free space, and the result does not grow again at the next start.
     let grown = plan_growth(GIB, 7 * GIB, 100 * GIB, 64 * GIB).unwrap();
     assert_eq!(grown, 3 * GIB);
-    assert_eq!(plan_growth(grown, 7 * GIB - (grown - GIB), 100 * GIB, 64 * GIB), None);
-    assert_eq!(plan_growth(GIB, GIB, 100 * GIB, 64 * GIB), None, "a full disk");
+    assert_eq!(
+        plan_growth(grown, 7 * GIB - (grown - GIB), 100 * GIB, 64 * GIB),
+        None
+    );
+    assert_eq!(
+        plan_growth(GIB, GIB, 100 * GIB, 64 * GIB),
+        None,
+        "a full disk"
+    );
 }

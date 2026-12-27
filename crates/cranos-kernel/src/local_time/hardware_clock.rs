@@ -6,11 +6,9 @@ use cranos_runtime::unix_clock::{Registers, hardware_time};
 
 use crate::serial::{inb, outb};
 
-/// Second, minute, hour, day, month, year and mode.
 const REGISTERS: [u8; 7] = [0x00, 0x02, 0x04, 0x07, 0x08, 0x09, 0x0B];
 const STATUS: u8 = 0x0A;
 const CHANGES_NOW: u8 = 0x80;
-/// Bit 7 of the index keeps the non-maskable interrupt off.
 const NO_NMI: u8 = 0x80;
 
 fn register(index: u8) -> u8 {

@@ -1,5 +1,3 @@
-//! Integration tests for three-state unsaved-work tracking and separate logout holds (#415 point 68).
-
 use cranos_runtime::work_state::{
     ContainerWork, DocumentWork, EvictionPlan, LogoutHold, ParticipantInit, SaveOutcome, WorkState,
     plan_ram_eviction,
@@ -198,20 +196,32 @@ fn ram_budget_evicts_only_saved_caches_and_preserves_unsaved_captures() {
     // Small budget (100 bytes): two unsaved captures (60 B each) cannot both fit.
     // The existing unsaved capture must be preserved and the new one rejected.
     let entries_unsaved = [(WorkState::Unsaved, 60)];
-    assert_eq!(plan_ram_eviction(&entries_unsaved, 60, 100), EvictionPlan::PreserveUnsaved);
+    assert_eq!(
+        plan_ram_eviction(&entries_unsaved, 60, 100),
+        EvictionPlan::PreserveUnsaved
+    );
 
     // If an earlier capture is Saved (60 B) alongside an Unsaved capture (40 B), admitting a new
     // 55 B capture drops ONLY the Saved cache (index 0) and preserves the Unsaved capture (index 1).
     let mixed = [(WorkState::Saved, 60), (WorkState::Unsaved, 40)];
-    assert_eq!(plan_ram_eviction(&mixed, 55, 100), EvictionPlan::DropSavedCaches(vec![0]));
+    assert_eq!(
+        plan_ram_eviction(&mixed, 55, 100),
+        EvictionPlan::DropSavedCaches(vec![0])
+    );
 
     // If even dropping the Saved cache still leaves too little room (40 + 65 > 100), preserve the
     // Unsaved capture rather than evicting it.
-    assert_eq!(plan_ram_eviction(&mixed, 65, 100), EvictionPlan::PreserveUnsaved);
+    assert_eq!(
+        plan_ram_eviction(&mixed, 65, 100),
+        EvictionPlan::PreserveUnsaved
+    );
 
     // An Unknown entry is also never evicted.
     let unknown = [(WorkState::Unknown, 60)];
-    assert_eq!(plan_ram_eviction(&unknown, 60, 100), EvictionPlan::PreserveUnsaved);
+    assert_eq!(
+        plan_ram_eviction(&unknown, 60, 100),
+        EvictionPlan::PreserveUnsaved
+    );
 }
 
 #[test]

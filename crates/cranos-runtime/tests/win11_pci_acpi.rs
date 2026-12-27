@@ -34,42 +34,48 @@ fn dsdt_contains_valid_pci0_prt_for_nvme_inta_gsi_11_and_clean_windows() {
             && VIRTUAL_NVME_BAR0_GPA + VIRTUAL_NVME_BAR0_SIZE - 1 <= u64::from(cfg.pci_mmio32_end),
         "default NVMe BAR0 must lie strictly inside PCI0 32-bit _CRS window"
     );
-    assert!(
-        VIRTUAL_NVME_BAR0_GPA + VIRTUAL_NVME_BAR0_SIZE <= ACPI_ECAM_BASE
-            || VIRTUAL_NVME_BAR0_GPA >= ACPI_ECAM_BASE + ACPI_ECAM_SIZE,
-        "default NVMe BAR0 must not overlap ECAM"
-    );
+    const {
+        assert!(
+            VIRTUAL_NVME_BAR0_GPA + VIRTUAL_NVME_BAR0_SIZE <= ACPI_ECAM_BASE
+                || VIRTUAL_NVME_BAR0_GPA >= ACPI_ECAM_BASE + ACPI_ECAM_SIZE,
+            "default NVMe BAR0 must not overlap ECAM"
+        );
+    }
     assert!(
         VIRTUAL_XHCI_BAR0_GPA >= u64::from(cfg.pci_mmio32_start)
             && VIRTUAL_XHCI_BAR0_GPA + VIRTUAL_XHCI_BAR0_SIZE - 1 <= u64::from(cfg.pci_mmio32_end),
         "default xHCI BAR0 must lie strictly inside PCI0 32-bit _CRS window"
     );
-    assert!(
-        VIRTUAL_XHCI_BAR0_GPA + VIRTUAL_XHCI_BAR0_SIZE <= ACPI_ECAM_BASE
-            || VIRTUAL_XHCI_BAR0_GPA >= ACPI_ECAM_BASE + ACPI_ECAM_SIZE,
-        "default xHCI BAR0 must not overlap ECAM"
-    );
-    assert!(
-        VIRTUAL_XHCI_BAR0_GPA + VIRTUAL_XHCI_BAR0_SIZE <= VIRTUAL_NVME_BAR0_GPA
-            || VIRTUAL_XHCI_BAR0_GPA >= VIRTUAL_NVME_BAR0_GPA + VIRTUAL_NVME_BAR0_SIZE,
-        "default xHCI BAR0 must not overlap NVMe BAR0"
-    );
+    const {
+        assert!(
+            VIRTUAL_XHCI_BAR0_GPA + VIRTUAL_XHCI_BAR0_SIZE <= ACPI_ECAM_BASE
+                || VIRTUAL_XHCI_BAR0_GPA >= ACPI_ECAM_BASE + ACPI_ECAM_SIZE,
+            "default xHCI BAR0 must not overlap ECAM"
+        );
+        assert!(
+            VIRTUAL_XHCI_BAR0_GPA + VIRTUAL_XHCI_BAR0_SIZE <= VIRTUAL_NVME_BAR0_GPA
+                || VIRTUAL_XHCI_BAR0_GPA >= VIRTUAL_NVME_BAR0_GPA + VIRTUAL_NVME_BAR0_SIZE,
+            "default xHCI BAR0 must not overlap NVMe BAR0"
+        );
+    }
     assert!(
         VIRTUAL_E1000_BAR0_GPA >= u64::from(cfg.pci_mmio32_start)
             && VIRTUAL_E1000_BAR0_GPA + VIRTUAL_E1000_BAR0_SIZE - 1
                 <= u64::from(cfg.pci_mmio32_end),
         "default e1000 BAR0 must lie strictly inside PCI0 32-bit _CRS window"
     );
-    assert!(
-        VIRTUAL_E1000_BAR0_GPA + VIRTUAL_E1000_BAR0_SIZE <= ACPI_ECAM_BASE
-            || VIRTUAL_E1000_BAR0_GPA >= ACPI_ECAM_BASE + ACPI_ECAM_SIZE,
-        "default e1000 BAR0 must not overlap ECAM"
-    );
-    assert!(
-        VIRTUAL_E1000_BAR0_GPA + VIRTUAL_E1000_BAR0_SIZE <= VIRTUAL_XHCI_BAR0_GPA
-            || VIRTUAL_E1000_BAR0_GPA >= VIRTUAL_XHCI_BAR0_GPA + VIRTUAL_XHCI_BAR0_SIZE,
-        "default e1000 BAR0 must not overlap xHCI BAR0"
-    );
+    const {
+        assert!(
+            VIRTUAL_E1000_BAR0_GPA + VIRTUAL_E1000_BAR0_SIZE <= ACPI_ECAM_BASE
+                || VIRTUAL_E1000_BAR0_GPA >= ACPI_ECAM_BASE + ACPI_ECAM_SIZE,
+            "default e1000 BAR0 must not overlap ECAM"
+        );
+        assert!(
+            VIRTUAL_E1000_BAR0_GPA + VIRTUAL_E1000_BAR0_SIZE <= VIRTUAL_XHCI_BAR0_GPA
+                || VIRTUAL_E1000_BAR0_GPA >= VIRTUAL_XHCI_BAR0_GPA + VIRTUAL_XHCI_BAR0_SIZE,
+            "default e1000 BAR0 must not overlap xHCI BAR0"
+        );
+    }
 
     let bundle = build_guest_acpi(&cfg);
     // Locate DSDT inside `etc/acpi/tables` and verify its 8-bit ACPI checksum.
@@ -78,8 +84,11 @@ fn dsdt_contains_valid_pci0_prt_for_nvme_inta_gsi_11_and_clean_windows() {
         .windows(4)
         .position(|w| w == b"DSDT")
         .expect("DSDT signature missing");
-    let dsdt_len =
-        u32::from_le_bytes(bundle.tables[dsdt_pos + 4..dsdt_pos + 8].try_into().unwrap()) as usize;
+    let dsdt_len = u32::from_le_bytes(
+        bundle.tables[dsdt_pos + 4..dsdt_pos + 8]
+            .try_into()
+            .unwrap(),
+    ) as usize;
     let dsdt = &bundle.tables[dsdt_pos..dsdt_pos + dsdt_len];
     assert_eq!(
         dsdt.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)),
@@ -145,8 +154,16 @@ fn e1000_pci_32bit_bar0_bar2_io_relocation_eeprom_bar32_and_gsi16_routing() {
     );
     // EEPROM word 0x0A has BAR32 (bit 14) + IOSup (bit 13) consistent with 32-bit BAR layout.
     let eeprom = e1000.eeprom();
-    assert_ne!(eeprom[0x0A] & (1 << 14), 0, "EEPROM ICW1 must advertise BAR32=1");
-    assert_ne!(eeprom[0x0A] & (1 << 13), 0, "EEPROM ICW1 must advertise IOSup=1");
+    assert_ne!(
+        eeprom[0x0A] & (1 << 14),
+        0,
+        "EEPROM ICW1 must advertise BAR32=1"
+    );
+    assert_ne!(
+        eeprom[0x0A] & (1 << 13),
+        0,
+        "EEPROM ICW1 must advertise IOSup=1"
+    );
     assert_eq!(
         eeprom.iter().fold(0u16, |acc, &w| acc.wrapping_add(w)),
         E1000_EEPROM_CHECKSUM
@@ -154,7 +171,10 @@ fn e1000_pci_32bit_bar0_bar2_io_relocation_eeprom_bar32_and_gsi16_routing() {
 
     // 2. Intel 8254x Table 4-2 layout: BAR0 = 128 KiB 32-bit MMIO, BAR1 = Flash (0),
     //    BAR2 @ 0x18 = 8-byte I/O space (size probe 0xFFFF_FFF9).
-    assert_eq!(pci.read_ecam(ecam_off(5, 0x10), 4), VIRTUAL_E1000_BAR0_GPA as u32);
+    assert_eq!(
+        pci.read_ecam(ecam_off(5, 0x10), 4),
+        VIRTUAL_E1000_BAR0_GPA as u32
+    );
     assert_eq!(pci.read_ecam(ecam_off(5, 0x14), 4), 0);
     assert_eq!(
         pci.read_ecam(ecam_off(5, 0x18), 4),
@@ -216,11 +236,7 @@ fn e1000_pci_32bit_bar0_bar2_io_relocation_eeprom_bar32_and_gsi16_routing() {
     assert_eq!(ioapic.eoi(0x52).map(|d| d.vector), Some(0x52));
 
     // INTX_DISABLE clears the IOAPIC line while keeping PCI Status bit 3 set.
-    pci.write_ecam(
-        ecam_off(5, 0x04),
-        2,
-        u32::from(cmd | PCI_CMD_INTX_DISABLE),
-    );
+    pci.write_ecam(ecam_off(5, 0x04), 2, u32::from(cmd | PCI_CMD_INTX_DISABLE));
     let lvl_dis = pci.recompute_e1000_irq(true);
     assert!(!lvl_dis);
     assert_eq!(pci.read_ecam(ecam_off(5, 0x06), 2) & 0x0008, 0x0008);
@@ -284,7 +300,10 @@ fn xhci_pci_device_config_sbrn_bar0_relocation_and_gsi10_msi_routing() {
     let u1 = pci.recompute_xhci_irq(true, true);
     assert!(u1.ioapic_level && u1.msi.is_none());
     assert_eq!(pci.read_ecam(ecam_off(4, 0x06), 2) & 0x0008, 0x0008);
-    assert_eq!(ioapic.set_irq(10, u1.ioapic_level).map(|d| d.vector), Some(0x4A));
+    assert_eq!(
+        ioapic.set_irq(10, u1.ioapic_level).map(|d| d.vector),
+        Some(0x4A)
+    );
     // EOI while asserted retriggers level-triggered GSI 10.
     assert_eq!(ioapic.eoi(0x4A).map(|d| d.vector), Some(0x4A));
 
@@ -341,13 +360,19 @@ fn nvme_64bit_bar0_sizing_high_aperture_relocation_and_mem_enable_gating_both_pa
 
     // 3. Relocate upper 32 bits into the 64-bit high PCI MMIO aperture via CFC!
     let high_gpa = cfg.pci_mmio64_start + 0x0100_0000; // 0x4_0100_0000
-    assert!(high_gpa >= cfg.pci_mmio64_start && high_gpa + VIRTUAL_NVME_BAR0_SIZE - 1 <= cfg.pci_mmio64_end);
+    assert!(
+        high_gpa >= cfg.pci_mmio64_start
+            && high_gpa + VIRTUAL_NVME_BAR0_SIZE - 1 <= cfg.pci_mmio64_end
+    );
     pci.write_cf8(cf8_addr(3, 0x10));
     pci.write_cfc(0, 4, high_gpa as u32);
     pci.write_cf8(cf8_addr(3, 0x14));
     pci.write_cfc(0, 4, (high_gpa >> 32) as u32);
     assert_eq!(pci.nvme_bar(), high_gpa);
-    assert_eq!(pci.read_ecam(ecam_off(3, 0x10), 4), (high_gpa as u32) | 0x04);
+    assert_eq!(
+        pci.read_ecam(ecam_off(3, 0x10), 4),
+        (high_gpa as u32) | 0x04
+    );
     assert_eq!(pci.read_ecam(ecam_off(3, 0x14), 4), (high_gpa >> 32) as u32);
 
     // Verify sizing upper half alone disables decode until restored.
@@ -394,9 +419,15 @@ fn pci_capability_ids_pointers_and_ro_bits_resist_subword_writes_on_ecam_and_cfc
     let mut pci = VirtualPciBus::new();
 
     // Verify Capabilities List bit in Status & CapPtr -> MSI cap at 0x40.
-    assert_ne!(pci.read_ecam(ecam_off(3, 0x06), 2) & u32::from(PCI_STATUS_CAP_LIST), 0);
+    assert_ne!(
+        pci.read_ecam(ecam_off(3, 0x06), 2) & u32::from(PCI_STATUS_CAP_LIST),
+        0
+    );
     assert_eq!(pci.read_ecam(ecam_off(3, 0x34), 1), NVME_MSI_CAP_OFF as u32);
-    assert_eq!(pci.read_ecam(ecam_off(3, 0x40), 1), u32::from(PCI_CAP_ID_MSI));
+    assert_eq!(
+        pci.read_ecam(ecam_off(3, 0x40), 1),
+        u32::from(PCI_CAP_ID_MSI)
+    );
     assert_eq!(pci.read_ecam(ecam_off(3, 0x41), 1), 0x00);
 
     // Attempt 8-bit, 16-bit, and 32-bit overwrites via ECAM.
@@ -412,10 +443,16 @@ fn pci_capability_ids_pointers_and_ro_bits_resist_subword_writes_on_ecam_and_cfc
     pci.write_ecam(ecam_off(3, 0x54), 4, 0xFFFF_FFFF);
     pci.write_ecam(ecam_off(3, 0x44), 4, 0xFEE0_0003);
 
-    assert_eq!(pci.read_ecam(ecam_off(3, 0x06), 2), u32::from(PCI_STATUS_CAP_LIST));
+    assert_eq!(
+        pci.read_ecam(ecam_off(3, 0x06), 2),
+        u32::from(PCI_STATUS_CAP_LIST)
+    );
     assert_eq!(pci.read_ecam(ecam_off(3, 0x34), 1), NVME_MSI_CAP_OFF as u32);
     assert_eq!(pci.read_ecam(ecam_off(3, 0x3D), 1), 1);
-    assert_eq!(pci.read_ecam(ecam_off(3, 0x40), 1), u32::from(PCI_CAP_ID_MSI));
+    assert_eq!(
+        pci.read_ecam(ecam_off(3, 0x40), 1),
+        u32::from(PCI_CAP_ID_MSI)
+    );
     assert_eq!(pci.read_ecam(ecam_off(3, 0x41), 1), 0x00);
     // Message Control MUST keep bits 7 & 8 set, MME clamped to 0, and enable=1!
     assert_eq!(pci.read_ecam(ecam_off(3, 0x42), 2), 0x0181);
@@ -449,7 +486,10 @@ fn nvme_irq_routing_handles_level_eoi_retrigger_msi_mask_latch_and_mode_switches
         0x0008,
         "PCI Status Interrupt Status bit 3 must reflect asserted INTx"
     );
-    assert_eq!(ioapic.set_irq(11, u1.ioapic_level).map(|d| d.vector), Some(0x4B));
+    assert_eq!(
+        ioapic.set_irq(11, u1.ioapic_level).map(|d| d.vector),
+        Some(0x4B)
+    );
     // Guest EOI before acknowledging CQ head -> line still asserted -> immediate retrigger!
     assert_eq!(ioapic.eoi(0x4B).map(|d| d.vector), Some(0x4B));
 
@@ -473,7 +513,10 @@ fn nvme_irq_routing_handles_level_eoi_retrigger_msi_mask_latch_and_mode_switches
     pci.write_cfc(0, 2, u32::from(cmd & !PCI_CMD_INTX_DISABLE));
     let u_re = pci.recompute_nvme_irq(true, false);
     assert!(u_re.ioapic_level);
-    assert_eq!(ioapic.set_irq(11, u_re.ioapic_level).map(|d| d.vector), Some(0x4B));
+    assert_eq!(
+        ioapic.set_irq(11, u_re.ioapic_level).map(|d| d.vector),
+        Some(0x4B)
+    );
 
     // 3. Mode switch INTx -> MSI with work ALREADY pending!
     // Program MSI destination=APIC 0, physical, vector=0x62, masked=0, enable=1.
@@ -509,7 +552,11 @@ fn nvme_irq_routing_handles_level_eoi_retrigger_msi_mask_latch_and_mode_switches
     pci.write_ecam(ecam_off(3, 0x50), 4, 1); // mask vector 0
     let m1 = pci.recompute_nvme_irq(true, true);
     assert!(m1.msi.is_none());
-    assert_eq!(pci.read_ecam(ecam_off(3, 0x54), 4), 1, "Pending bit must latch");
+    assert_eq!(
+        pci.read_ecam(ecam_off(3, 0x54), 4),
+        1,
+        "Pending bit must latch"
+    );
     let m2 = pci.recompute_nvme_irq(true, true); // second completion while masked
     assert!(m2.msi.is_none());
     assert_eq!(pci.read_ecam(ecam_off(3, 0x54), 4), 1);
@@ -541,7 +588,10 @@ fn nvme_irq_routing_handles_level_eoi_retrigger_msi_mask_latch_and_mode_switches
     let u_back = pci.recompute_nvme_irq(true, false);
     assert!(u_back.ioapic_level && u_back.msi.is_none());
     assert_eq!(pci.read_ecam(ecam_off(3, 0x54), 4), 0);
-    assert_eq!(ioapic.set_irq(11, u_back.ioapic_level).map(|d| d.vector), Some(0x4B));
+    assert_eq!(
+        ioapic.set_irq(11, u_back.ioapic_level).map(|d| d.vector),
+        Some(0x4B)
+    );
     // Clean up CQ ack -> deasserts GSI 11 -> EOI does not retrigger.
     let u_done = pci.recompute_nvme_irq(false, false);
     assert!(!u_done.ioapic_level);
@@ -557,7 +607,11 @@ fn nvme_irq_routing_handles_level_eoi_retrigger_msi_mask_latch_and_mode_switches
     // Reset controller (`CSTS.RDY -> 0`, logical_asserted -> false):
     let u_rst = pci.recompute_nvme_irq(false, false);
     assert!(!u_rst.ioapic_level && u_rst.msi.is_none());
-    assert_eq!(pci.read_ecam(ecam_off(3, 0x54), 4), 0, "reset must clear MSI pending latch");
+    assert_eq!(
+        pci.read_ecam(ecam_off(3, 0x54), 4),
+        0,
+        "reset must clear MSI pending latch"
+    );
     // Unmasking after reset must NOT fire a stale MSI!
     pci.write_ecam(ecam_off(3, 0x50), 4, 0);
     assert!(pci.recompute_nvme_irq(false, false).msi.is_none());
@@ -662,10 +716,26 @@ fn combined_nvme_and_pci_handles_two_entry_cq_msi_resume_polled_cq_reset_and_sqe
     pci.write_ecam(ecam_off(3, 0x42), 2, 0x0001);
 
     // Enable controller with 16-entry Admin SQ/CQ.
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x24, (15 << 16) | 15, &mut mem, &mut disk).msi.is_none());
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x28, ASQ as u32, &mut mem, &mut disk).msi.is_none());
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x30, ACQ as u32, &mut mem, &mut disk).msi.is_none());
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 1, &mut mem, &mut disk).msi.is_none());
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x24, (15 << 16) | 15, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x28, ASQ as u32, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x30, ACQ as u32, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x14, 1, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
 
     // Admin setup:
     //  slot 0: Create CQ4 with PC=0 -> MUST fail with Invalid Field (0x0002).
@@ -676,10 +746,19 @@ fn combined_nvme_and_pci_handles_two_entry_cq_msi_resume_polled_cq_reset_and_sqe
     //  slot 5: Create SQ3 (16 entries, CQ2, PC=1).
     mem.write_gpa(ASQ, &make_sqe(0x05, 1, 0, 0x4000, (3 << 16) | 4, 0));
     mem.write_gpa(ASQ + 64, &make_sqe(0x05, 2, 0, CQ3, (1 << 16) | 3, 3));
-    mem.write_gpa(ASQ + 128, &make_sqe(0x01, 3, 0, SQ1, (15 << 16) | 1, (3 << 16) | 1));
-    mem.write_gpa(ASQ + 192, &make_sqe(0x01, 4, 0, SQ2, (15 << 16) | 2, (3 << 16) | 1));
+    mem.write_gpa(
+        ASQ + 128,
+        &make_sqe(0x01, 3, 0, SQ1, (15 << 16) | 1, (3 << 16) | 1),
+    );
+    mem.write_gpa(
+        ASQ + 192,
+        &make_sqe(0x01, 4, 0, SQ2, (15 << 16) | 2, (3 << 16) | 1),
+    );
     mem.write_gpa(ASQ + 256, &make_sqe(0x05, 5, 0, CQ2, (3 << 16) | 2, 1));
-    mem.write_gpa(ASQ + 320, &make_sqe(0x01, 6, 0, SQ3, (15 << 16) | 3, (2 << 16) | 1));
+    mem.write_gpa(
+        ASQ + 320,
+        &make_sqe(0x01, 6, 0, SQ3, (15 << 16) | 3, (2 << 16) | 1),
+    );
 
     let u_admin = pci.nvme_mmio_write32(&mut nvme, 0x1000, 6, &mut mem, &mut disk);
     assert_eq!(u_admin.msi.map(|m| m.vector), Some(0x53));
@@ -688,7 +767,11 @@ fn combined_nvme_and_pci_handles_two_entry_cq_msi_resume_polled_cq_reset_and_sqe
         assert_eq!(read_cqe_status_cid(&mem, ACQ, slot).1, 0);
     }
     // Acknowledge Admin CQ -> irq drops cleanly.
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x1004, 6, &mut mem, &mut disk).msi.is_none());
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x1004, 6, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
     assert!(!nvme.irq_asserted());
 
     // 1. Shared 2-entry CQ3 backpressure with MSI 0x53:
@@ -704,7 +787,10 @@ fn combined_nvme_and_pci_handles_two_entry_cq_msi_resume_polled_cq_reset_and_sqe
 
     // SQ2 doorbell while CQ3 is full -> blocked; NO backend write and NO duplicate MSI!
     let u_sq2 = pci.nvme_mmio_write32(&mut nvme, 0x1010, 1, &mut mem, &mut disk);
-    assert!(u_sq2.msi.is_none(), "blocked SQ doorbell must not emit a duplicate MSI");
+    assert!(
+        u_sq2.msi.is_none(),
+        "blocked SQ doorbell must not emit a duplicate MSI"
+    );
     assert_eq!(disk.writes, [10]);
 
     // CQ3 head doorbell (0x101C = 1) frees 1 slot -> immediately drains SQ2 (LBA 20) and MUST
@@ -725,7 +811,11 @@ fn combined_nvme_and_pci_handles_two_entry_cq_msi_resume_polled_cq_reset_and_sqe
     assert_eq!(u64_hi.msi.map(|m| m.vector), Some(0x53));
 
     // Ack final CQ3 entry -> empty.
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x101C, 1, &mut mem, &mut disk).msi.is_none());
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x101C, 1, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
     assert!(!nvme.irq_asserted());
 
     // 2. Polled CQ2 (IEN = 0): SQ3 writes LBA 30 -> completes cleanly with ZERO MSI/INTx!
@@ -749,24 +839,43 @@ fn combined_nvme_and_pci_handles_two_entry_cq_msi_resume_polled_cq_reset_and_sqe
     );
     assert!(nvme.irq_asserted());
     // Reset controller (CC.EN = 0) and re-enable (CC.EN = 1) without acknowledging CQ3:
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 0, &mut mem, &mut disk).msi.is_none());
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x14, 0, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
     assert!(!nvme.irq_asserted() && !nvme.irq_pending);
     let u_reen = pci.nvme_mmio_write32(&mut nvme, 0x14, 1, &mut mem, &mut disk);
     assert_eq!(nvme.read32(0x1C), 1);
     assert!(!nvme.irq_asserted());
-    assert!(u_reen.msi.is_none(), "CC.EN re-enable must not emit a stale MSI");
+    assert!(
+        u_reen.msi.is_none(),
+        "CC.EN re-enable must not emit a stale MSI"
+    );
 
     // 3b. Controller reset (`CC.EN: 1 -> 0`, NVMe 1.4c §7.3) clears `INTMS` to 0 while retaining
     //     `AQA`/`ASQ`/`ACQ` AND retaining PCI MSI Per-Vector Masking state; first post-reset
     //     Identify Controller (CID 101) must immediately fire MSI 0x53 when PCI MSI is unmasked.
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x0C, 1, &mut mem, &mut disk).msi.is_none());
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x0C, 1, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
     assert_eq!(nvme.read32(0x0C), 1);
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 0, &mut mem, &mut disk).msi.is_none());
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x14, 0, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
     assert_eq!(nvme.read32(0x0C), 0, "controller reset must clear INTMS");
     assert_eq!(nvme.read32(0x24), (15 << 16) | 15, "AQA must survive reset");
     assert_eq!(nvme.read32(0x28), ASQ as u32, "ASQ must survive reset");
     assert_eq!(nvme.read32(0x30), ACQ as u32, "ACQ must survive reset");
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 0x0046_0001, &mut mem, &mut disk).msi.is_none());
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x14, 0x0046_0001, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
     mem.write_gpa(ASQ, &make_sqe(0x06, 101, 0, 0x4000, 1, 0));
     let u_post_reset = pci.nvme_mmio_write32(&mut nvme, 0x1000, 1, &mut mem, &mut disk);
     assert_eq!(read_cqe_status_cid(&mem, ACQ, 0), (101, 0));
@@ -775,25 +884,53 @@ fn combined_nvme_and_pci_handles_two_entry_cq_msi_resume_polled_cq_reset_and_sqe
         Some(0x53),
         "first post-reset Identify must deliver MSI 0x53 because INTMS reset to 0"
     );
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x1004, 1, &mut mem, &mut disk).msi.is_none());
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x1004, 1, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
 
     // PCI MSI mask belongs to PCI config state and MUST survive an NVMe controller reset.
     pci.write_ecam(ecam_off(3, 0x50), 4, 1); // mask PCI MSI vector 0
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 0, &mut mem, &mut disk).msi.is_none());
-    assert_eq!(pci.read_ecam(ecam_off(3, 0x50), 4), 1, "PCI MSI mask must survive CC.EN reset");
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x14, 0x0046_0001, &mut mem, &mut disk).msi.is_none());
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x14, 0, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
+    assert_eq!(
+        pci.read_ecam(ecam_off(3, 0x50), 4),
+        1,
+        "PCI MSI mask must survive CC.EN reset"
+    );
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x14, 0x0046_0001, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
     mem.write_gpa(ASQ, &make_sqe(0x06, 102, 0, 0x4000, 1, 0));
     let u_masked = pci.nvme_mmio_write32(&mut nvme, 0x1000, 1, &mut mem, &mut disk);
     assert!(u_masked.msi.is_none());
-    assert_eq!(pci.read_ecam(ecam_off(3, 0x54), 4), 1, "masked MSI must latch pending");
+    assert_eq!(
+        pci.read_ecam(ecam_off(3, 0x54), 4),
+        1,
+        "masked MSI must latch pending"
+    );
     pci.write_ecam(ecam_off(3, 0x50), 4, 0); // unmask PCI MSI
     let u_unmasked = pci.recompute_nvme_irq(nvme.irq_asserted(), false);
     assert_eq!(u_unmasked.msi.map(|m| m.vector), Some(0x53));
-    assert!(pci.nvme_mmio_write32(&mut nvme, 0x1004, 1, &mut mem, &mut disk).msi.is_none());
+    assert!(
+        pci.nvme_mmio_write32(&mut nvme, 0x1004, 1, &mut mem, &mut disk)
+            .msi
+            .is_none()
+    );
 
     // 4. Failed SQE read sets CSTS.CFS (`0x02`) instead of silently stalling.
     mem.deny_read = ASQ..ASQ + 128;
     let u_fault = pci.nvme_mmio_write32(&mut nvme, 0x1000, 2, &mut mem, &mut disk);
-    assert_eq!(nvme.read32(0x1C) & 0x02, 0x02, "failed SQE read must set CSTS.CFS");
+    assert_eq!(
+        nvme.read32(0x1C) & 0x02,
+        0x02,
+        "failed SQE read must set CSTS.CFS"
+    );
     assert!(u_fault.msi.is_none());
 }

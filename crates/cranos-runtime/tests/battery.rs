@@ -3,7 +3,6 @@ use cranos_runtime::battery::{Battery, Flow, Registers, Supply, Watch, describe,
 
 const START: u64 = 0xFE50_0100;
 
-/// The length of a package or of a field.
 fn length(value: usize) -> Vec<u8> {
     match value {
         0..0x40 => vec![value as u8],
@@ -13,14 +12,25 @@ fn length(value: usize) -> Vec<u8> {
 }
 
 fn region(name: &[u8], space: u8, start: u32, len: u16) -> Vec<u8> {
-    [&[0x5B, 0x80][..], name, &[space, 0x0C], &start.to_le_bytes(), &[0x0B], &len.to_le_bytes()].concat()
+    [
+        &[0x5B, 0x80][..],
+        name,
+        &[space, 0x0C],
+        &start.to_le_bytes(),
+        &[0x0B],
+        &len.to_le_bytes(),
+    ]
+    .concat()
 }
 
-/// A name with 0 bytes is a gap.
 fn fields(region: &[u8], list: &[(&str, usize)]) -> Vec<u8> {
     let mut body = [region, &[0x11]].concat();
     for (name, bits) in list {
-        body.extend(if name.is_empty() { &[0][..] } else { name.as_bytes() });
+        body.extend(if name.is_empty() {
+            &[0][..]
+        } else {
+            name.as_bytes()
+        });
         body.extend(length(*bits));
     }
     // The length counts its own bytes.
@@ -62,11 +72,16 @@ fn laptop() -> Vec<u8> {
     ])
 }
 
-/// The memory of the controller. `state` and `rate` are the numbers of `_BST`.
 fn window(bits: u8, state: u32, rate: u32, left: u32) -> Vec<u8> {
     let mut window = vec![0; 0x36];
     window[0x10] = bits;
-    for (at, value) in [(0x16, 5700), (0x1A, 2500), (0x26, state), (0x2A, rate), (0x2E, left)] {
+    for (at, value) in [
+        (0x16, 5700),
+        (0x1A, 2500),
+        (0x26, state),
+        (0x2A, rate),
+        (0x2E, left),
+    ] {
         window[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
     }
     window
@@ -86,7 +101,14 @@ const PRESENT: u8 = 4;
 fn finds_the_registers_by_their_names() {
     let table = laptop();
     let block = find_block([&b"short"[..], &table[..]], &[b"BFC0", b"ADP_"]).unwrap();
-    assert_eq!(block.region, Region { space: Space::Memory, start: START, len: 0x400 });
+    assert_eq!(
+        block.region,
+        Region {
+            space: Space::Memory,
+            start: START,
+            len: 0x400
+        }
+    );
     let at = |name| block.register(name).map(|r| (r.bit, r.bits));
     assert_eq!(at(b"ADP_"), Some((0x80, 1)));
     assert_eq!(at(b"BFC0"), Some((0x1A * 8, 32)));
@@ -98,7 +120,12 @@ fn finds_the_registers_by_their_names() {
 
 #[test]
 fn refuses_a_table_that_it_cannot_use() {
-    let names = |space, len| table(&[region(b"RAM_", space, START as u32, len), fields(b"RAM_", &LAYOUT)]);
+    let names = |space, len| {
+        table(&[
+            region(b"RAM_", space, START as u32, len),
+            fields(b"RAM_", &LAYOUT),
+        ])
+    };
     assert!(Registers::find([&names(0, 0x400)[..]]).is_some());
     // CranOS reads no ports and nothing behind the end of the region.
     assert!(Registers::find([&names(1, 0x400)[..]]).is_none());
@@ -125,20 +152,37 @@ fn refuses_a_table_that_it_cannot_use() {
 fn reads_each_state() {
     let battery = |supply: Supply| supply.battery.unwrap();
     let out = read(PRESENT, 1, 1000, 1250);
-    assert_eq!(out, Supply {
-        plugged: false,
-        battery: Some(Battery { percent: 50, flow: Flow::Out, minutes: Some(75), health_percent: Some(43) }),
-    });
+    assert_eq!(
+        out,
+        Supply {
+            plugged: false,
+            battery: Some(Battery {
+                percent: 50,
+                flow: Flow::Out,
+                minutes: Some(75),
+                health_percent: Some(43)
+            }),
+        }
+    );
     assert_eq!(describe(out), "1:15 left");
     let text = r#"{"plugged":false,"percent":50,"flow":"out","minutes":75,"health_percent":43}"#;
     assert_eq!(json(out), text);
     // The controller counts the current out of the battery below zero.
     assert_eq!(read(PRESENT, 1, 0x1_0000 - 1001, 1250), out);
     let charging = read(PRESENT | PLUGGED, 2, 1000, 1250);
-    assert_eq!((battery(charging).flow, describe(charging).as_str()), (Flow::Charging, "Charging, 1:15 until full"));
+    assert_eq!(
+        (battery(charging).flow, describe(charging).as_str()),
+        (Flow::Charging, "Charging, 1:15 until full")
+    );
     let full = read(PRESENT | PLUGGED, 0, 0, 2500);
-    assert_eq!((battery(full).percent, describe(full).as_str()), (100, "Full"));
-    assert_eq!(describe(read(PRESENT | PLUGGED, 0, 0, 1250)), "Power supply, not charging");
+    assert_eq!(
+        (battery(full).percent, describe(full).as_str()),
+        (100, "Full")
+    );
+    assert_eq!(
+        describe(read(PRESENT | PLUGGED, 0, 0, 1250)),
+        "Power supply, not charging"
+    );
     assert_eq!(describe(read(PRESENT, 1, 0, 1250)), "Runs from the battery");
     // A new battery can have more than its last full charge.
     assert_eq!(battery(read(PRESENT, 1, 10, 2600)).percent, 100);
@@ -146,9 +190,16 @@ fn reads_each_state() {
 
 #[test]
 fn an_unknown_number_is_no_empty_battery() {
-    assert_eq!(read(PLUGGED, 0, 0, 0), Supply { plugged: true, battery: None });
+    assert_eq!(
+        read(PLUGGED, 0, 0, 0),
+        Supply {
+            plugged: true,
+            battery: None
+        }
+    );
     assert_eq!(describe(read(PLUGGED, 0, 0, 0)), "Power supply, no battery");
-    let text = r#"{"plugged":true,"percent":null,"flow":null,"minutes":null,"health_percent":null}"#;
+    let text =
+        r#"{"plugged":true,"percent":null,"flow":null,"minutes":null,"health_percent":null}"#;
     assert_eq!(json(read(PLUGGED, 0, 0, 0)), text);
     assert_eq!(read(PRESENT, 1, 10, 0xFFFF).battery, None);
 }
@@ -157,7 +208,8 @@ fn an_unknown_number_is_no_empty_battery() {
 fn warns_once_for_each_level() {
     let mut watch = Watch::new();
     assert_eq!(watch.supply(), None);
-    let mut warnings = |percent: u32, bits| watch.update(read(bits, 1, 500, percent * 25)).is_some();
+    let mut warnings =
+        |percent: u32, bits| watch.update(read(bits, 1, 500, percent * 25)).is_some();
     assert!(!warnings(11, PRESENT));
     assert!(warnings(10, PRESENT));
     assert!(!warnings(10, PRESENT) && !warnings(6, PRESENT));

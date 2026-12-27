@@ -5,14 +5,11 @@ use cranos_runtime::uefi_mmio::{
 use cranos_runtime::virtual_xhci::VirtualXhci;
 
 struct MockMmioBus {
-    /// Physical RAM pages mapped by `page_map: (va_page -> pa_page)` or identity.
     ram: Vec<u8>,
     mmio_base: u64,
     mmio_regs: Vec<u8>,
     mmio_ops: Vec<UefiMmioOp>,
-    /// Optional explicit VA-page -> PA-page remapping (used to test discontiguous 4 KiB page crossings).
     page_map: Vec<(u64, u64)>,
-    /// Unmapped VA pages that return `None` from `translate_gva`.
     unmapped_va_pages: Vec<u64>,
 }
 
@@ -208,14 +205,26 @@ fn rep_movsd_reads_xhci_xecp_capabilities_into_discontiguous_ram_pages() {
 
     // First 8 bytes landed at PA 0x4FF8..0x5000 (USB 2.0 CapID=2 + "USB ").
     let first8 = bus.read_ram_bytes(0x4FF8, 8);
-    assert_eq!(u32::from_le_bytes(first8[0..4].try_into().unwrap()), xhci.read32(0x20, 0));
+    assert_eq!(
+        u32::from_le_bytes(first8[0..4].try_into().unwrap()),
+        xhci.read32(0x20, 0)
+    );
     assert_eq!(&first8[4..8], b"USB ");
     // Remaining 24 bytes landed at discontiguous PA 0xB000..0xB018 (Port 1 + USB 3.0 cap!).
     let next24 = bus.read_ram_bytes(0xB000, 24);
-    assert_eq!(u32::from_le_bytes(next24[0..4].try_into().unwrap()), xhci.read32(0x28, 0));
-    assert_eq!(u32::from_le_bytes(next24[8..12].try_into().unwrap()), xhci.read32(0x30, 0));
+    assert_eq!(
+        u32::from_le_bytes(next24[0..4].try_into().unwrap()),
+        xhci.read32(0x28, 0)
+    );
+    assert_eq!(
+        u32::from_le_bytes(next24[8..12].try_into().unwrap()),
+        xhci.read32(0x30, 0)
+    );
     assert_eq!(&next24[12..16], b"USB ");
-    assert_eq!(u32::from_le_bytes(next24[16..20].try_into().unwrap()), xhci.read32(0x38, 0));
+    assert_eq!(
+        u32::from_le_bytes(next24[16..20].try_into().unwrap()),
+        xhci.read32(0x38, 0)
+    );
 }
 
 #[test]
@@ -226,18 +235,18 @@ fn rep_movs_supports_all_widths_both_directions_df1_zero_count_and_chunking() {
     // 1. RAM -> MMIO (is_write = true) across B / W (both prefix orders) / D / Q!
     bus.ram[0x1000..0x1010].copy_from_slice(&(0..16u8).map(|i| 0xA0 + i).collect::<Vec<_>>());
     let cases: &[(&[u8], u64, u64, usize)] = &[
-        (&[0xF3, 0xA4], 5, 5, 2),             // REP MOVSB (5 bytes)
-        (&[0x66, 0xF3, 0xA5], 3, 6, 3),       // 66 F3 MOVSW (3 words)
-        (&[0xF3, 0x66, 0xA5], 3, 6, 3),       // F3 66 MOVSW (3 words)
-        (&[0xF3, 0xA5], 2, 8, 2),             // REP MOVSD (2 dwords)
-        (&[0xF3, 0x48, 0xA5], 2, 16, 3),      // REP MOVSQ (2 qwords)
+        (&[0xF3, 0xA4], 5, 5, 2),        // REP MOVSB (5 bytes)
+        (&[0x66, 0xF3, 0xA5], 3, 6, 3),  // 66 F3 MOVSW (3 words)
+        (&[0xF3, 0x66, 0xA5], 3, 6, 3),  // F3 66 MOVSW (3 words)
+        (&[0xF3, 0xA5], 2, 8, 2),        // REP MOVSD (2 dwords)
+        (&[0xF3, 0x48, 0xA5], 2, 16, 3), // REP MOVSQ (2 qwords)
     ];
     for &(insn, count, bytes, expected_len) in cases {
         bus.mmio_regs.fill(0);
         let mut regs = [0u64; 16];
         regs[1] = count;
         regs[6] = 0x1000; // RAM src
-        regs[7] = MMIO;   // MMIO dst
+        regs[7] = MMIO; // MMIO dst
         let ctx = UefiMmioContext {
             long_mode: true,
             gpa: MMIO,
@@ -251,7 +260,10 @@ fn rep_movs_supports_all_widths_both_directions_df1_zero_count_and_chunking() {
         assert_eq!(regs[1], 0);
         assert_eq!(regs[6], 0x1000 + bytes);
         assert_eq!(regs[7], MMIO + bytes);
-        assert_eq!(&bus.mmio_regs[..bytes as usize], &bus.ram[0x1000..0x1000 + bytes as usize]);
+        assert_eq!(
+            &bus.mmio_regs[..bytes as usize],
+            &bus.ram[0x1000..0x1000 + bytes as usize]
+        );
     }
 
     // 2. DF = 1 (reverse direction) MMIO -> RAM copy of 3 dwords from MMIO+0x18 down to MMIO+0x10.
@@ -269,7 +281,10 @@ fn rep_movs_supports_all_widths_both_directions_df1_zero_count_and_chunking() {
         rflags: 1 << 10, // DF = 1
         ..UefiMmioContext::default()
     };
-    assert_eq!(emulate_uefi_mmio(&pad15(&[0xF3, 0xA5]), &ctx_df, &mut regs, &mut bus), Some(2));
+    assert_eq!(
+        emulate_uefi_mmio(&pad15(&[0xF3, 0xA5]), &ctx_df, &mut regs, &mut bus),
+        Some(2)
+    );
     assert_eq!(regs[1], 0);
     assert_eq!(regs[6], MMIO + 0x0C);
     assert_eq!(regs[7], 0x1FFC);
@@ -287,13 +302,16 @@ fn rep_movs_supports_all_widths_both_directions_df1_zero_count_and_chunking() {
         is_write: false,
         ..UefiMmioContext::default()
     };
-    assert_eq!(emulate_uefi_mmio(&pad15(&[0xF3, 0xA5]), &ctx0, &mut regs0, &mut bus), Some(2));
+    assert_eq!(
+        emulate_uefi_mmio(&pad15(&[0xF3, 0xA5]), &ctx0, &mut regs0, &mut bus),
+        Some(2)
+    );
     assert!(bus.mmio_ops.is_empty());
 
     // 4. Chunking past MAX_REP_MMIO_CHUNK (1024): RCX = 1500 executes 1024 -> returns Some(0),
     //    then resumes at updated RSI/RDI/RCX and completes remaining 476 -> returns Some(2)!
-    for i in 0..1500usize {
-        bus.mmio_regs[i] = (i & 0xFF) as u8;
+    for (i, slot) in bus.mmio_regs[..1500].iter_mut().enumerate() {
+        *slot = (i & 0xFF) as u8;
     }
     let mut regs_big = [0u64; 16];
     regs_big[1] = 1500;
@@ -364,7 +382,12 @@ fn rep_movs_supports_all_widths_both_directions_df1_zero_count_and_chunking() {
     regs_split[6] = MMIO;
     regs_split[7] = 0x1FFA;
     assert_eq!(
-        emulate_uefi_mmio(&pad15(&[0xF3, 0xA5]), &ctx0, &mut regs_split, &mut bus_split),
+        emulate_uefi_mmio(
+            &pad15(&[0xF3, 0xA5]),
+            &ctx0,
+            &mut regs_split,
+            &mut bus_split
+        ),
         Some(0)
     );
     assert_eq!(regs_split[1], 1, "second element must remain pending");
@@ -398,7 +421,12 @@ fn rep_movs_supports_all_widths_both_directions_df1_zero_count_and_chunking() {
         ..UefiMmioContext::default()
     };
     assert_eq!(
-        emulate_uefi_mmio(&pad15(&[0xF3, 0xA5]), &ctx_w, &mut regs_split_w, &mut bus_split_w),
+        emulate_uefi_mmio(
+            &pad15(&[0xF3, 0xA5]),
+            &ctx_w,
+            &mut regs_split_w,
+            &mut bus_split_w
+        ),
         Some(0)
     );
     assert_eq!(regs_split_w[1], 1);
@@ -423,7 +451,10 @@ fn lods_stos_real_mode_and_scalar_mmio_instructions_remain_exact() {
         gpa: MMIO,
         ..UefiMmioContext::default()
     };
-    assert_eq!(emulate_uefi_mmio(&pad15(&[0xAD]), &ctx, &mut regs, &mut bus), Some(1));
+    assert_eq!(
+        emulate_uefi_mmio(&pad15(&[0xAD]), &ctx, &mut regs, &mut bus),
+        Some(1)
+    );
     assert_eq!(regs[0], 0xDEAD_BEEF);
     assert_eq!(regs[6], MMIO + 4);
 
@@ -450,7 +481,10 @@ fn lods_stos_real_mode_and_scalar_mmio_instructions_remain_exact() {
         es_base: MMIO,
         ..UefiMmioContext::default()
     };
-    assert_eq!(emulate_uefi_mmio(&pad15(&[0xF3, 0xAB]), &ctx16, &mut regs16, &mut bus), Some(2));
+    assert_eq!(
+        emulate_uefi_mmio(&pad15(&[0xF3, 0xAB]), &ctx16, &mut regs16, &mut bus),
+        Some(2)
+    );
     assert_eq!(regs16[1], 0xFFFF_0000_0000_0000);
     assert_eq!(regs16[7], 0xAAAA_0000_0000_0026);
     assert_eq!(&bus.mmio_regs[0x20..0x26], &[0x5A; 6]);

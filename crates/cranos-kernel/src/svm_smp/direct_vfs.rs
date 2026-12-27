@@ -18,17 +18,13 @@ use crate::svm::{DecodedVfsHypercall, decode_vfs_ro_hypercall, write_vfs_ro_repl
 use crate::vfs_ro::{VfsReply, VfsRpcDispatch, prepare_rpc_v2};
 
 pub(super) enum Direct {
-    /// The result of the hypercall.
     Done(u64),
-    /// The desktop core has the request now.
     Desktop,
-    /// The guest ends.
     Ended,
 }
 
 static ENDS: [AtomicU64; DirectEnd::COUNT] = [const { AtomicU64::new(0) }; DirectEnd::COUNT];
 
-/// How many file requests ended in which way since the start of CranOS.
 pub(crate) fn counts_json() -> alloc::string::String {
     let mut counts = [0u64; DirectEnd::COUNT];
     for (dst, src) in counts.iter_mut().zip(&ENDS) {
@@ -40,19 +36,24 @@ pub(crate) fn counts_json() -> alloc::string::String {
     )
 }
 
-/// Works on the request that `PooledVfsChannel::submit_direct` took.
-///
-/// # Safety
-/// `req` comes from the hypercall of the guest `shared` on this core.
-pub(super) unsafe fn run(slot: usize, ap: usize, shared: &SmpShared<'_>, req: PooledVfsReq) -> Direct {
+// Safety: `req` comes from the hypercall of the guest `shared` on this core.
+pub(super) unsafe fn run(
+    slot: usize,
+    ap: usize,
+    shared: &SmpShared<'_>,
+    req: PooledVfsReq,
+) -> Direct {
     let mut wait = DirectWait::new(now_nanos());
     let mut end = DirectEnd::Late;
     let sent_ticket = Cell::new(None);
     let mut go_on = || {
-        let stopped = shared.is_stopping_or_frozen() || pool::is_worker_draining_fast(ap);
-        let core_needed = pool::needs_worker(unsafe { core::arch::x86_64::_rdtsc() });
-        let disk_needed = disks_have_work(sent_ticket.get());
-        match wait.end(now_nanos(), stopped, core_needed, disk_needed) {
+        if shared.is_stopping_or_frozen() || pool::is_worker_draining_fast(ap) {
+            end = DirectEnd::Stopped;
+            return false;
+        }
+        let core_needed = pool::needs_worker_now();
+        let disk_needed = !core_needed && disks_have_work(sent_ticket.get());
+        match wait.end(now_nanos(), false, core_needed, disk_needed) {
             Some(reason) => {
                 end = reason;
                 false
@@ -62,11 +63,17 @@ pub(super) unsafe fn run(slot: usize, ap: usize, shared: &SmpShared<'_>, req: Po
     };
     let decoded =
         unsafe { decode_vfs_ro_hypercall(req.binding, &shared.mem, req.cr3, req.gva, req.len) };
-    let Some(DecodedVfsHypercall { max_payload, reply_magic, decoded }) = decoded else {
+    let Some(DecodedVfsHypercall {
+        max_payload,
+        reply_magic,
+        decoded,
+    }) = decoded
+    else {
         return finish(slot, shared, u64::MAX);
     };
     let answer = |magic: u32, reply: &VfsReply| {
-        let ret = unsafe { write_vfs_ro_reply(&shared.mem, req.cr3, req.gva, max_payload, magic, reply) };
+        let ret =
+            unsafe { write_vfs_ro_reply(&shared.mem, req.cr3, req.gva, max_payload, magic, reply) };
         finish(slot, shared, ret.unwrap_or(u64::MAX))
     };
     let (out_magic, request) = match decoded {
@@ -75,7 +82,9 @@ pub(super) unsafe fn run(slot: usize, ap: usize, shared: &SmpShared<'_>, req: Po
     };
     let forward = match prepare_rpc_v2(req.binding, request, max_payload) {
         VfsRpcDispatch::Immediate(reply) => return answer(out_magic, &reply),
-        VfsRpcDispatch::Local(_) | VfsRpcDispatch::Later { .. } => return give_back(slot, shared, DirectEnd::Local),
+        VfsRpcDispatch::Local(_) | VfsRpcDispatch::Later { .. } => {
+            return give_back(slot, shared, DirectEnd::Local);
+        }
         VfsRpcDispatch::StorageService(forward) => forward,
     };
     let op = forward.opcode();
@@ -136,7 +145,6 @@ fn finish(slot: usize, shared: &SmpShared<'_>, ret: u64) -> Direct {
     Direct::Done(ret)
 }
 
-/// Nobody sent the request yet. The desktop core does it from the start.
 fn give_back(slot: usize, shared: &SmpShared<'_>, end: DirectEnd) -> Direct {
     count(end);
     let mut channel = shared.pooled_vfs.lock();

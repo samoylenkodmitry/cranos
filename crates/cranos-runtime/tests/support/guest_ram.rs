@@ -1,13 +1,9 @@
-//! Guest RAM with page tables for one 2 MiB range of a program.
-use cranos_runtime::guest_mem::GuestMemTable;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use cranos_runtime::guest_mem::GuestMemTable;
 
 const BYTES: usize = 4 << 20;
-/// The page table root for `cr3`.
 pub const ROOT: u64 = 0x1000;
-/// The start of the range of [`Ram::map`].
 pub const RANGE: u64 = 0x40_0000;
-/// The entry bits `Present | Writable | User`.
 pub const WRITABLE_PAGE: u64 = 0b111;
 
 pub struct Ram(Box<[AtomicU64]>);
@@ -25,7 +21,6 @@ impl Ram {
         self.0[gpa as usize / 8].store(value, Relaxed);
     }
 
-    /// Maps the page at `va` to `gpa` with the entry bits `flags`.
     pub fn map(&self, va: u64, gpa: u64, flags: u64) {
         assert_eq!(va >> 21, RANGE >> 21);
         self.set(0x4000 + (va >> 12 & 0x1FF) * 8, gpa | flags);

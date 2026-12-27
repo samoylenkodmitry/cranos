@@ -1,7 +1,3 @@
-//! Integration parity, 700+ fail-closed adversarial probes, steady-state `(0, 0, 0)` allocation
-//! canary, and paired `--release` ABAB benchmarks for
-//! `cranos_runtime::kernel_audio_acpi_native_hotpath`.
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeMap;

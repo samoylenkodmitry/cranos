@@ -3,9 +3,9 @@ use cranos_runtime::focus_contract::{
     KeyDownDecision, KeyDownInput, KeyRecipient, KeyRecipientTracker, KeyUpDecision,
     MenuClickToken, MenuOwnerId, ModalScope, NotificationClickResult, NotificationId,
     PointerButtonCode, RunId, ShellFocusState, V2WindowEntry, WindowKind, build_v2_dock_tasks,
-    capture_focused_owner_chain, compute_dock_layout, is_last_window, purge_v2_session_windows, put_windows_away,
-    resolve_blocking_modal, resolve_global_bar_app_label, resolve_v2_focus_after_sync,
-    topmost_v2_window, window_group, window_of_session,
+    capture_focused_owner_chain, compute_dock_layout, is_last_window, purge_v2_session_windows,
+    put_windows_away, resolve_blocking_modal, resolve_global_bar_app_label,
+    resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
 };
 
 #[test]
@@ -90,8 +90,20 @@ fn focus_a_to_b_to_a_rejects_stale_menu_click_with_unchanged_menu_rev() {
 #[test]
 fn shortcuts_key_down_recipient_repeat_suppression_and_blur_release() {
     let mut shell = ShellFocusState::new();
-    let native_run = shell.start_run("native_fixture", "Fixture", 1, true, AppCapabilities::default());
-    let guest_run = shell.start_run("linux_app", "Guest App", 1, false, AppCapabilities::default());
+    let native_run = shell.start_run(
+        "native_fixture",
+        "Fixture",
+        1,
+        true,
+        AppCapabilities::default(),
+    );
+    let guest_run = shell.start_run(
+        "linux_app",
+        "Guest App",
+        1,
+        false,
+        AppCapabilities::default(),
+    );
 
     let win_native = shell
         .map_window(
@@ -137,7 +149,10 @@ fn shortcuts_key_down_recipient_repeat_suppression_and_blur_release() {
         KeyDownDecision::DeliverToGuest(win_guest)
     );
     assert!(tracker.is_held(KEY_L));
-    assert_eq!(tracker.on_key_up(KEY_L), KeyUpDecision::DeliverToGuest(win_guest));
+    assert_eq!(
+        tracker.on_key_up(KEY_L),
+        KeyUpDecision::DeliverToGuest(win_guest)
+    );
     assert!(!tracker.is_held(KEY_L));
 
     // 2. PrintScreen with intercept_in_guest=true fires ONCE, suppresses repeat, consumes key-up.
@@ -191,7 +206,10 @@ fn shortcuts_key_down_recipient_repeat_suppression_and_blur_release() {
     // Focus shifts to native while KEY_S is still held -> blur releases KEY_S strictly to guest,
     // and the subsequent physical KeyUp never leaks into win_native.
     let released = tracker.release_for_blur(win_guest);
-    assert_eq!(released, vec![(KEY_S, KeyRecipient::GuestWindow(win_guest))]);
+    assert_eq!(
+        released,
+        vec![(KEY_S, KeyRecipient::GuestWindow(win_guest))]
+    );
     shell.focus_window(win_native);
     assert_eq!(tracker.on_key_up(KEY_S), KeyUpDecision::Swallow);
 
@@ -224,13 +242,22 @@ fn shortcuts_key_down_recipient_repeat_suppression_and_blur_release() {
         matches_focused_menu_shortcut: false,
     };
     let input = press(&tracker, KEY_A, false);
-    assert_eq!(tracker.on_key_down(input, &snap_guest), KeyDownDecision::DeliverToGuest(win_guest));
+    assert_eq!(
+        tracker.on_key_down(input, &snap_guest),
+        KeyDownDecision::DeliverToGuest(win_guest)
+    );
     for _ in 0..2 {
         let input = press(&tracker, KEY_L, true);
-        assert_eq!(tracker.on_key_down(input, &snap_guest), KeyDownDecision::InvokeHostGlobal);
+        assert_eq!(
+            tracker.on_key_down(input, &snap_guest),
+            KeyDownDecision::InvokeHostGlobal
+        );
         tracker.forget_host_keys();
     }
-    assert_eq!(tracker.release_for_blur(win_guest), vec![(KEY_A, KeyRecipient::GuestWindow(win_guest))]);
+    assert_eq!(
+        tracker.release_for_blur(win_guest),
+        vec![(KEY_A, KeyRecipient::GuestWindow(win_guest))]
+    );
 }
 
 #[test]
@@ -240,13 +267,37 @@ fn document_modal_blocks_only_parent_and_popup_is_excluded_from_dock() {
     let run_other = shell.start_run("browser", "Browser", 1, false, AppCapabilities::default());
 
     let doc1 = shell
-        .map_window(run_ed, 0, WindowKind::Normal, ModalScope::None, true, false, None)
+        .map_window(
+            run_ed,
+            0,
+            WindowKind::Normal,
+            ModalScope::None,
+            true,
+            false,
+            None,
+        )
         .unwrap();
     let doc2 = shell
-        .map_window(run_ed, 0, WindowKind::Normal, ModalScope::None, true, false, None)
+        .map_window(
+            run_ed,
+            0,
+            WindowKind::Normal,
+            ModalScope::None,
+            true,
+            false,
+            None,
+        )
         .unwrap();
     let browser = shell
-        .map_window(run_other, 0, WindowKind::Normal, ModalScope::None, true, true, None)
+        .map_window(
+            run_other,
+            0,
+            WindowKind::Normal,
+            ModalScope::None,
+            true,
+            true,
+            None,
+        )
         .unwrap();
 
     // Document-scoped modal on doc1: blocks doc1, leaves doc2 and browser completely usable!
@@ -275,7 +326,15 @@ fn document_modal_blocks_only_parent_and_popup_is_excluded_from_dock() {
 
     // Context menu popup never shows as an independent Dock window.
     let popup = shell
-        .map_window(run_ed, 0, WindowKind::Popup, ModalScope::None, true, true, None)
+        .map_window(
+            run_ed,
+            0,
+            WindowKind::Popup,
+            ModalScope::None,
+            true,
+            true,
+            None,
+        )
         .unwrap();
     let dock_wins = shell.dock_windows_for_app("editor");
     assert!(!dock_wins.contains(&popup));
@@ -343,7 +402,10 @@ fn close_to_tray_preserves_run_and_notification_expires_on_run_exit() {
 
     // Once the run exits, the notification expires (never targets a new run), while Dock launches fresh.
     shell.exit_run(tray_run);
-    assert_eq!(shell.click_notification(notif), NotificationClickResult::Expired);
+    assert_eq!(
+        shell.click_notification(notif),
+        NotificationClickResult::Expired
+    );
     assert_eq!(
         shell.resolve_activation("native_tray_app"),
         ActivationTarget::LaunchFresh
@@ -396,26 +458,52 @@ fn grabbed_popup_outside_click_consumes_press_and_release_before_underlying_coun
     let mut underlying_press_seen = false;
 
     // Click inside grabbed popup dispatches normally and keeps popup open.
-    dispatch_click(&mut gate, &mut popup_grabbing, &mut underlying_press_seen, &mut underlying_button_clicks, true);
+    dispatch_click(
+        &mut gate,
+        &mut popup_grabbing,
+        &mut underlying_press_seen,
+        &mut underlying_button_clicks,
+        true,
+    );
     assert!(popup_grabbing);
     assert_eq!(underlying_button_clicks, 0);
 
     // 1st outside click over underlying native or v2 counter button: dismisses popup and leaves counter at 0!
-    dispatch_click(&mut gate, &mut popup_grabbing, &mut underlying_press_seen, &mut underlying_button_clicks, false);
+    dispatch_click(
+        &mut gate,
+        &mut popup_grabbing,
+        &mut underlying_press_seen,
+        &mut underlying_button_clicks,
+        false,
+    );
     assert!(!popup_grabbing);
     assert!(!underlying_press_seen);
     assert_eq!(underlying_button_clicks, 0);
     assert!(!gate.has_suppressed_buttons());
 
     // 2nd click over the same underlying button: increments counter exactly once!
-    dispatch_click(&mut gate, &mut popup_grabbing, &mut underlying_press_seen, &mut underlying_button_clicks, false);
+    dispatch_click(
+        &mut gate,
+        &mut popup_grabbing,
+        &mut underlying_press_seen,
+        &mut underlying_button_clicks,
+        false,
+    );
     assert_eq!(underlying_button_clicks, 1);
 }
 
 #[test]
 fn global_menu_bar_uses_installed_app_label_not_document_title() {
-    let bar_a = resolve_global_bar_app_label(Some("Editor A"), Some("Shared: desktop"), Some("org.example.editor"));
-    let bar_b = resolve_global_bar_app_label(Some("Viewer B"), Some("Shared: desktop"), Some("org.example.viewer"));
+    let bar_a = resolve_global_bar_app_label(
+        Some("Editor A"),
+        Some("Shared: desktop"),
+        Some("org.example.editor"),
+    );
+    let bar_b = resolve_global_bar_app_label(
+        Some("Viewer B"),
+        Some("Shared: desktop"),
+        Some("org.example.viewer"),
+    );
     assert_eq!(bar_a, "Editor A");
     assert_eq!(bar_b, "Viewer B");
     assert_ne!(bar_a, bar_b);
@@ -425,15 +513,18 @@ fn global_menu_bar_uses_installed_app_label_not_document_title() {
         "Google Chrome"
     );
     assert_eq!(
-        resolve_global_bar_app_label(None, Some("Shared: desktop"), Some("org.keepassxc.KeePassXC")),
+        resolve_global_bar_app_label(
+            None,
+            Some("Shared: desktop"),
+            Some("org.keepassxc.KeePassXC")
+        ),
         "org.keepassxc.KeePassXC"
     );
 }
 
 fn v2_win_scoped(
     id: u64,
-    session_id: u64,
-    run_id: u64,
+    (session_id, run_id): (u64, u64),
     parent: Option<u64>,
     kind: WindowKind,
     modal_scope: ModalScope,
@@ -461,7 +552,7 @@ fn v2_win(
     app: &str,
     title: &str,
 ) -> V2WindowEntry {
-    v2_win_scoped(id, 1, 1, parent, kind, modal_scope, app, title)
+    v2_win_scoped(id, (1, 1), parent, kind, modal_scope, app, title)
 }
 
 #[test]
@@ -472,9 +563,30 @@ fn v2_modal_close_restores_owner_over_later_sibling_and_dock_raises_active_modal
 
     // Owner A mapped, later sibling B mapped above A, then modal M on A is focused.
     let before = vec![
-        v2_win(1000, None, WindowKind::Normal, ModalScope::None, "Editor", "Note 1"),
-        v2_win(1001, None, WindowKind::Normal, ModalScope::None, "Editor", "Note 2"),
-        v2_win(1002, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Save Changes?"),
+        v2_win(
+            1000,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Note 1",
+        ),
+        v2_win(
+            1001,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Note 2",
+        ),
+        v2_win(
+            1002,
+            Some(1000),
+            WindowKind::Dialog,
+            ModalScope::Window(owner),
+            "Editor",
+            "Save Changes?",
+        ),
     ];
 
     // Dock entries cover only ordinary top-level windows (A and B, never modal M).
@@ -483,7 +595,10 @@ fn v2_modal_close_restores_owner_over_later_sibling_and_dock_raises_active_modal
     assert_eq!(tasks[0].host_id, owner);
     assert_eq!(tasks[0].effective_target_id, modal);
     assert!(tasks[0].blocked_by_modal);
-    assert!(tasks[0].focused, "owner Dock task highlights while its modal holds focus");
+    assert!(
+        tasks[0].focused,
+        "owner Dock task highlights while its modal holds focus"
+    );
     assert_eq!(tasks[0].dock_label, "Note 1");
     assert_eq!(tasks[1].host_id, sibling);
     assert_eq!(tasks[1].effective_target_id, sibling);
@@ -519,10 +634,38 @@ fn v2_nested_and_stacked_modals_respect_remaining_modal_and_avoid_background_foc
 
     // Case 1: Two modals stacked on owner A (M1 blocks A, M2 blocks A). Closing M2 must focus M1.
     let stacked = vec![
-        v2_win(1000, None, WindowKind::Normal, ModalScope::None, "Editor", "Draft"),
-        v2_win(1001, None, WindowKind::Normal, ModalScope::None, "Calc", "Calculator"),
-        v2_win(1002, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Find"),
-        v2_win(1003, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Confirm"),
+        v2_win(
+            1000,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Draft",
+        ),
+        v2_win(
+            1001,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Calc",
+            "Calculator",
+        ),
+        v2_win(
+            1002,
+            Some(1000),
+            WindowKind::Dialog,
+            ModalScope::Window(owner),
+            "Editor",
+            "Find",
+        ),
+        v2_win(
+            1003,
+            Some(1000),
+            WindowKind::Dialog,
+            ModalScope::Window(owner),
+            "Editor",
+            "Confirm",
+        ),
     ];
     let chain_m2 = capture_focused_owner_chain(&stacked, Some(modal2));
     assert_eq!(chain_m2, vec![owner]);
@@ -535,10 +678,38 @@ fn v2_nested_and_stacked_modals_respect_remaining_modal_and_avoid_background_foc
 
     // Case 2: Nested modal M2 -> M1 -> A; both M2 and M1 unmap in one tick -> restores nearest surviving owner A.
     let nested = vec![
-        v2_win(1000, None, WindowKind::Normal, ModalScope::None, "Editor", "Draft"),
-        v2_win(1001, None, WindowKind::Normal, ModalScope::None, "Calc", "Calculator"),
-        v2_win(1002, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Prefs"),
-        v2_win(1003, Some(1002), WindowKind::Dialog, ModalScope::Window(modal1), "Editor", "Confirm"),
+        v2_win(
+            1000,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Draft",
+        ),
+        v2_win(
+            1001,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Calc",
+            "Calculator",
+        ),
+        v2_win(
+            1002,
+            Some(1000),
+            WindowKind::Dialog,
+            ModalScope::Window(owner),
+            "Editor",
+            "Prefs",
+        ),
+        v2_win(
+            1003,
+            Some(1002),
+            WindowKind::Dialog,
+            ModalScope::Window(modal1),
+            "Editor",
+            "Confirm",
+        ),
     ];
     assert_eq!(resolve_blocking_modal(&nested, owner), modal2);
     let chain_nested = capture_focused_owner_chain(&nested, Some(modal2));
@@ -551,9 +722,30 @@ fn v2_nested_and_stacked_modals_respect_remaining_modal_and_avoid_background_foc
 
     // Case 3: Background modal M1 closes while sibling B is focused -> ZERO focus theft!
     let bg_before = vec![
-        v2_win(1000, None, WindowKind::Normal, ModalScope::None, "Editor", "Draft"),
-        v2_win(1002, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Prefs"),
-        v2_win(1001, None, WindowKind::Normal, ModalScope::None, "Calc", "Calculator"),
+        v2_win(
+            1000,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Draft",
+        ),
+        v2_win(
+            1002,
+            Some(1000),
+            WindowKind::Dialog,
+            ModalScope::Window(owner),
+            "Editor",
+            "Prefs",
+        ),
+        v2_win(
+            1001,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Calc",
+            "Calculator",
+        ),
     ];
     let chain_sib = capture_focused_owner_chain(&bg_before, Some(sibling));
     let bg_after = vec![bg_before[0].clone(), bg_before[2].clone()];
@@ -565,8 +757,22 @@ fn v2_nested_and_stacked_modals_respect_remaining_modal_and_avoid_background_foc
 
     // Case 4: Closing sibling B while only blocked owner A + modal M1 remain redirects to M1.
     let only_owner_and_modal = vec![
-        v2_win(1002, Some(1000), WindowKind::Dialog, ModalScope::Window(owner), "Editor", "Prefs"),
-        v2_win(1000, None, WindowKind::Normal, ModalScope::None, "Editor", "Draft"),
+        v2_win(
+            1002,
+            Some(1000),
+            WindowKind::Dialog,
+            ModalScope::Window(owner),
+            "Editor",
+            "Prefs",
+        ),
+        v2_win(
+            1000,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Draft",
+        ),
     ];
     assert_eq!(
         resolve_v2_focus_after_sync(&only_owner_and_modal, Some(sibling), &[], &[]),
@@ -596,7 +802,12 @@ fn v2_nested_and_stacked_modals_respect_remaining_modal_and_avoid_background_foc
 #[test]
 fn dock_layout_keeps_one_place_for_the_overflow_list() {
     let shown = |p: cranos_runtime::focus_contract::DockLayoutPlan| {
-        (p.vis_kept, p.vis_dynamic_apps, p.vis_running_native, p.vis_v2_tasks)
+        (
+            p.vis_kept,
+            p.vis_dynamic_apps,
+            p.vis_running_native,
+            p.vis_v2_tasks,
+        )
     };
     // Everything fits, also when the dock is exactly full.
     assert_eq!(shown(compute_dock_layout(17, 3, 7, 2, 0)), (3, 7, 2, 0));
@@ -624,9 +835,30 @@ fn foreground_modal_close_with_concurrent_background_or_owner_modal_map() {
     let m4 = HostWindowId(4);
 
     let before = [
-        v2_win(1, None, WindowKind::Normal, ModalScope::None, "Editor", "Doc A"),
-        v2_win(2, None, WindowKind::Normal, ModalScope::None, "Editor", "Doc B"),
-        v2_win(3, Some(1), WindowKind::Dialog, ModalScope::Window(a), "Editor", "Dialog 3"),
+        v2_win(
+            1,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Doc A",
+        ),
+        v2_win(
+            2,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Doc B",
+        ),
+        v2_win(
+            3,
+            Some(1),
+            WindowKind::Dialog,
+            ModalScope::Window(a),
+            "Editor",
+            "Dialog 3",
+        ),
     ];
     let chain = capture_focused_owner_chain(&before, Some(m3));
     assert_eq!(chain, vec![a]);
@@ -636,7 +868,14 @@ fn foreground_modal_close_with_concurrent_background_or_owner_modal_map() {
     let after_bg_modal = [
         before[0].clone(),
         before[1].clone(),
-        v2_win(4, Some(2), WindowKind::Dialog, ModalScope::Window(b), "Editor", "Dialog 4"),
+        v2_win(
+            4,
+            Some(2),
+            WindowKind::Dialog,
+            ModalScope::Window(b),
+            "Editor",
+            "Dialog 4",
+        ),
     ];
     assert_eq!(
         resolve_v2_focus_after_sync(&after_bg_modal, Some(m3), &chain, &[m4]),
@@ -648,7 +887,14 @@ fn foreground_modal_close_with_concurrent_background_or_owner_modal_map() {
     let after_owner_modal = [
         before[0].clone(),
         before[1].clone(),
-        v2_win(4, Some(1), WindowKind::Dialog, ModalScope::Window(a), "Editor", "Dialog 4"),
+        v2_win(
+            4,
+            Some(1),
+            WindowKind::Dialog,
+            ModalScope::Window(a),
+            "Editor",
+            "Dialog 4",
+        ),
     ];
     assert_eq!(
         resolve_v2_focus_after_sync(&after_owner_modal, Some(m3), &chain, &[m4]),
@@ -668,12 +914,60 @@ fn run_scoped_modal_isolates_guests_and_handles_stacked_run_modals() {
     // Guest 10 has run 1 (windows A1, A2, run-modals M1 & M2) and run 2 (`other_run`).
     // Guest 20 also has run 1 (`other_guest`) — same launch_id=1 in a different guest session!
     let windows = [
-        v2_win_scoped(1000, 10, 1, None, WindowKind::Normal, ModalScope::None, "Editor", "Doc 1"),
-        v2_win_scoped(1001, 10, 1, None, WindowKind::Normal, ModalScope::None, "Editor", "Doc 2"),
-        v2_win_scoped(1002, 10, 2, None, WindowKind::Normal, ModalScope::None, "Calc", "Calc"),
-        v2_win_scoped(1003, 20, 1, None, WindowKind::Normal, ModalScope::None, "Browser", "Tab"),
-        v2_win_scoped(1004, 10, 1, Some(1000), WindowKind::Dialog, ModalScope::Run(RunId(1)), "Editor", "Prefs"),
-        v2_win_scoped(1005, 10, 1, Some(1004), WindowKind::Dialog, ModalScope::Run(RunId(1)), "Editor", "Confirm"),
+        v2_win_scoped(
+            1000,
+            (10, 1),
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Doc 1",
+        ),
+        v2_win_scoped(
+            1001,
+            (10, 1),
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Doc 2",
+        ),
+        v2_win_scoped(
+            1002,
+            (10, 2),
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Calc",
+            "Calc",
+        ),
+        v2_win_scoped(
+            1003,
+            (20, 1),
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Browser",
+            "Tab",
+        ),
+        v2_win_scoped(
+            1004,
+            (10, 1),
+            Some(1000),
+            WindowKind::Dialog,
+            ModalScope::Run(RunId(1)),
+            "Editor",
+            "Prefs",
+        ),
+        v2_win_scoped(
+            1005,
+            (10, 1),
+            Some(1004),
+            WindowKind::Dialog,
+            ModalScope::Run(RunId(1)),
+            "Editor",
+            "Confirm",
+        ),
     ];
 
     // Both windows of (guest=10, run=1) resolve to the topmost run modal M2.
@@ -717,9 +1011,33 @@ fn nested_window_modal_on_run_modal_is_idempotent_and_preserves_higher_stacked_r
 
     // Window 1 owns run modal 2, which owns window modal 3 (all in session 10, run 5).
     let nested = [
-        v2_win_scoped(1, 10, 5, None, WindowKind::Normal, ModalScope::None, "Editor", "Doc"),
-        v2_win_scoped(2, 10, 5, Some(1), WindowKind::Dialog, ModalScope::Run(RunId(5)), "Editor", "Prefs"),
-        v2_win_scoped(3, 10, 5, Some(2), WindowKind::Dialog, ModalScope::Window(run_m2), "Editor", "Confirm"),
+        v2_win_scoped(
+            1,
+            (10, 5),
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Doc",
+        ),
+        v2_win_scoped(
+            2,
+            (10, 5),
+            Some(1),
+            WindowKind::Dialog,
+            ModalScope::Run(RunId(5)),
+            "Editor",
+            "Prefs",
+        ),
+        v2_win_scoped(
+            3,
+            (10, 5),
+            Some(2),
+            WindowKind::Dialog,
+            ModalScope::Window(run_m2),
+            "Editor",
+            "Confirm",
+        ),
     ];
     let eff = resolve_blocking_modal(&nested, w1);
     assert_eq!(eff, child_m3);
@@ -740,12 +1058,23 @@ fn nested_window_modal_on_run_modal_is_idempotent_and_preserves_higher_stacked_r
         nested[0].clone(),
         nested[1].clone(),
         nested[2].clone(),
-        v2_win_scoped(4, 10, 5, Some(1), WindowKind::Dialog, ModalScope::Run(RunId(5)), "Editor", "Alert"),
+        v2_win_scoped(
+            4,
+            (10, 5),
+            Some(1),
+            WindowKind::Dialog,
+            ModalScope::Run(RunId(5)),
+            "Editor",
+            "Alert",
+        ),
     ];
     for id in [w1, run_m2, child_m3, higher_run_m4] {
         let resolved = resolve_blocking_modal(&with_higher, id);
         assert_eq!(resolved, higher_run_m4);
-        assert_eq!(resolve_blocking_modal(&with_higher, resolved), higher_run_m4);
+        assert_eq!(
+            resolve_blocking_modal(&with_higher, resolved),
+            higher_run_m4
+        );
     }
 
     // Even if a lower run modal sits below a higher run modal that has a window-modal child,
@@ -753,22 +1082,55 @@ fn nested_window_modal_on_run_modal_is_idempotent_and_preserves_higher_stacked_r
     let higher_with_child = [
         nested[0].clone(),
         nested[1].clone(),
-        v2_win_scoped(4, 10, 5, Some(1), WindowKind::Dialog, ModalScope::Run(RunId(5)), "Editor", "Alert"),
-        v2_win_scoped(5, 10, 5, Some(4), WindowKind::Dialog, ModalScope::Window(higher_run_m4), "Editor", "Details"),
+        v2_win_scoped(
+            4,
+            (10, 5),
+            Some(1),
+            WindowKind::Dialog,
+            ModalScope::Run(RunId(5)),
+            "Editor",
+            "Alert",
+        ),
+        v2_win_scoped(
+            5,
+            (10, 5),
+            Some(4),
+            WindowKind::Dialog,
+            ModalScope::Window(higher_run_m4),
+            "Editor",
+            "Details",
+        ),
     ];
     let child_m5 = HostWindowId(5);
     for id in [w1, run_m2, higher_run_m4, child_m5] {
         let resolved = resolve_blocking_modal(&higher_with_child, id);
         assert_eq!(resolved, child_m5);
-        assert_eq!(resolve_blocking_modal(&higher_with_child, resolved), child_m5);
+        assert_eq!(
+            resolve_blocking_modal(&higher_with_child, resolved),
+            child_m5
+        );
     }
 }
 
 #[test]
 fn colliding_dock_labels_fit_max_chars_even_for_large_host_ids() {
     let windows = [
-        v2_win(1_000_000, None, WindowKind::Normal, ModalScope::None, "Editor", "Document"),
-        v2_win(1_000_001, None, WindowKind::Normal, ModalScope::None, "Editor", "Document"),
+        v2_win(
+            1_000_000,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Document",
+        ),
+        v2_win(
+            1_000_001,
+            None,
+            WindowKind::Normal,
+            ModalScope::None,
+            "Editor",
+            "Document",
+        ),
     ];
     let tasks = build_v2_dock_tasks(&windows, None, 8);
     assert_eq!(tasks.len(), 2);
@@ -783,14 +1145,14 @@ fn colliding_dock_labels_fit_max_chars_even_for_large_host_ids() {
 }
 
 #[test]
-fn departing_v2_session_purge_removes_only_departing_windows_and_preserves_sibling_guest_and_focus() {
+fn departing_v2_session_purge_removes_only_departing_windows_and_preserves_sibling_guest_and_focus()
+{
     let linux_session = 17u64;
     let win_session = 42u64;
     let windows = [
         v2_win_scoped(
             1000,
-            linux_session,
-            1,
+            (linux_session, 1),
             None,
             WindowKind::Normal,
             ModalScope::None,
@@ -799,8 +1161,7 @@ fn departing_v2_session_purge_removes_only_departing_windows_and_preserves_sibli
         ),
         v2_win_scoped(
             1001,
-            linux_session,
-            2,
+            (linux_session, 2),
             None,
             WindowKind::Normal,
             ModalScope::None,
@@ -809,8 +1170,7 @@ fn departing_v2_session_purge_removes_only_departing_windows_and_preserves_sibli
         ),
         v2_win_scoped(
             1002,
-            linux_session,
-            1,
+            (linux_session, 1),
             Some(1000),
             WindowKind::Dialog,
             ModalScope::Window(HostWindowId(1000)),
@@ -819,8 +1179,7 @@ fn departing_v2_session_purge_removes_only_departing_windows_and_preserves_sibli
         ),
         v2_win_scoped(
             1005,
-            win_session,
-            1,
+            (win_session, 1),
             None,
             WindowKind::Normal,
             ModalScope::None,
@@ -829,8 +1188,7 @@ fn departing_v2_session_purge_removes_only_departing_windows_and_preserves_sibli
         ),
         v2_win_scoped(
             1006,
-            win_session,
-            2,
+            (win_session, 2),
             None,
             WindowKind::Normal,
             ModalScope::None,
@@ -839,8 +1197,7 @@ fn departing_v2_session_purge_removes_only_departing_windows_and_preserves_sibli
         ),
         v2_win_scoped(
             1007,
-            win_session,
-            1,
+            (win_session, 1),
             Some(1005),
             WindowKind::Dialog,
             ModalScope::Window(HostWindowId(1005)),
@@ -849,8 +1206,7 @@ fn departing_v2_session_purge_removes_only_departing_windows_and_preserves_sibli
         ),
         v2_win_scoped(
             1008,
-            win_session,
-            1,
+            (win_session, 1),
             Some(1005),
             WindowKind::Popup,
             ModalScope::None,
@@ -897,14 +1253,32 @@ fn a_window_goes_to_the_dock_with_its_dialogs_and_menus() {
         v2_win(1000, None, WindowKind::Normal, none, "Editor", "Note 1"),
         v2_win(1001, None, WindowKind::Normal, none, "Editor", "Note 2"),
         v2_win(1002, Some(1000), WindowKind::Dialog, none, "Editor", "Find"),
-        v2_win(1003, None, WindowKind::Dialog, ModalScope::Window(HostWindowId(1002)), "Editor", "Error"),
+        v2_win(
+            1003,
+            None,
+            WindowKind::Dialog,
+            ModalScope::Window(HostWindowId(1002)),
+            "Editor",
+            "Error",
+        ),
         v2_win(1004, Some(1003), WindowKind::Popup, none, "Editor", ""),
         // The owner of this menu is gone.
         v2_win(1005, Some(900), WindowKind::Popup, none, "Editor", ""),
-        v2_win_scoped(1006, 1, 2, None, WindowKind::Normal, none, "Clock", "Clock"),
+        v2_win_scoped(
+            1006,
+            (1, 2),
+            None,
+            WindowKind::Normal,
+            none,
+            "Clock",
+            "Clock",
+        ),
     ];
     let group = |windows: &[V2WindowEntry], id| {
-        window_group(windows, HostWindowId(id)).iter().map(|w| w.0).collect::<Vec<_>>()
+        window_group(windows, HostWindowId(id))
+            .iter()
+            .map(|w| w.0)
+            .collect::<Vec<_>>()
     };
     // The window and each of its dialogs name the same group.
     for id in [1000, 1002, 1003, 1004] {
@@ -915,9 +1289,19 @@ fn a_window_goes_to_the_dock_with_its_dialogs_and_menus() {
 
     // A dialog that blocks the whole program takes the program with it.
     let run = ModalScope::Run(RunId(1));
-    windows.push(v2_win(1007, None, WindowKind::Dialog, run, "Editor", "Save changes?"));
+    windows.push(v2_win(
+        1007,
+        None,
+        WindowKind::Dialog,
+        run,
+        "Editor",
+        "Save changes?",
+    ));
     for id in [1000, 1001, 1007] {
-        assert_eq!(group(&windows, id), [1000, 1001, 1002, 1003, 1004, 1005, 1007]);
+        assert_eq!(
+            group(&windows, id),
+            [1000, 1001, 1002, 1003, 1004, 1005, 1007]
+        );
     }
     assert_eq!(group(&windows, 1006), [1006]);
 }
@@ -925,12 +1309,30 @@ fn a_window_goes_to_the_dock_with_its_dialogs_and_menus() {
 #[test]
 fn a_hidden_window_never_gets_the_focus() {
     let none = ModalScope::None;
-    let shown = |id, guest| v2_win_scoped(id, guest, 1, None, WindowKind::Normal, none, "App", "Window");
-    let hidden = |id, guest| V2WindowEntry { hidden: true, ..shown(id, guest) };
+    let shown = |id, guest| {
+        v2_win_scoped(
+            id,
+            (guest, 1),
+            None,
+            WindowKind::Normal,
+            none,
+            "App",
+            "Window",
+        )
+    };
+    let hidden = |id, guest| V2WindowEntry {
+        hidden: true,
+        ..shown(id, guest)
+    };
     let id = |id| Some(HostWindowId(id));
 
     // Guest 1 ends. The highest window of the other guests is in the dock.
-    let windows = [shown(1000, 2), hidden(1001, 1), hidden(1002, 3), shown(1003, 1)];
+    let windows = [
+        shown(1000, 2),
+        hidden(1001, 1),
+        hidden(1002, 3),
+        shown(1003, 1),
+    ];
     let (removed, next) = purge_v2_session_windows(&windows, id(1003), 1);
     assert_eq!(removed, [HostWindowId(1001), HostWindowId(1003)]);
     assert_eq!(next, id(1000));
@@ -941,29 +1343,46 @@ fn a_hidden_window_never_gets_the_focus() {
 
     // The recovery desktop closes. The window that had the focus before is in the dock now.
     let windows = [shown(1000, 1), shown(1001, 2), hidden(1002, 1)];
-    assert_eq!(resolve_v2_focus_after_sync(&windows, id(1002), &[], &[]), id(1001));
+    assert_eq!(
+        resolve_v2_focus_after_sync(&windows, id(1002), &[], &[]),
+        id(1001)
+    );
     assert_eq!(topmost_v2_window(&windows), id(1001));
     assert_eq!(topmost_v2_window(&[hidden(1002, 1)]), None);
 
     // A person asks for a running program. A window on the desktop comes first. With all windows
     // in the dock the highest one comes back.
     assert_eq!(window_of_session(&windows, 1), id(1000));
-    assert_eq!(window_of_session(&[hidden(1000, 1), hidden(1002, 1), shown(1003, 2)], 1), id(1002));
+    assert_eq!(
+        window_of_session(&[hidden(1000, 1), hidden(1002, 1), shown(1003, 2)], 1),
+        id(1002)
+    );
     assert_eq!(window_of_session(&windows, 3), None);
 
     // A new window that is already hidden, and a dialog in the dock that blocks nothing.
     let newest = [HostWindowId(1002)];
-    assert_eq!(resolve_v2_focus_after_sync(&windows, id(1000), &[], &newest), id(1000));
+    assert_eq!(
+        resolve_v2_focus_after_sync(&windows, id(1000), &[], &newest),
+        id(1000)
+    );
     let owner = ModalScope::Window(HostWindowId(1000));
     let mut dialog = v2_win(1002, Some(1000), WindowKind::Dialog, owner, "App", "Error");
-    assert_eq!(resolve_blocking_modal(&[shown(1000, 1), dialog.clone()], HostWindowId(1000)), HostWindowId(1002));
+    assert_eq!(
+        resolve_blocking_modal(&[shown(1000, 1), dialog.clone()], HostWindowId(1000)),
+        HostWindowId(1002)
+    );
     dialog.hidden = true;
-    assert_eq!(resolve_blocking_modal(&[shown(1000, 1), dialog], HostWindowId(1000)), HostWindowId(1000));
+    assert_eq!(
+        resolve_blocking_modal(&[shown(1000, 1), dialog], HostWindowId(1000)),
+        HostWindowId(1000)
+    );
 }
 
 #[test]
 fn the_last_ordinary_window_closes_the_program() {
-    let window = |id, guest, parent, kind| v2_win_scoped(id, guest, 1, parent, kind, ModalScope::None, "Notes", "");
+    let window = |id, guest, parent, kind| {
+        v2_win_scoped(id, (guest, 1), parent, kind, ModalScope::None, "Notes", "")
+    };
     let mut windows = vec![
         window(1, 7, None, WindowKind::Normal),
         window(2, 7, None, WindowKind::Normal),
@@ -972,7 +1391,12 @@ fn the_last_ordinary_window_closes_the_program() {
         window(5, 8, None, WindowKind::Normal),
     ];
     let last = |windows: &[V2WindowEntry]| -> Vec<u64> {
-        windows.iter().map(|w| w.host_id).filter(|id| is_last_window(windows, *id)).map(|id| id.0).collect()
+        windows
+            .iter()
+            .map(|w| w.host_id)
+            .filter(|id| is_last_window(windows, *id))
+            .map(|id| id.0)
+            .collect()
     };
     assert_eq!(last(&windows), [5]);
     // A window in the dock is still a window of the program.
@@ -983,7 +1407,15 @@ fn the_last_ordinary_window_closes_the_program() {
     assert_eq!(last(&windows), [1, 5]);
     assert!(!is_last_window(&windows, HostWindowId(2)));
     // Another program in the same guest goes on, so this window gets a request.
-    windows.push(v2_win_scoped(6, 7, 2, None, WindowKind::Normal, ModalScope::None, "Mail", ""));
+    windows.push(v2_win_scoped(
+        6,
+        (7, 2),
+        None,
+        WindowKind::Normal,
+        ModalScope::None,
+        "Mail",
+        "",
+    ));
     assert_eq!(last(&windows), [5]);
 }
 
@@ -992,16 +1424,27 @@ fn the_windows_of_a_closed_program_come_back_at_their_places() {
     // A window: its number, its guest and its place.
     let (mut windows, mut away) = (vec![(1, 7, 10), (2, 8, 20), (3, 7, 30)], Vec::new());
     let mut step = |shown: &[i32], closed: &[i32]| {
-        let back = put_windows_away(&mut windows, &mut away, |w| shown.contains(&w.0), |w| closed.contains(&w.1));
+        let back = put_windows_away(
+            &mut windows,
+            &mut away,
+            |w| shown.contains(&w.0),
+            |w| closed.contains(&w.1),
+        );
         (back, windows.clone(), away.clone())
     };
-    assert_eq!(step(&[1, 2, 3], &[]), (0, vec![(1, 7, 10), (2, 8, 20), (3, 7, 30)], vec![]));
+    assert_eq!(
+        step(&[1, 2, 3], &[]),
+        (0, vec![(1, 7, 10), (2, 8, 20), (3, 7, 30)], vec![])
+    );
     // A person closes guest 7. It still saves.
     let closed = (0, vec![(2, 8, 20)], vec![(1, 7, 10), (3, 7, 30)]);
     assert_eq!(step(&[2], &[7]), closed);
     assert_eq!(step(&[2], &[7]), closed);
     // It cannot save and asks. The program has closed window 1 itself.
-    assert_eq!(step(&[2, 3], &[]), (1, vec![(2, 8, 20), (3, 7, 30)], vec![]));
+    assert_eq!(
+        step(&[2, 3], &[]),
+        (1, vec![(2, 8, 20), (3, 7, 30)], vec![])
+    );
     // It closes again and ends. Guest 8 closes one of its windows in the ordinary way.
     assert_eq!(step(&[2], &[7]), (0, vec![(2, 8, 20)], vec![(3, 7, 30)]));
     assert_eq!(step(&[], &[]), (0, vec![], vec![]));

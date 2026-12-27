@@ -65,6 +65,15 @@ pub struct AudioStreamGainPatch {
     pub muted: bool,
 }
 
+/// Requested hardware audio output lifecycle action decoded from `POST /audio` `output_action`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioOutputAction {
+    /// Cleanly disconnect the active audio output device and quiesce DMA without panicking.
+    Disconnect,
+    /// Re-initialize the audio output controller, codec verbs, and DMA stream for playback.
+    Restart,
+}
+
 /// Complete zero-allocation result of parsing a `POST /audio` JSON request body against a baseline
 /// [`AudioConfig`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +86,8 @@ pub struct AudioHttpPatch {
     pub stream_gain: Option<Result<AudioStreamGainPatch, &'static str>>,
     /// Whether `test_tone` was explicitly set to JSON `true`.
     pub test_tone: bool,
+    /// Optional validated output disconnect/restart command.
+    pub output_action: Option<AudioOutputAction>,
 }
 
 #[derive(Clone, Copy)]
@@ -554,6 +565,7 @@ pub fn parse_audio_http_patch(
             cfg_changed: false,
             stream_gain: None,
             test_tone: false,
+            output_action: None,
         });
     }
 
@@ -572,6 +584,7 @@ pub fn parse_audio_http_patch(
     let mut mic_source = None;
     let mut stream_gain = None;
     let mut test_tone = None;
+    let mut output_action = None;
 
     if sc.peek() == Some(b'}') {
         sc.pos += 1;
@@ -602,6 +615,7 @@ pub fn parse_audio_http_patch(
                 "mic_source" => mic_source = Some(sc.parse_scalar_field(1)?),
                 "stream_gain" => stream_gain = Some(sc.parse_stream_gain_value()?),
                 "test_tone" => test_tone = Some(sc.parse_scalar_field(1)?),
+                "output_action" => output_action = Some(sc.parse_scalar_field(1)?),
                 _ => sc.skip_value(1)?,
             }
             sc.skip_ws();
@@ -676,12 +690,25 @@ pub fn parse_audio_http_patch(
         cfg.mic_source = MicSource::parse(s).ok_or("invalid mic_source (auto, headset, off)")?;
         cfg_changed = true;
     }
+    let parsed_output_action = match output_action {
+        Some(v) => {
+            let s = v.as_str().ok_or("output_action must be string")?;
+            let action = match s.trim() {
+                "disconnect" => AudioOutputAction::Disconnect,
+                "restart" => AudioOutputAction::Restart,
+                _ => return Err("invalid output_action (disconnect, restart)"),
+            };
+            Some(action)
+        }
+        None => None,
+    };
 
     Ok(AudioHttpPatch {
         cfg,
         cfg_changed,
         stream_gain: stream_gain.map(validate_stream_gain),
         test_tone: matches!(test_tone, Some(RawJsonField::Bool(true))),
+        output_action: parsed_output_action,
     })
 }
 

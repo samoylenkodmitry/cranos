@@ -299,7 +299,13 @@ fn bit_exact_parity_and_prefix_preservation() {
         dropped_frames: 0,
         start_ahead: Some(4),
         output: "playing",
+        output_disconnects: 0,
         output_restarts: 0,
+        active_sources: 1,
+        frames_mixed: 48_000,
+        silence_frames_after_exit: 0,
+        exit_flushes: 0,
+        post_exit_silent: false,
     };
     let mut audio_json = String::with_capacity(1024);
     let stream_item = [AudioStreamView {

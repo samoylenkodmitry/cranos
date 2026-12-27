@@ -221,6 +221,8 @@ pub struct Mixer {
     pub causes: Causes,
     pub gaps: Gaps,
     pub dropped_frames: u64,
+    /// Cumulative stereo frames mixed from active sources into output sinks.
+    pub frames_mixed: u64,
 }
 
 impl Default for Mixer {
@@ -238,6 +240,7 @@ impl Mixer {
             causes: Causes::NONE,
             gaps: Gaps::new(),
             dropped_frames: 0,
+            frames_mixed: 0,
         }
     }
 
@@ -273,6 +276,20 @@ impl Mixer {
             return true;
         }
         false
+    }
+
+    /// Returns the number of currently open stream slots without allocating.
+    pub fn active_source_count(&self) -> usize {
+        self.streams.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    /// Resets admission state on all open sources so the next speaker start accumulates
+    /// [`RESERVE`] frames before starting hardware DMA.
+    pub fn reset_started(&mut self) {
+        for q in self.streams.iter_mut().flatten() {
+            q.started = false;
+            q.waits_since = None;
+        }
     }
 
     pub fn active_sources(&self) -> alloc::vec::Vec<ActiveSource> {
@@ -469,6 +486,10 @@ impl Mixer {
         let late = |q: &Queue| q.started && q.frames() < n_frames;
         if self.streams.iter().flatten().any(late) {
             self.interrupt(|q| late(q).then_some(Cause::LateInMix));
+        }
+        let any_started = self.streams.iter().flatten().any(|q| q.started);
+        if any_started {
+            self.frames_mixed = self.frames_mixed.saturating_add(n_frames as u64);
         }
 
         let mut peak = 0u16;

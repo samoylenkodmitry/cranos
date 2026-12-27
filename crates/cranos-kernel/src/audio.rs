@@ -18,7 +18,7 @@ use cranos_runtime::gpu_audio_session_hotpath::{
     AudioStatusView, AudioStreamView, write_audio_status_json_into,
 };
 use cranos_runtime::kernel_audio_acpi_native_hotpath::{
-    AudioStreamGainKind, audio_peak_to_pct, parse_audio_http_patch,
+    AudioOutputAction, AudioStreamGainKind, audio_peak_to_pct, parse_audio_http_patch,
 };
 
 use crate::sync::SpinMutex;
@@ -333,7 +333,13 @@ pub fn status_json() -> String {
         dropped_frames: stream.dropped_frames,
         start_ahead: stream.start_ahead,
         output: hda::state(),
+        output_disconnects: hda::disconnects(),
         output_restarts: hda::restarts(),
+        active_sources: stream.active_sources,
+        frames_mixed: stream.frames_mixed,
+        silence_frames_after_exit: stream.silence_frames_after_exit,
+        exit_flushes: stream.exit_flushes,
+        post_exit_silent: stream.post_exit_silent,
     };
     let mut out = String::with_capacity(
         768 + hda_summary.len() + gaps.len() * 192 + stream.sources.len() * 144,
@@ -387,9 +393,30 @@ pub fn apply_http_json(payload: &str) -> Result<String, String> {
         }
     }
 
+    if let Some(action) = patch.output_action {
+        match action {
+            AudioOutputAction::Disconnect => {
+                hda::disconnect_output().map_err(String::from)?;
+            }
+            AudioOutputAction::Restart => {
+                hda::restart_output().map_err(String::from)?;
+            }
+        }
+    }
+
     if patch.test_tone {
         let _ = play_test_chime();
     }
 
+    Ok(status_json())
+}
+
+pub fn disconnect_output_http_json() -> Result<String, String> {
+    hda::disconnect_output().map_err(String::from)?;
+    Ok(status_json())
+}
+
+pub fn restart_output_http_json() -> Result<String, String> {
+    hda::restart_output().map_err(String::from)?;
     Ok(status_json())
 }

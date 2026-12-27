@@ -712,6 +712,29 @@ pub enum HostVfsTarget {
 }
 
 impl HostVfsTarget {
+    /// Zero-allocation borrowed decomposition returning `(vol_name, tail_without_leading_slash)`
+    /// for physical-partition targets routed through `storage-service`.
+    pub fn service_path_ref(&self) -> Option<(&str, &str)> {
+        let (vol, tail, _) = target_vol_and_tail(self)?;
+        Some((vol, tail))
+    }
+
+    /// Writes `(vol_name, rel_path)` directly into caller-owned `vol_out` and `rel_out` with zero
+    /// steady-state heap allocations once buffers have capacity. Returns `false` for host-local
+    /// targets without mutating either buffer.
+    pub fn service_path_into(&self, vol_out: &mut String, rel_out: &mut String) -> bool {
+        let Some((vol, tail, _)) = target_vol_and_tail(self) else {
+            return false;
+        };
+        vol_out.clear();
+        vol_out.push_str(vol);
+        rel_out.clear();
+        rel_out.reserve(1 + tail.len());
+        rel_out.push('/');
+        rel_out.push_str(tail);
+        true
+    }
+
     /// Decomposes a physical-partition host target into `(vol_name, rel_path)` for
     /// routing through the isolated `storage-service` VM (e.g. `("ntfs2", "/steamwin")`).
     /// Returns `None` for virtual/host-only targets (`VirtualRoot`, `Esp`, `Data`, `Ram`).
@@ -2245,30 +2268,55 @@ pub fn encode_reply(
     HEADER_BYTES + take
 }
 
-/// Packs directory entries starting at `cursor` into caller buffer `out` with zero heap allocations
-/// once `out` has capacity, returning `next_cursor` (`0` indicates end of directory).
-pub fn pack_readdir_page_into(
-    entries: &[VfsDirEntry],
+#[inline]
+fn is_valid_dirent_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." {
+        return false;
+    }
+    let mut has_backslash = false;
+    for &b in bytes {
+        if b == b'/' || b == 0 {
+            return false;
+        }
+        if b == b'\\' {
+            has_backslash = true;
+        }
+    }
+    // Without `/` or `\`, `name` is a single component so `boot_secret_matches` (`EFI/cranos/*`)
+    // cannot match, and `is_real_credential_segment` only matches `WIFI.{KEY,BAK,DAT}*` (>= 8 B).
+    if !has_backslash {
+        let trimmed = name.trim();
+        let tb = trimmed.as_bytes();
+        if tb.len() < 8 || (tb[0] | 0x20) != b'w' {
+            return true;
+        }
+    }
+    !is_restricted_secret_path(name)
+}
+
+fn pack_readdir_iter_into<'a>(
+    entries: impl Iterator<Item = (&'a str, bool, u64)>,
+    total_hint: usize,
     cursor: u64,
     cap: usize,
     out: &mut Vec<u8>,
 ) -> u32 {
     out.clear();
     let limit = cap.min(MAX_VFS_BULK_PAYLOAD_BYTES);
-    let start = usize::try_from(cursor).unwrap_or(entries.len());
+    let start = usize::try_from(cursor).unwrap_or(usize::MAX);
+    let reserve_hint = limit.min(
+        total_hint
+            .saturating_sub(start)
+            .saturating_mul(40)
+            .saturating_add(16),
+    );
+    out.reserve(reserve_hint);
     let mut next_cursor: u32 = 0;
 
-    let valid = entries.iter().filter(|entry| {
-        !entry.name.is_empty()
-            && entry.name != "."
-            && entry.name != ".."
-            && !entry.name.contains('/')
-            && !entry.name.bytes().any(|b| b == 0)
-            && !is_restricted_secret_path(&entry.name)
-    });
-
-    for (idx, entry) in valid.enumerate().skip(start) {
-        let name_bytes = entry.name.as_bytes();
+    let valid = entries.filter(|&(name, _, _)| is_valid_dirent_name(name));
+    for (idx, (name, is_dir, size)) in valid.enumerate().skip(start) {
+        let name_bytes = name.as_bytes();
         if name_bytes.len() > u16::MAX as usize {
             continue;
         }
@@ -2278,15 +2326,49 @@ pub fn pack_readdir_page_into(
             break;
         }
         let mut rec_hdr = [0u8; 12];
-        rec_hdr[0] = u8::from(entry.is_dir);
+        rec_hdr[0] = u8::from(is_dir);
         rec_hdr[2..4].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        rec_hdr[4..12].copy_from_slice(&entry.size.to_le_bytes());
-        out.reserve(rec_len);
+        rec_hdr[4..12].copy_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&rec_hdr);
         out.extend_from_slice(name_bytes);
     }
 
     next_cursor
+}
+
+/// Packs directory entries starting at `cursor` into caller buffer `out` with zero heap allocations
+/// once `out` has capacity, returning `next_cursor` (`0` indicates end of directory).
+pub fn pack_readdir_page_into(
+    entries: &[VfsDirEntry],
+    cursor: u64,
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> u32 {
+    pack_readdir_iter_into(
+        entries.iter().map(|e| (e.name.as_str(), e.is_dir, e.size)),
+        entries.len(),
+        cursor,
+        cap,
+        out,
+    )
+}
+
+/// Packs borrowed [`VfsDirEntryRef`] entries starting at `cursor` directly into `out` with zero
+/// heap allocations once `out` has capacity, returning `next_cursor` (`0` indicates end of
+/// directory).
+pub fn pack_readdir_page_refs_into(
+    entries: &[VfsDirEntryRef<'_>],
+    cursor: u64,
+    cap: usize,
+    out: &mut Vec<u8>,
+) -> u32 {
+    pack_readdir_iter_into(
+        entries.iter().map(|e| (e.name, e.is_dir, e.size)),
+        entries.len(),
+        cursor,
+        cap,
+        out,
+    )
 }
 
 /// Packs a slice of directory entries starting at `cursor` into the binary dirent stream,

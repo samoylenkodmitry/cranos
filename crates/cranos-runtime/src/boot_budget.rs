@@ -806,10 +806,15 @@ impl BootHistoryRing {
             entry.boot_seq = self.next_boot_seq();
         }
         self.last_seq = self.last_seq.max(entry.boot_seq);
+        if self.entries.len() == HISTORY_CAPACITY {
+            self.entries.rotate_left(1);
+            *self.entries.last_mut().expect("non-empty ring") = entry;
+            return;
+        }
         if self.entries.is_empty() {
             self.entries.reserve_exact(HISTORY_CAPACITY);
         }
-        if self.entries.len() >= HISTORY_CAPACITY {
+        if self.entries.len() > HISTORY_CAPACITY {
             let excess = self.entries.len() + 1 - HISTORY_CAPACITY;
             self.entries.drain(..excess);
         }
@@ -828,7 +833,8 @@ impl BootHistoryRing {
         self.push(entry);
     }
 
-    /// Evaluates `trace` against `profile`, appends a new sequence entry, and returns it.
+    /// Evaluates `trace` against `profile`, appends a new sequence entry, and returns it with
+    /// zero intermediate heap allocations even on failing or incomplete boot traces.
     pub fn record(
         &mut self,
         kernel_tag_hash: u64,
@@ -836,8 +842,21 @@ impl BootHistoryRing {
         profile: BootBudgetProfile,
     ) -> &BootHistoryEntry {
         let seq = self.next_boot_seq();
-        let verdict = evaluate_boot_budget(trace, profile);
-        let entry = BootHistoryEntry::from_verdict(seq, kernel_tag_hash, trace, &verdict);
+        let summary = evaluate_boot_budget_summary(trace, profile);
+        let mut stage_us = [None; 5];
+        for (slot, res) in stage_us.iter_mut().zip(summary.stages.iter()) {
+            *slot = res.actual_us;
+        }
+        let entry = BootHistoryEntry {
+            boot_seq: seq,
+            kernel_tag_hash,
+            profile: summary.profile,
+            has_efi_handoff: trace.has_efi_handoff,
+            passed: summary.passed,
+            monotonic_ok: summary.monotonic_ok,
+            no_pre_desktop_blocking_ok: summary.no_pre_desktop_blocking_ok,
+            stage_us,
+        };
         self.push(entry);
         self.entries.last().expect("entry pushed")
     }
@@ -920,7 +939,7 @@ impl BootHistoryRing {
         out
     }
 
-    /// Appends the `CRNBTR01` binary ring encoding into reusable `out` without reallocating.
+    /// Writes the `CRNBTR01` binary ring encoding directly into reusable `out` without reallocating.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
         let count = self.entries.len();
         if count > HISTORY_CAPACITY {
@@ -931,18 +950,17 @@ impl BootHistoryRing {
                 return Err("boot history entry boot_seq must be non-zero");
             }
         }
-        const MAX_WIRE: usize =
-            HISTORY_HEADER_BYTES + HISTORY_CAPACITY * HISTORY_ENTRY_BYTES + HISTORY_TRAILER_BYTES;
         let total = HISTORY_HEADER_BYTES + count * HISTORY_ENTRY_BYTES + HISTORY_TRAILER_BYTES;
-        let mut buf = [0u8; MAX_WIRE];
-        buf[..8].copy_from_slice(&HISTORY_MAGIC);
-        buf[8] = HISTORY_VERSION;
-        buf[9] = count as u8;
-        buf[12..20].copy_from_slice(&self.last_seq.to_le_bytes());
+        out.clear();
+        out.resize(total, 0);
+        out[..8].copy_from_slice(&HISTORY_MAGIC);
+        out[8] = HISTORY_VERSION;
+        out[9] = count as u8;
+        out[12..20].copy_from_slice(&self.last_seq.to_le_bytes());
 
         for (i, entry) in self.entries.iter().enumerate() {
             let start = HISTORY_HEADER_BYTES + i * HISTORY_ENTRY_BYTES;
-            let rec = &mut buf[start..start + HISTORY_ENTRY_BYTES];
+            let rec = &mut out[start..start + HISTORY_ENTRY_BYTES];
             rec[0..8].copy_from_slice(&entry.boot_seq.to_le_bytes());
             rec[8..16].copy_from_slice(&entry.kernel_tag_hash.to_le_bytes());
             rec[16] = entry.profile.to_u8();
@@ -962,11 +980,8 @@ impl BootHistoryRing {
             rec[60..64].copy_from_slice(&entry_crc.to_le_bytes());
         }
         let body_end = total - HISTORY_TRAILER_BYTES;
-        let outer_crc = crc32_ieee(&buf[..body_end]);
-        buf[body_end..total].copy_from_slice(&outer_crc.to_le_bytes());
-
-        out.clear();
-        out.extend_from_slice(&buf[..total]);
+        let outer_crc = crc32_ieee(&out[..body_end]);
+        out[body_end..total].copy_from_slice(&outer_crc.to_le_bytes());
         Ok(())
     }
 
@@ -980,8 +995,9 @@ impl BootHistoryRing {
         Ok(out)
     }
 
-    /// Validates magic, wire bounds, outer CRC32, and every per-record CRC32 fail-closed.
-    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+    /// Atomically validates and decodes a `CRNBTR01` payload directly into `self`, reusing
+    /// existing `Vec` capacity with zero steady-state allocations. Leaves `self` untouched on error.
+    pub fn decode_into(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
         let min_len = HISTORY_HEADER_BYTES + HISTORY_TRAILER_BYTES;
         let max_len = min_len + HISTORY_CAPACITY * HISTORY_ENTRY_BYTES;
         if bytes.len() < min_len || bytes.len() > max_len {
@@ -1013,11 +1029,9 @@ impl BootHistoryRing {
         }
 
         let last_seq = le_u64(&body[12..20]);
-        let mut entries = Vec::with_capacity(count);
+        let (chunks, _) = body[HISTORY_HEADER_BYTES..].as_chunks::<HISTORY_ENTRY_BYTES>();
         let mut prev_seq = 0u64;
-        for i in 0..count {
-            let off = HISTORY_HEADER_BYTES + i * HISTORY_ENTRY_BYTES;
-            let rec = &body[off..off + HISTORY_ENTRY_BYTES];
+        for rec in chunks {
             let want_rec_crc = le_u32(&rec[60..64]);
             if crc32_ieee(&rec[..60]) != want_rec_crc {
                 return Err("boot history entry CRC32 mismatch");
@@ -1027,8 +1041,7 @@ impl BootHistoryRing {
                 return Err("invalid boot history sequence ordering");
             }
             prev_seq = boot_seq;
-            let kernel_tag_hash = le_u64(&rec[8..16]);
-            let profile = BootBudgetProfile::from_u8(rec[16])?;
+            let _ = BootBudgetProfile::from_u8(rec[16])?;
             let flags = rec[17];
             if (flags & !0x0F) != 0 {
                 return Err("corrupt boot history flags");
@@ -1037,16 +1050,29 @@ impl BootHistoryRing {
             if (present_mask & !0x1F) != 0 || rec[19] != 0 {
                 return Err("corrupt boot history mask or reserved byte");
             }
-            let mut stage_us = [None; 5];
             for idx in 0..5 {
                 let raw = le_u64(&rec[20 + idx * 8..28 + idx * 8]);
-                if (present_mask & (1u8 << idx)) != 0 {
-                    stage_us[idx] = Some(raw);
-                } else if raw != 0 {
+                if (present_mask & (1u8 << idx)) == 0 && raw != 0 {
                     return Err("corrupt unused stage duration");
                 }
             }
-            entries.push(BootHistoryEntry {
+        }
+
+        self.entries.clear();
+        self.entries.reserve(count);
+        for rec in chunks {
+            let boot_seq = le_u64(&rec[0..8]);
+            let kernel_tag_hash = le_u64(&rec[8..16]);
+            let profile = BootBudgetProfile::from_u8(rec[16]).expect("prevalidated");
+            let flags = rec[17];
+            let present_mask = rec[18];
+            let mut stage_us = [None; 5];
+            for (idx, slot) in stage_us.iter_mut().enumerate() {
+                if (present_mask & (1u8 << idx)) != 0 {
+                    *slot = Some(le_u64(&rec[20 + idx * 8..28 + idx * 8]));
+                }
+            }
+            self.entries.push(BootHistoryEntry {
                 boot_seq,
                 kernel_tag_hash,
                 profile,
@@ -1057,7 +1083,28 @@ impl BootHistoryRing {
                 stage_us,
             });
         }
-        Ok(Self { last_seq, entries })
+        self.last_seq = last_seq;
+        Ok(())
+    }
+
+    /// Validates magic, wire bounds, outer CRC32, and every per-record CRC32 fail-closed.
+    pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
+        let mut ring = Self::new();
+        ring.decode_into(bytes)?;
+        Ok(ring)
+    }
+
+    /// Decodes persisted bytes into `self` reusing existing capacity, or clears `self` cleanly on
+    /// error and returns the failure reason.
+    pub fn decode_recover_into(&mut self, bytes: &[u8]) -> Option<&'static str> {
+        match self.decode_into(bytes) {
+            Ok(()) => None,
+            Err(err) => {
+                self.last_seq = 0;
+                self.entries.clear();
+                Some(err)
+            }
+        }
     }
 
     /// Decodes persisted bytes or recovers fail-closed by resetting to an empty ring.

@@ -17,8 +17,7 @@ use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 
 use crate::driver_sdk::{
     DeviceMatch, DriverCapability, DriverLaunchMode, DriverManifest, DriverPolicyError,
-    DriverRegistry, GRANT_INFO_WIRE_LEN, GrantHandle, GrantTable, IrqGrantTarget,
-    MAX_DRIVER_DMA_BYTES, MAX_DRIVER_GRANTS, PciMmioReq,
+    DriverRegistry, GrantHandle, GrantTable, IrqGrantTarget, MAX_DRIVER_DMA_BYTES, PciMmioReq,
 };
 use crate::driver_service::{RestartDecision, ServiceRestartPolicy, ServiceRunState};
 use crate::iommu_domain::{DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID, PAGE_SIZE_4K};
@@ -835,41 +834,89 @@ impl MediatedNicHost {
             ));
         }
 
-        // Keep persistent grant table across restarts so revoked handles NEVER regenerate the same slot/gen.
-        let mut temp_check = GrantTable::from_manifest(manifest, true)?;
-        let spec = temp_check
-            .pci_grant_spec()
-            .ok_or(NetDriverError::PolicyRejected(
-                DriverPolicyError::CapabilityDeviceMismatch,
-            ))?;
-        temp_check.revoke_all();
-        if (spec.bus, spec.dev, spec.func) != self.bdf() {
-            return Err(NetDriverError::PolicyRejected(
-                DriverPolicyError::CapabilityDeviceMismatch,
-            ));
+        // Validate NIC capability layout directly from the manifest without allocating a temporary
+        // GrantTable or encoding/decoding grant wire entries.
+        let expected_bdf = self.bdf();
+        let mut dma_budget_bytes: Option<usize> = None;
+        let mut has_mmio = false;
+        let mut has_irq = false;
+        for &cap in &manifest.capabilities {
+            match cap {
+                DriverCapability::PciMmio { bus, dev, func, .. } => {
+                    if (bus, dev, func) != expected_bdf {
+                        return Err(NetDriverError::PolicyRejected(
+                            DriverPolicyError::CapabilityDeviceMismatch,
+                        ));
+                    }
+                    has_mmio = true;
+                }
+                DriverCapability::PciDma {
+                    bus,
+                    dev,
+                    func,
+                    max_dma_bytes,
+                    ..
+                } => {
+                    if (bus, dev, func) != expected_bdf {
+                        return Err(NetDriverError::PolicyRejected(
+                            DriverPolicyError::CapabilityDeviceMismatch,
+                        ));
+                    }
+                    dma_budget_bytes = Some(max_dma_bytes);
+                }
+                DriverCapability::PciIrq { bus, dev, func } => {
+                    if (bus, dev, func) != expected_bdf {
+                        return Err(NetDriverError::PolicyRejected(
+                            DriverPolicyError::CapabilityDeviceMismatch,
+                        ));
+                    }
+                    has_irq = true;
+                }
+                _ => {
+                    return Err(NetDriverError::PolicyRejected(
+                        DriverPolicyError::CapabilityDeviceMismatch,
+                    ));
+                }
+            }
         }
-        let Some(dma_budget_bytes) = spec.dma_bytes else {
+        let Some(dma_budget_bytes) = dma_budget_bytes else {
             return Err(NetDriverError::IommuRequired);
         };
-        if dma_budget_bytes > iommu.mapped_bytes() || !spec.irq || spec.mmio_bars.is_empty() {
+        if dma_budget_bytes > iommu.mapped_bytes() || !has_irq || !has_mmio {
             return Err(NetDriverError::PolicyRejected(
                 DriverPolicyError::CapabilityDeviceMismatch,
             ));
         }
 
-        // Populate grants into the persistent table; rollback atomically on any allocation failure.
+        // Keep persistent grant table across restarts so revoked handles NEVER regenerate the same
+        // slot/gen; capture minted MMIO/DMA/IRQ handles directly during grant insertion.
         let _ = self.grants.revoke_all();
+        let mut mmio_handle = None;
+        let mut dma_handle = None;
+        let mut irq_handle = None;
         for &cap in &manifest.capabilities {
-            if self.grants.grant(cap).is_err() {
+            let Ok(handle) = self.grants.grant(cap) else {
                 let _ = self.grants.revoke_all();
                 return Err(NetDriverError::PolicyRejected(
                     DriverPolicyError::TooManyCapabilities,
                 ));
+            };
+            match cap {
+                DriverCapability::PciMmio { .. } if mmio_handle.is_none() => {
+                    mmio_handle = Some(handle);
+                }
+                DriverCapability::PciDma { .. } if dma_handle.is_none() => {
+                    dma_handle = Some(handle);
+                }
+                DriverCapability::PciIrq { .. } if irq_handle.is_none() => {
+                    irq_handle = Some(handle);
+                }
+                _ => {}
             }
         }
 
-        let Some((mmio_handle, dma_handle, irq_handle)) =
-            resolve_nic_grant_handles(&self.grants, &manifest.capabilities)
+        let (Some(mmio_handle), Some(dma_handle), Some(irq_handle)) =
+            (mmio_handle, dma_handle, irq_handle)
         else {
             let _ = self.grants.revoke_all();
             return Err(NetDriverError::Unauthorized);
@@ -2059,12 +2106,128 @@ pub struct NetDriverSelftestSummary {
     pub active_leases_after: usize,
 }
 
-fn fmt_debug_err(prefix: &str, err: &impl core::fmt::Debug) -> String {
-    use core::fmt::Write as _;
-    let mut out = String::with_capacity(prefix.len() + 48);
+fn fmt_net_driver_err(prefix: &str, err: &NetDriverError) -> String {
+    let mut out = String::with_capacity(prefix.len() + 64);
     out.push_str(prefix);
-    let _ = write!(out, "{err:?}");
+    match err {
+        NetDriverError::IommuRequired => out.push_str("IommuRequired"),
+        NetDriverError::IommuFaulted(addr) => {
+            out.push_str("IommuFaulted(");
+            push_u64_dec(&mut out, *addr);
+            out.push(')');
+        }
+        NetDriverError::PolicyRejected(p) => {
+            out.push_str("PolicyRejected(");
+            match p {
+                DriverPolicyError::InvalidName => out.push_str("InvalidName"),
+                DriverPolicyError::UnsupportedAbi(v) => {
+                    out.push_str("UnsupportedAbi(");
+                    push_u64_dec(&mut out, *v);
+                    out.push(')');
+                }
+                DriverPolicyError::MissingHash => out.push_str("MissingHash"),
+                DriverPolicyError::InvalidRollbackRevision => {
+                    out.push_str("InvalidRollbackRevision")
+                }
+                DriverPolicyError::NoCapabilities => out.push_str("NoCapabilities"),
+                DriverPolicyError::TooManyCapabilities => out.push_str("TooManyCapabilities"),
+                DriverPolicyError::DuplicateCapability => out.push_str("DuplicateCapability"),
+                DriverPolicyError::CapabilityDeviceMismatch => {
+                    out.push_str("CapabilityDeviceMismatch")
+                }
+                DriverPolicyError::InvalidRegisterBounds => out.push_str("InvalidRegisterBounds"),
+                DriverPolicyError::IommuRequiredForDma => out.push_str("IommuRequiredForDma"),
+                DriverPolicyError::DmaBudgetExceeded => out.push_str("DmaBudgetExceeded"),
+                DriverPolicyError::DmaBudgetMismatch => out.push_str("DmaBudgetMismatch"),
+            }
+            out.push(')');
+        }
+        NetDriverError::Unauthorized => out.push_str("Unauthorized"),
+        NetDriverError::InvalidArgument(msg) => {
+            out.push_str("InvalidArgument(\"");
+            out.push_str(msg);
+            out.push_str("\")");
+        }
+        NetDriverError::OutOfBoundsIova { iova, len } => {
+            out.push_str("OutOfBoundsIova { iova: ");
+            push_u64_dec(&mut out, *iova);
+            out.push_str(", len: ");
+            push_u64_dec(&mut out, *len as u64);
+            out.push_str(" }");
+        }
+        NetDriverError::UnalignedAddress {
+            addr,
+            required_align,
+        } => {
+            out.push_str("UnalignedAddress { addr: ");
+            push_u64_dec(&mut out, *addr);
+            out.push_str(", required_align: ");
+            push_u64_dec(&mut out, *required_align as u64);
+            out.push_str(" }");
+        }
+        NetDriverError::OverlappingDescriptorIova { iova } => {
+            out.push_str("OverlappingDescriptorIova { iova: ");
+            push_u64_dec(&mut out, *iova);
+            out.push_str(" }");
+        }
+        NetDriverError::DmaBudgetExceeded { requested, budget } => {
+            out.push_str("DmaBudgetExceeded { requested: ");
+            push_u64_dec(&mut out, *requested as u64);
+            out.push_str(", budget: ");
+            push_u64_dec(&mut out, *budget as u64);
+            out.push_str(" }");
+        }
+        NetDriverError::RingFull => out.push_str("RingFull"),
+        NetDriverError::Empty => out.push_str("Empty"),
+        NetDriverError::InvalidFrameSize { len, min, max } => {
+            out.push_str("InvalidFrameSize { len: ");
+            push_u64_dec(&mut out, *len as u64);
+            out.push_str(", min: ");
+            push_u64_dec(&mut out, *min as u64);
+            out.push_str(", max: ");
+            push_u64_dec(&mut out, *max as u64);
+            out.push_str(" }");
+        }
+        NetDriverError::InvalidMac(mac) => {
+            out.push_str("InvalidMac([");
+            for (i, &b) in mac.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                push_u64_dec(&mut out, u64::from(b));
+            }
+            out.push_str("])");
+        }
+        NetDriverError::InvalidMtu(mtu) => {
+            out.push_str("InvalidMtu(");
+            push_u64_dec(&mut out, u64::from(*mtu));
+            out.push(')');
+        }
+        NetDriverError::InvalidOffloadFlags(flags) => {
+            out.push_str("InvalidOffloadFlags(");
+            push_u64_dec(&mut out, u64::from(*flags));
+            out.push(')');
+        }
+        NetDriverError::LinkDown => out.push_str("LinkDown"),
+        NetDriverError::TxTimeout => out.push_str("TxTimeout"),
+        NetDriverError::WatchdogExpired => out.push_str("WatchdogExpired"),
+        NetDriverError::DeviceDisconnected => out.push_str("DeviceDisconnected"),
+        NetDriverError::Quarantined => out.push_str("Quarantined"),
+    }
     out
+}
+
+fn fmt_leaked_state_err(cycle: u64, t: &NicHostTelemetry) -> String {
+    let mut msg = String::with_capacity(128);
+    msg.push_str("leaked state after fault cycle ");
+    push_u64_dec(&mut msg, cycle);
+    msg.push_str(": grants=");
+    push_u64_dec(&mut msg, t.active_grants as u64);
+    msg.push_str(" leases=");
+    push_u64_dec(&mut msg, t.active_ring_leases as u64);
+    msg.push_str(" dma_bytes=");
+    push_u64_dec(&mut msg, t.allocated_dma_bytes as u64);
+    msg
 }
 
 impl NetDriverSelftestSummary {
@@ -2120,7 +2283,7 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
     let manifest = build_net_driver_manifest("net-selftest", 1, target, budget);
 
     let mut host = MediatedNicHost::new(bus, dev, func, vid, did, mac)
-        .map_err(|e| fmt_debug_err("init failed: ", &e))?;
+        .map_err(|e| fmt_net_driver_err("init failed: ", &e))?;
 
     // 1. Mandatory IOMMU gate MUST deny inactive IOMMU domain.
     let inactive = IommuDomainToken::inactive(DRIVER_PCI_DOMID, bus, dev, func);
@@ -2140,13 +2303,13 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
         DRIVER_DMA_IOVA_BASE,
         budget,
     )
-    .map_err(|e| fmt_debug_err("bind IOMMU failed: ", &e))?;
+    .map_err(|e| fmt_net_driver_err("bind IOMMU failed: ", &e))?;
     let bundle = host
         .attach_driver(1, &manifest, tok, now)
-        .map_err(|e| fmt_debug_err("attach failed: ", &e))?;
+        .map_err(|e| fmt_net_driver_err("attach failed: ", &e))?;
     let (rx_lease, tx_lease) = host
         .allocate_ring_leases(1, bundle.dma_handle, 16, DEFAULT_MTU)
-        .map_err(|e| fmt_debug_err("ring alloc failed: ", &e))?;
+        .map_err(|e| fmt_net_driver_err("ring alloc failed: ", &e))?;
     host.configure_link(
         1,
         bundle.mmio_handle,
@@ -2155,8 +2318,10 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
         TX_OFFLOAD_IPV4_CSUM | TX_OFFLOAD_TCP_CSUM,
         true,
     )
-    .map_err(|e| fmt_debug_err("configure link failed: ", &e))?;
+    .map_err(|e| fmt_net_driver_err("configure link failed: ", &e))?;
 
+    let mut pkt = Vec::with_capacity(MIN_ETH_FRAME_BYTES);
+    let mut poll = NapiPollOutcome::default();
     for i in 0..128usize {
         let rx_slot = i % rx_lease.info().desc_count;
         let tx_slot = i % tx_lease.info().desc_count;
@@ -2173,9 +2338,9 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
                 status_flags: 0,
             },
         )
-        .map_err(|e| fmt_debug_err("post_rx failed: ", &e))?;
-        let pkt = build_test_ethernet_frame(mac, mac, 0x0800, &[i as u8; 46])
-            .map_err(|e| fmt_debug_err("frame build failed: ", &e))?;
+        .map_err(|e| fmt_net_driver_err("post_rx failed: ", &e))?;
+        build_test_ethernet_frame_into(mac, mac, 0x0800, &[i as u8; 46], &mut pkt)
+            .map_err(|e| fmt_net_driver_err("frame build failed: ", &e))?;
         host.submit_tx_descriptor(
             1,
             bundle.dma_handle,
@@ -2189,19 +2354,26 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
             &pkt,
             now,
         )
-        .map_err(|e| fmt_debug_err("submit_tx failed: ", &e))?;
+        .map_err(|e| fmt_net_driver_err("submit_tx failed: ", &e))?;
         now += 1_000;
-        let poll = host
-            .poll_napi(1, bundle.irq_handle, rx_lease.id(), tx_lease.id(), 64, now)
-            .map_err(|e| fmt_debug_err("poll_napi failed: ", &e))?;
+        host.poll_napi_into(
+            1,
+            bundle.irq_handle,
+            rx_lease.id(),
+            tx_lease.id(),
+            64,
+            now,
+            &mut poll,
+        )
+        .map_err(|e| fmt_net_driver_err("poll_napi failed: ", &e))?;
         if poll.tx_completed != 1 || poll.rx_packets.len() != 1 || poll.rx_packets[0].bytes != pkt {
             return Err(String::from("loopback RX/TX parity mismatch"));
         }
     }
 
     // 3. Adversarial boundary checks (forged handle, OOB IOVA, invalid MAC/MTU, swapped rings).
-    let pkt = build_test_ethernet_frame(mac, mac, 0x0800, &[0xAA; 46])
-        .map_err(|e| fmt_debug_err("frame build failed: ", &e))?;
+    build_test_ethernet_frame_into(mac, mac, 0x0800, &[0xAA; 46], &mut pkt)
+        .map_err(|e| fmt_net_driver_err("frame build failed: ", &e))?;
     let bad_checks = [
         host.submit_tx_descriptor(
             1,
@@ -2277,13 +2449,7 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
         let _ = supervisor.recover_from_fault(now, false, &mut host);
         let t = host.telemetry();
         if t.active_grants != 0 || t.active_ring_leases != 0 || t.allocated_dma_bytes != 0 {
-            use core::fmt::Write as _;
-            let mut msg = String::with_capacity(256);
-            msg.push_str("leaked state after fault cycle ");
-            push_u64_dec(&mut msg, cycle);
-            msg.push_str(": ");
-            let _ = write!(msg, "{t:?}");
-            return Err(msg);
+            return Err(fmt_leaked_state_err(cycle, &t));
         }
         now += 1_000_000_000;
         let fresh_tok = IommuDomainToken::bind_active(
@@ -2294,13 +2460,13 @@ pub fn run_kernel_selftest() -> Result<NetDriverSelftestSummary, String> {
             DRIVER_DMA_IOVA_BASE,
             budget,
         )
-        .map_err(|e| fmt_debug_err("rebind failed: ", &e))?;
+        .map_err(|e| fmt_net_driver_err("rebind failed: ", &e))?;
         let re_bundle = supervisor
             .restart_driver(now, 10 + cycle, &manifest, fresh_tok, &mut host)
-            .map_err(|e| fmt_debug_err("restart failed: ", &e))?;
+            .map_err(|e| fmt_net_driver_err("restart failed: ", &e))?;
         let _ = host
             .allocate_ring_leases(10 + cycle, re_bundle.dma_handle, 16, DEFAULT_MTU)
-            .map_err(|e| fmt_debug_err("reallocate rings failed: ", &e))?;
+            .map_err(|e| fmt_net_driver_err("reallocate rings failed: ", &e))?;
     }
     let _ = host.detach_and_revoke();
     let end = host.telemetry();
@@ -2327,32 +2493,6 @@ enum RxSlotDelivery {
         status_flags: u16,
         bytes: Vec<u8>,
     },
-}
-
-fn resolve_nic_grant_handles(
-    table: &GrantTable,
-    caps: &[DriverCapability],
-) -> Option<(GrantHandle, GrantHandle, GrantHandle)> {
-    let mut raw = [0u8; MAX_DRIVER_GRANTS * GRANT_INFO_WIRE_LEN];
-    let written = table.encode_active_grants_into(&mut raw)?;
-    let mut mmio = None;
-    let mut dma = None;
-    let mut irq = None;
-    for entry_bytes in raw[..written].as_chunks::<GRANT_INFO_WIRE_LEN>().0 {
-        let info = crate::driver_sdk::GrantInfoEntry::decode(entry_bytes)?;
-        for &cap in caps {
-            if crate::driver_sdk::GrantInfoEntry::from_capability(info.handle, cap) != info {
-                continue;
-            }
-            match cap {
-                DriverCapability::PciMmio { .. } if mmio.is_none() => mmio = Some(info.handle),
-                DriverCapability::PciDma { .. } if dma.is_none() => dma = Some(info.handle),
-                DriverCapability::PciIrq { .. } if irq.is_none() => irq = Some(info.handle),
-                _ => {}
-            }
-        }
-    }
-    Some((mmio?, dma?, irq?))
 }
 
 fn validate_buffer_span(

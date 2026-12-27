@@ -15,7 +15,6 @@
 //! - **CRC32-authenticated persistence (`CRNPRF01`)**: encodes/decodes steady-frame ledger rows
 //!   and frame-budget thresholds with IEEE CRC32 integrity verification.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -437,9 +436,23 @@ impl PerfProfilerRing {
         if frame_duration_us == 0 || self.len == 0 {
             return;
         }
+        if self.len <= 32 {
+            self.attribute_jank_with_cap::<32>(window, frame_duration_us, out);
+        } else if self.len <= 128 {
+            self.attribute_jank_with_cap::<128>(window, frame_duration_us, out);
+        } else {
+            self.attribute_jank_with_cap::<SPAN_RING_CAPACITY>(window, frame_duration_us, out);
+        }
+    }
 
-        let mut intervals = [(0u64, 0u64); SPAN_RING_CAPACITY];
-        let mut sites = [(0u64, 0u64); SPAN_RING_CAPACITY];
+    fn attribute_jank_with_cap<const CAP: usize>(
+        &self,
+        window: FrameWindow,
+        frame_duration_us: u64,
+        out: &mut JankAttribution,
+    ) {
+        let mut intervals = [(0u64, 0u64); CAP];
+        let mut sites = [(0u64, 0u64); CAP];
         let mut iv_count = 0usize;
 
         let (s1, s2) = self.ordered_slice_pair();
@@ -462,6 +475,24 @@ impl PerfProfilerRing {
 
         if iv_count == 0 {
             out.unexplained_residual_us = frame_duration_us;
+            return;
+        }
+
+        // Fast path for single overlapping span: skip both sorts and interval merge loop.
+        if iv_count == 1 {
+            let union_us = intervals[0].1 - intervals[0].0;
+            out.union_attributed_us = union_us.min(frame_duration_us);
+            out.unexplained_residual_us = frame_duration_us.saturating_sub(out.union_attributed_us);
+            for sub in PerfSubsystem::ALL {
+                let ov = out.subsystem_overlap_us[sub.index()];
+                if ov > 0 {
+                    out.dominant_subsystem = Some(sub);
+                    out.dominant_overlap_us = ov;
+                    break;
+                }
+            }
+            out.dominant_site_hash = sites[0].0;
+            out.dominant_site_overlap_us = sites[0].1;
             return;
         }
 
@@ -703,14 +734,66 @@ pub enum LedgerGateVerdict {
     },
 }
 
-/// Evaluates one candidate sample against its pinned [`PerfLedgerRow`] fail-closed.
-pub fn evaluate_ledger_row(
-    row: &PerfLedgerRow,
+/// Zero-allocation borrowed verdict returned by [`evaluate_ledger_row_ref`] and
+/// [`evaluate_ledger_ref`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedgerGateVerdictRef<'a> {
+    /// Every evaluated metric satisfied its pinned ledger budget.
+    Passed,
+    /// At least one metric breached its allowed budget ceiling/floor.
+    Regressed {
+        /// Identifier of the failing row.
+        row_id: &'a str,
+        /// Metric that breached budget.
+        metric: LedgerMetric,
+        /// Baseline value recorded in the ledger.
+        baseline: u64,
+        /// Observed candidate value.
+        candidate: u64,
+        /// Budget threshold that was violated.
+        budget: u64,
+    },
+    /// Candidate referenced a row missing from the pinned baseline ledger (fail-closed).
+    MissingBaseline {
+        /// Unknown row identifier.
+        row_id: &'a str,
+    },
+}
+
+impl LedgerGateVerdictRef<'_> {
+    /// Converts this borrowed verdict into an owned [`LedgerGateVerdict`].
+    pub fn to_owned_verdict(self) -> LedgerGateVerdict {
+        match self {
+            Self::Passed => LedgerGateVerdict::Passed,
+            Self::Regressed {
+                row_id,
+                metric,
+                baseline,
+                candidate,
+                budget,
+            } => LedgerGateVerdict::Regressed {
+                row_id: String::from(row_id),
+                metric,
+                baseline,
+                candidate,
+                budget,
+            },
+            Self::MissingBaseline { row_id } => LedgerGateVerdict::MissingBaseline {
+                row_id: String::from(row_id),
+            },
+        }
+    }
+}
+
+/// Evaluates one candidate sample against its pinned [`PerfLedgerRow`] fail-closed with zero heap
+/// allocations even on regression.
+pub fn evaluate_ledger_row_ref<'a>(
+    row: &'a PerfLedgerRow,
     candidate: CandidatePerfSample,
-) -> LedgerGateVerdict {
+) -> LedgerGateVerdictRef<'a> {
     if candidate.p99_us > row.max_p99_budget_us {
-        return LedgerGateVerdict::Regressed {
-            row_id: row.row_id.clone(),
+        return LedgerGateVerdictRef::Regressed {
+            row_id: row.row_id.as_str(),
             metric: LedgerMetric::P99Us,
             baseline: row.baseline_p99_us,
             candidate: candidate.p99_us,
@@ -718,8 +801,8 @@ pub fn evaluate_ledger_row(
         };
     }
     if candidate.max_us > row.max_pause_budget_us {
-        return LedgerGateVerdict::Regressed {
-            row_id: row.row_id.clone(),
+        return LedgerGateVerdictRef::Regressed {
+            row_id: row.row_id.as_str(),
             metric: LedgerMetric::MaxUs,
             baseline: row.baseline_max_us,
             candidate: candidate.max_us,
@@ -727,8 +810,8 @@ pub fn evaluate_ledger_row(
         };
     }
     if candidate.rss_kib > row.max_rss_budget_kib {
-        return LedgerGateVerdict::Regressed {
-            row_id: row.row_id.clone(),
+        return LedgerGateVerdictRef::Regressed {
+            row_id: row.row_id.as_str(),
             metric: LedgerMetric::RssKib,
             baseline: row.baseline_rss_kib,
             candidate: candidate.rss_kib,
@@ -736,15 +819,41 @@ pub fn evaluate_ledger_row(
         };
     }
     if candidate.min_fps_x100 < row.min_fps_budget_x100 {
-        return LedgerGateVerdict::Regressed {
-            row_id: row.row_id.clone(),
+        return LedgerGateVerdictRef::Regressed {
+            row_id: row.row_id.as_str(),
             metric: LedgerMetric::MinFpsX100,
             baseline: u64::from(row.baseline_min_fps_x100),
             candidate: u64::from(candidate.min_fps_x100),
             budget: u64::from(row.min_fps_budget_x100),
         };
     }
-    LedgerGateVerdict::Passed
+    LedgerGateVerdictRef::Passed
+}
+
+/// Evaluates a batch of `(row_id, CandidatePerfSample)` pairs against `rows` fail-closed with
+/// zero heap allocations even on regression or missing baselines.
+pub fn evaluate_ledger_ref<'a>(
+    rows: &'a [PerfLedgerRow],
+    candidates: &[(&'a str, CandidatePerfSample)],
+) -> LedgerGateVerdictRef<'a> {
+    for &(row_id, sample) in candidates {
+        let Some(row) = rows.iter().find(|r| r.row_id == row_id) else {
+            return LedgerGateVerdictRef::MissingBaseline { row_id };
+        };
+        let verdict = evaluate_ledger_row_ref(row, sample);
+        if verdict != LedgerGateVerdictRef::Passed {
+            return verdict;
+        }
+    }
+    LedgerGateVerdictRef::Passed
+}
+
+/// Evaluates one candidate sample against its pinned [`PerfLedgerRow`] fail-closed.
+pub fn evaluate_ledger_row(
+    row: &PerfLedgerRow,
+    candidate: CandidatePerfSample,
+) -> LedgerGateVerdict {
+    evaluate_ledger_row_ref(row, candidate).to_owned_verdict()
 }
 
 /// Evaluates a batch of `(row_id, CandidatePerfSample)` pairs against `rows` fail-closed.
@@ -752,18 +861,7 @@ pub fn evaluate_ledger(
     rows: &[PerfLedgerRow],
     candidates: &[(&str, CandidatePerfSample)],
 ) -> LedgerGateVerdict {
-    for &(row_id, sample) in candidates {
-        let Some(row) = rows.iter().find(|r| r.row_id == row_id) else {
-            return LedgerGateVerdict::MissingBaseline {
-                row_id: String::from(row_id),
-            };
-        };
-        let verdict = evaluate_ledger_row(row, sample);
-        if verdict != LedgerGateVerdict::Passed {
-            return verdict;
-        }
-    }
-    LedgerGateVerdict::Passed
+    evaluate_ledger_ref(rows, candidates).to_owned_verdict()
 }
 
 /// One paired `(A, B)` measurement where lower values are better (e.g. latency `us` or RSS `KiB`).
@@ -1003,14 +1101,16 @@ impl PerfProfilerPolicy {
                 "ledger_rows exceeds MAX_LEDGER_ROWS",
             ));
         }
+        let mut hashes = [0u64; MAX_LEDGER_ROWS];
         for (i, row) in self.ledger_rows.iter().enumerate() {
             row.validate()?;
-            if self.ledger_rows[..i]
-                .iter()
-                .any(|other| other.row_id == row.row_id)
-            {
-                return Err(PerfProfilerError::InvalidPolicy("duplicate ledger row_id"));
+            let h = fnv1a_bytes(row.row_id.as_bytes());
+            for j in 0..i {
+                if hashes[j] == h && self.ledger_rows[j].row_id == row.row_id {
+                    return Err(PerfProfilerError::InvalidPolicy("duplicate ledger row_id"));
+                }
             }
+            hashes[i] = h;
         }
         Ok(())
     }
@@ -1093,9 +1193,10 @@ impl PerfProfilerPolicy {
         Ok(out)
     }
 
-    /// Decodes and verifies a `CRNPRF01` blob fail-closed on any magic, version, CRC32, length,
-    /// or structural error.
-    pub fn decode(bytes: &[u8]) -> Result<Self, PerfProfilerError> {
+    /// Atomically decodes and verifies a `CRNPRF01` blob directly into `self`, reusing
+    /// `self.ledger_rows` and inner `row_id` `String` capacities for zero steady-state heap
+    /// allocations. On any error, `self` is left completely unchanged.
+    pub fn decode_into(&mut self, bytes: &[u8]) -> Result<(), PerfProfilerError> {
         if bytes.len() < 58 {
             return Err(PerfProfilerError::CorruptPolicy(String::from(
                 "truncated CRNPRF01 blob",
@@ -1105,8 +1206,9 @@ impl PerfProfilerPolicy {
         let expected_crc = u32::from_le_bytes(bytes[body_len..].try_into().unwrap());
         let actual_crc = crc32_ieee(&bytes[..body_len]);
         if actual_crc != expected_crc {
-            return Err(PerfProfilerError::CorruptPolicy(format!(
-                "CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
+            return Err(PerfProfilerError::CorruptPolicy(fmt_crc_mismatch(
+                expected_crc,
+                actual_crc,
             )));
         }
 
@@ -1118,8 +1220,8 @@ impl PerfProfilerPolicy {
         }
         let version = cur.u16()?;
         if version != PERF_POLICY_VERSION {
-            return Err(PerfProfilerError::CorruptPolicy(format!(
-                "unsupported CRNPRF01 version {version}"
+            return Err(PerfProfilerError::CorruptPolicy(fmt_unsupported_version(
+                version,
             )));
         }
         if cur.u16()? != 0 {
@@ -1139,8 +1241,10 @@ impl PerfProfilerPolicy {
             )));
         }
 
-        let mut ledger_rows = Vec::with_capacity(row_count);
-        for _ in 0..row_count {
+        // Pass 1: parse wire bounds, UTF-8, and row slices onto the stack without mutating `self`.
+        let mut parsed_rows: [(&str, [u8; 56]); MAX_LEDGER_ROWS] =
+            [("", [0u8; 56]); MAX_LEDGER_ROWS];
+        for slot in parsed_rows.iter_mut().take(row_count) {
             let id_len = usize::from(cur.u8()?);
             if id_len == 0 || id_len > MAX_ROW_ID_LEN {
                 return Err(PerfProfilerError::CorruptPolicy(String::from(
@@ -1148,30 +1252,11 @@ impl PerfProfilerPolicy {
                 )));
             }
             let id_bytes = cur.take(id_len)?;
-            let row_id = core::str::from_utf8(id_bytes)
-                .map_err(|_| {
-                    PerfProfilerError::CorruptPolicy(String::from("non-UTF-8 ledger row_id"))
-                })?
-                .into();
-            let baseline_p99_us = cur.u64()?;
-            let max_p99_budget_us = cur.u64()?;
-            let baseline_max_us = cur.u64()?;
-            let max_pause_budget_us = cur.u64()?;
-            let baseline_rss_kib = cur.u64()?;
-            let max_rss_budget_kib = cur.u64()?;
-            let baseline_min_fps_x100 = cur.u32()?;
-            let min_fps_budget_x100 = cur.u32()?;
-            ledger_rows.push(PerfLedgerRow {
-                row_id,
-                baseline_p99_us,
-                max_p99_budget_us,
-                baseline_max_us,
-                max_pause_budget_us,
-                baseline_rss_kib,
-                max_rss_budget_kib,
-                baseline_min_fps_x100,
-                min_fps_budget_x100,
-            });
+            let row_id = core::str::from_utf8(id_bytes).map_err(|_| {
+                PerfProfilerError::CorruptPolicy(String::from("non-UTF-8 ledger row_id"))
+            })?;
+            let metrics: [u8; 56] = cur.take(56)?.try_into().unwrap();
+            *slot = (row_id, metrics);
         }
         if cur.remaining() != 0 {
             return Err(PerfProfilerError::CorruptPolicy(String::from(
@@ -1179,15 +1264,188 @@ impl PerfProfilerPolicy {
             )));
         }
 
-        let policy = Self {
-            generation,
-            frame_budget_us,
-            severe_jank_us,
-            abab_min_effect_ppm,
-            abab_noise_floor_ppm,
-            ledger_rows,
+        // Pass 1b: validate policy + row invariants before touching `self` (identical order to `validate`).
+        if frame_budget_us == 0 || severe_jank_us < frame_budget_us {
+            return Err(PerfProfilerError::InvalidPolicy(
+                "frame_budget_us must be > 0 and <= severe_jank_us",
+            ));
+        }
+        if abab_min_effect_ppm == 0 {
+            return Err(PerfProfilerError::InvalidPolicy(
+                "abab_min_effect_ppm must be > 0",
+            ));
+        }
+        let mut hashes = [0u64; MAX_LEDGER_ROWS];
+        for i in 0..row_count {
+            let (row_id, ref m) = parsed_rows[i];
+            validate_ledger_row_parts(
+                row_id,
+                u64::from_le_bytes(m[8..16].try_into().unwrap()),
+                u64::from_le_bytes(m[24..32].try_into().unwrap()),
+                u64::from_le_bytes(m[40..48].try_into().unwrap()),
+                u32::from_le_bytes(m[48..52].try_into().unwrap()),
+                u32::from_le_bytes(m[52..56].try_into().unwrap()),
+            )?;
+            let h = fnv1a_bytes(row_id.as_bytes());
+            for j in 0..i {
+                if hashes[j] == h && parsed_rows[j].0 == row_id {
+                    return Err(PerfProfilerError::InvalidPolicy("duplicate ledger row_id"));
+                }
+            }
+            hashes[i] = h;
+        }
+
+        // Pass 2: commit validated policy into `self`, reusing `ledger_rows` and inner `String`s.
+        self.generation = generation;
+        self.frame_budget_us = frame_budget_us;
+        self.severe_jank_us = severe_jank_us;
+        self.abab_min_effect_ppm = abab_min_effect_ppm;
+        self.abab_noise_floor_ppm = abab_noise_floor_ppm;
+        self.ledger_rows
+            .reserve(row_count.saturating_sub(self.ledger_rows.len()));
+        for (i, &(row_id, ref m)) in parsed_rows.iter().take(row_count).enumerate() {
+            let baseline_p99_us = u64::from_le_bytes(m[0..8].try_into().unwrap());
+            let max_p99_budget_us = u64::from_le_bytes(m[8..16].try_into().unwrap());
+            let baseline_max_us = u64::from_le_bytes(m[16..24].try_into().unwrap());
+            let max_pause_budget_us = u64::from_le_bytes(m[24..32].try_into().unwrap());
+            let baseline_rss_kib = u64::from_le_bytes(m[32..40].try_into().unwrap());
+            let max_rss_budget_kib = u64::from_le_bytes(m[40..48].try_into().unwrap());
+            let baseline_min_fps_x100 = u32::from_le_bytes(m[48..52].try_into().unwrap());
+            let min_fps_budget_x100 = u32::from_le_bytes(m[52..56].try_into().unwrap());
+            if let Some(existing) = self.ledger_rows.get_mut(i) {
+                existing.row_id.clear();
+                existing.row_id.push_str(row_id);
+                existing.baseline_p99_us = baseline_p99_us;
+                existing.max_p99_budget_us = max_p99_budget_us;
+                existing.baseline_max_us = baseline_max_us;
+                existing.max_pause_budget_us = max_pause_budget_us;
+                existing.baseline_rss_kib = baseline_rss_kib;
+                existing.max_rss_budget_kib = max_rss_budget_kib;
+                existing.baseline_min_fps_x100 = baseline_min_fps_x100;
+                existing.min_fps_budget_x100 = min_fps_budget_x100;
+            } else {
+                self.ledger_rows.push(PerfLedgerRow {
+                    row_id: String::from(row_id),
+                    baseline_p99_us,
+                    max_p99_budget_us,
+                    baseline_max_us,
+                    max_pause_budget_us,
+                    baseline_rss_kib,
+                    max_rss_budget_kib,
+                    baseline_min_fps_x100,
+                    min_fps_budget_x100,
+                });
+            }
+        }
+        self.ledger_rows.truncate(row_count);
+        Ok(())
+    }
+
+    /// Decodes a `CRNPRF01` blob into `self` reusing existing buffer capacities, or resets `self`
+    /// in place to [`Self::default`] on corruption. Returns `true` when the default fallback ran.
+    pub fn decode_or_default_into(&mut self, bytes: &[u8]) -> bool {
+        if self.decode_into(bytes).is_ok() {
+            return false;
+        }
+        self.reset_to_default_in_place();
+        true
+    }
+
+    fn reset_to_default_in_place(&mut self) {
+        struct DefaultRowSpec {
+            row_id: &'static str,
+            baseline_p99_us: u64,
+            max_p99_budget_us: u64,
+            baseline_max_us: u64,
+            max_pause_budget_us: u64,
+            baseline_rss_kib: u64,
+            max_rss_budget_kib: u64,
+            baseline_min_fps_x100: u32,
+            min_fps_budget_x100: u32,
+        }
+        const DEFAULT_ROWS: [DefaultRowSpec; 3] = [
+            DefaultRowSpec {
+                row_id: "desktop_60hz_steady",
+                baseline_p99_us: 8_500,
+                max_p99_budget_us: 16_667,
+                baseline_max_us: 14_000,
+                max_pause_budget_us: 30_000,
+                baseline_rss_kib: 131_072,
+                max_rss_budget_kib: 163_840,
+                baseline_min_fps_x100: 5_950,
+                min_fps_budget_x100: 5_500,
+            },
+            DefaultRowSpec {
+                row_id: "two_moving_windows_llm",
+                baseline_p99_us: 11_000,
+                max_p99_budget_us: 16_667,
+                baseline_max_us: 22_000,
+                max_pause_budget_us: 30_000,
+                baseline_rss_kib: 262_144,
+                max_rss_budget_kib: 327_680,
+                baseline_min_fps_x100: 5_800,
+                min_fps_budget_x100: 5_200,
+            },
+            DefaultRowSpec {
+                row_id: "vr_144hz_stream",
+                baseline_p99_us: 5_200,
+                max_p99_budget_us: 6_944,
+                baseline_max_us: 8_000,
+                max_pause_budget_us: 12_000,
+                baseline_rss_kib: 196_608,
+                max_rss_budget_kib: 262_144,
+                baseline_min_fps_x100: 14_000,
+                min_fps_budget_x100: 13_200,
+            },
+        ];
+        self.generation = 1;
+        self.frame_budget_us = DEFAULT_FRAME_BUDGET_60HZ_US;
+        self.severe_jank_us = DEFAULT_JANK_SEVERE_US;
+        self.abab_min_effect_ppm = DEFAULT_ABAB_MIN_EFFECT_PPM;
+        self.abab_noise_floor_ppm = DEFAULT_ABAB_NOISE_FLOOR_PPM;
+        self.ledger_rows
+            .reserve(DEFAULT_ROWS.len().saturating_sub(self.ledger_rows.len()));
+        for (i, spec) in DEFAULT_ROWS.iter().enumerate() {
+            if let Some(existing) = self.ledger_rows.get_mut(i) {
+                existing.row_id.clear();
+                existing.row_id.push_str(spec.row_id);
+                existing.baseline_p99_us = spec.baseline_p99_us;
+                existing.max_p99_budget_us = spec.max_p99_budget_us;
+                existing.baseline_max_us = spec.baseline_max_us;
+                existing.max_pause_budget_us = spec.max_pause_budget_us;
+                existing.baseline_rss_kib = spec.baseline_rss_kib;
+                existing.max_rss_budget_kib = spec.max_rss_budget_kib;
+                existing.baseline_min_fps_x100 = spec.baseline_min_fps_x100;
+                existing.min_fps_budget_x100 = spec.min_fps_budget_x100;
+            } else {
+                self.ledger_rows.push(PerfLedgerRow {
+                    row_id: String::from(spec.row_id),
+                    baseline_p99_us: spec.baseline_p99_us,
+                    max_p99_budget_us: spec.max_p99_budget_us,
+                    baseline_max_us: spec.baseline_max_us,
+                    max_pause_budget_us: spec.max_pause_budget_us,
+                    baseline_rss_kib: spec.baseline_rss_kib,
+                    max_rss_budget_kib: spec.max_rss_budget_kib,
+                    baseline_min_fps_x100: spec.baseline_min_fps_x100,
+                    min_fps_budget_x100: spec.min_fps_budget_x100,
+                });
+            }
+        }
+        self.ledger_rows.truncate(DEFAULT_ROWS.len());
+    }
+
+    /// Decodes and verifies a `CRNPRF01` blob fail-closed on any magic, version, CRC32, length,
+    /// or structural error.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PerfProfilerError> {
+        let mut policy = Self {
+            generation: 0,
+            frame_budget_us: 0,
+            severe_jank_us: 0,
+            abab_min_effect_ppm: 0,
+            abab_noise_floor_ppm: 0,
+            ledger_rows: Vec::new(),
         };
-        policy.validate()?;
+        policy.decode_into(bytes)?;
         Ok(policy)
     }
 
@@ -1493,11 +1751,102 @@ impl<'a> WireCursor<'a> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
 
-    fn u32(&mut self) -> Result<u32, PerfProfilerError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
     fn u64(&mut self) -> Result<u64, PerfProfilerError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
+}
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+fn validate_ledger_row_parts(
+    row_id: &str,
+    max_p99_budget_us: u64,
+    max_pause_budget_us: u64,
+    max_rss_budget_kib: u64,
+    baseline_min_fps_x100: u32,
+    min_fps_budget_x100: u32,
+) -> Result<(), PerfProfilerError> {
+    if row_id.is_empty() || row_id.len() > MAX_ROW_ID_LEN {
+        return Err(PerfProfilerError::InvalidPolicy(
+            "row_id must be 1..=48 ASCII bytes",
+        ));
+    }
+    if !row_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(PerfProfilerError::InvalidPolicy(
+            "row_id contains disallowed characters",
+        ));
+    }
+    if max_p99_budget_us == 0 || max_pause_budget_us == 0 || max_rss_budget_kib == 0 {
+        return Err(PerfProfilerError::InvalidPolicy(
+            "latency and RSS budgets must be > 0",
+        ));
+    }
+    if max_p99_budget_us > max_pause_budget_us {
+        return Err(PerfProfilerError::InvalidPolicy(
+            "max_p99_budget_us cannot exceed max_pause_budget_us",
+        ));
+    }
+    if min_fps_budget_x100 > baseline_min_fps_x100 && baseline_min_fps_x100 > 0 {
+        return Err(PerfProfilerError::InvalidPolicy(
+            "min_fps_budget_x100 cannot exceed baseline_min_fps_x100",
+        ));
+    }
+    Ok(())
+}
+
+fn push_hex_u32_0x(out: &mut String, v: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 10];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    for i in 0..8 {
+        let shift = (7 - i) * 4;
+        buf[2 + i] = HEX[((v >> shift) & 0xF) as usize];
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+fn push_u64_dec(out: &mut String, mut n: u64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = 20usize;
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn fmt_crc_mismatch(expected_crc: u32, actual_crc: u32) -> String {
+    let mut out = String::with_capacity(52);
+    out.push_str("CRC32 mismatch: expected ");
+    push_hex_u32_0x(&mut out, expected_crc);
+    out.push_str(", got ");
+    push_hex_u32_0x(&mut out, actual_crc);
+    out
+}
+
+fn fmt_unsupported_version(version: u16) -> String {
+    let mut out = String::with_capacity(36);
+    out.push_str("unsupported CRNPRF01 version ");
+    push_u64_dec(&mut out, u64::from(version));
+    out
 }

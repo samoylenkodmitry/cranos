@@ -12,7 +12,6 @@
 //! 4. `BackgroundMaintenance` (Tier 3): snapshot store growth, dirty writeback, package builds,
 //!    and indexing, protected from permanent starvation via bounded wait-age promotion.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -410,10 +409,7 @@ impl IoQosPolicy {
     /// zero reserved bytes, IEEE CRC32, and invariant validation).
     pub fn decode(raw: &[u8]) -> Result<Self, IoQosError> {
         if raw.len() != IO_QOS_POLICY_WIRE_LEN {
-            return Err(IoQosError::CodecError(format!(
-                "expected {IO_QOS_POLICY_WIRE_LEN} bytes, got {}",
-                raw.len()
-            )));
+            return Err(IoQosError::CodecError(fmt_expected_wire_len(raw.len())));
         }
         let body = &raw[..raw.len() - 4];
         let want_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
@@ -425,8 +421,8 @@ impl IoQosPolicy {
         }
         let version = u32::from_le_bytes(body[8..12].try_into().unwrap());
         if version != IO_QOS_CODEC_VERSION {
-            return Err(IoQosError::CodecError(format!(
-                "unsupported codec version {version}"
+            return Err(IoQosError::CodecError(fmt_unsupported_codec_version(
+                version,
             )));
         }
         let max_inflight_cmds = u16::from_le_bytes(body[12..14].try_into().unwrap());
@@ -526,6 +522,18 @@ impl ReadAheadTracker {
             buckets: [0; 64],
             suppressed_prefetches: 0,
         }
+    }
+
+    /// Resets tracked streams and suppression counters in place without zeroing untouched slots.
+    pub fn reset(&mut self) {
+        if self.active_len > 0 {
+            let n = usize::from(self.active_len);
+            self.streams[..n].fill(None);
+            self.buckets.fill(0);
+            self.active_len = 0;
+        }
+        self.tick = 1;
+        self.suppressed_prefetches = 0;
     }
 
     /// Total low-priority prefetch requests suppressed due to active snapshot restore traffic.
@@ -739,16 +747,17 @@ impl LatencyRing {
                     .sorted
                     .binary_search(&old)
                     .expect("sorted latency ring invariant");
-                let new_idx = self.sorted.partition_point(|&v| v < latency_us);
-                if new_idx <= old_idx {
+                if latency_us < old {
+                    let new_idx = self.sorted[..old_idx].partition_point(|&v| v < latency_us);
                     if new_idx < old_idx {
                         self.sorted.copy_within(new_idx..old_idx, new_idx + 1);
                     }
                     self.sorted[new_idx] = latency_us;
                 } else {
-                    let dst = new_idx - 1;
+                    let rel = self.sorted[old_idx + 1..].partition_point(|&v| v < latency_us);
+                    let dst = old_idx + rel;
                     if old_idx < dst {
-                        self.sorted.copy_within(old_idx + 1..new_idx, old_idx);
+                        self.sorted.copy_within(old_idx + 1..=dst, old_idx);
                     }
                     self.sorted[dst] = latency_us;
                 }
@@ -759,6 +768,14 @@ impl LatencyRing {
         if latency_us > self.max_us {
             self.max_us = latency_us;
         }
+    }
+
+    fn reset(&mut self) {
+        self.len = 0;
+        self.cursor = 0;
+        self.total_count = 0;
+        self.max_us = 0;
+        self.last_us = 0;
     }
 
     #[inline]
@@ -833,6 +850,16 @@ impl FixedIoQueue {
         self.len -= 1;
         item
     }
+
+    fn clear(&mut self) {
+        while self.len > 0 {
+            self.buf[self.head] = None;
+            self.head = (self.head + 1) & self.mask;
+            self.len -= 1;
+        }
+        self.head = 0;
+        self.tail = 0;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -880,6 +907,8 @@ pub struct QosTelemetry {
 #[derive(Clone, Debug)]
 pub struct IoQosScheduler {
     policy: IoQosPolicy,
+    non_snapshot_limit: u16,
+    non_empty_mask: u8,
     queues: [FixedIoQueue; TIER_COUNT],
     pending_total: usize,
     inflight: Vec<Option<InflightSlot>>,
@@ -908,8 +937,13 @@ impl IoQosScheduler {
         for idx in (0..cap).rev() {
             free_slots.push(idx as u16);
         }
+        let non_snapshot_limit = policy
+            .max_inflight_cmds
+            .saturating_sub(policy.reserved_snapshot_slots);
         Ok(Self {
             policy,
+            non_snapshot_limit,
+            non_empty_mask: 0,
             queues: [
                 FixedIoQueue::new(MAX_PENDING_PER_TIER),
                 FixedIoQueue::new(MAX_PENDING_PER_TIER),
@@ -939,6 +973,39 @@ impl IoQosScheduler {
                 policy.readahead_max_bytes,
             ),
         })
+    }
+
+    /// Resets all queues, inflight tables, latency rings, read-ahead state, and counters in place
+    /// while preserving every preallocated buffer (zero heap allocations).
+    pub fn reset(&mut self) {
+        let mut mask = self.non_empty_mask;
+        while mask != 0 {
+            let tier = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.queues[tier].clear();
+        }
+        self.non_empty_mask = 0;
+        self.pending_total = 0;
+        if self.total_inflight > 0 {
+            self.inflight.fill(None);
+            self.free_slots.clear();
+            let cap = self.inflight.len();
+            for idx in (0..cap).rev() {
+                self.free_slots.push(idx as u16);
+            }
+            self.id_buckets.fill(0);
+            self.total_inflight = 0;
+            self.tier_inflight = [0; TIER_COUNT];
+        }
+        self.tier_dispatched = [0; TIER_COUNT];
+        self.tier_completed = [0; TIER_COUNT];
+        self.reserved_slot_dispatches = 0;
+        self.aged_promotions = 0;
+        self.consecutive_aged = 0;
+        for ring in &mut self.latency {
+            ring.reset();
+        }
+        self.readahead.reset();
     }
 
     #[inline]
@@ -1010,8 +1077,9 @@ impl IoQosScheduler {
     }
 
     /// Returns `true` when any `CriticalBootSnapshot` request is pending or inflight.
+    #[inline]
     pub fn snapshot_active(&self) -> bool {
-        self.tier_inflight[0] > 0 || !self.queues[0].is_empty()
+        self.tier_inflight[0] > 0 || (self.non_empty_mask & 1) != 0
     }
 
     /// Total simultaneous inflight commands currently executing on NVMe queues.
@@ -1022,13 +1090,14 @@ impl IoQosScheduler {
     /// Enqueues a validated I/O request into its priority tier without allocating.
     pub fn enqueue(&mut self, req: IoRequest) -> Result<(), IoQosError> {
         req.validate()?;
-        if self.find_inflight_slot(req.id).is_some() {
+        if self.total_inflight > 0 && self.find_inflight_slot(req.id).is_some() {
             return Err(IoQosError::DuplicateInflightRequest(req.id));
         }
         let tier = req.priority.index();
         if !self.queues[tier].push(req) {
             return Err(IoQosError::QueueFull(req.priority));
         }
+        self.non_empty_mask |= 1u8 << tier;
         self.pending_total = self.pending_total.saturating_add(1);
         Ok(())
     }
@@ -1055,16 +1124,15 @@ impl IoQosScheduler {
     /// - Starving low-priority requests (`age >= starvation_age_us`) receive bounded anti-starvation
     ///   promotions when no emergency snapshot traffic is waiting/inflight.
     pub fn dispatch_next(&mut self, now_us: u64) -> Option<DispatchedIo> {
-        if self.total_inflight >= self.policy.max_inflight_cmds {
+        if self.pending_total == 0 || self.total_inflight >= self.policy.max_inflight_cmds {
             return None;
         }
-        let non_snapshot_limit = self
-            .policy
-            .max_inflight_cmds
-            .saturating_sub(self.policy.reserved_snapshot_slots);
+        let non_snapshot_limit = self.non_snapshot_limit;
 
         // 1. CriticalBootSnapshot: unconditional first priority + exclusive access to reserved slots.
-        if !self.queues[0].is_empty() && self.tier_inflight[0] < self.policy.tier_inflight_caps[0] {
+        if (self.non_empty_mask & 1) != 0
+            && self.tier_inflight[0] < self.policy.tier_inflight_caps[0]
+        {
             let used_reserved = self.total_inflight >= non_snapshot_limit;
             self.consecutive_aged = 0;
             return self.commit_dispatch(0, now_us, used_reserved, false);
@@ -1078,6 +1146,7 @@ impl IoQosScheduler {
         // 3. Anti-starvation wait-age check for lower tiers (only when no snapshot restore is active).
         let snap_idle = self.tier_inflight[0] == 0;
         if snap_idle
+            && (self.non_empty_mask & 0b1100) != 0
             && self.consecutive_aged < self.policy.aged_burst_limit
             && let Some(aged_tier) = self.find_oldest_starving_lower_tier(now_us)
         {
@@ -1087,14 +1156,34 @@ impl IoQosScheduler {
         self.consecutive_aged = 0;
 
         // 4. Strict priority order for tiers 1 -> 2 -> 3 within per-tier inflight caps.
-        for tier in 1..TIER_COUNT {
-            if !self.queues[tier].is_empty()
-                && self.tier_inflight[tier] < self.policy.tier_inflight_caps[tier]
-            {
+        let mut candidates = self.non_empty_mask & 0b1110;
+        while candidates != 0 {
+            let tier = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            if self.tier_inflight[tier] < self.policy.tier_inflight_caps[tier] {
                 return self.commit_dispatch(tier, now_us, false, false);
             }
         }
         None
+    }
+
+    /// Dispatches up to `max_count` ready requests directly into caller-owned `out` (`out.clear()`
+    /// first) with zero heap allocations once `out` has capacity.
+    pub fn dispatch_batch_into(
+        &mut self,
+        now_us: u64,
+        max_count: usize,
+        out: &mut Vec<DispatchedIo>,
+    ) -> usize {
+        out.clear();
+        let mut n = 0usize;
+        while n < max_count
+            && let Some(d) = self.dispatch_next(now_us)
+        {
+            out.push(d);
+            n += 1;
+        }
+        n
     }
 
     /// Completes an inflight I/O command, frees its hardware slot, and records tail latency.
@@ -1240,6 +1329,9 @@ impl IoQosScheduler {
                 return None;
             }
         };
+        if self.queues[tier].is_empty() {
+            self.non_empty_mask &= !(1u8 << tier);
+        }
         self.pending_total = self.pending_total.saturating_sub(1);
         let wait_us = now_us.saturating_sub(req.enqueue_us);
         self.inflight[free_idx] = Some(InflightSlot {
@@ -1451,4 +1543,37 @@ pub fn run_selftest() -> Result<IoQosSelftestReport, IoQosError> {
         codec_verified,
         leaked_inflight_slots: tel.total_inflight,
     })
+}
+
+fn push_u64_dec(out: &mut String, mut n: u64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = 20usize;
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn fmt_expected_wire_len(got: usize) -> String {
+    let mut out = String::with_capacity(32);
+    out.push_str("expected ");
+    push_u64_dec(&mut out, IO_QOS_POLICY_WIRE_LEN as u64);
+    out.push_str(" bytes, got ");
+    push_u64_dec(&mut out, got as u64);
+    out
+}
+
+fn fmt_unsupported_codec_version(version: u32) -> String {
+    let mut out = String::with_capacity(36);
+    out.push_str("unsupported codec version ");
+    push_u64_dec(&mut out, u64::from(version));
+    out
 }

@@ -66,7 +66,7 @@ pub fn init() {
         GDT[4] = high;
 
         let gdtr = DescriptorTablePointer {
-            limit: (core::mem::size_of_val(&*(&raw const GDT)) - 1) as u16,
+            limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
             base: &raw const GDT as u64,
         };
 
@@ -98,7 +98,7 @@ pub fn init() {
 pub fn load_ap() {
     unsafe {
         let gdtr = DescriptorTablePointer {
-            limit: (core::mem::size_of_val(&*(&raw const GDT)) - 1) as u16,
+            limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
             base: &raw const GDT as u64,
         };
         asm!(

@@ -8,6 +8,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sync::SpinMutex;
 
@@ -45,6 +46,7 @@ impl EmbeddedAppTable {
 }
 
 static REGISTRY: SpinMutex<EmbeddedAppTable> = SpinMutex::new(EmbeddedAppTable::new());
+static REGISTERED_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Registers an embedded Cranpose application before [`crate::boot_desktop`] starts.
 ///
@@ -60,6 +62,7 @@ pub fn register(app: EmbeddedAppRegistration) {
     if len < MAX_EMBEDDED_APPS {
         reg.entries[len] = Some(app);
         reg.len = len + 1;
+        REGISTERED_LEN.store(len + 1, Ordering::Release);
     }
 }
 
@@ -70,6 +73,9 @@ fn snapshot_stack() -> ([Option<EmbeddedAppRegistration>; MAX_EMBEDDED_APPS], us
 
 /// Returns a snapshot of all registered embedded Cranpose applications.
 pub fn registered() -> Vec<EmbeddedAppRegistration> {
+    if REGISTERED_LEN.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let reg = REGISTRY.lock();
     let mut out = Vec::with_capacity(reg.len);
     for app in reg.entries[..reg.len].iter().flatten().copied() {
@@ -80,6 +86,9 @@ pub fn registered() -> Vec<EmbeddedAppRegistration> {
 
 /// Runs every registered application's one-time host service initialization callback.
 pub fn init_all() {
+    if REGISTERED_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let (entries, len) = snapshot_stack();
     for app in entries[..len].iter().flatten() {
         (app.init)();
@@ -88,6 +97,9 @@ pub fn init_all() {
 
 /// Mounts every registered application's root composable inside CranOS's desktop composition.
 pub fn mount_all() {
+    if REGISTERED_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let (entries, len) = snapshot_stack();
     for app in entries[..len].iter().flatten() {
         (app.mount)();
@@ -96,6 +108,9 @@ pub fn mount_all() {
 
 /// Dispatches an explicit launch request to a matching registered embedded app.
 pub fn launch(command: &str) -> Option<String> {
+    if REGISTERED_LEN.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let app = {
         let reg = REGISTRY.lock();
         reg.entries[..reg.len]
@@ -115,6 +130,9 @@ pub fn launch(command: &str) -> Option<String> {
 
 /// Dispatches the system screenshot trigger to the first registered embedded app that handles it.
 pub fn trigger_screenshot() -> bool {
+    if REGISTERED_LEN.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let handler = {
         let reg = REGISTRY.lock();
         reg.entries[..reg.len]

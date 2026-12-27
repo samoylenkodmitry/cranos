@@ -29,7 +29,7 @@ impl Entry {
     }
 
     fn json(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(160 + self.name.len());
         write_app_entry_json(&mut out, &self.as_json_view());
         out
     }
@@ -85,7 +85,7 @@ pub fn tool(json: &str) -> Result<String, String> {
         extract_json_u64(json, key)
             .filter(|&n| n != 0)
             .ok_or_else(|| {
-                let mut msg = String::new();
+                let mut msg = String::with_capacity(24 + key.len());
                 write_missing_key_error_into(key, &mut msg);
                 msg
             })
@@ -95,7 +95,7 @@ pub fn tool(json: &str) -> Result<String, String> {
     let command = match extract_json_str(json, "action").as_deref() {
         Some("list") => {
             let list = entries();
-            let mut out = String::new();
+            let mut out = String::with_capacity(64 + list.len() * 192);
             write_app_entries_list_json(&mut out, list.iter().map(Entry::as_json_view));
             return Ok(out);
         }

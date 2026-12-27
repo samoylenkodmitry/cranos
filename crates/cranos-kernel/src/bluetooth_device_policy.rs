@@ -59,7 +59,7 @@ pub fn status_json() -> String {
         0
     };
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(1024);
     {
         let mut st = BLUETOOTH_POLICY_STATE.lock();
         st.queries = st.queries.saturating_add(1);
@@ -108,7 +108,7 @@ pub fn status_json() -> String {
 pub fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let passed = report.passed;
-    let mut body = String::new();
+    let mut body = String::with_capacity(384);
     write_bluetooth_policy_selftest_json(&mut body, &report);
     {
         let mut st = BLUETOOTH_POLICY_STATE.lock();

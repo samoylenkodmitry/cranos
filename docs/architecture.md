@@ -240,7 +240,7 @@ Two invariants protect a copy-on-write fork. An AMD nested page fault during eve
 | The development scripts `build.py` and `arch_pkg.py` can copy packages from an installed Arch system. The CranOS App Installer can build images from packages without that installation. | 6 | 105 |
 | A granted folder can prevent a saved session. Some folder homes on Btrfs, XFS or F2FS lack the change tracking needed for restore after power-off. | 3, 5 | 87 |
 | An app can end itself through its own close button before CranOS keeps the session. | 5, 9 | 108 |
-| Some older images still depend on program names for display labels. | 9 | 109 |
+| The page for VR games finds its running container by words in the title. | 9 | 109 |
 | A machine without a password saves ordinary app memory without encryption. The [first password](private-files.md#saved-memory-with-a-password) starts migration and a wipe of free store space. Older data can remain readable until this finishes. The protection excludes app names, images and homes. | 5 | 110 |
 | The stored Windows copy uses a [firmware key](../crates/cranos-boot-info/src/board_key.rs) without a password. Another OS on the same machine can read it. A password requires unlock before restore. CranOS preserves saved work pending key recovery. | 4, 5, 7 | 110 |
 | A [parked GPU worker](#gpu-state-in-a-stored-container) cannot survive power loss. A program with live graphics objects can still need a prompt to save its work before shutdown. | 4, 5, 9 | 111 |

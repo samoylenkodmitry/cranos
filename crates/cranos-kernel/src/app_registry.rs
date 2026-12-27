@@ -119,8 +119,12 @@ fn native_apps() -> Vec<AppRecord> {
     out
 }
 
-fn friendly_program_label(program: &str) -> String {
-    let mut out = String::with_capacity(program.len().max(13));
+// The name in the desktop entry of the program. A program without an entry shows its own name.
+fn program_label(names: &[(String, String)], program: &str) -> String {
+    if let Some((_, name)) = names.iter().find(|(of, _)| of == program) {
+        return name.clone();
+    }
+    let mut out = String::with_capacity(program.len().max(3));
     write_friendly_program_label_into(&mut out, program);
     out
 }
@@ -353,21 +357,25 @@ fn discover_container_pairs(target: &ContainerTarget) -> Vec<(String, Vec<String
     if matches!(target, ContainerTarget::Assigned(_)) {
         return Vec::new();
     }
-    let found = ext4::discover_container_images();
-    let mut out = Vec::with_capacity(found.len());
-    for img in found {
-        out.push((img.image, img.programs));
-    }
-    out
+    known_images()
+        .images
+        .iter()
+        .map(|img| (img.image.clone(), img.programs.clone()))
+        .collect()
 }
 
-/// Returns the start scripts of each image that can run Windows programs. They come from the last look at the disks.
+// The last look at the disks. A click reads no image again.
+fn known_images() -> Arc<Found> {
+    let known = CACHE.lock().found.as_ref().map(Arc::clone);
+    known.unwrap_or_else(|| Arc::new(find()))
+}
+
+/// Returns the start scripts of each image that can run Windows programs.
 fn windows_images(target: &ContainerTarget) -> Vec<(String, Vec<String>)> {
     if matches!(target, ContainerTarget::Assigned(_)) {
         return Vec::new();
     }
-    let known = CACHE.lock().found.as_ref().map(Arc::clone);
-    let found = known.unwrap_or_else(|| Arc::new(find()));
+    let found = known_images();
     found
         .images
         .iter()
@@ -510,7 +518,7 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
             if !merged_apps.iter().any(|a| a.id == id) {
                 merged_apps.push(AppRecord {
                     id,
-                    label: friendly_program_label(prog),
+                    label: program_label(&img.names, prog),
                     source: AppSource::Linux,
                     command: prog.clone(),
                     backend: AppBackend::LinuxContainer,
@@ -668,7 +676,11 @@ pub fn shares_home(entry: &cranos_runtime::linux_app::Entry) -> bool {
 /// Lists sorted real app program names installed inside container image `image` (excluding demos/combos),
 /// used by the in-container app icon bar (`#14`) so users can relaunch closed apps or launch sibling apps.
 pub async fn programs_for_image(image: &str) -> Vec<(String, String)> {
-    let installed = crate::read_later::read_later(|| ext4::inspect_installed_image(image)).await;
+    let installed = crate::read_later::read_later(|| ext4::inspect_installed_image(image))
+        .await
+        .ok()
+        .flatten();
+    let (programs, names) = installed.map_or_else(Default::default, |img| (img.programs, img.names));
     look_first();
     let mut progs: Vec<String> = Vec::with_capacity(8);
     let mut out: Vec<(String, String)> = Vec::with_capacity(8);
@@ -690,11 +702,8 @@ pub async fn programs_for_image(image: &str) -> Vec<(String, String)> {
                 progs.push(app.command.clone());
             }
         }
-        let extra = installed
-            .ok()
-            .flatten()
+        let extra = programs
             .into_iter()
-            .flat_map(|img| img.programs.into_iter())
             .filter(|prog| !is_internal_container_program(prog));
         resolve_sorted_image_program_labels(
             &mut progs,
@@ -705,7 +714,7 @@ pub async fn programs_for_image(image: &str) -> Vec<(String, String)> {
                     .find(|a| a.source == AppSource::Linux && a.command == prog)
                     .map(|a| a.label.clone())
             },
-            friendly_program_label,
+            |prog| program_label(&names, prog),
             &mut out,
         );
     }

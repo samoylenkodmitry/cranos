@@ -35,7 +35,7 @@ use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::{
 };
 use cranos_runtime::linux_app::image_disk;
 use cranos_runtime::program_types::{
-    MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_TYPES_BYTES, ProgramTypes, listed_by_entries,
+    MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_TYPES_BYTES, Opens, ProgramTypes, described_by_entries,
 };
 use cranos_runtime::storage_fs_hotpath::{
     Ext4DirEntryIter, PathComponents, TextPreviewWindow, ascii_contains_ignore_case,
@@ -1805,6 +1805,8 @@ pub struct DiscoveredContainerImage {
     pub runs_windows_programs: bool,
     /// What the packages say about the files of the programs. A program of an older image can be missing.
     pub program_types: Vec<ProgramTypes>,
+    /// Each program with its name for a person. A program without a desktop entry is missing.
+    pub names: Vec<(String, String)>,
 }
 
 fn valid_ident(s: &str) -> bool {
@@ -1926,7 +1928,7 @@ fn nested_read_text(
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-// The desktop entries that the packages brought into a container image.
+// The desktop entries that the packages brought into a container image, in the order of their file names.
 fn nested_desktop_entries(
     file: &mut crate::svm_mmio::GuestDiskFile,
     sb: &Ext4Super,
@@ -1943,8 +1945,12 @@ fn nested_desktop_entries(
     {
         return Vec::new();
     }
-    Ext4DirEntryIter::new(scratch, sb.block_size as usize)
+    let mut entries: Vec<_> = Ext4DirEntryIter::new(scratch, sb.block_size as usize)
         .filter(|(_, name)| name.ends_with(b".desktop"))
+        .collect();
+    entries.sort_unstable_by_key(|(_, name)| *name);
+    entries
+        .into_iter()
         .take(MAX_ENTRIES)
         .filter_map(|(ino, _)| nested_read_text(file, sb, ino, MAX_ENTRY_BYTES))
         .collect()
@@ -1987,6 +1993,7 @@ fn inspect_container_image(
 
     let mut programs: Vec<String> = Vec::new();
     let mut program_types: Vec<ProgramTypes> = Vec::new();
+    let mut names = Vec::new();
     if let Some(aino) = root.apps_ino
         && nested_read_dir_bytes_into(&mut file, &sb, aino, &mut dir_scratch).is_some()
     {
@@ -2025,23 +2032,27 @@ fn inspect_container_image(
                     program_types.push(ProgramTypes::new(&image, stem, None));
                 }
             }
-        } else {
-            let scripts: Vec<_> = programs
-                .iter()
-                .map(|stem| find_ext4_suffixed_inode(&dir_scratch, bs, stem, ".sh"))
-                .collect();
-            let entries = nested_desktop_entries(&mut file, &sb, &mut dir_scratch);
-            for (stem, ino) in programs.iter().zip(scripts) {
-                let script =
-                    ino.and_then(|ino| nested_read_text(&mut file, &sb, ino, MAX_ENTRY_BYTES));
-                if let Some(opens) = script.and_then(|text| listed_by_entries(&text, &entries)) {
-                    program_types.push(ProgramTypes {
-                        image: image.clone(),
-                        program: stem.clone(),
-                        opens,
-                    });
-                }
+        }
+        let scripts: Vec<_> = programs
+            .iter()
+            .map(|stem| find_ext4_suffixed_inode(&dir_scratch, bs, stem, ".sh"))
+            .collect();
+        let entries = nested_desktop_entries(&mut file, &sb, &mut dir_scratch);
+        for (stem, ino) in programs.iter().zip(scripts) {
+            let script = ino
+                .filter(|_| !entries.is_empty())
+                .and_then(|ino| nested_read_text(&mut file, &sb, ino, MAX_ENTRY_BYTES));
+            let Some(found) = script.and_then(|text| described_by_entries(&text, &entries)) else {
+                continue;
+            };
+            if !root.has_cran_open_v1 {
+                program_types.push(ProgramTypes {
+                    image: image.clone(),
+                    program: stem.clone(),
+                    opens: Opens::Listed(found.types),
+                });
             }
+            names.extend(found.name.map(|name| (stem.clone(), name)));
         }
     }
     programs.sort();
@@ -2068,6 +2079,7 @@ fn inspect_container_image(
         has_vr_audio: etc.has_vr_audio,
         runs_windows_programs: root.has_windows_folder,
         program_types,
+        names,
     })
 }
 

@@ -148,7 +148,7 @@ fn all_items(shared: &Shared, s: &UiShared, include_settings: bool) -> (Vec<Laun
         });
     }
     for (index, entry) in catalog.iter().enumerate() {
-        if cranos_runtime::app_model::is_demo_or_combo_entry(entry) {
+        if cranos_runtime::app_model::is_own_tool(entry.program()) {
             continue;
         }
         let running = crate::live_window::is_program_running(index);
@@ -247,7 +247,7 @@ fn empty_query_section_counts() -> [usize; 2] {
     let catalog = crate::live_window::catalog();
     let container_count = catalog
         .iter()
-        .filter(|entry| !cranos_runtime::app_model::is_demo_or_combo_entry(entry))
+        .filter(|entry| !cranos_runtime::app_model::is_own_tool(entry.program()))
         .count();
     let apps_count = pinned_count + container_count + 1;
     let sys_count = SYSTEM_APPS.len() + TOOL_APPS.len() + 1;

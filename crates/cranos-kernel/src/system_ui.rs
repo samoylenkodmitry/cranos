@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use cranos_runtime::app_model::{
-    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, is_demo_or_combo_entry,
-    is_demo_or_combo_program, is_windows_vm_profile,
+    AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, is_own_tool,
+    is_windows_vm_profile,
 };
 use cranos_runtime::audio::{AudioConfig, MicSource, OutputSink};
 use cranos_runtime::block_volume::Id;
@@ -1810,7 +1810,7 @@ fn container_rows(props: &Rc<SystemViewProps>, shared: &Shared) {
         for (index, entry) in catalog
             .iter()
             .enumerate()
-            .filter(|(_, e)| !is_demo_or_combo_entry(e))
+            .filter(|(_, e)| !is_own_tool(e.program()))
         {
             empty = false;
             let key: Rc<str> = Rc::from(container_key(entry));
@@ -2052,7 +2052,7 @@ fn image_rows(props: &Rc<SystemViewProps>, shared: &Shared) {
                     warm_act,
                 );
                 for (prog_idx, program) in image.programs.iter().enumerate() {
-                    if is_demo_or_combo_program(program) {
+                    if is_own_tool(program) {
                         continue;
                     }
                     let p_add = Rc::clone(&p_row);

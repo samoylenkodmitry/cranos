@@ -343,12 +343,10 @@ fn is_legacy_unconfigured_image(image: &str) -> bool {
 }
 
 fn is_internal_container_program(prog: &str) -> bool {
-    matches!(
-        prog,
-        "venuscheck" | "nvencprobe" | "shared" | "calc" | "wine" | "beatsaber" | "pkgbuilder"
-    ) || crate::embedded_apps::registered()
-        .iter()
-        .any(|app| app.id.eq_ignore_ascii_case(prog))
+    cranos_runtime::app_model::is_own_tool(prog)
+        || crate::embedded_apps::registered()
+            .iter()
+            .any(|app| app.id.eq_ignore_ascii_case(prog))
 }
 
 fn discover_container_pairs(target: &ContainerTarget) -> Vec<(String, Vec<String>)> {

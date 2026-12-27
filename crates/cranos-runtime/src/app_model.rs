@@ -378,9 +378,8 @@ impl ContainerProfile {
 }
 
 fn is_catalog_user_entry(entry: &Entry) -> bool {
-    !is_demo_or_combo_entry(entry)
+    !is_own_tool(entry.program())
         && entry.image() != "pkgbuilder"
-        && entry.program() != "pkgbuilder"
 }
 
 /// Result of registering a package application inside an existing container profile.
@@ -655,12 +654,12 @@ pub fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Identifies legacy demo entries, `"x+y"` combo entries, and internal tooling helpers
-/// that must never clutter the user app list.
-pub fn is_demo_or_combo_program(prog: &str) -> bool {
+/// The tools of CranOS inside an image. They stay out of the lists of programs. An image can hold any other
+/// program, so no other name has a meaning here.
+pub fn is_own_tool(program: &str) -> bool {
     matches!(
-        prog,
-        "venuscheck" | "nvencprobe" | "shared" | "calc" | "pkgbuilder"
+        program,
+        "shared" | "venuscheck" | "nvencprobe" | "pkgbuilder"
     )
 }
 
@@ -737,19 +736,6 @@ fn ends_with_ascii_ignore_case(haystack: &[u8], lower_suffix: &[u8]) -> bool {
 fn starts_with_ascii_ignore_case(haystack: &[u8], lower_prefix: &[u8]) -> bool {
     haystack.len() >= lower_prefix.len()
         && haystack[..lower_prefix.len()].eq_ignore_ascii_case(lower_prefix)
-}
-
-pub fn is_demo_or_combo_entry(entry: &Entry) -> bool {
-    let prog = entry.program();
-    if is_demo_or_combo_program(prog) {
-        return true;
-    }
-    entry.label.contains(" + ")
-        || contains_ascii_ignore_case(&entry.label, b"demo")
-        || contains_ascii_ignore_case(&entry.label, b"gpu check")
-        || contains_ascii_ignore_case(&entry.label, b"venus check")
-        || contains_ascii_ignore_case(&entry.label, b"nvenc probe")
-        || contains_ascii_ignore_case(&entry.label, b"chrome,calc")
 }
 
 /// Assign Linux IDs once per discovery pass. The saved settings can still
@@ -1704,7 +1690,7 @@ fn image_supports_program(
 ) -> bool {
     catalog
         .iter()
-        .any(|e| !is_demo_or_combo_entry(e) && e.image() == image && e.program() == program)
+        .any(|e| !is_own_tool(e.program()) && e.image() == image && e.program() == program)
         || discovered_image_programs
             .iter()
             .any(|(img, progs)| img == image && progs.iter().any(|p| p == program))
@@ -1716,7 +1702,7 @@ fn image_supports_wine(
     discovered_image_programs: &[(String, Vec<String>)],
 ) -> bool {
     catalog.iter().any(|e| {
-        !is_demo_or_combo_entry(e)
+        !is_own_tool(e.program())
             && e.image() == image
             && (e.program() == "wine" || e.program() == "steam" || e.program().contains("wine"))
     }) || discovered_image_programs.iter().any(|(img, progs)| {
@@ -1861,7 +1847,7 @@ fn entry_matches_profile_fields(
         prof.mounts.as_slice()
     };
 
-    !is_demo_or_combo_entry(catalog_entry)
+    !is_own_tool(catalog_entry.program())
         && catalog_entry.program() == program
         && catalog_entry.image() == prof.image
         && catalog_entry.share_group.as_deref() == expected_group
@@ -2662,7 +2648,7 @@ impl CatalogIndex {
             while head != 0 {
                 let idx = (head - 1) as usize;
                 let entry = &catalog[idx];
-                if !is_demo_or_combo_entry(entry)
+                if !is_own_tool(entry.program())
                     && entry.image() == image
                     && entry.program() == program
                 {

@@ -4,7 +4,7 @@ use std::cell::Cell;
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, CatalogIndex, ContainerProfile, ContainerTarget, LinuxIds,
     MAX_APP_RECORDS, MAX_CONTAINER_PROFILES, ResolvedLinuxPlacement, apply_saved_app_overrides,
-    decode_app_field, decode_profile_field, encode_apps, encode_profiles, is_demo_or_combo_entry,
+    decode_app_field, decode_profile_field, encode_apps, encode_profiles, is_own_tool,
     is_windows_vm_profile, matches_linux_install, resolve_linux_catalog_entry,
     resolve_linux_placement, resolve_windows_placement, resolve_wine_app_launch,
     resolve_wine_placement, sanitize_id, synthesize_linux_catalog,
@@ -471,14 +471,14 @@ fn app_model_encode_decode_catalog_index_and_overrides_parity() {
     }
     assert_eq!(decoded_a, apps_bounded);
 
-    // 2. is_demo_or_combo_entry & is_windows_vm_profile parity.
+    // 2. A label never makes a program a tool of CranOS. is_windows_vm_profile parity.
     for e in &entries {
         let mut alt = e.clone();
         alt.label = String::from("Venus CHECK 1");
-        assert!(is_demo_or_combo_entry(&alt));
+        assert!(!is_own_tool(alt.program()));
         alt.label = String::from("My App + Helper");
-        assert!(is_demo_or_combo_entry(&alt));
-        assert!(!is_demo_or_combo_entry(e));
+        assert!(!is_own_tool(alt.program()));
+        assert!(!is_own_tool(e.program()));
     }
     for p in &profiles {
         let expect = p.image.eq_ignore_ascii_case("Win11_24H2.img");
@@ -718,7 +718,7 @@ fn steady_state_zero_heap_allocations_across_catalog_lookups_and_cfg_scanning() 
             assert!(index.find_app_by_steam_id(&apps, sid).is_some());
             assert!(index.find_linux_app(&apps, &long_img, long_prog).is_some());
             assert!(matches_linux_install(&apps[15], &long_img, long_prog));
-            assert!(!is_demo_or_combo_entry(&entries[round % entries.len()]));
+            assert!(!is_own_tool(entries[round % entries.len()].program()));
             let _ = is_windows_vm_profile(profiles.last().unwrap());
 
             index.filter_apps_into(

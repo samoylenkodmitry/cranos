@@ -20,7 +20,7 @@ use cranos_runtime::app_catalog_policy::{
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, CatalogIndex, ContainerProfile, ContainerTarget, LinuxIds,
     MAX_APP_RECORDS, ResolvedWindowsPlacement, encode_apps, encode_profiles,
-    is_demo_or_combo_entry, normalize_windows_image_path_into, resolve_windows_placement,
+    is_own_tool, normalize_windows_image_path_into, resolve_windows_placement,
     shares_home, synthesize_linux_catalog, write_windows_overlay_id_into,
 };
 use cranos_runtime::focus_contract::{FocusSnapshot, HostWindowId, RunId, WindowKind};
@@ -1194,9 +1194,9 @@ fn zero_alloc_steady_state_10000_ops_all_modules() {
                 &mut filter_out,
             );
             let shared = index.shares_home(&entries[i % entries.len()], &profiles, &apps);
-            let demo = is_demo_or_combo_entry(&entries[i % entries.len()]);
+            let tool = is_own_tool(entries[i % entries.len()].program());
             acc = acc.wrapping_add(
-                placed_out.overlay_id.len() + filter_out.len() + usize::from(shared || demo),
+                placed_out.overlay_id.len() + filter_out.len() + usize::from(shared || tool),
             );
             if i < 200 {
                 ep.clear();

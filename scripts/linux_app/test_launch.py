@@ -1283,9 +1283,11 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
         self.assertIn("--socket xwayland-0", fallback)
         self.assertIn("WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm", fallback)
         self.assertNotIn("wayland-0", fallback.replace("xwayland-0", ""))
-        # Direct VR game launches bypass steam.x11 so DXVK renders on native Wayland + Venus.
+        # A direct start of a VR game uses Wayland and the card, also when apps/<program>.x11 exists.
         self.assertIn("cranvr_launch.env", wayland_branch)
         self.assertIn("CRANVR_LAUNCH_APPID", wayland_branch)
+        # The start decides this, never the name of a program.
+        self.assertNotIn("steam.sh", wayland_branch)
 
     def test_mixed_group_chrome_steam_isolates_wayland_socket_and_x11_geometry(self) -> None:
         shared_sh = (HERE / "shared.sh").read_text(encoding="utf-8")
@@ -2710,9 +2712,7 @@ done"""
             "zapp": "printf 'zapp:%s\\n' \"$$\" >> /tmp/launch.log\n",
             "aapp": "printf 'aapp:%s\\n' \"$$\" >> /tmp/launch.log\n",
             "shared": "printf 'BAD_SHARED\\n' >> /tmp/launch.log\n",
-            "calc": "printf 'BAD_CALC\\n' >> /tmp/launch.log\n",
-            "wine": "printf 'BAD_WINE\\n' >> /tmp/launch.log\n",
-            "beatsaber": "printf 'BAD_BS\\n' >> /tmp/launch.log\n",
+            "pkgbuilder": "printf 'BAD_PB\\n' >> /tmp/launch.log\n",
             "venuscheck": "printf 'BAD_VC\\n' >> /tmp/launch.log\n",
             "nvencprobe": "printf 'BAD_NP\\n' >> /tmp/launch.log\n",
         }

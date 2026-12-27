@@ -219,69 +219,25 @@ fn only_applications_with_one_home_need_one_guest() {
 }
 
 #[test]
-fn filters_combos_and_demos_cleanly() {
-    let demo = Entry::new(
-        "venus".into(),
-        "venuscheck".into(),
-        "Venus GPU Check".into(),
-        false,
-        false,
-        false,
-        None,
-        Some(Backend::Venus),
-        false,
-        false,
-        None,
-        None,
-        None,
-        0,
-        0,
-    )
-    .unwrap();
-    let combo = Entry::new(
-        "shared_chrome_keepassxc".into(),
-        "shared".into(),
-        "Chrome + KeePassXC".into(),
-        true,
-        true,
-        false,
-        None,
-        Some(Backend::Venus),
-        false,
-        false,
-        None,
-        None,
-        None,
-        0,
-        0,
-    )
-    .unwrap();
-    let chrome = Entry::new(
-        "chrome".into(),
-        "chrome".into(),
-        "Google Chrome".into(),
-        true,
-        true,
-        false,
-        None,
-        Some(Backend::Venus),
-        false,
-        false,
-        None,
-        None,
-        None,
-        0,
-        0,
-    )
-    .unwrap();
-    assert!(is_demo_or_combo_entry(&demo));
-    assert!(is_demo_or_combo_entry(&combo));
-    assert!(!is_demo_or_combo_entry(&chrome));
-
-    let (profs, apps) = synthesize_from_linux_entries(&[demo, combo, chrome]);
-    assert_eq!(profs.len(), 1);
-    assert_eq!(apps.len(), 1);
-    assert_eq!(apps[0].label, "Google Chrome");
+fn only_the_tools_of_cranos_stay_out_of_the_list_of_programs() {
+    let rows = "tools venuscheck GPU Check\n\
+                group shared Editor + Calculator\n\
+                a calc Calculator\n\
+                b wine Wine configuration\n\
+                c editor Demo of an editor\n\
+                d notes Notes + Tasks\n";
+    let entries = crate::linux_app::parse(rows.as_bytes()).unwrap();
+    let (_, apps) = synthesize_from_linux_entries(&entries);
+    let labels: Vec<&str> = apps.iter().map(|app| app.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        [
+            "Calculator",
+            "Wine configuration",
+            "Demo of an editor",
+            "Notes + Tasks"
+        ]
+    );
 }
 
 #[test]

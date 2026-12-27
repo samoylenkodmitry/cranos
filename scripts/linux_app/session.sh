@@ -305,9 +305,9 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
     if [[ ${CRANOS_WAYLAND:-0} == 1 && -x /mnt/wl_headless ]]; then
         if [[ ! -e /mnt/apps/${app_name%.sh}.x11 ]]; then
             use_wayland=1
-        elif [[ $app_name == steam.sh && ( -n ${CRANVR_LAUNCH_APPID:-} || ( -n ${CRANOS_OPEN_FILE:-} && ${CRANOS_OPEN_FILE##*/} == cranvr_launch.env ) ) ]]; then
-            # Direct VR launches run Steam headless (-silent -no-browser) and
-            # present DXVK's mirror window via winewayland + Venus dmabuf.
+        elif [[ -n ${CRANVR_LAUNCH_APPID:-} || ( -n ${CRANOS_OPEN_FILE:-} && ${CRANOS_OPEN_FILE##*/} == cranvr_launch.env ) ]]; then
+            # A direct start of a VR game has no window of the program itself. The mirror window of
+            # the game uses Wayland and the graphics card.
             use_wayland=1
         fi
     fi
@@ -385,7 +385,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                     [[ -f $f ]] || continue
                     base=${f##*/}
                     prog=${base%.sh}
-                    if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == calc || $prog == wine || $prog == beatsaber ]]; then
+                    if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == pkgbuilder ]]; then
                         continue
                     fi
                     ctl_apps+=("$prog")
@@ -501,7 +501,7 @@ if [[ ${CRANOS_KEEP_ALIVE:-0} == 1 && -p ${ctl:-} ]]; then
             [[ -f $f ]] || continue
             base=${f##*/}
             prog=${base%.sh}
-            if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == calc || $prog == wine || $prog == beatsaber ]]; then
+            if [[ $prog == shared || $prog == venuscheck || $prog == nvencprobe || $prog == pkgbuilder ]]; then
                 continue
             fi
             ctl_apps+=("$prog")

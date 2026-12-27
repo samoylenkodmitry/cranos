@@ -9,6 +9,8 @@
 //! A package can run foreign code in the builder. The builder reaches the internet and one empty
 //! folder. The kernel checks the result, moves the image into place and registers it.
 
+pub mod revisions;
+
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;

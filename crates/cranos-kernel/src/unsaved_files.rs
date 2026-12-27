@@ -1,9 +1,12 @@
 //! Tells the person which program lost changes when the storage service ended without an unmount. The
 //! rules are in the runtime.
 
-use alloc::{format, string::String};
+use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
+    write_unsaved_loss_body_into, write_unsaved_loss_title_into,
+};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::unsaved_files::{Time, UnsavedFiles, time};
 
@@ -81,9 +84,14 @@ pub fn poll(shared: &Shared) -> bool {
         for loss in losses {
             let name = loss.program.unwrap_or_else(|| disk_space::name_of(loss.guest));
             let file = loss.path.rsplit('/').next().unwrap_or_default();
-            let files = if loss.more_files { format!("{file} and other files") } else { String::from(file) };
-            let text = |_: &str| format!("CranOS had to open the disk again. The last changes of {files} can be lost.");
-            disk_space::tell(shared, &loss.vol, format!("{name} could not save"), text);
+            let mut title = String::with_capacity(name.len() + 15);
+            write_unsaved_loss_title_into(&mut title, &name);
+            let text = |_: &str| {
+                let mut body = String::with_capacity(84 + file.len());
+                write_unsaved_loss_body_into(&mut body, file, loss.more_files);
+                body
+            };
+            disk_space::tell(shared, &loss.vol, title, text);
             changed = true;
         }
     }

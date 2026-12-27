@@ -1,11 +1,16 @@
 //! Dynamic hardware identification using standard Linux `pci.ids` and `usb.ids` databases
 //! plus general PCI configuration-space BAR and capability decoding for any bus/device/function.
 
-use alloc::format;
 use alloc::string::String;
-use core::fmt::Write as _;
 use std::sync::Mutex;
 
+use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
+    PciFunctionBodyView, PciFunctionHeaderView, decode_ids_text_utf8_lossy,
+    write_hwids_fallback_path_into, write_hwids_loaded_summary_into, write_hwids_not_found_into,
+    write_hwids_source_suffix_into, write_hwids_vendor_prefix_into, write_no_pci_function_err_into,
+    write_pci_bar_io_line_into, write_pci_bar_mem32_line_into, write_pci_bar_mem64_line_into,
+    write_pci_bdf_body_into, write_pci_bdf_header_into, write_pci_cap_item_into,
+};
 use cranos_runtime::xapian_hwid_hotpath::{
     IdsIndex, parse_pci_bdf, pci_cap_name, query_ids_substr_into,
 };
@@ -54,10 +59,7 @@ fn load_first_db(paths: &[&str]) -> CachedIds {
         if let Ok(raw) = ext4::read_file_all(p, MAX_IDS_BYTES)
             && !raw.is_empty()
         {
-            return CachedIds::from_loaded(
-                String::from(p),
-                String::from_utf8_lossy(&raw).into_owned(),
-            );
+            return CachedIds::from_loaded(String::from(p), decode_ids_text_utf8_lossy(raw));
         }
     }
     let fname = paths
@@ -71,8 +73,7 @@ fn load_first_db(paths: &[&str]) -> CachedIds {
     ] {
         for idx in 0..count {
             for rel in ["/cranos/refs/", "/cranos/", "/"] {
-                full.clear();
-                let _ = write!(full, "/{prefix}{idx}{rel}{fname}");
+                write_hwids_fallback_path_into(&mut full, prefix, idx, rel, fname);
                 let res = if is_iso {
                     crate::iso9660::read_file_range(&full, 0, MAX_IDS_BYTES)
                 } else {
@@ -81,10 +82,7 @@ fn load_first_db(paths: &[&str]) -> CachedIds {
                 if let Ok((raw, _)) = res
                     && !raw.is_empty()
                 {
-                    return CachedIds::from_loaded(
-                        full,
-                        String::from_utf8_lossy(&raw).into_owned(),
-                    );
+                    return CachedIds::from_loaded(full, decode_ids_text_utf8_lossy(raw));
                 }
             }
         }
@@ -165,26 +163,23 @@ pub fn query_ids(
     let cap = limit.clamp(1, 50);
     with_db(slot, paths, |db| {
         let Some(ref src) = db.source else {
-            return format!("{label} not found on mounted ext4 volumes (checked {paths:?})");
+            let mut out = String::with_capacity(192);
+            write_hwids_not_found_into(&mut out, label, paths);
+            return out;
         };
         if let Some(v) = vendor {
             let mut out = String::with_capacity(96);
-            match device {
-                Some(d) => {
-                    let _ = write!(out, "{v:04x}:{d:04x} = ");
-                }
-                None => {
-                    let _ = write!(out, "{v:04x} = ");
-                }
-            }
+            write_hwids_vendor_prefix_into(&mut out, v, device);
             if !db.index.lookup_vendor_into(&db.text, v, device, subsys, &mut out) {
                 out.push_str("not listed");
             }
-            let _ = write!(out, " (source: {src})");
+            write_hwids_source_suffix_into(&mut out, src);
             return out;
         }
         let Some(q) = substr.map(str::trim).filter(|s| !s.is_empty()) else {
-            return format!("{label} loaded from {src} ({} bytes)", db.text.len());
+            let mut out = String::with_capacity(64 + src.len());
+            write_hwids_loaded_summary_into(&mut out, label, src, db.text.len());
+            return out;
         };
         let mut out = String::with_capacity(256);
         query_ids_substr_into(&db.text, src, q, cap, &mut out);
@@ -207,7 +202,9 @@ pub fn inspect_pci_bdf(bdf: &str) -> Result<String, String> {
     let vendor = (id & 0xFFFF) as u16;
     let device = (id >> 16) as u16;
     if vendor == 0xFFFF {
-        return Err(format!("no PCI function at {bus:02x}:{dev:02x}.{func}"));
+        let mut msg = String::with_capacity(32);
+        write_no_pci_function_err_into(&mut msg, bus, dev, func);
+        return Err(msg);
     }
     let cmd_sts = ring0::pci_read32(bus, dev, func, 0x04);
     let class_rev = ring0::pci_read32(bus, dev, func, 0x08);
@@ -223,10 +220,17 @@ pub fn inspect_pci_bdf(bdf: &str) -> Result<String, String> {
         None
     };
     let irq = ring0::pci_read32(bus, dev, func, 0x3C);
-    let mut out = String::with_capacity(512);
-    let _ = write!(
-        out,
-        "{bus:02x}:{dev:02x}.{func} {vendor:04x}:{device:04x} (rev {rev:02x}) "
+    let mut out = String::with_capacity(1024);
+    write_pci_bdf_header_into(
+        &mut out,
+        PciFunctionHeaderView {
+            bus,
+            dev,
+            func,
+            vendor,
+            device,
+            rev,
+        },
     );
     let found = with_db(&PCI_DB, PCI_IDS_PATHS, |db| {
         db.index
@@ -235,37 +239,39 @@ pub fn inspect_pci_bdf(bdf: &str) -> Result<String, String> {
     if !found {
         out.push_str("unlisted");
     }
-    let _ = writeln!(
-        out,
-        "\n  class={class:02x}.{subclass:02x}.{prog_if:02x} hdr={hdr} cmd={:#06x} sts={:#06x} irq_line={} irq_pin={}",
-        cmd_sts & 0xFFFF,
-        cmd_sts >> 16,
-        irq & 0xFF,
-        (irq >> 8) & 0xFF,
+    write_pci_bdf_body_into(
+        &mut out,
+        PciFunctionBodyView {
+            class,
+            subclass,
+            prog_if,
+            hdr,
+            cmd: (cmd_sts & 0xFFFF) as u16,
+            sts: (cmd_sts >> 16) as u16,
+            irq_line: (irq & 0xFF) as u8,
+            irq_pin: ((irq >> 8) & 0xFF) as u8,
+            subsys,
+        },
     );
-    if let Some((sv, sd)) = subsys {
-        let _ = writeln!(out, "  subsys={sv:04x}:{sd:04x}");
-    }
     let bar_count = if hdr == 0 { 6usize } else { 2usize };
     let mut i = 0usize;
     while i < bar_count {
         let off = (0x10 + i * 4) as u8;
         let lo = ring0::pci_read32(bus, dev, func, off);
         if (lo & 1) != 0 {
-            let _ = writeln!(out, "  BAR{i}: io {:#x}", lo & !0x3);
+            write_pci_bar_io_line_into(&mut out, i, lo & !0x3);
             i += 1;
         } else if (lo & 0x6) == 0x4 && i + 1 < bar_count {
             let hi = ring0::pci_read32(bus, dev, func, off + 4);
             let addr = ((hi as u64) << 32) | ((lo & !0xF) as u64);
-            let pref = if (lo & 0x8) != 0 { " prefetch" } else { "" };
             if addr != 0 {
-                let _ = writeln!(out, "  BAR{i}: mem64{pref} {addr:#x}");
+                write_pci_bar_mem64_line_into(&mut out, i, (lo & 0x8) != 0, addr);
             }
             i += 2;
         } else {
             let addr = lo & !0xF;
             if addr != 0 {
-                let _ = writeln!(out, "  BAR{i}: mem32 {addr:#x}");
+                write_pci_bar_mem32_line_into(&mut out, i, addr);
             }
             i += 1;
         }
@@ -278,13 +284,8 @@ pub fn inspect_pci_bdf(bdf: &str) -> Result<String, String> {
             let dw = ring0::pci_read32(bus, dev, func, ptr);
             let cid = (dw & 0xFF) as u8;
             let next = ((dw >> 8) & 0xFC) as u8;
-            if !wrote_cap {
-                out.push_str("  caps: ");
-                wrote_cap = true;
-            } else {
-                out.push_str(", ");
-            }
-            let _ = write!(out, "{:#04x} {} @{:#04x}", cid, pci_cap_name(cid), ptr);
+            write_pci_cap_item_into(&mut out, !wrote_cap, cid, pci_cap_name(cid), ptr);
+            wrote_cap = true;
             if next == ptr {
                 break;
             }

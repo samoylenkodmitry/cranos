@@ -2,17 +2,20 @@
 
 use super::*;
 
+use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
+    NvmeMmioTraceView, push_capped_trace_line, write_nvme_intx_trace_into,
+    write_nvme_mmio_write_trace_into, write_nvme_msi_trace_into, write_nvme_pci_write_trace_into,
+};
+
 pub(super) fn push_trace(log: &mut Vec<String>, line: String) {
     if log.len() >= 32 {
         log.remove(0);
     }
     log.push(line);
 }
-pub(super) fn push_nvme_trace(log: &mut Vec<String>, line: String) {
-    if log.len() >= 64 {
-        log.remove(0);
-    }
-    log.push(line);
+#[inline]
+fn push_nvme_trace_with(log: &mut Vec<String>, write_fn: impl FnOnce(&mut String)) {
+    push_capped_trace_line(log, 64, write_fn);
 }
 pub(super) fn apply_e1000_irq(
     pci: &mut VirtualPciBus,
@@ -183,29 +186,27 @@ impl NvmeIrqCtx<'_> {
         if let Some(deliv) = self.ioapic.set_irq(gsi, upd.ioapic_level) {
             self.apics.from_ioapic(deliv);
             if gsi == 11 {
-                push_nvme_trace(
-                    self.nvme_trace,
-                    format!(
-                        "e={} irq_intx gsi={gsi} vec={:#x} lvl=1",
-                        self.exits, deliv.vector
-                    ),
-                );
+                let exits = self.exits;
+                let vec = deliv.vector;
+                push_nvme_trace_with(self.nvme_trace, |out| {
+                    write_nvme_intx_trace_into(out, exits, gsi, vec);
+                });
             }
         }
         if let Some(msi) = upd.msi
             && self.apics.from_msi(msi)
             && gsi == 11
         {
-            push_nvme_trace(
-                self.nvme_trace,
-                format!(
-                    "e={} irq_msi vec={:#x} dest={} log={}",
-                    self.exits,
+            let exits = self.exits;
+            push_nvme_trace_with(self.nvme_trace, |out| {
+                write_nvme_msi_trace_into(
+                    out,
+                    exits,
                     msi.vector,
                     msi.dest_apic_id,
-                    u8::from(msi.dest_logical)
-                ),
-            );
+                    msi.dest_logical,
+                );
+            });
         }
     }
     pub(super) fn apply_update(&mut self, upd: cranos_runtime::virtual_pci::NvmeIrqUpdate) {
@@ -278,10 +279,10 @@ impl NvmeIrqCtx<'_> {
         self.apply_xhci_update(upd);
     }
     pub(super) fn after_pci_write(&mut self, tag: &str, reg: u16, width: u8, val: u64) {
-        push_nvme_trace(
-            self.nvme_trace,
-            format!("e={} {tag} reg={reg:#x} w={width} val={val:#x}", self.exits),
-        );
+        let exits = self.exits;
+        push_nvme_trace_with(self.nvme_trace, |out| {
+            write_nvme_pci_write_trace_into(out, exits, tag, reg, width, val);
+        });
         let upd = self.pci.recompute_nvme_irq(self.nvme.irq_asserted(), false);
         self.apply_update(upd);
     }
@@ -326,14 +327,17 @@ pub(super) fn trace_nvme_mmio_write(
         _ => None,
     };
     if let Some(kind) = tag {
-        push_nvme_trace(
-            nvme_trace,
-            format!(
-                "e={exits} {kind} off={off:#x} val={val:#x} csts={:#x} intms={:#x} irqp={}",
-                nvme.read32(0x1C),
-                nvme.read32(0x0C),
-                u8::from(nvme.irq_pending)
-            ),
-        );
+        let view = NvmeMmioTraceView {
+            exits,
+            kind,
+            off,
+            val,
+            csts: nvme.read32(0x1C),
+            intms: nvme.read32(0x0C),
+            irq_pending: nvme.irq_pending,
+        };
+        push_nvme_trace_with(nvme_trace, |out| {
+            write_nvme_mmio_write_trace_into(out, view);
+        });
     }
 }

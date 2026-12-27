@@ -2,6 +2,7 @@
 //! and `POST /input/policy/selftest`.
 
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::input_device_policy::{InputPolicyConfig, InputPolicyEngine, run_selftest};
 
 use crate::sync::SpinMutex;
@@ -25,9 +26,10 @@ impl InputDevicePolicyState {
 }
 
 static STATE: SpinMutex<InputDevicePolicyState> = SpinMutex::new(InputDevicePolicyState::new());
+static RESTORED: AtomicBool = AtomicBool::new(false);
 
 fn ensure_initialized() {
-    if STATE.lock().restored {
+    if RESTORED.load(Ordering::Acquire) {
         return;
     }
 
@@ -54,6 +56,7 @@ fn ensure_initialized() {
                 }
             }
             st.restored = true;
+            RESTORED.store(true, Ordering::Release);
         }
     }
 

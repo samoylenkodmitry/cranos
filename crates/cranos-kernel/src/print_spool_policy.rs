@@ -49,21 +49,17 @@ pub fn policy_json() -> String {
     let lock_screen_active = lock_screen::is_locked();
     let airgap_enabled = net::is_airgap();
 
-    let (queries, cfg, last_selftest) = {
-        let mut st = PRINT_SPOOL_STATE.lock();
-        st.queries = st.queries.saturating_add(1);
-        (st.queries, st.policy, st.last_selftest.clone())
-    };
-
-    let mut out = String::new();
+    let mut out = String::with_capacity(512);
+    let mut st = PRINT_SPOOL_STATE.lock();
+    st.queries = st.queries.saturating_add(1);
     write_print_spool_policy_json(
         &mut out,
         &PrintSpoolKernelView {
-            queries,
-            policy: &cfg,
+            queries: st.queries,
+            policy: &st.policy,
             lock_screen_active,
             airgap_enabled,
-            last_selftest: last_selftest.as_ref(),
+            last_selftest: st.last_selftest.as_ref(),
         },
     );
     out
@@ -74,7 +70,7 @@ pub fn policy_json() -> String {
 pub fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let passed = report.passed;
-    let mut body = String::new();
+    let mut body = String::with_capacity(384);
     write_print_spool_selftest_json(&mut body, &report);
     {
         let mut st = PRINT_SPOOL_STATE.lock();

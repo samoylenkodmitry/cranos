@@ -2,6 +2,7 @@
 //! `GET /desktop/text/policy` and `POST /desktop/text/selftest`.
 
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::display_text_policy::{
     DisplayTextPolicyConfig, DisplayTextPolicyEngine, run_selftest,
 };
@@ -27,9 +28,10 @@ impl DisplayTextKernelState {
 }
 
 static STATE: SpinMutex<DisplayTextKernelState> = SpinMutex::new(DisplayTextKernelState::new());
+static RESTORED: AtomicBool = AtomicBool::new(false);
 
 fn ensure_initialized() {
-    if STATE.lock().restored {
+    if RESTORED.load(Ordering::Acquire) {
         return;
     }
 
@@ -56,6 +58,7 @@ fn ensure_initialized() {
                 }
             }
             st.restored = true;
+            RESTORED.store(true, Ordering::Release);
         }
     }
 

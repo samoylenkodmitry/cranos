@@ -8,7 +8,9 @@ use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
     RemoteAccessStatusView, write_remote_access_selftest_json_into,
     write_remote_access_status_json_into,
 };
-use cranos_runtime::remote_access_policy::{PolicySnapshot, RemoteAccessSelftestReport, run_selftest};
+use cranos_runtime::remote_access_policy::{
+    PolicySnapshot, RemoteAccessSelftestReport, run_selftest,
+};
 
 use crate::sync::SpinMutex;
 

@@ -47,6 +47,11 @@ use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     estimate_snapshot_save_remaining_ns, next_snapshot_chunk_offset, write_prefixed_err_into,
     write_snapshot_mib_err_into,
 };
+use cranos_runtime::kernel_pass4_reg_inst_zim_host_hotpath::{
+    InlineList, open_packed_snapshot_span, open_packed_snapshot_span_blocks,
+    open_packed_snapshot_span_uniform, sealed_snapshot_span_blocks, sealed_snapshot_span_lens,
+    sealed_snapshot_span_uniform,
+};
 use cranos_runtime::sealed::{self, Block};
 use cranos_runtime::linux_base;
 use cranos_runtime::packed_chunk::CHUNK;
@@ -273,7 +278,7 @@ pub fn cancel(key: &str) {
 
 /// Like [`cancel`] for all copies with such a name.
 pub(super) fn cancel_all(ends: impl Fn(&str) -> bool) {
-    let mut cancelled_keys: Vec<String> = Vec::new();
+    let mut cancelled_keys: InlineList<String, 8> = InlineList::new();
     {
         let mut jobs = JOBS.lock();
         if jobs.front().is_some_and(|job| ends(&job.key)) {
@@ -293,13 +298,13 @@ pub(super) fn cancel_all(ends: impl Fn(&str) -> bool) {
     if !cancelled_keys.is_empty() {
         FAILED
             .lock()
-            .retain(|failed| !cancelled_keys.iter().any(|k| k == failed));
+            .retain(|failed| !cancelled_keys.any(|k| k == failed));
     }
 }
 
 /// Ends the jobs of prepared programs. A restart does not wait for them.
 pub fn cancel_prepared() {
-    let mut cancelled_keys: Vec<String> = Vec::new();
+    let mut cancelled_keys: InlineList<String, 8> = InlineList::new();
     {
         let mut jobs = JOBS.lock();
         if !jobs.iter().any(|job| job.prepared) {
@@ -322,7 +327,7 @@ pub fn cancel_prepared() {
     if !cancelled_keys.is_empty() {
         FAILED
             .lock()
-            .retain(|failed| !cancelled_keys.iter().any(|k| k == failed));
+            .retain(|failed| !cancelled_keys.any(|k| k == failed));
     }
 }
 
@@ -389,30 +394,45 @@ impl Head {
         })
     }
 
-    /// The place of each chunk behind the start of the copy, and the length of the copy.
-    fn places(&self, stored: &[u32]) -> Result<(Vec<u64>, u64), String> {
+    fn span_uniform(&self, count: usize, uniform_len: u32) -> Result<(u64, u64), String> {
         match self {
-            // The hashes come later. They do not change the size of the header.
-            Self::Open(manifest) => {
-                let (header, offsets) = header(manifest, stored)?;
-                let end = offsets.last().zip(stored.last());
-                let end = end.map_or(header.len() as u64, |(&at, &len)| at + u64::from(len));
-                Ok((offsets, end))
-            }
+            Self::Open(manifest) => open_packed_snapshot_span_uniform(manifest, count, uniform_len)
+                .map_err(|e| prefixed_err("encode CRANDSK3 header: ", e)),
             Self::Sealed(_, about) => {
-                let (_, places, end) = sealed::places(about.len(), stored.iter().copied());
-                Ok((places, end))
+                sealed_snapshot_span_uniform(about.len(), count, uniform_len).map_err(String::from)
             }
         }
     }
 
-    fn finish(self, key: &str, blocks: &[Block], stored: &[u32]) -> Result<Vec<u8>, String> {
+    fn span_lens(&self, stored: &[u32]) -> Result<(u64, u64), String> {
+        match self {
+            Self::Open(manifest) => open_packed_snapshot_span(manifest, stored)
+                .map_err(|e| prefixed_err("encode CRANDSK3 header: ", e)),
+            Self::Sealed(_, about) => {
+                sealed_snapshot_span_lens(about.len(), stored).map_err(String::from)
+            }
+        }
+    }
+
+    fn span_blocks(&self, blocks: &[Block]) -> Result<(u64, u64), String> {
+        match self {
+            Self::Open(manifest) => open_packed_snapshot_span_blocks(manifest, blocks)
+                .map_err(|e| prefixed_err("encode CRANDSK3 header: ", e)),
+            Self::Sealed(_, about) => {
+                sealed_snapshot_span_blocks(about.len(), blocks).map_err(String::from)
+            }
+        }
+    }
+
+    fn finish(self, key: &str, blocks: &[Block]) -> Result<Vec<u8>, String> {
         match self {
             Self::Open(mut manifest) => {
+                let mut stored = Vec::with_capacity(blocks.len());
                 for (chunk, block) in manifest.chunks.iter_mut().zip(blocks) {
                     chunk.sha256 = block.sha256;
+                    stored.push(block.len);
                 }
-                Ok(header(&manifest, stored)?.0)
+                Ok(header(&manifest, &stored)?.0)
             }
             Self::Sealed(save, about) => save.finish(key, &about, blocks).map_err(String::from),
         }
@@ -506,11 +526,7 @@ async fn write(source: Source) -> Result<(), String> {
     };
     loads_end().await;
     let count = memory.chunks();
-    let (offsets, most_bytes) = head.places(&vec![CHUNK as u32; count])?;
-    if offsets.len() != count {
-        return Err(String::from("snapshot chunk count mismatch"));
-    }
-    let first = offsets.first().copied().unwrap_or(most_bytes);
+    let (first, most_bytes) = head.span_uniform(count, CHUNK as u32)?;
     let find = |index: &mut SnapshotStoreIndex, capacity: u64| {
         // The memory of a person stays when a prepared program has the same version.
         let is_refused = rank == Rank::Prepared && index.has_version(&key, version) && !index.is_prepared(&key);
@@ -548,7 +564,7 @@ async fn write(source: Source) -> Result<(), String> {
             }
             size_ms = now_nanos().saturating_sub(began) / 1_000_000;
             loads_end().await;
-            let byte_len = head.places(&stored)?.1;
+            let byte_len = head.span_lens(&stored)?.1;
             (make_room(&out, rank, &key, version, byte_len).await?, byte_len, 1)
         }
     };
@@ -602,9 +618,8 @@ async fn write(source: Source) -> Result<(), String> {
         // The job ends when the store opened again.
         out.store(|_| ())?;
     }
-    let stored: Vec<u32> = blocks.iter().map(|block| block.len).collect();
-    let byte_len = head.places(&stored)?.1;
-    for (i, piece) in head.finish(&key, &blocks, &stored)?.chunks(PIECE).enumerate() {
+    let byte_len = head.span_blocks(&blocks)?.1;
+    for (i, piece) in head.finish(&key, &blocks)?.chunks(PIECE).enumerate() {
         out.write(place + (i * PIECE) as u64, piece).await?;
     }
     out.flush().await?;

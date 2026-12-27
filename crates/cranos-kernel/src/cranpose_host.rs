@@ -31,7 +31,7 @@ use cranpose_services::{SystemTheme, set_platform_system_theme};
 pub use cranpose_ui::{Key, KeyEvent, KeyEventType, Modifiers};
 use cranpose_ui::{Point, PointerIcon, SemanticsNode, Size};
 
-use cranos_runtime::desktop_host_openai_hotpath::{ControlOwnerKind, write_control_owner_into};
+use cranos_runtime::desktop_host_openai_hotpath::ControlOwnerKind;
 use cranos_runtime::kernel_cranpose_clip_search_hotpath::{
     DecorResizeDir, ResizeDragInput, WindowDebugSummaryItem, classify_decor_resize_edge,
     compute_resize_drag_rect, rgba_resize_zero_once, write_window_debug_summary_into,
@@ -39,6 +39,9 @@ use cranos_runtime::kernel_cranpose_clip_search_hotpath::{
 use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
     CranposeAsciiKey, PixelBox, clamp_window_drag_xy, clip_pixel_box, compute_window_damage_box,
     intersect_pixel_box, map_cranpose_char_key, union_pixel_box,
+};
+use cranos_runtime::kernel_pass4_reg_inst_zim_host_hotpath::{
+    CopyInlineList, InlineList, StackFmtBuf, format_control_owner_stack,
 };
 use cranos_runtime::ui_frame_hotpath::clip_control_rect;
 use cranos_shell::edge;
@@ -103,17 +106,17 @@ type ClipBounds = (f32, f32, f32, f32);
 pub type PressCallback = Box<dyn FnMut(Option<WindowLevel>, PointerButton, f32)>;
 
 /// The window that shows a control.
-struct ControlWindow {
+struct ControlWindow<'a> {
     root: RootId,
-    title: String,
+    title: &'a str,
     id: u64,
-    owner: String,
+    owner: StackFmtBuf<48>,
     origin: (f32, f32),
     size: (f32, f32),
 }
 
-impl ControlWindow {
-    fn new(win: &ManagedWindow) -> Self {
+impl<'a> ControlWindow<'a> {
+    fn new(win: &'a ManagedWindow) -> Self {
         let state = win.window.state();
         let guest = state.and_then(crate::live_window::v2_host_id_for_state);
         let owner_kind = if let Some(id) = guest {
@@ -125,13 +128,11 @@ impl ControlWindow {
         } else {
             ControlOwnerKind::Shell
         };
-        let mut owner = String::with_capacity(24);
-        write_control_owner_into(&mut owner, owner_kind);
         Self {
             root: RootId::Window(win.id),
-            title: win.title.clone(),
+            title: &win.title,
             id: guest.unwrap_or(win.native_host_id).0,
-            owner,
+            owner: format_control_owner_stack(owner_kind),
             origin: win.content_origin(),
             size: (win.content_w, win.content_h),
         }
@@ -140,7 +141,7 @@ impl ControlWindow {
 
 fn collect_controls(
     node: &SemanticsNode,
-    window: &ControlWindow,
+    window: &ControlWindow<'_>,
     clip: ClipBounds,
     out: &mut Vec<(NodeId, ScreenControl)>,
 ) {
@@ -159,16 +160,16 @@ fn collect_controls(
         let clickable = node.clickable;
         let label_cow = node.accessibility_label();
         let has_label = label_cow.as_deref().is_some_and(|l| !l.is_empty());
-        let has_tag = details.test_tag.as_deref().is_some_and(|t| !t.is_empty());
-        if clickable || has_label || has_tag {
+        let tag_opt = details.test_tag.as_deref().filter(|t| !t.is_empty());
+        if clickable || has_label || tag_opt.is_some() {
             let label = label_cow.map(|l| l.into_owned()).unwrap_or_default();
-            let tag = details.test_tag.clone().unwrap_or_default();
+            let tag = tag_opt.map(String::from).unwrap_or_default();
             out.push((
                 node.node_id,
                 ScreenControl {
-                    window: window.title.clone(),
+                    window: String::from(window.title),
                     window_id: window.id,
-                    owner: window.owner.clone(),
+                    owner: String::from(window.owner.as_str()),
                     label,
                     tag,
                     x: visible.0,
@@ -475,8 +476,8 @@ fn sync_surface_screen_origin<R: Renderer<Error: core::fmt::Debug>>(
 
 /// Request returned by `WindowRouter::sync_windows` when opening or tearing down surfaces.
 pub struct SyncWindowChanges {
-    pub removed: Vec<NodeId>,
-    pub transparency_changed: Vec<(NodeId, bool)>,
+    pub removed: CopyInlineList<NodeId, 8>,
+    pub transparency_changed: CopyInlineList<(NodeId, bool), 8>,
     pub layout_changed: bool,
     pub(crate) any_changed: bool,
 }
@@ -1194,15 +1195,15 @@ impl WindowRouter {
         if !self.window_host.has_windows() && self.windows.is_empty() {
             let any_changed = core::mem::take(&mut self.surfaces_dirty);
             return SyncWindowChanges {
-                removed: Vec::new(),
-                transparency_changed: Vec::new(),
+                removed: CopyInlineList::new(NodeId(0)),
+                transparency_changed: CopyInlineList::new((NodeId(0), false)),
                 layout_changed: false,
                 any_changed,
             };
         }
         let requests = self.window_host.windows();
-        let mut removed = Vec::new();
-        let mut transparency_changed = Vec::new();
+        let mut removed = CopyInlineList::<NodeId, 8>::new(NodeId(0));
+        let mut transparency_changed = CopyInlineList::<(NodeId, bool), 8>::new((NodeId(0), false));
         let mut layout_changed = false;
         let mut any_changed = core::mem::take(&mut self.surfaces_dirty);
 
@@ -1227,7 +1228,7 @@ impl WindowRouter {
         }
 
         let mut level_changed = false;
-        let mut reveal_ids = Vec::new();
+        let mut reveal_ids = CopyInlineList::<NodeId, 8>::new(NodeId(0));
         for req in requests {
             let id = req.id();
             if let Some(idx) = self.window_index(id) {
@@ -1460,9 +1461,9 @@ impl WindowRouter {
     }
 
     pub fn debug_summary(&self) -> String {
-        let mut active_buf = String::with_capacity(24);
-        let mut hovered_buf = String::with_capacity(24);
-        let mut icon_buf = String::with_capacity(16);
+        let mut active_buf = StackFmtBuf::<32>::new();
+        let mut hovered_buf = StackFmtBuf::<32>::new();
+        let mut icon_buf = StackFmtBuf::<32>::new();
         let _ = write!(active_buf, "{:?}", self.active_root);
         let _ = write!(hovered_buf, "{:?}", self.hovered_root);
         let _ = write!(icon_buf, "{:?}", self.pointer_icon);
@@ -1490,9 +1491,9 @@ impl WindowRouter {
             }
             write_window_debug_summary_into(
                 &mut out,
-                &active_buf,
-                &hovered_buf,
-                &icon_buf,
+                active_buf.as_str(),
+                hovered_buf.as_str(),
+                icon_buf.as_str(),
                 &items[..self.windows.len()],
             );
         } else {
@@ -1509,7 +1510,13 @@ impl WindowRouter {
                     visible: w.visible,
                 })
                 .collect();
-            write_window_debug_summary_into(&mut out, &active_buf, &hovered_buf, &icon_buf, &items);
+            write_window_debug_summary_into(
+                &mut out,
+                active_buf.as_str(),
+                hovered_buf.as_str(),
+                icon_buf.as_str(),
+                &items,
+            );
         }
         out
     }
@@ -1671,7 +1678,6 @@ impl CranposeHost {
             primary.set_cursor(logical_w * 0.5, logical_h * 0.5);
         }
         let mut router = WindowRouter::new(window_host, width_px, height_px, scale);
-        let mut window_surfaces = Vec::new();
         let fonts_ref = &text_fonts;
         let sync = router.sync_windows(
             &mut shell,
@@ -1684,6 +1690,7 @@ impl CranposeHost {
                 let _ = s.remove_window_surface(id);
             },
         );
+        let mut window_surfaces = Vec::with_capacity(router.windows.len());
         for w in &router.windows {
             let (cw, ch) = w.content_pixel_size(scale);
             let mut cached = CachedSurface::new(cw, ch);
@@ -2190,17 +2197,16 @@ impl CranposeHost {
     /// Lists the labelled controls of the desktop and of each visible window, front to back.
     /// Cranpose builds the semantics tree for this call only. Frames do not pay for it.
     pub fn controls(&mut self) -> Vec<ScreenControl> {
-        let visible_count = self.router.windows.iter().filter(|w| w.visible).count();
-        let mut windows = Vec::with_capacity(visible_count + 1);
+        let mut windows = InlineList::<ControlWindow<'_>, 16>::new();
         for w in self.router.windows.iter().rev().filter(|w| w.visible) {
             windows.push(ControlWindow::new(w));
         }
         let scale = self.router.scale;
         windows.push(ControlWindow {
             root: RootId::Primary,
-            title: String::new(),
+            title: "",
             id: 0,
-            owner: String::from("shell"),
+            owner: format_control_owner_stack(ControlOwnerKind::Shell),
             origin: (0.0, 0.0),
             size: (self.width_px as f32 / scale, self.height_px as f32 / scale),
         });
@@ -2208,9 +2214,9 @@ impl CranposeHost {
         let mut out = Vec::with_capacity(windows.len() * 16);
         let mut found = Vec::with_capacity(64);
         self.shell.set_semantics_enabled(true);
-        for window in windows {
-            let shell = &mut self.shell;
-            let router = &self.router;
+        let shell = &mut self.shell;
+        let router = &self.router;
+        windows.drain_each(|window| {
             router.window_host.in_scope(|| {
                 let Some(mut surface) = shell.surface(window.root) else {
                     return;
@@ -2238,7 +2244,7 @@ impl CranposeHost {
                     out.push(c);
                 }
             });
-        }
+        });
         self.shell.set_semantics_enabled(false);
         out
     }

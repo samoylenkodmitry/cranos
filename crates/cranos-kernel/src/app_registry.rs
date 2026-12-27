@@ -7,12 +7,16 @@
 
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranos_runtime::app_config_bridge_hotpath::is_ignored_program_files_dir;
 use cranos_runtime::kernel_app_reg_launch_zim_dev_hotpath::{
     extract_steam_acf_fields_into, native_builtin_app_id,
+};
+use cranos_runtime::kernel_pass4_reg_inst_zim_host_hotpath::{
+    CopyInlineList, str_equals_joined2,
 };
 use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
     parse_steam_manifest_app_id, pick_best_program_files_exe, pick_best_steam_exe,
@@ -59,7 +63,7 @@ pub struct Found {
 
 #[derive(Clone, Debug)]
 struct RegistryCache {
-    found: Option<Found>,
+    found: Option<Arc<Found>>,
     profiles: Vec<ContainerProfile>,
     apps: Vec<AppRecord>,
     win11_vm_available: bool,
@@ -305,11 +309,14 @@ fn discover_windows_apps() -> Vec<AppRecord> {
                     items.iter().map(|it| (it.name.as_str(), it.is_dir)),
                     &dir.name,
                 ) {
-                    let mut full = String::with_capacity(app_dir.len() + 1 + exe.len());
-                    write_joined2_into(&mut full, &app_dir, "/", exe);
-                    if apps.iter().any(|a| a.command == full) {
+                    if apps
+                        .iter()
+                        .any(|a| str_equals_joined2(&a.command, &app_dir, "/", exe))
+                    {
                         continue;
                     }
+                    let mut full = String::with_capacity(app_dir.len() + 1 + exe.len());
+                    write_joined2_into(&mut full, &app_dir, "/", exe);
                     write_prefixed_str_into(&mut path_buf, "win_app_", &dir.name);
                     apps.push(AppRecord {
                         id: sanitize_id(&path_buf),
@@ -354,26 +361,26 @@ impl Found {
     }
 }
 
-/// The images of the catalog that are not in the folder `images`.
-fn installed_images(images: &[ext4::DiscoveredContainerImage]) -> Vec<String> {
-    let mut names = Vec::new();
-    for entry in live_window::catalog().iter() {
-        let img = entry.image();
-        if images.iter().all(|found| found.image != img) {
-            push_unique_str(&mut names, img);
-        }
-    }
-    names.sort_unstable();
-    names
-}
-
 /// Reads the disks for the list of programs. It changes nothing, so it can run as a background look.
 pub fn find() -> Found {
     let images = ext4::discover_container_images();
-    let installed = installed_images(&images)
-        .into_iter()
-        .filter_map(|name| ext4::inspect_installed_image(&name).ok()?)
-        .collect();
+    let catalog = live_window::catalog();
+    let mut installed_names = CopyInlineList::<&str, 16>::new("");
+    for entry in catalog.iter() {
+        let img = entry.image();
+        if images.iter().all(|found| found.image != img)
+            && !installed_names.iter().any(|&seen| seen == img)
+        {
+            installed_names.push(img);
+        }
+    }
+    installed_names.sort_unstable();
+    let mut installed = Vec::with_capacity(installed_names.len());
+    for &name in installed_names.as_slice() {
+        if let Ok(Some(info)) = ext4::inspect_installed_image(name) {
+            installed.push(info);
+        }
+    }
     let cfg = system_config::snapshot();
     let mut windows_images = Vec::new();
     probe_windows_vm_images(&cfg.profiles, is_readable, &mut windows_images);
@@ -386,19 +393,28 @@ pub fn find() -> Found {
     }
 }
 
+fn show_arc(found: Arc<Found>) -> usize {
+    let list = list(&found, &mut |image| {
+        found.windows_images.iter().any(|known| known == image)
+    });
+    let programs = list.apps.len();
+    *CACHE.lock() = RegistryCache {
+        found: Some(found),
+        ..list
+    };
+    programs
+}
+
 /// Shows a new look at the disks. Returns the number of programs.
 pub fn show(found: Found) -> usize {
-    let list = list(&found, &mut |image| found.windows_images.iter().any(|known| known == image));
-    let programs = list.apps.len();
-    *CACHE.lock() = RegistryCache { found: Some(found), ..list };
-    programs
+    show_arc(Arc::new(found))
 }
 
 /// Takes the changes of the settings and of the catalog over. The programs in the images and on the
 /// Windows disks come from the last look at the disks. A new look starts and shows its result later.
 pub fn refresh() {
-    let known = CACHE.lock().found.clone();
-    show(known.unwrap_or_else(find));
+    let known = CACHE.lock().found.as_ref().map(Arc::clone);
+    show_arc(known.unwrap_or_else(|| Arc::new(find())));
     crate::disk_look::start();
 }
 
@@ -412,6 +428,7 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
 
     // Prepend built-in native apps.
     let mut merged_apps = native_apps();
+    merged_apps.reserve(apps.len());
     for a in apps.drain(..) {
         if !merged_apps.iter().any(|e| e.id == a.id) {
             merged_apps.push(a);
@@ -507,18 +524,25 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
             prof.render = None;
             profiles.push(prof);
         }
-        for (id, label, command) in [
+        let mut prof_id_opt = Some(prof_id);
+        let builtins = [
             ("win11_notepad", "Notepad", "notepad.exe"),
             ("win11_charmap", "Character Map", "charmap.exe"),
-        ] {
+        ];
+        for (idx, (id, label, command)) in builtins.into_iter().enumerate() {
             if !merged_apps.iter().any(|a| a.id == id) {
+                let assigned = if idx + 1 == builtins.len() {
+                    prof_id_opt.take().expect("profile id present")
+                } else {
+                    prof_id_opt.as_ref().expect("profile id present").clone()
+                };
                 merged_apps.push(AppRecord {
                     id: String::from(id),
                     label: String::from(label),
                     source: AppSource::Windows,
                     command: String::from(command),
                     backend: AppBackend::Windows11Vm,
-                    container_target: ContainerTarget::Assigned(prof_id.clone()),
+                    container_target: ContainerTarget::Assigned(assigned),
                     steam_app_id: None,
                     library_root: None,
                 });
@@ -758,9 +782,13 @@ pub fn launch_app(
 ) -> Result<String, String> {
     look_first();
     enum LaunchPlan {
-        Native(AppRecord),
+        Native {
+            label: String,
+            command: String,
+        },
         Win11 {
-            app: AppRecord,
+            label: String,
+            command: String,
             placement: Result<(cranos_runtime::app_model::ResolvedWindowsPlacement, String), String>,
         },
         Linux {
@@ -779,14 +807,18 @@ pub fn launch_app(
             ));
         };
         match found.backend {
-            AppBackend::Native => LaunchPlan::Native(found.clone()),
+            AppBackend::Native => LaunchPlan::Native {
+                label: found.label.clone(),
+                command: found.command.clone(),
+            },
             AppBackend::Windows11Vm => {
                 let placement = resolve_windows_placement(found, &c.profiles).map(|p| {
                     let lbl = resolve_windows_label(&found.label, &p, &c.profiles);
                     (p, lbl)
                 });
                 LaunchPlan::Win11 {
-                    app: found.clone(),
+                    label: found.label.clone(),
+                    command: found.command.clone(),
                     placement,
                 }
             }
@@ -797,14 +829,14 @@ pub fn launch_app(
         }
     };
     match plan {
-        LaunchPlan::Native(app) => {
-            if let Some(msg) = crate::embedded_apps::launch(&app.command) {
+        LaunchPlan::Native { label, command } => {
+            if let Some(msg) = crate::embedded_apps::launch(&command) {
                 shared.borrow_mut().notify();
                 return Ok(msg);
             }
-            let builtin = BuiltinBootApp::parse(&app.command).ok_or_else(|| {
-                crate::kprintln!("[apps] '{}' unknown native command '{}'", app.label, app.command);
-                cranos_runtime::user_message::app_launch_failure(&app.label, "unknown native app")
+            let builtin = BuiltinBootApp::parse(&command).ok_or_else(|| {
+                crate::kprintln!("[apps] '{}' unknown native command '{}'", label, command);
+                cranos_runtime::user_message::app_launch_failure(&label, "unknown native app")
             })?;
             let mut s = shared.borrow_mut();
             match AppId::from_builtin_boot_app(builtin) {
@@ -814,37 +846,41 @@ pub fn launch_app(
                 None => s.actions.push(crate::ui::UiAction::OpenAppInstaller),
             }
             s.notify();
-            let mut msg = String::with_capacity(7 + app.label.len());
-            write_prefixed_str_into(&mut msg, "Opened ", &app.label);
+            let mut msg = String::with_capacity(7 + label.len());
+            write_prefixed_str_into(&mut msg, "Opened ", &label);
             Ok(msg)
         }
-        LaunchPlan::Win11 { app, placement } => {
+        LaunchPlan::Win11 {
+            label,
+            command,
+            placement,
+        } => {
             let (resolved, host_label) = placement?;
-            let container = windows_launch_config(&app.label, resolved, host_label)?;
+            let container = windows_launch_config(&label, resolved, host_label)?;
             // The Windows of a preparation takes no program. Its copy does.
             let active = (!crate::svm_uefi::is_preparing()).then(crate::svm_uefi::active_backing_mode).flatten();
             let requested = container.backing_override.as_ref().ok_or("the program has no Windows")?;
-            let mut exe_path = app.command;
+            let mut exe_path = command;
             trim_string_in_place(&mut exe_path);
             let running = check_running_windows_reuse(active.as_ref(), requested)?;
             if running == WindowsReuseDecision::ColdStart {
                 if !detect_win11_vm_available() {
-                    return Err(launch_error(&app.label, "blocked", "OVMF.fd not found in /cranos/OVMF.fd"));
+                    return Err(launch_error(&label, "blocked", "OVMF.fd not found in /cranos/OVMF.fd"));
                 }
-                live_window::place_for_guest().map_err(|why| launch_error(&app.label, "blocked", why))?;
+                live_window::place_for_guest().map_err(|why| launch_error(&label, "blocked", why))?;
             }
             crate::svm_uefi::windows_base::open(container)?;
+            let mut msg = String::with_capacity(8 + label.len());
+            write_prefixed_str_into(&mut msg, "Opening ", &label);
             crate::win_agent_host::enqueue_app_launch(
-                app.label.clone(),
+                label,
                 exe_path,
                 Vec::new(),
                 String::new(),
                 running == WindowsReuseDecision::ColdStart,
             )
-            .map_err(|e| launch_error(&app.label, "enqueue failed", &e))?;
+            .map_err(|e| launch_error(&msg[8..], "enqueue failed", &e))?;
             shared.borrow_mut().notify();
-            let mut msg = String::with_capacity(8 + app.label.len());
-            write_prefixed_str_into(&mut msg, "Opening ", &app.label);
             Ok(msg)
         }
         LaunchPlan::Linux { app, profiles } if app.backend == AppBackend::LinuxWine => {

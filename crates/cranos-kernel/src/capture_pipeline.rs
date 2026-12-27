@@ -2,13 +2,14 @@
 //! desktop hardware media capture pipeline (`GET /capture/pipeline/status` and
 //! `POST /capture/pipeline/selftest`).
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 
 use cranos_runtime::capture_pipeline::{CaptureSelftestSummary, run_selftest};
 use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
     CapturePipelineStatusView, write_capture_pipeline_selftest_json_into,
     write_capture_pipeline_status_json_into,
 };
+use cranos_runtime::kernel_tail_13mod_hotpath::append_capture_pipeline_error_into;
 
 use crate::sync::SpinMutex;
 
@@ -45,7 +46,11 @@ pub(crate) fn status_json() -> String {
 // Executes [`cranos_runtime::capture_pipeline::run_selftest`] inside kernel space, stores the
 // verified summary, and returns structured JSON for `POST /capture/pipeline/selftest`.
 pub(crate) fn selftest_json() -> Result<String, String> {
-    let summary = run_selftest().map_err(|e| e.to_string())?;
+    let summary = run_selftest().map_err(|e| {
+        let mut msg = String::with_capacity(64);
+        append_capture_pipeline_error_into(&e, &mut msg);
+        msg
+    })?;
     let runs = {
         let mut guard = CAPTURE_PIPELINE_STATE.lock();
         guard.selftest_runs = guard.selftest_runs.saturating_add(1);

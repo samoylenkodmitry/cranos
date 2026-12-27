@@ -32,6 +32,10 @@ pub use cranpose_ui::{Key, KeyEvent, KeyEventType, Modifiers};
 use cranpose_ui::{Point, PointerIcon, SemanticsNode, Size};
 
 use cranos_runtime::desktop_host_openai_hotpath::{ControlOwnerKind, write_control_owner_into};
+use cranos_runtime::kernel_cranpose_clip_search_hotpath::{
+    DecorResizeDir, ResizeDragInput, WindowDebugSummaryItem, classify_decor_resize_edge,
+    compute_resize_drag_rect, rgba_resize_zero_once, write_window_debug_summary_into,
+};
 use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
     CranposeAsciiKey, PixelBox, clamp_window_drag_xy, clip_pixel_box, compute_window_damage_box,
     intersect_pixel_box, map_cranpose_char_key, union_pixel_box,
@@ -52,7 +56,10 @@ const DECOR_CLOSE_W: f32 = 24.0;
 const MIN_SURFACE_DIM: f32 = 32.0;
 
 /// Geometry snapshot of one visible declarative window surface in back-to-front order.
-#[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "desktop-demo", feature = "wgpu-custom")),
+    allow(dead_code)
+)]
 #[derive(Clone, Copy)]
 pub struct VisibleWindow {
     pub id: NodeId,
@@ -271,10 +278,7 @@ impl ManagedWindow {
 
     fn contains_outer(&self, lx: f32, ly: f32) -> bool {
         let (ow, oh) = self.outer_size();
-        lx >= self.outer_x
-            && ly >= self.outer_y
-            && lx < self.outer_x + ow
-            && ly < self.outer_y + oh
+        lx >= self.outer_x && ly >= self.outer_y && lx < self.outer_x + ow && ly < self.outer_y + oh
     }
 
     fn content_local(&self, lx: f32, ly: f32) -> Option<(f32, f32)> {
@@ -319,21 +323,7 @@ impl ManagedWindow {
         let (ow, oh) = self.outer_size();
         let rx = lx - self.outer_x;
         let ry = ly - self.outer_y;
-        let left = rx < DECOR_RESIZE_EDGE;
-        let right = rx >= ow - DECOR_RESIZE_EDGE;
-        let top = ry < DECOR_RESIZE_EDGE;
-        let bottom = ry >= oh - DECOR_RESIZE_EDGE;
-        match (top, bottom, left, right) {
-            (true, _, true, _) => Some(WindowResizeDirection::NorthWest),
-            (true, _, _, true) => Some(WindowResizeDirection::NorthEast),
-            (_, true, true, _) => Some(WindowResizeDirection::SouthWest),
-            (_, true, _, true) => Some(WindowResizeDirection::SouthEast),
-            (true, _, _, _) => Some(WindowResizeDirection::North),
-            (_, true, _, _) => Some(WindowResizeDirection::South),
-            (_, _, true, _) => Some(WindowResizeDirection::West),
-            (_, _, _, true) => Some(WindowResizeDirection::East),
-            _ => None,
-        }
+        classify_decor_resize_edge(rx, ry, ow, oh, DECOR_RESIZE_EDGE).map(from_decor_resize_dir)
     }
 
     fn clamp_content_size(&self, w: f32, h: f32) -> (f32, f32) {
@@ -353,7 +343,37 @@ impl ManagedWindow {
 
 /// Least width and height of `window`. A window with a fixed size, such as a label, keeps its size.
 fn least_dim(window: &HostWindow) -> f32 {
-    if window.resizable() { MIN_SURFACE_DIM } else { 1.0 }
+    if window.resizable() {
+        MIN_SURFACE_DIM
+    } else {
+        1.0
+    }
+}
+
+fn to_decor_resize_dir(dir: WindowResizeDirection) -> DecorResizeDir {
+    match dir {
+        WindowResizeDirection::North => DecorResizeDir::North,
+        WindowResizeDirection::South => DecorResizeDir::South,
+        WindowResizeDirection::West => DecorResizeDir::West,
+        WindowResizeDirection::East => DecorResizeDir::East,
+        WindowResizeDirection::NorthWest => DecorResizeDir::NorthWest,
+        WindowResizeDirection::NorthEast => DecorResizeDir::NorthEast,
+        WindowResizeDirection::SouthWest => DecorResizeDir::SouthWest,
+        WindowResizeDirection::SouthEast => DecorResizeDir::SouthEast,
+    }
+}
+
+fn from_decor_resize_dir(dir: DecorResizeDir) -> WindowResizeDirection {
+    match dir {
+        DecorResizeDir::North => WindowResizeDirection::North,
+        DecorResizeDir::South => WindowResizeDirection::South,
+        DecorResizeDir::West => WindowResizeDirection::West,
+        DecorResizeDir::East => WindowResizeDirection::East,
+        DecorResizeDir::NorthWest => WindowResizeDirection::NorthWest,
+        DecorResizeDir::NorthEast => WindowResizeDirection::NorthEast,
+        DecorResizeDir::SouthWest => WindowResizeDirection::SouthWest,
+        DecorResizeDir::SouthEast => WindowResizeDirection::SouthEast,
+    }
 }
 
 fn level_rank(level: WindowLevel) -> u8 {
@@ -556,28 +576,35 @@ impl WindowRouter {
         self.window_host.in_scope(|| shell.set_modifiers(modifiers));
     }
 
-    #[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "desktop-demo", feature = "wgpu-custom")),
+        allow(dead_code)
+    )]
     pub fn visible_windows(&self) -> Vec<VisibleWindow> {
         let scale = self.scale;
-        self.windows
-            .iter()
-            .filter(|w| w.visible)
-            .map(|w| {
-                let (cx, cy) = w.content_origin();
-                let (cw_px, ch_px) = w.content_pixel_size(scale);
-                VisibleWindow {
-                    id: w.id,
-                    content_x_px: libm::roundf(cx * scale) as i32,
-                    content_y_px: libm::roundf(cy * scale) as i32,
-                    content_w_px: cw_px,
-                    content_h_px: ch_px,
-                    transparent: w.transparent,
-                }
-            })
-            .collect()
+        let mut out = Vec::with_capacity(self.windows.len());
+        for w in &self.windows {
+            if !w.visible {
+                continue;
+            }
+            let (cx, cy) = w.content_origin();
+            let (cw_px, ch_px) = w.content_pixel_size(scale);
+            out.push(VisibleWindow {
+                id: w.id,
+                content_x_px: libm::roundf(cx * scale) as i32,
+                content_y_px: libm::roundf(cy * scale) as i32,
+                content_w_px: cw_px,
+                content_h_px: ch_px,
+                transparent: w.transparent,
+            });
+        }
+        out
     }
 
-    #[cfg_attr(not(all(feature = "desktop-demo", feature = "wgpu-custom")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(feature = "desktop-demo", feature = "wgpu-custom")),
+        allow(dead_code)
+    )]
     pub fn mark_presented(&mut self, id: NodeId) {
         if let Some(idx) = self.window_index(id)
             && !self.windows[idx].presented
@@ -731,7 +758,13 @@ impl WindowRouter {
         })
     }
 
-    fn local_coords(&self, root: RootId, lx: f32, ly: f32, force_local: bool) -> Option<(f32, f32)> {
+    fn local_coords(
+        &self,
+        root: RootId,
+        lx: f32,
+        ly: f32,
+        force_local: bool,
+    ) -> Option<(f32, f32)> {
         match root {
             RootId::Primary => Some((lx, ly)),
             RootId::Window(id) => self.window_index(id).and_then(|idx| {
@@ -754,7 +787,9 @@ impl WindowRouter {
         ly: f32,
         force_local: bool,
     ) -> bool {
-        let (tx, ty) = self.local_coords(root, lx, ly, force_local).unwrap_or((-1.0, -1.0));
+        let (tx, ty) = self
+            .local_coords(root, lx, ly, force_local)
+            .unwrap_or((-1.0, -1.0));
         let mut new_icon = None;
         let dirty = self.window_host.in_scope(|| {
             let Some(mut surface) = shell.surface(root) else {
@@ -830,58 +865,22 @@ impl WindowRouter {
                     self.active_drag = None;
                     return false;
                 };
-                let dx = lx - start_x;
-                let dy = ly - start_y;
-                let moves_west = matches!(
-                    dir,
-                    WindowResizeDirection::West
-                        | WindowResizeDirection::NorthWest
-                        | WindowResizeDirection::SouthWest
-                );
-                let moves_east = matches!(
-                    dir,
-                    WindowResizeDirection::East
-                        | WindowResizeDirection::NorthEast
-                        | WindowResizeDirection::SouthEast
-                );
-                let moves_north = matches!(
-                    dir,
-                    WindowResizeDirection::North
-                        | WindowResizeDirection::NorthWest
-                        | WindowResizeDirection::NorthEast
-                );
-                let moves_south = matches!(
-                    dir,
-                    WindowResizeDirection::South
-                        | WindowResizeDirection::SouthWest
-                        | WindowResizeDirection::SouthEast
-                );
-                let raw_w = if moves_east {
-                    orig_content_w + dx
-                } else if moves_west {
-                    orig_content_w - dx
-                } else {
-                    orig_content_w
-                };
-                let raw_h = if moves_south {
-                    orig_content_h + dy
-                } else if moves_north {
-                    orig_content_h - dy
-                } else {
-                    orig_content_h
-                };
-                let (ncw, nch) = self.windows[idx].clamp_content_size(raw_w, raw_h);
-                let nx = if moves_west {
-                    orig_outer_x + (orig_content_w - ncw)
-                } else {
-                    orig_outer_x
-                };
-                let ny = if moves_north {
-                    orig_outer_y + (orig_content_h - nch)
-                } else {
-                    orig_outer_y
-                };
-                let (nx, ny) = self.clamp_drag_position(idx, nx, ny);
+                let win = &self.windows[idx];
+                let resized = compute_resize_drag_rect(ResizeDragInput {
+                    dir: to_decor_resize_dir(dir),
+                    dx: lx - start_x,
+                    dy: ly - start_y,
+                    orig_outer_x,
+                    orig_outer_y,
+                    orig_content_w,
+                    orig_content_h,
+                    min_w: win.min_w,
+                    max_w: win.max_w,
+                    min_h: win.min_h,
+                    max_h: win.max_h,
+                });
+                let (ncw, nch) = (resized.content_w, resized.content_h);
+                let (nx, ny) = self.clamp_drag_position(idx, resized.outer_x, resized.outer_y);
                 let moved = (nx - self.windows[idx].outer_x).abs() >= 0.1
                     || (ny - self.windows[idx].outer_y).abs() >= 0.1;
                 self.windows[idx].outer_x = nx;
@@ -1127,8 +1126,12 @@ impl WindowRouter {
 
     /// Tells if the window shows the picture of a guest.
     fn is_guest(&self, root: RootId) -> bool {
-        let RootId::Window(id) = root else { return false };
-        let state = self.window_index(id).and_then(|index| self.windows[index].window.state());
+        let RootId::Window(id) = root else {
+            return false;
+        };
+        let state = self
+            .window_index(id)
+            .and_then(|index| self.windows[index].window.state());
         state.is_some_and(|state| {
             crate::live_window::v2_host_id_for_state(state).is_some()
                 || crate::desktop_apps::is_builtin_window_state(crate::desktop::AppId::Guest, state)
@@ -1174,7 +1177,9 @@ impl WindowRouter {
         };
         let target = self.active_root();
         self.window_host.in_scope(|| {
-            shell.surface(target).is_some_and(|mut surface| surface.on_key_event(&ev))
+            shell
+                .surface(target)
+                .is_some_and(|mut surface| surface.on_key_event(&ev))
         })
     }
 
@@ -1348,10 +1353,7 @@ impl WindowRouter {
                 None => {
                     let step = (self.cascade_idx % 8) as f32;
                     self.cascade_idx = self.cascade_idx.wrapping_add(1);
-                    (
-                        80.0 + step * 32.0,
-                        self.work_area_top + 18.0 + step * 28.0,
-                    )
+                    (80.0 + step * 32.0, self.work_area_top + 18.0 + step * 28.0)
                 }
             };
             let least = least_dim(&req);
@@ -1458,32 +1460,57 @@ impl WindowRouter {
     }
 
     pub fn debug_summary(&self) -> String {
+        let mut active_buf = String::with_capacity(24);
+        let mut hovered_buf = String::with_capacity(24);
+        let mut icon_buf = String::with_capacity(16);
+        let _ = write!(active_buf, "{:?}", self.active_root);
+        let _ = write!(hovered_buf, "{:?}", self.hovered_root);
+        let _ = write!(icon_buf, "{:?}", self.pointer_icon);
         let mut out = String::with_capacity(64 + self.windows.len() * 48);
-        let _ = write!(
-            out,
-            "active={:?} hovered={:?} icon={:?} count={} [",
-            self.active_root,
-            self.hovered_root,
-            self.pointer_icon,
-            self.windows.len()
-        );
-        for (i, w) in self.windows.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
+        if self.windows.len() <= 32 {
+            let mut items = [WindowDebugSummaryItem {
+                title: "",
+                outer_x: 0.0,
+                outer_y: 0.0,
+                content_w: 0.0,
+                content_h: 0.0,
+                decorations: false,
+                visible: false,
+            }; 32];
+            for (slot, w) in items.iter_mut().zip(self.windows.iter()) {
+                *slot = WindowDebugSummaryItem {
+                    title: &w.title,
+                    outer_x: w.outer_x,
+                    outer_y: w.outer_y,
+                    content_w: w.content_w,
+                    content_h: w.content_h,
+                    decorations: w.decorations,
+                    visible: w.visible,
+                };
             }
-            let _ = write!(
-                out,
-                "{:?}@({:.0},{:.0},{:.0}x{:.0},d={},v={})",
-                w.title,
-                w.outer_x,
-                w.outer_y,
-                w.content_w,
-                w.content_h,
-                w.decorations as u8,
-                w.visible as u8
+            write_window_debug_summary_into(
+                &mut out,
+                &active_buf,
+                &hovered_buf,
+                &icon_buf,
+                &items[..self.windows.len()],
             );
+        } else {
+            let items: Vec<WindowDebugSummaryItem<'_>> = self
+                .windows
+                .iter()
+                .map(|w| WindowDebugSummaryItem {
+                    title: &w.title,
+                    outer_x: w.outer_x,
+                    outer_y: w.outer_y,
+                    content_w: w.content_w,
+                    content_h: w.content_h,
+                    decorations: w.decorations,
+                    visible: w.visible,
+                })
+                .collect();
+            write_window_debug_summary_into(&mut out, &active_buf, &hovered_buf, &icon_buf, &items);
         }
-        out.push(']');
         out
     }
 }
@@ -1553,8 +1580,7 @@ impl CachedSurface {
         self.wants_picture |= self.copied_from.take().is_some();
         self.width = width;
         self.height = height;
-        self.rgba.resize(width as usize * height as usize * 4, 0);
-        self.rgba.fill(0);
+        rgba_resize_zero_once(&mut self.rgba, width as usize * height as usize * 4);
         self.content_rev = self.content_rev.wrapping_add(1).max(1);
         true
     }
@@ -1721,7 +1747,8 @@ impl CranposeHost {
 
     /// `shortcut` is the same key with its Latin letter, see `KeyedEvent::shortcut`.
     pub fn key_event(&mut self, key: KeyCode, shortcut: KeyCode, event_type: KeyEventType) -> bool {
-        self.router.key_event(&mut self.shell, key, shortcut, event_type)
+        self.router
+            .key_event(&mut self.shell, key, shortcut, event_type)
     }
 
     pub fn raise_window_matching(
@@ -1751,10 +1778,15 @@ impl CranposeHost {
     /// State of the window that got the press of a button that is still down.
     pub fn pressed_window_state(&self) -> Option<cranpose::WindowState> {
         let router = &self.router;
-        let RootId::Window(id) = router.pressed_root.filter(|_| router.pressed_buttons != 0)? else {
+        let RootId::Window(id) = router
+            .pressed_root
+            .filter(|_| router.pressed_buttons != 0)?
+        else {
             return None;
         };
-        router.window_index(id).and_then(|index| router.windows[index].window.state())
+        router
+            .window_index(id)
+            .and_then(|index| router.windows[index].window.state())
     }
 
     /// Initiates an interactive floating move drag for the visible window matching typed
@@ -1818,21 +1850,46 @@ impl CranposeHost {
                 .map(|(_, cached)| cached);
             if win.shadow {
                 let strength = edge::strength(active_root == RootId::Window(win.id), win.level);
-                let seen = cached_surface.filter(|_| !win.decorations).map(|cached| cached.seen);
+                let seen = cached_surface
+                    .filter(|_| !win.decorations)
+                    .map(|cached| cached.seen);
                 let (left, top, right, bottom) = seen.unwrap_or((0, 0, ow, oh));
                 let body = (ox + left, oy + top, ox + right, oy + bottom);
-                self.shade.paint(hw_fb, body, win.corner_px(scale) as i32, wdmg, d, scale, strength);
+                self.shade.paint(
+                    hw_fb,
+                    body,
+                    win.corner_px(scale) as i32,
+                    wdmg,
+                    d,
+                    scale,
+                    strength,
+                );
             }
             if win.decorations {
                 let focused = active_root == RootId::Window(win.id);
                 let th = libm::roundf(DECOR_TITLE_H * scale) as i32;
                 let (tr, tg, tb) = if focused { (26, 38, 62) } else { (16, 24, 40) };
-                let (br, bg, bb) = if focused { (56, 189, 248) } else { (48, 62, 88) };
+                let (br, bg, bb) = if focused {
+                    (56, 189, 248)
+                } else {
+                    (48, 62, 88)
+                };
                 fill_clipped(hw_fb, ox, oy, ow, oh, d, br, bg, bb, 255);
                 fill_clipped(hw_fb, ox + 1, oy + 1, ow - 2, th - 1, d, tr, tg, tb, 255);
                 let close_w = libm::roundf(DECOR_CLOSE_W * scale) as i32;
                 let close_x = ox + ow - close_w - 1;
-                fill_clipped(hw_fb, close_x, oy + 3, close_w - 3, th - 6, d, 225, 29, 72, 235);
+                fill_clipped(
+                    hw_fb,
+                    close_x,
+                    oy + 3,
+                    close_w - 3,
+                    th - 6,
+                    d,
+                    225,
+                    29,
+                    72,
+                    235,
+                );
                 let dx0 = d.x as i32;
                 let dy0 = d.y as i32;
                 let dx1 = (d.x + d.width) as i32;
@@ -1977,7 +2034,11 @@ impl CranposeHost {
             }
         }
         let win_id = win.id;
-        let Some(surf_idx) = self.window_surfaces.iter().position(|(id, _)| *id == win_id) else {
+        let Some(surf_idx) = self
+            .window_surfaces
+            .iter()
+            .position(|(id, _)| *id == win_id)
+        else {
             return false;
         };
         let cached = &mut self.window_surfaces[surf_idx].1;
@@ -1993,7 +2054,9 @@ impl CranposeHost {
         let stride_bytes = (cw as usize) * 4;
         cached.rgba[body_top_px as usize * stride_bytes..].copy_from_slice(rgba);
         let line = cranos_shell::theme::palette().outline;
-        cached.corners.line(&mut cached.rgba, cw, ch, body_top_px..ch, line);
+        cached
+            .corners
+            .line(&mut cached.rgba, cw, ch, body_top_px..ch, line);
         cached.corners.cut(&mut cached.rgba, cw, ch);
         cached.content_rev = cached.content_rev.wrapping_add(1).max(1);
         cached.copied_from = Some(body_top_px);
@@ -2001,7 +2064,11 @@ impl CranposeHost {
         // When the RTX GPU compositor is active, present through its atomic 3-slot swapchain
         // instead of bypassing directly to BAR1 so capture leases & visible_seq stay consistent!
         if crate::nvgpu_ui::is_ready()
-            && self.router.windows.iter().all(|w| !w.visible || !w.decorations)
+            && self
+                .router
+                .windows
+                .iter()
+                .all(|w| !w.visible || !w.decorations)
         {
             match self.try_present_gpu(hw_fb, false, show_cursor, false) {
                 crate::gpu_compositor::GpuComposeOutcome::Presented { .. }
@@ -2020,19 +2087,41 @@ impl CranposeHost {
         copy(hw_fb, 0, top, cw, ch - corner - top);
         copy(hw_fb, corner, ch - corner, cw - 2 * corner, corner);
         if body_top_px < corner {
-            copy(hw_fb, corner, body_top_px, cw - 2 * corner, corner - body_top_px);
+            copy(
+                hw_fb,
+                corner,
+                body_top_px,
+                cw - 2 * corner,
+                corner - body_top_px,
+            );
         }
         // The desktop shows through the round corners.
-        for (x, y) in [(0, 0), (cw - corner, 0), (0, ch - corner), (cw - corner, ch - corner)] {
+        for (x, y) in [
+            (0, 0),
+            (cw - corner, 0),
+            (0, ch - corner),
+            (cw - corner, ch - corner),
+        ] {
             let (x, y0) = (cx_px + x as i32, cy_px + y as i32);
             if y >= body_top_px
                 && let Some(area) = clip_rect(
-                    x, y0, x + corner as i32, y0 + corner as i32, self.width_px, self.height_px)
+                    x,
+                    y0,
+                    x + corner as i32,
+                    y0 + corner as i32,
+                    self.width_px,
+                    self.height_px,
+                )
             {
                 self.draw_area(hw_fb, area, 1.0);
             }
         }
-        hw_fb.flush_shadow_rect(body_screen.x, body_screen.y, body_screen.width, body_screen.height);
+        hw_fb.flush_shadow_rect(
+            body_screen.x,
+            body_screen.y,
+            body_screen.width,
+            body_screen.height,
+        );
         if show_cursor || fb::is_live_cursor_active() {
             let (cur_x, cur_y) = fb::live_cursor_pos();
             hw_fb.draw_cursor(cur_x, cur_y);
@@ -2041,13 +2130,22 @@ impl CranposeHost {
     }
 
     fn cached_surface(&mut self, state: cranpose::WindowState) -> Option<&mut CachedSurface> {
-        let id = self.router.windows.iter().find(|w| w.window.state() == Some(state))?.id;
-        self.window_surfaces.iter_mut().find(|(window, _)| *window == id).map(|(_, cached)| cached)
+        let id = self
+            .router
+            .windows
+            .iter()
+            .find(|w| w.window.state() == Some(state))?
+            .id;
+        self.window_surfaces
+            .iter_mut()
+            .find(|(window, _)| *window == id)
+            .map(|(_, cached)| cached)
     }
 
     /// The desktop must draw the picture of a program again, and its scene has an older one.
     pub fn wants_picture(&mut self, state: cranpose::WindowState) -> bool {
-        self.cached_surface(state).is_some_and(|cached| cached.wants_picture)
+        self.cached_surface(state)
+            .is_some_and(|cached| cached.wants_picture)
     }
 
     /// The next frame gets the newest picture of a program through the scene.
@@ -2172,7 +2270,8 @@ impl CranposeHost {
             for w in &self.router.windows {
                 let (cw, ch) = w.content_pixel_size(scale);
                 let corner = w.corner_px(scale);
-                if let Some((_, cached)) = self.window_surfaces.iter_mut().find(|(id, _)| *id == w.id)
+                if let Some((_, cached)) =
+                    self.window_surfaces.iter_mut().find(|(id, _)| *id == w.id)
                 {
                     cached.ensure_size(cw, ch);
                     cached.set_corner(corner);
@@ -2196,7 +2295,8 @@ impl CranposeHost {
         let scale = self.router.scale;
         let active_root = self.router.active_root;
         let mut focused_host_id = None;
-        self.gpu_shadows.sync(&self.router.windows, &self.window_surfaces, scale);
+        self.gpu_shadows
+            .sync(&self.router.windows, &self.window_surfaces, scale);
         let mut layers = LayerBuf::with_capacity(self.router.windows.len() * 5);
         for win in &self.router.windows {
             let Some((_, cached)) = self.window_surfaces.iter().find(|(id, _)| *id == win.id)
@@ -2213,7 +2313,8 @@ impl CranposeHost {
             }
             let (cx, cy) = win.content_origin();
             let strength = edge::strength(active_root == RootId::Window(win.id), win.level);
-            self.gpu_shadows.push(win, scale, strength as u8, &mut layers);
+            self.gpu_shadows
+                .push(win, scale, strength as u8, &mut layers);
             layers.push(crate::gpu_compositor::DesktopLayerInput {
                 host_id,
                 node_id: win.native_host_id.0,
@@ -2289,7 +2390,11 @@ impl CranposeHost {
     /// Tells the native apps that the screen shows the current pixels of every visible window.
     fn windows_shown(&self) {
         crate::native::shown(
-            self.router.windows.iter().filter(|win| win.visible).filter_map(|win| win.window.state()),
+            self.router
+                .windows
+                .iter()
+                .filter(|win| win.visible)
+                .filter_map(|win| win.window.state()),
         );
     }
 
@@ -2359,20 +2464,25 @@ impl CranposeHost {
                 win.prev_damage = cur_dmg;
             }
             let (cw_px, ch_px) = win.content_pixel_size(scale);
-            let Some((_, cached)) = self.window_surfaces.iter_mut().find(|(id, _)| *id == win.id)
+            let Some((_, cached)) = self
+                .window_surfaces
+                .iter_mut()
+                .find(|(id, _)| *id == win.id)
             else {
                 continue;
             };
             let resized = cached.ensure_size(cw_px, ch_px);
-            let w_dirty = self.shell.surface(RootId::Window(win.id)).and_then(|mut s| {
-                s.with_renderer(|r| cached.update_from_renderer(r, scale, areas))
-            });
+            let w_dirty = self
+                .shell
+                .surface(RootId::Window(win.id))
+                .and_then(|mut s| {
+                    s.with_renderer(|r| cached.update_from_renderer(r, scale, areas))
+                });
             let (cx, cy) = win.content_origin();
             let cx_px = libm::roundf(cx * scale) as i32;
             let cy_px = libm::roundf(cy * scale) as i32;
-            let moved = (resized || w_dirty.is_some())
-                && win.shadow
-                && cached.find_edge(win.transparent);
+            let moved =
+                (resized || w_dirty.is_some()) && win.shadow && cached.find_edge(win.transparent);
             if resized || moved {
                 if let Some(cur) = cur_dmg {
                     damage = union_rect(damage, cur);
@@ -2396,8 +2506,8 @@ impl CranposeHost {
         }
 
         let gpu_retry = crate::gpu_compositor::has_pending_retry();
-        let cpu_takeover_pending = crate::gpu_compositor::needs_cpu_full_redraw()
-            && !crate::gpu_compositor::prefers_gpu();
+        let cpu_takeover_pending =
+            crate::gpu_compositor::needs_cpu_full_redraw() && !crate::gpu_compositor::prefers_gpu();
         if damage.is_none() && !gpu_retry && !cpu_takeover_pending {
             self.windows_shown();
             return false;
@@ -2405,7 +2515,11 @@ impl CranposeHost {
 
         // Fast zero-readback RTX GPU compositor path for daily desktop borderless windows!
         if crate::nvgpu_ui::is_ready()
-            && self.router.windows.iter().all(|w| !w.visible || !w.decorations)
+            && self
+                .router
+                .windows
+                .iter()
+                .all(|w| !w.visible || !w.decorations)
         {
             match self.try_present_gpu(hw_fb, force_full, show_cursor, false) {
                 crate::gpu_compositor::GpuComposeOutcome::Presented { skipped_busy } => {
@@ -2452,6 +2566,7 @@ impl CranposeHost {
 #[derive(Default)]
 struct GpuShadows {
     items: Vec<GpuShadow>,
+    scratch: edge::ShadowScratch,
     /// Number of pictures drawn so far. The compositor uploads a picture with a new number.
     drawn: u64,
 }
@@ -2465,9 +2580,15 @@ struct GpuShadow {
 }
 
 impl GpuShadows {
-    /// Draws the shadow of each new or resized window.
-    fn sync(&mut self, windows: &[ManagedWindow], surfaces: &[(NodeId, CachedSurface)], scale: f32) {
-        self.items.retain(|item| windows.iter().any(|win| win.id == item.window));
+    // Draws the shadow of each new or resized window, reusing band RGBA buffers in place.
+    fn sync(
+        &mut self,
+        windows: &[ManagedWindow],
+        surfaces: &[(NodeId, CachedSurface)],
+        scale: f32,
+    ) {
+        self.items
+            .retain(|item| windows.iter().any(|win| win.id == item.window));
         for win in windows.iter().filter(|win| win.shadow && !win.decorations) {
             let Some((_, surface)) = surfaces.iter().find(|(id, _)| *id == win.id) else {
                 continue;
@@ -2480,30 +2601,53 @@ impl GpuShadows {
             self.drawn += 1;
             let ((left, top, right, bottom), corner) = shape;
             let size = ((right - left) as u32, (bottom - top) as u32);
-            let bands = edge::shadow_bands(size.0, size.1, corner, scale);
-            let item = GpuShadow { window: win.id, shape, bands, rev: self.drawn };
             match old {
-                Some(i) => self.items[i] = item,
-                None => self.items.push(item),
+                Some(i) => {
+                    let item = &mut self.items[i];
+                    edge::shadow_bands_into(
+                        size.0,
+                        size.1,
+                        corner,
+                        scale,
+                        &mut self.scratch,
+                        &mut item.bands,
+                    );
+                    item.shape = shape;
+                    item.rev = self.drawn;
+                }
+                None => {
+                    let mut bands = core::array::from_fn(|_| edge::ShadowBand::default());
+                    edge::shadow_bands_into(
+                        size.0,
+                        size.1,
+                        corner,
+                        scale,
+                        &mut self.scratch,
+                        &mut bands,
+                    );
+                    self.items.push(GpuShadow {
+                        window: win.id,
+                        shape,
+                        bands,
+                        rev: self.drawn,
+                    });
+                }
             }
         }
     }
 
     /// Adds the shadow layers of `win`. A window that lost its shadow keeps hidden layers,
     /// because the compositor never takes the ID of a removed layer again.
-    fn push<'a>(
-        &'a self,
-        win: &ManagedWindow,
-        scale: f32,
-        opacity: u8,
-        layers: &mut LayerBuf<'a>,
-    ) {
+    fn push<'a>(&'a self, win: &ManagedWindow, scale: f32, opacity: u8, layers: &mut LayerBuf<'a>) {
         let Some(item) = self.items.iter().find(|item| item.window == win.id) else {
             return;
         };
         let (x, y) = win.content_origin();
         let (left, top, ..) = item.shape.0;
-        let (x, y) = (libm::roundf(x * scale) as i32 + left, libm::roundf(y * scale) as i32 + top);
+        let (x, y) = (
+            libm::roundf(x * scale) as i32 + left,
+            libm::roundf(y * scale) as i32 + top,
+        );
         for (part, band) in item.bands.iter().enumerate() {
             let id = SHADOW_LAYER | win.native_host_id.0 << 2 | part as u64;
             layers.push(crate::gpu_compositor::DesktopLayerInput {
@@ -2640,7 +2784,11 @@ impl ShadePainter {
             if y < top || y >= bottom {
                 dark(x0, x1);
             } else {
-                let inside = if y < top + corner || y >= bottom - corner { corner } else { 0 };
+                let inside = if y < top + corner || y >= bottom - corner {
+                    corner
+                } else {
+                    0
+                };
                 dark(x0, left + inside);
                 dark(right - inside, x1);
             }

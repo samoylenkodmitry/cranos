@@ -8,10 +8,57 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 use crate::block_volume::crc32_ieee;
+use crate::kernel_svm_smp_uefi_hotpath::{push_u64_dec, write_json_quoted_str_into};
+use crate::tool_json_hotpath::write_hex32_lower_into;
 use crate::worker::{EACCES, EINVAL, ENOENT, ENOSPC};
+
+#[inline]
+fn push_bool(out: &mut String, v: bool) {
+    out.push_str(if v { "true" } else { "false" });
+}
+
+fn push_policy_error_debug_into(out: &mut String, err: &DriverPolicyError) {
+    match *err {
+        DriverPolicyError::InvalidName => out.push_str("InvalidName"),
+        DriverPolicyError::UnsupportedAbi(abi) => {
+            out.push_str("UnsupportedAbi(");
+            push_u64_dec(out, abi);
+            out.push(')');
+        }
+        DriverPolicyError::MissingHash => out.push_str("MissingHash"),
+        DriverPolicyError::InvalidRollbackRevision => out.push_str("InvalidRollbackRevision"),
+        DriverPolicyError::NoCapabilities => out.push_str("NoCapabilities"),
+        DriverPolicyError::TooManyCapabilities => out.push_str("TooManyCapabilities"),
+        DriverPolicyError::DuplicateCapability => out.push_str("DuplicateCapability"),
+        DriverPolicyError::CapabilityDeviceMismatch => out.push_str("CapabilityDeviceMismatch"),
+        DriverPolicyError::InvalidRegisterBounds => out.push_str("InvalidRegisterBounds"),
+        DriverPolicyError::IommuRequiredForDma => out.push_str("IommuRequiredForDma"),
+        DriverPolicyError::DmaBudgetExceeded => out.push_str("DmaBudgetExceeded"),
+        DriverPolicyError::DmaBudgetMismatch => out.push_str("DmaBudgetMismatch"),
+    }
+}
+
+fn manifest_rejected_err(err: &DriverPolicyError) -> String {
+    let mut out = String::with_capacity(56);
+    out.push_str("manifest policy rejected: ");
+    push_policy_error_debug_into(&mut out, err);
+    out
+}
+
+fn join_3(a: &str, b: &str, c: &str) -> String {
+    let mut out = String::with_capacity(a.len() + b.len() + c.len());
+    out.push_str(a);
+    out.push_str(b);
+    out.push_str(c);
+    out
+}
+
+fn err_driver_not_installed(name: &str) -> String {
+    join_3("driver '", name, "' is not installed")
+}
 
 /// Driver ABI version ("CRDR" v1.1).
 pub const DRIVER_ABI_VERSION: u64 = 0x4352_4452_0001_0001;
@@ -469,6 +516,7 @@ impl DriverLaunchMode {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "one_shot" => Some(Self::OneShot),
@@ -639,8 +687,7 @@ impl DriverManifest {
                     if !iommu_required {
                         return Err(DriverPolicyError::IommuRequiredForDma);
                     }
-                    if max_dma_bytes < 4096
-                        || max_dma_bytes > MAX_DRIVER_DMA_BYTES
+                    if !(4096..=MAX_DRIVER_DMA_BYTES).contains(&max_dma_bytes)
                         || !max_dma_bytes.is_multiple_of(4096)
                     {
                         return Err(DriverPolicyError::DmaBudgetExceeded);
@@ -677,8 +724,7 @@ impl DriverManifest {
                         return Err(DriverPolicyError::DuplicateCapability);
                     }
                     pci_mmio_bars[usize::from(bar_index)] = true;
-                    if max_bytes < 4
-                        || max_bytes > MAX_DRIVER_MMIO_BYTES
+                    if !(4..=MAX_DRIVER_MMIO_BYTES).contains(&max_bytes)
                         || !max_bytes.is_multiple_of(4)
                     {
                         return Err(DriverPolicyError::InvalidRegisterBounds);
@@ -1957,7 +2003,7 @@ impl GrantTable {
     ) -> Result<Self, String> {
         manifest
             .validate(iommu_available)
-            .map_err(|e| format!("manifest policy rejected: {e:?}"))?;
+            .map_err(|e| manifest_rejected_err(&e))?;
         let mut table = Self::default();
         for &cap in &manifest.capabilities {
             let instance_id = match cap {
@@ -2690,37 +2736,37 @@ impl DriverRegistry {
     ) -> Result<(), String> {
         manifest
             .validate(iommu_available)
-            .map_err(|e| format!("manifest policy rejected: {e:?}"))?;
-        if !self.installed.contains_key(&manifest.name)
-            && self.installed.len() >= MAX_INSTALLED_DRIVERS
-        {
+            .map_err(|e| manifest_rejected_err(&e))?;
+        let installed_state = self.installed.get(&manifest.name).map(|existing| {
+            existing.current.revision == manifest.revision
+                && existing.current.elf_sha256 == manifest.elf_sha256
+        });
+        if installed_state.is_none() && self.installed.len() >= MAX_INSTALLED_DRIVERS {
             return Err(String::from("installed driver registry full"));
         }
         let Some(tested) = self.trial_passed.get(&manifest.name) else {
-            return Err(format!(
-                "driver '{}' has no passing trial receipt",
-                manifest.name
+            return Err(join_3(
+                "driver '",
+                &manifest.name,
+                "' has no passing trial receipt",
             ));
         };
         if tested != &manifest {
-            return Err(format!(
-                "trial receipt mismatch for '{}' (manifest differs from verified trial)",
-                manifest.name
+            return Err(join_3(
+                "trial receipt mismatch for '",
+                &manifest.name,
+                "' (manifest differs from verified trial)",
             ));
         }
-        let installed_already = if let Some(existing) = self.installed.get(&manifest.name) {
-            if existing.current.revision == manifest.revision
-                && existing.current.elf_sha256 == manifest.elf_sha256
-            {
-                return Err(format!(
-                    "driver '{}' revision {} is already installed",
-                    manifest.name, manifest.revision
-                ));
-            }
-            true
-        } else {
-            false
-        };
+        if installed_state == Some(true) {
+            let mut msg = String::with_capacity(48 + manifest.name.len());
+            msg.push_str("driver '");
+            msg.push_str(&manifest.name);
+            msg.push_str("' revision ");
+            push_u64_dec(&mut msg, u64::from(manifest.revision));
+            msg.push_str(" is already installed");
+            return Err(msg);
+        }
         let receipt = DriverReceipt {
             action: String::from("install"),
             driver: manifest.name.clone(),
@@ -2731,7 +2777,7 @@ impl DriverRegistry {
             detail: String::from("promoted after verified trial"),
         };
         self.trial_passed.remove(&manifest.name);
-        if installed_already && let Some(slot) = self.installed.get_mut(&manifest.name) {
+        if let Some(slot) = self.installed.get_mut(&manifest.name) {
             let old = core::mem::replace(&mut slot.current, manifest);
             slot.previous = Some(old);
         } else {
@@ -2749,14 +2795,17 @@ impl DriverRegistry {
 
     pub fn rollback(&mut self, name: &str) -> Result<u32, String> {
         let Some(entry) = self.installed.get_mut(name) else {
-            return Err(format!("driver '{name}' is not installed"));
+            return Err(err_driver_not_installed(name));
         };
         let Some(prev) = entry.previous.take() else {
-            return Err(format!("driver '{name}' has no rollback revision"));
+            return Err(join_3("driver '", name, "' has no rollback revision"));
         };
         let rev = prev.revision;
         let hash = prev.elf_sha256;
         entry.current = prev;
+        let mut detail = String::with_capacity(32);
+        detail.push_str("restored revision ");
+        push_u64_dec(&mut detail, u64::from(rev));
         self.push_receipt(DriverReceipt {
             action: String::from("rollback"),
             driver: String::from(name),
@@ -2764,14 +2813,14 @@ impl DriverRegistry {
             elf_sha256: hash,
             ok: true,
             fault_vector: None,
-            detail: format!("restored revision {rev}"),
+            detail,
         });
         Ok(rev)
     }
 
     pub fn uninstall(&mut self, name: &str) -> Result<DriverManifest, String> {
         let Some(removed) = self.installed.remove(name) else {
-            return Err(format!("driver '{name}' is not installed"));
+            return Err(err_driver_not_installed(name));
         };
         self.trial_passed.remove(name);
         self.push_receipt(DriverReceipt {
@@ -2784,6 +2833,93 @@ impl DriverRegistry {
             detail: String::from("removed installed driver"),
         });
         Ok(removed.current)
+    }
+
+    /// Appends `{"ok":true,"receipts":[...]}` JSON for all retained receipts into `out` without
+    /// clearing existing content.
+    pub fn append_receipts_json_into(&self, out: &mut String) {
+        out.push_str("{\"ok\":true,\"receipts\":[");
+        for (i, r) in self.receipts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"action\":");
+            write_json_quoted_str_into(out, &r.action);
+            out.push_str(",\"driver\":");
+            write_json_quoted_str_into(out, &r.driver);
+            out.push_str(",\"revision\":");
+            push_u64_dec(out, u64::from(r.revision));
+            out.push_str(",\"elf_sha256\":\"");
+            write_hex32_lower_into(out, &r.elf_sha256);
+            out.push_str("\",\"ok\":");
+            push_bool(out, r.ok);
+            out.push_str(",\"fault_vector\":");
+            match r.fault_vector {
+                Some(v) => push_u64_dec(out, v),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"detail\":");
+            write_json_quoted_str_into(out, &r.detail);
+            out.push('}');
+        }
+        out.push_str("]}");
+    }
+
+    /// Clears `out` and writes compact receipt list JSON with zero heap allocations once `out` has
+    /// capacity.
+    pub fn write_receipts_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_receipts_json_into(out);
+    }
+
+    /// Formats all retained receipts as compact JSON.
+    pub fn to_receipts_json(&self) -> String {
+        let mut out = String::with_capacity(32 + self.receipts.len() * 192);
+        self.append_receipts_json_into(&mut out);
+        out
+    }
+
+    /// Appends registry summary JSON (generation, installed count/names, trial count, receipts)
+    /// into `out` without clearing existing content.
+    pub fn append_status_json_into(&self, out: &mut String) {
+        out.push_str("{\"generation\":");
+        push_u64_dec(out, self.generation);
+        out.push_str(",\"installed_count\":");
+        push_u64_dec(out, self.installed.len() as u64);
+        out.push_str(",\"trial_count\":");
+        push_u64_dec(out, self.trial_passed.len() as u64);
+        out.push_str(",\"receipt_count\":");
+        push_u64_dec(out, self.receipts.len() as u64);
+        out.push_str(",\"installed\":[");
+        for (i, entry) in self.installed.values().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            write_json_quoted_str_into(out, &entry.current.name);
+            out.push_str(",\"revision\":");
+            push_u64_dec(out, u64::from(entry.current.revision));
+            out.push_str(",\"has_rollback\":");
+            push_bool(out, entry.previous.is_some());
+            out.push_str(",\"launch_mode\":\"");
+            out.push_str(entry.current.launch_mode.as_str());
+            out.push_str("\"}");
+        }
+        out.push_str("]}");
+    }
+
+    /// Clears `out` and writes compact registry summary JSON with zero heap allocations once `out`
+    /// has capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_status_json_into(out);
+    }
+
+    /// Formats registry summary JSON.
+    pub fn to_status_json(&self) -> String {
+        let mut out = String::with_capacity(128 + self.installed.len() * 80);
+        self.append_status_json_into(&mut out);
+        out
     }
 
     pub fn installed(&self, name: &str) -> Option<&DriverManifest> {
@@ -3063,9 +3199,23 @@ pub fn restore_registry_from(io: &dyn DriverStoreIo) -> RestoredRegistry {
                         best = Some((idx, reg));
                     }
                 }
-                Err(err) => warnings.push(format!("{path} invalid ({err})")),
+                Err(err) => warnings.push({
+                    let mut s = String::with_capacity(path.len() + err.len() + 12);
+                    s.push_str(path);
+                    s.push_str(" invalid (");
+                    s.push_str(err);
+                    s.push(')');
+                    s
+                }),
             },
-            Err(err) => warnings.push(format!("{path} read failed ({err})")),
+            Err(err) => warnings.push({
+                let mut s = String::with_capacity(path.len() + err.len() + 16);
+                s.push_str(path);
+                s.push_str(" read failed (");
+                s.push_str(&err);
+                s.push(')');
+                s
+            }),
         }
     }
     match best {
@@ -3106,16 +3256,24 @@ pub fn persist_registry_to_with_scratch(
             if let Ok(existing) = DriverRegistry::decode(&raw)
                 && existing.generation() > base_gen
             {
-                return Err(format!(
-                    "refusing to overwrite newer driver store generation {} on {target_path} (base gen {base_gen})",
-                    existing.generation()
-                ));
+                let mut msg = String::with_capacity(88 + target_path.len());
+                msg.push_str("refusing to overwrite newer driver store generation ");
+                push_u64_dec(&mut msg, existing.generation());
+                msg.push_str(" on ");
+                msg.push_str(target_path);
+                msg.push_str(" (base gen ");
+                push_u64_dec(&mut msg, base_gen);
+                msg.push(')');
+                return Err(msg);
             }
         }
         Err(err) => {
-            return Err(format!(
-                "refusing to overwrite unreadable driver store bank {target_path}: {err}"
-            ));
+            let mut msg = String::with_capacity(52 + target_path.len() + err.len());
+            msg.push_str("refusing to overwrite unreadable driver store bank ");
+            msg.push_str(target_path);
+            msg.push_str(": ");
+            msg.push_str(&err);
+            return Err(msg);
         }
     }
 

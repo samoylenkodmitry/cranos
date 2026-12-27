@@ -278,20 +278,25 @@ use cranos_runtime::kernel_core_loop_hotpath::{
     write_llm_thinking_meta_into, write_screen_control_json_into,
     write_session_model_detail_into, write_session_model_name_into, write_tool_outcome_json_into,
 };
+use cranos_runtime::kernel_lib_npt_pass2_hotpath::{
+    FaultInfoView, SandboxErrorView, SandboxFaultView, StackPanicBuf, compute_sse_max_hold,
+    compute_sse_safe_emit_end, find_stop_sequence_incremental, format_panic_banner_into,
+    write_sandbox_error_debug_into,
+};
 #[cfg(feature = "desktop-demo")]
 use cranos_runtime::kernel_lib_spine_hotpath::{
-    format_demo_mode_err_json, format_demo_mode_ok_json,
+    write_demo_mode_err_json_into, write_demo_mode_ok_json_into,
 };
 use cranos_runtime::kernel_lib_spine_hotpath::{
-    format_app_install_cancel_ok_json, format_apply_display_toast, format_audio_toast,
-    format_bare_json_error, format_clipboard_sent, format_dims_x,
-    format_display_set_mode_ok_json, format_editor_ai_prompt, format_json_debug_error,
-    format_pcap_headers, format_prefix_u64, format_ram_target, format_saved_ram_toast,
-    format_triage_llm_prompt, format_u64_wrapped, join2, join3, join_parts,
-    parse_app_install_cancel_json, parse_display_set_mode_json, parse_vm_snapshot_capture_json,
-    parse_vm_snapshot_restore_json, parse_vm_uefi_boot_json, parse_vr_launch_game_json,
-    sanitize_hk_app_id, write_asm_output_into, write_join2_into,
-    write_saved_default_status_into, write_script_output_into, write_u64_wrapped_into,
+    format_apply_display_toast, format_audio_toast, format_bare_json_error, format_clipboard_sent,
+    format_dims_x, format_editor_ai_prompt, format_pcap_headers, format_prefix_u64,
+    format_ram_target, format_saved_ram_toast, format_triage_llm_prompt, format_u64_wrapped,
+    join2, join3, join_parts, parse_app_install_cancel_json, parse_display_set_mode_json,
+    parse_vm_snapshot_capture_json, parse_vm_snapshot_restore_json, parse_vm_uefi_boot_json,
+    parse_vr_launch_game_json, sanitize_hk_app_id, write_app_install_cancel_ok_json_into,
+    write_asm_output_into, write_display_set_mode_ok_json_into, write_join2_into,
+    write_json_debug_error_into, write_saved_default_status_into, write_script_output_into,
+    write_u64_wrapped_into,
 };
 use cranos_runtime::session_end::{Goal, Origin};
 use cranos_runtime::tool_json_hotpath::extract_json_str_cow;
@@ -577,8 +582,9 @@ fn sync_cover(
 }
 
 /// `GET /desktop/controls`: the visible controls, front to back, in desktop units.
-fn controls_json(controls: &[cranpose_host::ScreenControl]) -> String {
-    let mut out = String::with_capacity(controls.len() * 160 + 24);
+fn write_controls_json_into(out: &mut String, controls: &[cranpose_host::ScreenControl]) {
+    out.clear();
+    out.reserve(controls.len() * 160 + 24);
     out.push_str("{\"controls\":[");
     for (i, c) in controls.iter().enumerate() {
         let view = ScreenControlJsonView {
@@ -598,22 +604,19 @@ fn controls_json(controls: &[cranpose_host::ScreenControl]) -> String {
             focused: c.focused,
             reachable: c.reachable,
         };
-        write_screen_control_json_into(&mut out, i, &view);
+        write_screen_control_json_into(out, i, &view);
     }
     out.push_str("]}\n");
-    out
 }
 
-fn json_err_body(err: &str) -> String {
-    let mut out = String::with_capacity(err.len() + 32);
-    write_json_err_into(&mut out, err);
-    out
+fn send_json_err(scratch: &mut String, conn_idx: usize, status: &str, err: &str) {
+    write_json_err_into(scratch, err);
+    net::finish_http_response(conn_idx, status, "application/json", scratch.as_bytes());
 }
 
-fn json_ok_message_body(msg: &str) -> String {
-    let mut out = String::with_capacity(msg.len() + 32);
-    write_json_ok_message_into(&mut out, msg);
-    out
+fn send_json_ok_message(scratch: &mut String, conn_idx: usize, msg: &str) {
+    write_json_ok_message_into(scratch, msg);
+    net::finish_http_response(conn_idx, "200 OK", "application/json", scratch.as_bytes());
 }
 
 fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
@@ -1562,6 +1565,7 @@ fn refresh_app_open_state(shared: &Rc<core::cell::RefCell<ui::UiShared>>, id: de
 
 struct BootAutostart {
     pending: Vec<cranos_runtime::system_config::BootApp>,
+    scratch: Vec<cranos_runtime::system_config::BootApp>,
     net_deadline_ns: Option<u64>,
     prewarmed_gpu: bool,
     prepare_linux: bool,
@@ -1575,6 +1579,7 @@ impl BootAutostart {
             } else {
                 Vec::new()
             },
+            scratch: Vec::new(),
             net_deadline_ns: None,
             prewarmed_gpu: false,
             prepare_linux: enabled,
@@ -1623,7 +1628,8 @@ impl BootAutostart {
                 gpu_bridge::prewarm_service_if_idle();
             }
         }
-        let mut still_pending = Vec::new();
+        self.scratch.clear();
+        core::mem::swap(&mut self.pending, &mut self.scratch);
         let mut triggered_render = false;
         // The saved memory of a program needs the password first. A container without one starts behind the lock.
         let locked = store_key::state() == store_key::State::Locked;
@@ -1635,9 +1641,9 @@ impl BootAutostart {
                 own.any(|entry| entry.keep_memory && vm_snapshot_store::may_have_slot(&session_end::memory_name(entry)))
             }
         };
-        for app in core::mem::take(&mut self.pending) {
+        for app in self.scratch.drain(..) {
             if locked && waits(&app) {
-                still_pending.push(app);
+                self.pending.push(app);
                 continue;
             }
             match app {
@@ -1686,7 +1692,7 @@ impl BootAutostart {
                         }
                         if !net::guest::can_open(entry.web, entry.vr_grant) {
                             if now < deadline {
-                                still_pending
+                                self.pending
                                     .push(cranos_runtime::system_config::BootApp::Container(key));
                                 continue;
                             }
@@ -1737,7 +1743,6 @@ impl BootAutostart {
                 }
             }
         }
-        self.pending = still_pending;
         triggered_render
     }
 }
@@ -1752,6 +1757,7 @@ struct ActiveApiStream {
     include_usage: bool,
     return_token_ids: bool,
     external_tools: bool,
+    max_stop_hold: usize,
     stop: Vec<String>,
     prompt_tokens: usize,
     cached_tokens: usize,
@@ -1838,17 +1844,20 @@ fn finish_active_api(mut api: ActiveApiStream, sess: &mut LlmSession) {
     };
     if api.stream {
         let tail = &api.raw_text[api.emitted_bytes..];
-        let (vis_tail, extra_calls) = if api.external_tools {
-            openai::extract_inline_tool_calls(tail, api.req_seq, api.tool_calls.len())
+        let (vis_owned, extra_calls) = if api.external_tools {
+            let (vis, calls) =
+                openai::extract_inline_tool_calls(tail, api.req_seq, api.tool_calls.len());
+            (Some(vis), calls)
         } else {
-            (String::from(tail), Vec::new())
+            (None, Vec::new())
         };
+        let vis_tail = vis_owned.as_deref().unwrap_or(tail);
         if !vis_tail.is_empty() {
             let ev = openai::format_sse_content_chunk(
                 &api.req_id,
                 api.created,
                 &api.model,
-                &vis_tail,
+                vis_tail,
             );
             net::push_api_sse_chunk(api.conn_idx, ev.as_bytes());
         }
@@ -1911,17 +1920,14 @@ fn finish_active_api(mut api: ActiveApiStream, sess: &mut LlmSession) {
     }
 }
 
-fn finish_tool_http(conn_idx: usize, outcome: &tools::ToolOutcome) {
-    let mut body = String::with_capacity(
-        outcome.resolved_name.len() + outcome.display_line.len() + outcome.result_text.len() + 64,
-    );
+fn finish_tool_http(scratch: &mut String, conn_idx: usize, outcome: &tools::ToolOutcome) {
     write_tool_outcome_json_into(
-        &mut body,
+        scratch,
         &outcome.resolved_name,
         &outcome.display_line,
         &outcome.result_text,
     );
-    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+    net::finish_http_response(conn_idx, "200 OK", "application/json", scratch.as_bytes());
 }
 
 fn apply_tool_completions(
@@ -1939,7 +1945,7 @@ fn apply_tool_completions(
         for eff in ev.effects {
             match eff {
                 cranos_runtime::tool_completion::ToolUiEffect::PowerChanged => {
-                    s.power_label = String::from(power::profile().label());
+                    set_str_in_place(&mut s.power_label, power::profile().label());
                     s.thermal_pill = power::format_header_pill();
                     s.notify();
                 }
@@ -2371,10 +2377,11 @@ fn kernel_main(
     std::panic::set_hook(std::boxed::Box::new(|info| {
         hda::stop();
         power::restore_auto_fans();
-        let msg = format!("CRANOS RUST PANIC\n{}", info);
+        let mut panic_buf = StackPanicBuf::<1024>::new();
+        let msg = format_panic_banner_into(&mut panic_buf, core::format_args!("{info}"));
         kprintln!("\n=== {} ===", msg);
-        crash_log::record(&msg);
-        fb::diag_panic_banner(&msg);
+        crash_log::record(msg);
+        fb::diag_panic_banner(msg);
         cpu::busy_wait_us(12_000_000);
         cpu::reboot();
     }));
@@ -2843,6 +2850,7 @@ fn kernel_main(
     let mut last_blink_ns = cpu::now_nanos();
     let mut last_stream_render_ns = cpu::now_nanos();
     let mut clock_scratch = String::with_capacity(32);
+    let mut http_resp_scratch = String::with_capacity(2048);
     let mut last_net_check_ns = cpu::now_nanos();
     let mut watchdog_activity_ns = cpu::now_nanos();
     let mut active_model_load = model_loader::ActiveModelLoad::new();
@@ -3039,7 +3047,7 @@ fn kernel_main(
         }
         while let Some((conn_idx, inv, outcome)) = net::take_completed_build() {
             let _ = tools::commit_outcome(inv, &outcome);
-            finish_tool_http(conn_idx, &outcome);
+            finish_tool_http(&mut http_resp_scratch, conn_idx, &outcome);
         }
 
         // Dispatch deferred bare-metal HTTP rescue/tool/script/PCAP/model actions safely outside NET_STATE borrow
@@ -3163,27 +3171,33 @@ fn kernel_main(
                         continue;
                     }
                     let _ = tools::commit_outcome(invocation, &outcome);
-                    finish_tool_http(conn_idx, &outcome);
+                    finish_tool_http(&mut http_resp_scratch, conn_idx, &outcome);
                 }
                 net::PendingHttpAction::Script { conn_idx, code, arg } => {
                     match cranscript::run_script(&code, arg.as_deref()) {
                         Ok(r) => {
-                            let mut body = String::with_capacity(
-                                r.return_val.len() + r.output.len() + 96,
-                            );
                             write_cranscript_ok_json_into(
-                                &mut body,
+                                &mut http_resp_scratch,
                                 &r.return_val,
                                 &r.output,
                                 r.steps as u64,
                                 r.elapsed_us,
                                 r.drew_canvas,
                             );
-                            net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                http_resp_scratch.as_bytes(),
+                            );
                         }
                         Err(e) => {
-                            let body = json_err_body(&e.message);
-                            net::finish_http_response(conn_idx, "400 Bad Request", "application/json", body.as_bytes());
+                            send_json_err(
+                                &mut http_resp_scratch,
+                                conn_idx,
+                                "400 Bad Request",
+                                &e.message,
+                            );
                         }
                     }
                 }
@@ -3219,8 +3233,12 @@ fn kernel_main(
                         match cranos_runtime::boot_profile::PreferredBackend::parse(b) {
                             Ok(parsed) => profile.backend = parsed,
                             Err(err) => {
-                                let body = json_err_body(err);
-                                net::finish_http_response(conn_idx, "400 Bad Request", "application/json", body.as_bytes());
+                                send_json_err(
+                                    &mut http_resp_scratch,
+                                    conn_idx,
+                                    "400 Bad Request",
+                                    err,
+                                );
                                 continue;
                             }
                         }
@@ -3229,8 +3247,12 @@ fn kernel_main(
                         match cranos_runtime::boot_profile::FallbackPolicy::parse(f) {
                             Ok(parsed) => profile.fallback = parsed,
                             Err(err) => {
-                                let body = json_err_body(err);
-                                net::finish_http_response(conn_idx, "400 Bad Request", "application/json", body.as_bytes());
+                                send_json_err(
+                                    &mut http_resp_scratch,
+                                    conn_idx,
+                                    "400 Bad Request",
+                                    err,
+                                );
                                 continue;
                             }
                         }
@@ -3277,21 +3299,25 @@ fn kernel_main(
                                     let is_gpu = session.is_gpu();
                                     demo_ui = Some(session);
                                     let t_label = tab.as_deref().unwrap_or("default");
-                                    let body = format_demo_mode_ok_json(is_gpu, t_label);
+                                    write_demo_mode_ok_json_into(
+                                        &mut http_resp_scratch,
+                                        is_gpu,
+                                        t_label,
+                                    );
                                     net::finish_http_response(
                                         conn_idx,
                                         "200 OK",
                                         "application/json",
-                                        body.as_bytes(),
+                                        http_resp_scratch.as_bytes(),
                                     );
                                 }
                                 Err(err) => {
-                                    let body = format_demo_mode_err_json(&err);
+                                    write_demo_mode_err_json_into(&mut http_resp_scratch, &err);
                                     net::finish_http_response(
                                         conn_idx,
                                         "500 Internal Server Error",
                                         "application/json",
-                                        body.as_bytes(),
+                                        http_resp_scratch.as_bytes(),
                                     );
                                 }
                             }
@@ -3325,12 +3351,11 @@ fn kernel_main(
                             body.as_bytes(),
                         ),
                         Err(err) => {
-                            let body = json_err_body(&err);
-                            net::finish_http_response(
+                            send_json_err(
+                                &mut http_resp_scratch,
                                 conn_idx,
                                 "502 Bad Gateway",
-                                "application/json",
-                                body.as_bytes(),
+                                &err,
                             );
                         }
                     }
@@ -3568,19 +3593,27 @@ fn kernel_main(
                             s.actions.push(UiAction::FilesNavigate(path));
                             s.notify();
                         } else if act.eq_ignore_ascii_case("files_change") {
-                            let (status, body) = match file_ops::api(&payload) {
+                            match file_ops::api(&payload) {
                                 Ok(body) => {
                                     let mut out = body.to_string();
                                     out.push('\n');
-                                    ("200 OK", out)
+                                    net::finish_http_response(
+                                        conn_idx,
+                                        "200 OK",
+                                        "application/json",
+                                        out.as_bytes(),
+                                    );
                                 }
                                 Err(why) => {
-                                    let mut out = String::with_capacity(why.len() + 32);
-                                    write_json_err_strict_into(&mut out, &why);
-                                    ("400 Bad Request", out)
+                                    write_json_err_strict_into(&mut http_resp_scratch, &why);
+                                    net::finish_http_response(
+                                        conn_idx,
+                                        "400 Bad Request",
+                                        "application/json",
+                                        http_resp_scratch.as_bytes(),
+                                    );
                                 }
-                            };
-                            net::finish_http_response(conn_idx, status, "application/json", body.as_bytes());
+                            }
                             continue;
                         } else if act.eq_ignore_ascii_case("editor_open") {
                             let name = tools::extract_json_str(&payload, "name")
@@ -3639,21 +3672,19 @@ fn kernel_main(
                                 system_ui::SystemTab::Storage
                             };
                             let input_opt = extract_json_str_cow(&payload, "input");
-                            let (disp_out, virt_disp) = if tab == system_ui::SystemTab::Displays {
+                            let disp_bundle = (tab == system_ui::SystemTab::Displays).then(|| {
                                 (
                                     gpu_bridge::display_outputs_snapshot().map(Rc::new),
                                     Rc::new(vr_host::virtual_displays_summary()),
                                 )
-                            } else {
-                                (None, Rc::new(Vec::new()))
-                            };
+                            });
                             let mut s = shared.borrow_mut();
                             s.desktop.open_or_focus(desktop::AppId::Triage);
                             s.system_tab = tab;
                             if tab == system_ui::SystemTab::Triage && s.triage_report.is_empty() {
                                 s.actions.push(ui::UiAction::RefreshTriage);
                             }
-                            if tab == system_ui::SystemTab::Displays {
+                            if let Some((disp_out, virt_disp)) = disp_bundle {
                                 s.display_outputs = disp_out;
                                 s.virtual_displays = virt_disp;
                             }
@@ -3700,50 +3731,27 @@ fn kernel_main(
                     // List what is on the screen, not what the last request changed.
                     let ui = cover.as_mut().map_or(&mut ui, lock_screen::Cover::host);
                     render_cranpose_frame(ui, &mut hw_fb, cursor_moved);
-                    let body = controls_json(&ui.controls());
-                    net::finish_http_response(conn_idx, "200 OK", "application/json", body.as_bytes());
+                    write_controls_json_into(&mut http_resp_scratch, &ui.controls());
+                    net::finish_http_response(
+                        conn_idx,
+                        "200 OK",
+                        "application/json",
+                        http_resp_scratch.as_bytes(),
+                    );
                 }
                 net::PendingHttpAction::VrPairApprove { conn_idx, code } => {
                     match vr_host::approve_pending_pairing(code) {
-                        Ok(msg) => {
-                            let body = json_ok_message_body(&msg);
-                            net::finish_http_response(
-                                conn_idx,
-                                "200 OK",
-                                "application/json",
-                                body.as_bytes(),
-                            );
-                        }
+                        Ok(msg) => send_json_ok_message(&mut http_resp_scratch, conn_idx, &msg),
                         Err(err) => {
-                            let body = json_err_body(&err);
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                body.as_bytes(),
-                            );
+                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
                         }
                     }
                 }
                 net::PendingHttpAction::VrPairDeny { conn_idx } => {
                     match vr_host::deny_pending_pairing() {
-                        Ok(msg) => {
-                            let body = json_ok_message_body(&msg);
-                            net::finish_http_response(
-                                conn_idx,
-                                "200 OK",
-                                "application/json",
-                                body.as_bytes(),
-                            );
-                        }
+                        Ok(msg) => send_json_ok_message(&mut http_resp_scratch, conn_idx, &msg),
                         Err(err) => {
-                            let body = json_err_body(&err);
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                body.as_bytes(),
-                            );
+                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
                         }
                     }
                 }
@@ -3751,13 +3759,7 @@ fn kernel_main(
                     match vr_host::update_stream_config(&payload) {
                         Ok([saved, not_saved]) => net::finish_http_change(conn_idx, &saved, not_saved),
                         Err(err) => {
-                            let body = json_err_body(&err);
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                body.as_bytes(),
-                            );
+                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
                         }
                     }
                 }
@@ -3788,13 +3790,7 @@ fn kernel_main(
                             );
                         }
                         Err(err) => {
-                            let body = json_err_body(&err);
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                body.as_bytes(),
-                            );
+                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
                         }
                     }
                 }
@@ -3863,16 +3859,23 @@ fn kernel_main(
                         container_label: None,
                     };
                     // The guest runs beside the desktop, and `/vm/uefi/status` tells how it goes.
-                    let reply = match svm_uefi::spawn_background(cfg) {
-                        Ok(json) => json,
-                        Err(err) => format_json_debug_error(&err),
-                    };
-                    net::finish_http_response(
-                        conn_idx,
-                        "200 OK",
-                        "application/json",
-                        reply.as_bytes(),
-                    );
+                    match svm_uefi::spawn_background(cfg) {
+                        Ok(json) => net::finish_http_response(
+                            conn_idx,
+                            "200 OK",
+                            "application/json",
+                            json.as_bytes(),
+                        ),
+                        Err(err) => {
+                            write_json_debug_error_into(&mut http_resp_scratch, &err);
+                            net::finish_http_response(
+                                conn_idx,
+                                "200 OK",
+                                "application/json",
+                                http_resp_scratch.as_bytes(),
+                            );
+                        }
+                    }
                 }
                 net::PendingHttpAction::ConfigStatus { conn_idx } => net_tasks.spawn_http(conn_idx, system_config::status_reply()),
                 net::PendingHttpAction::SystemConfig { conn_idx, payload } => {
@@ -3882,13 +3885,7 @@ fn kernel_main(
                             net_tasks.spawn_http(conn_idx, system_config::status_reply());
                         }
                         Err(err) => {
-                            let body = json_err_body(&err);
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                body.as_bytes(),
-                            );
+                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
                         }
                     }
                 }
@@ -3904,13 +3901,7 @@ fn kernel_main(
                             net_tasks.spawn_http(conn_idx, system_config::status_reply());
                         }
                         Err(err) => {
-                            let body = json_err_body(&err);
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                body.as_bytes(),
-                            );
+                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
                         }
                     }
                 }
@@ -3934,13 +3925,7 @@ fn kernel_main(
                             );
                         }
                         Err(err) => {
-                            let body = json_err_body(&err);
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                body.as_bytes(),
-                            );
+                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
                         }
                     }
                 }
@@ -3956,13 +3941,7 @@ fn kernel_main(
                             );
                         }
                         Err(err) => {
-                            let body = json_err_body(&err);
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                body.as_bytes(),
-                            );
+                            send_json_err(&mut http_resp_scratch, conn_idx, "400 Bad Request", &err);
                         }
                     }
                 }
@@ -3981,106 +3960,111 @@ fn kernel_main(
                     }
                 }
                 net::PendingHttpAction::AppInstallCancel { conn_idx, payload } => {
-                    let res: Result<String, (&'static str, String)> = (|| {
-                        let job_id = parse_app_install_cancel_json(&payload)
-                            .map_err(|e| ("400 Bad Request", String::from(e.message())))?;
-                        let msg = app_installer::cancel_install(job_id)
-                            .map_err(|e| ("409 Conflict", e))?;
-                        Ok(format_app_install_cancel_ok_json(job_id, &msg))
-                    })();
-                    shared.borrow_mut().notify();
-                    match res {
-                        Ok(b) => net::finish_http_response(
-                            conn_idx,
-                            "200 OK",
-                            "application/json",
-                            b.as_bytes(),
-                        ),
-                        Err((status, e)) => {
-                            let b = json_err_body(&e);
-                            net::finish_http_response(
-                                conn_idx,
-                                status,
-                                "application/json",
-                                b.as_bytes(),
-                            );
+                    let status = match parse_app_install_cancel_json(&payload) {
+                        Ok(job_id) => match app_installer::cancel_install(job_id) {
+                            Ok(msg) => {
+                                write_app_install_cancel_ok_json_into(
+                                    &mut http_resp_scratch,
+                                    job_id,
+                                    &msg,
+                                );
+                                "200 OK"
+                            }
+                            Err(e) => {
+                                write_json_err_into(&mut http_resp_scratch, &e);
+                                "409 Conflict"
+                            }
+                        },
+                        Err(e) => {
+                            write_json_err_into(&mut http_resp_scratch, e.message());
+                            "400 Bad Request"
                         }
-                    }
+                    };
+                    shared.borrow_mut().notify();
+                    net::finish_http_response(
+                        conn_idx,
+                        status,
+                        "application/json",
+                        http_resp_scratch.as_bytes(),
+                    );
                 }
                 net::PendingHttpAction::DisplaySetMode { conn_idx, payload } => {
-                    let res: Result<String, String> = (|| {
-                        let req = parse_display_set_mode_json(&payload).map_err(String::from)?;
-                        let name = req.name.as_str();
-                        let pref = cranos_runtime::system_config::DisplayOutputPref {
-                            name: String::from(name),
-                            enabled: req.enabled,
-                            width: req.width,
-                            height: req.height,
-                            millihz: req.millihz,
-                            layout: req.layout,
-                        };
-                        let _ = system_config::apply_change(
-                            system_config::ConfigChange::SetDisplayMode(pref),
-                        );
-                        gpu_bridge::request_display_mode(
-                            name,
-                            req.enabled,
-                            req.width,
-                            req.height,
-                            req.millihz,
-                            req.layout,
-                        )?;
-                        Ok(format_display_set_mode_ok_json(
-                            name,
-                            req.width,
-                            req.height,
-                            req.millihz,
-                            req.layout,
-                        ))
-                    })();
-                    shared.borrow_mut().notify();
-                    match res {
-                        Ok(b) => net::finish_http_response(
-                            conn_idx,
-                            "200 OK",
-                            "application/json",
-                            b.as_bytes(),
-                        ),
-                        Err(e) => {
-                            let b = json_err_body(&e);
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                b.as_bytes(),
+                    let status = match parse_display_set_mode_json(&payload) {
+                        Ok(req) => {
+                            let name = req.name.as_str();
+                            let pref = cranos_runtime::system_config::DisplayOutputPref {
+                                name: String::from(name),
+                                enabled: req.enabled,
+                                width: req.width,
+                                height: req.height,
+                                millihz: req.millihz,
+                                layout: req.layout,
+                            };
+                            let _ = system_config::apply_change(
+                                system_config::ConfigChange::SetDisplayMode(pref),
                             );
+                            match gpu_bridge::request_display_mode(
+                                name,
+                                req.enabled,
+                                req.width,
+                                req.height,
+                                req.millihz,
+                                req.layout,
+                            ) {
+                                Ok(()) => {
+                                    write_display_set_mode_ok_json_into(
+                                        &mut http_resp_scratch,
+                                        name,
+                                        req.width,
+                                        req.height,
+                                        req.millihz,
+                                        req.layout,
+                                    );
+                                    "200 OK"
+                                }
+                                Err(e) => {
+                                    write_json_err_into(&mut http_resp_scratch, &e);
+                                    "400 Bad Request"
+                                }
+                            }
                         }
-                    }
+                        Err(e) => {
+                            write_json_err_into(&mut http_resp_scratch, e);
+                            "400 Bad Request"
+                        }
+                    };
+                    shared.borrow_mut().notify();
+                    net::finish_http_response(
+                        conn_idx,
+                        status,
+                        "application/json",
+                        http_resp_scratch.as_bytes(),
+                    );
                 }
                 net::PendingHttpAction::VrLaunchGame { conn_idx, payload } => {
-                    let res: Result<String, String> = (|| {
-                        let req = parse_vr_launch_game_json(&payload).map_err(String::from)?;
-                        let msg = vr_games::launch_vr_game(req.app_id.as_str(), req.eye_per_pass)?;
-                        Ok(json_ok_message_body(&msg))
-                    })();
-                    shared.borrow_mut().notify();
-                    match res {
-                        Ok(b) => net::finish_http_response(
-                            conn_idx,
-                            "200 OK",
-                            "application/json",
-                            b.as_bytes(),
-                        ),
+                    let status = match parse_vr_launch_game_json(&payload) {
+                        Ok(req) => match vr_games::launch_vr_game(req.app_id.as_str(), req.eye_per_pass) {
+                            Ok(msg) => {
+                                write_json_ok_message_into(&mut http_resp_scratch, &msg);
+                                "200 OK"
+                            }
+                            Err(e) => {
+                                write_json_err_into(&mut http_resp_scratch, &e);
+                                "400 Bad Request"
+                            }
+                        },
                         Err(e) => {
-                            let b = json_err_body(&e);
-                            net::finish_http_response(
-                                conn_idx,
-                                "400 Bad Request",
-                                "application/json",
-                                b.as_bytes(),
-                            );
+                            write_json_err_into(&mut http_resp_scratch, e);
+                            "400 Bad Request"
                         }
-                    }
+                    };
+                    shared.borrow_mut().notify();
+                    net::finish_http_response(
+                        conn_idx,
+                        status,
+                        "application/json",
+                        http_resp_scratch.as_bytes(),
+                    );
                 }
             }
         }
@@ -4100,10 +4084,10 @@ fn kernel_main(
                     sess.start_openai_chat(&req, default_think, max_tok);
                 let preview = req
                     .messages
-                    .iter()
+                    .into_iter()
                     .rev()
                     .find(|m| !m.content.is_empty())
-                    .map(|m| m.content.clone())
+                    .map(|m| m.content)
                     .unwrap_or_default();
                 {
                     let mut s = shared.borrow_mut();
@@ -4143,6 +4127,7 @@ fn kernel_main(
                     true
                 };
                 if stream_ok {
+                    let max_stop_hold = compute_sse_max_hold(&req.stop, external_tools);
                     active_api = Some(ActiveApiStream {
                         conn_idx,
                         req_id,
@@ -4153,6 +4138,7 @@ fn kernel_main(
                         include_usage: req.include_usage,
                         return_token_ids: req.return_token_ids,
                         external_tools,
+                        max_stop_hold,
                         stop: req.stop,
                         prompt_tokens,
                         cached_tokens,
@@ -5177,7 +5163,7 @@ fn kernel_main(
                     };
                     power::set_profile(prof);
                     let mut s = shared.borrow_mut();
-                    s.power_label = String::from(prof.label());
+                    set_str_in_place(&mut s.power_label, prof.label());
                     s.thermal_pill = power::format_header_pill();
                     s.notify();
                 }
@@ -5223,7 +5209,7 @@ fn kernel_main(
                     power::tick(session.as_ref().is_some_and(LlmSession::is_busy));
                     kprintln!("[power] Profile -> {}", prof.label());
                     let mut s = shared.borrow_mut();
-                    s.power_label = String::from(prof.label());
+                    set_str_in_place(&mut s.power_label, prof.label());
                     s.thermal_pill = power::format_header_pill();
                     s.notify();
                 }
@@ -5715,22 +5701,27 @@ fn kernel_main(
                     s.notify();
                 }
                 UiAction::SaveContainerDraft => {
-                    let draft_opt = shared.borrow().container_editor.clone();
-                    if let Some(draft) = draft_opt {
-                        let res = draft
-                            .into_entry()
-                            .map_err(String::from)
-                            .and_then(|entry| system_config::upsert_container_entry(draft.index, entry));
+                    let prepared = {
+                        let s = shared.borrow();
+                        s.container_editor
+                            .as_ref()
+                            .map(|draft| (draft.index, draft.into_entry().map_err(String::from)))
+                    };
+                    if let Some((index, res)) = prepared {
+                        let res = res.and_then(|entry| {
+                            system_config::upsert_container_entry(index, entry)
+                        });
                         match res {
                             Ok(()) => {
                                 disk_look::start();
                                 let mut s = shared.borrow_mut();
-                                s.container_editor = None;
+                                let saved = s.container_editor.take();
                                 if s.desktop.active_input == desktop::InputTarget::ContainerLabel {
                                     s.desktop.active_input = desktop::InputTarget::None;
                                 }
+                                let label = saved.as_ref().map_or("", |d| d.label.as_str());
                                 s.desktop.show_toast(
-                                    join2("Saved the container ", &draft.label),
+                                    join2("Saved the container ", label),
                                     cpu::now_nanos(),
                                 );
                                 s.notify();
@@ -5798,16 +5789,22 @@ fn kernel_main(
                     }
                 }
                 UiAction::OpenApplication(handle) => {
-                    let result = applications::open(handle);
-                    {
-                        let mut s = shared.borrow_mut();
-                        s.desktop.close_popovers();
-                        if let Err(message) = &result {
-                            s.desktop.show_toast(message.clone(), cpu::now_nanos());
+                    let opened = match applications::open(handle) {
+                        Ok(()) => {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.close_popovers();
+                            s.notify();
+                            true
                         }
-                        s.notify();
-                    }
-                    if result.is_ok()
+                        Err(message) => {
+                            let mut s = shared.borrow_mut();
+                            s.desktop.close_popovers();
+                            s.desktop.show_toast(message, cpu::now_nanos());
+                            s.notify();
+                            false
+                        }
+                    };
+                    if opened
                         && let Some(state) = applications::window_state(handle)
                     {
                         let _ = ui.raise_window_by_state(state);
@@ -6252,11 +6249,40 @@ fn kernel_main(
                                 s.notify();
                             }
                             Err(e) => {
-                                use core::fmt::Write as _;
                                 let mut s = shared.borrow_mut();
                                 let ed = &mut s.editor;
-                                ed.output.clear();
-                                let _ = write!(ed.output, "{e:?}");
+                                let view = match &e {
+                                    sandbox::SandboxError::NotReady(msg) => {
+                                        SandboxErrorView::NotReady(msg)
+                                    }
+                                    sandbox::SandboxError::Assemble(msg) => {
+                                        SandboxErrorView::Assemble(msg)
+                                    }
+                                    sandbox::SandboxError::Fault(f) => {
+                                        SandboxErrorView::Fault(SandboxFaultView {
+                                            fault: FaultInfoView {
+                                                vector: f.fault.vector,
+                                                error_code: f.fault.error_code,
+                                                rip: f.fault.rip,
+                                                cr2: f.fault.cr2,
+                                                rsp: f.fault.rsp,
+                                                rax: f.fault.rax,
+                                                rbx: f.fault.rbx,
+                                                rcx: f.fault.rcx,
+                                                rdx: f.fault.rdx,
+                                                rsi: f.fault.rsi,
+                                                rdi: f.fault.rdi,
+                                            },
+                                            elapsed_ns: f.elapsed_ns,
+                                            code_bytes: f.code_bytes,
+                                            code_offset: f.code_offset,
+                                            faulting_bytes_hex: &f.faulting_bytes_hex,
+                                            pf_reason: &f.pf_reason,
+                                            patch_hint: &f.patch_hint,
+                                        })
+                                    }
+                                };
+                                write_sandbox_error_debug_into(&mut ed.output, view);
                                 ed.last_error.clear();
                                 ed.last_error.push_str(&ed.output);
                                 ed.output_ok = false;
@@ -6653,42 +6679,24 @@ fn kernel_main(
                     }
                     api.tool_calls.push(tc);
                 }
+                let prev_len = api.raw_text.len();
                 if let Some(ref piece) = step.piece {
                     api.raw_text.push_str(piece);
                 }
-                if !api.stop.is_empty() {
-                    let mut earliest: Option<usize> = None;
-                    for seq in &api.stop {
-                        if let Some(p) = api.raw_text.find(seq.as_str()) {
-                            earliest = Some(earliest.map_or(p, |cur| cur.min(p)));
-                        }
-                    }
-                    if let Some(cut) = earliest {
-                        api.raw_text.truncate(cut);
-                        sess.stop_for_sequence();
-                        step.finished = true;
-                    }
+                if let Some(cut) =
+                    find_stop_sequence_incremental(&api.raw_text, prev_len, &api.stop)
+                {
+                    api.raw_text.truncate(cut);
+                    sess.stop_for_sequence();
+                    step.finished = true;
                 }
                 if api.stream && !step.finished {
-                    let max_hold = api
-                        .stop
-                        .iter()
-                        .map(|s| s.len().saturating_sub(1))
-                        .max()
-                        .unwrap_or(0)
-                        .max(if api.external_tools { 12 } else { 0 });
-                    let hold_inline = if api.external_tools {
-                        api.raw_text[api.emitted_bytes..]
-                            .find("<tool_call>")
-                            .map(|rel| api.emitted_bytes + rel)
-                    } else {
-                        None
-                    };
-                    let mut safe_end = hold_inline
-                        .unwrap_or_else(|| api.raw_text.len().saturating_sub(max_hold));
-                    while safe_end > api.emitted_bytes && !api.raw_text.is_char_boundary(safe_end) {
-                        safe_end -= 1;
-                    }
+                    let safe_end = compute_sse_safe_emit_end(
+                        &api.raw_text,
+                        api.emitted_bytes,
+                        api.max_stop_hold,
+                        api.external_tools,
+                    );
                     if safe_end > api.emitted_bytes {
                         let delta = &api.raw_text[api.emitted_bytes..safe_end];
                         let ev = openai::format_sse_content_chunk(

@@ -29,9 +29,10 @@ struct LinkWorkspace<'a> {
 
 fn write_sha256_hex_stack<'b>(digest: &[u8; 32], buf: &'b mut [u8; 64]) -> &'b str {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    for (i, &byte) in digest.iter().enumerate() {
-        buf[i * 2] = HEX[(byte >> 4) as usize];
-        buf[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    let (pairs, _) = buf.as_chunks_mut::<2>();
+    for (dst, &byte) in pairs.iter_mut().zip(digest.iter()) {
+        dst[0] = HEX[(byte >> 4) as usize];
+        dst[1] = HEX[(byte & 0x0f) as usize];
     }
     core::str::from_utf8(buf).unwrap_or("")
 }
@@ -91,7 +92,7 @@ fn run_link_with_io<'a>(
     for (&name, span) in ws.input_paths.iter().zip(&ws.file_spans) {
         link_inputs.push(LinkInput {
             name,
-            bytes: &ws.file_bytes[span.clone()],
+            bytes: &ws.file_bytes[span.start..span.end],
         });
     }
 

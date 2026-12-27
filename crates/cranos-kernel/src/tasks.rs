@@ -14,6 +14,9 @@ use cranos_runtime::kernel_services_hotpath::{
     truncate_task_label_prefix, write_task_actions_into, write_task_list_into,
     write_task_sources_into, write_task_window_numbers_into,
 };
+use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
+    encode_task_persist_stack, write_task_persist_into,
+};
 use cranos_runtime::lifecycle::{ActionId, Command};
 use cranos_runtime::tasks::{Action, ActionCaller, ActionLaunch, Plot, Registry, Sensor, Task};
 use cranos_shell::controls::{Action as Click, IconButton};
@@ -35,9 +38,14 @@ fn registry() -> MutexGuard<'static, Registry> {
 }
 
 fn save(data: &str) -> Result<(), &'static str> {
-    let mut bytes = Vec::with_capacity(4 + data.len());
-    bytes.extend_from_slice(&persist::crc32_ieee(data.as_bytes()).to_le_bytes());
-    bytes.extend_from_slice(data.as_bytes());
+    let raw = data.as_bytes();
+    let crc = persist::crc32_ieee(raw);
+    let mut stack = [0u8; 4100];
+    if let Some(framed) = encode_task_persist_stack(crc, raw, &mut stack) {
+        return fat32::save(FILE, framed);
+    }
+    let mut bytes = Vec::with_capacity(4 + raw.len());
+    write_task_persist_into(crc, raw, &mut bytes);
     fat32::save(FILE, &bytes)
 }
 
@@ -423,7 +431,7 @@ pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
             write_task_window_detail_into(&mut detail, program.sensor.key(), program.mean);
             let window = AppWindow {
                 id: name.clone(),
-                title: name.clone(),
+                title: name,
                 detail,
                 state,
                 active: front == Some(state),

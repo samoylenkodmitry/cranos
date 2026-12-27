@@ -18,17 +18,19 @@ use cranos_boot_info::bad_memory::{self, BadPages};
 use cranos_boot_info::board_key::{BoardKey, RETIRE_FILE, Retired};
 use cranos_boot_info::{
     BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, KERNEL_STACK_TOP, MemoryKind, MemoryRegion,
-    PixelFormat, UefiBootEntry, slots::{FirmwareExit, FirmwareRandom, HibernateLocation, LoaderTiming},
+    PixelFormat, UefiBootEntry,
+    slots::{FirmwareExit, FirmwareRandom, HibernateLocation, LoaderTiming},
 };
 
 use uefi::{
-    ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, ALLOCATE_ADDRESS, ALLOCATE_ANY_PAGES, BY_PROTOCOL, BootServices,
-    EFI_ACPI_RECLAIM_MEMORY, EFI_BOOT_SERVICES_CODE, EFI_BOOT_SERVICES_DATA, EFI_BUFFER_TOO_SMALL,
-    EFI_CONVENTIONAL_MEMORY, EFI_GLOBAL_VARIABLE_GUID, EFI_LOADER_CODE, EFI_LOADER_DATA,
-    EFI_MEMORY_MAPPED_IO, EFI_SUCCESS, FILE_INFO_ID, FILE_MODE_READ, FileInfoHeader, FileProtocol,
-    GRAPHICS_OUTPUT_PROTOCOL_GUID, GraphicsOutputProtocol, Handle, MemoryDescriptor, RNG_PROTOCOL_GUID, RngProtocol,
-    SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, SMBIOS3_TABLE_GUID, SMBIOS_TABLE_GUID,
-    SimpleFileSystemProtocol, Status, SystemTable, print_ascii, print_u64,
+    ACPI_10_TABLE_GUID, ACPI_20_TABLE_GUID, ALLOCATE_ADDRESS, ALLOCATE_ANY_PAGES, BY_PROTOCOL,
+    BootServices, EFI_ACPI_RECLAIM_MEMORY, EFI_BOOT_SERVICES_CODE, EFI_BOOT_SERVICES_DATA,
+    EFI_BUFFER_TOO_SMALL, EFI_CONVENTIONAL_MEMORY, EFI_GLOBAL_VARIABLE_GUID, EFI_LOADER_CODE,
+    EFI_LOADER_DATA, EFI_MEMORY_MAPPED_IO, EFI_SUCCESS, FILE_INFO_ID, FILE_MODE_READ,
+    FileInfoHeader, FileProtocol, GRAPHICS_OUTPUT_PROTOCOL_GUID, GraphicsOutputProtocol, Handle,
+    MemoryDescriptor, RNG_PROTOCOL_GUID, RngProtocol, SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
+    SMBIOS_TABLE_GUID, SMBIOS3_TABLE_GUID, SimpleFileSystemProtocol, Status, SystemTable,
+    print_ascii, print_u64,
 };
 
 // Embedded higher-half bare-metal kernel ELF (set by scripts/build.sh).
@@ -42,9 +44,8 @@ fn panic(_info: &PanicInfo) -> ! {
 }
 
 fn find_firmware_tables(st: &SystemTable) -> (u64, u64) {
-    let tables = unsafe {
-        core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries)
-    };
+    let tables =
+        unsafe { core::slice::from_raw_parts(st.configuration_table, st.number_of_table_entries) };
     let mut acpi20 = 0u64;
     let mut acpi10 = 0u64;
     let mut smbios3 = 0u64;
@@ -115,14 +116,15 @@ fn init_gop(bs: &BootServices) -> Result<FramebufferInfo, &'static str> {
         }
         // QueryMode returns a separate pool allocation even for modes
         // we cannot use. The current mode above belongs to the firmware.
-        let candidate = (info_size >= size_of::<uefi::GraphicsOutputModeInformation>()).then(|| {
-            let info = unsafe { &*info_ptr };
-            (
-                info.horizontal_resolution,
-                info.vertical_resolution,
-                linear_format(info),
-            )
-        });
+        let candidate =
+            (info_size >= size_of::<uefi::GraphicsOutputModeInformation>()).then(|| {
+                let info = unsafe { &*info_ptr };
+                (
+                    info.horizontal_resolution,
+                    info.vertical_resolution,
+                    linear_format(info),
+                )
+            });
         (bs.free_pool)(info_ptr.cast_mut().cast());
         let Some((w, h, Some(_))) = candidate else {
             continue;
@@ -192,34 +194,32 @@ fn ascii_to_utf16(s: &str, out: &mut [u16; 64]) -> *const u16 {
     out.as_ptr()
 }
 
-const HIBERNATE_LOCATION_UTF16: [u16; 18] = [
-    b'H' as u16, b'i' as u16, b'b' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'a' as u16,
-    b't' as u16, b'e' as u16, b'L' as u16, b'o' as u16, b'c' as u16, b'a' as u16, b't' as u16,
-    b'i' as u16, b'o' as u16, b'n' as u16, 0,
-];
-const VENTOY_OS_PARAM_UTF16: [u16; 14] = [
-    b'V' as u16, b'e' as u16, b'n' as u16, b't' as u16, b'o' as u16, b'y' as u16, b'O' as u16,
-    b's' as u16, b'P' as u16, b'a' as u16, b'r' as u16, b'a' as u16, b'm' as u16, 0,
-];
-const BOOT_CURRENT_UTF16: [u16; 12] = [
-    b'B' as u16, b'o' as u16, b'o' as u16, b't' as u16, b'C' as u16, b'u' as u16, b'r' as u16,
-    b'r' as u16, b'e' as u16, b'n' as u16, b't' as u16, 0,
-];
-const BOOT_ORDER_UTF16: [u16; 10] = [
-    b'B' as u16, b'o' as u16, b'o' as u16, b't' as u16, b'O' as u16, b'r' as u16, b'd' as u16,
-    b'e' as u16, b'r' as u16, 0,
-];
+const HIBERNATE_LOCATION_UTF16: [u16; 18] = uefi::utf16_const("HibernateLocation");
+const VENTOY_OS_PARAM_UTF16: [u16; 14] = uefi::utf16_const("VentoyOsParam");
+const BOOT_CURRENT_UTF16: [u16; 12] = uefi::utf16_const("BootCurrent");
+const BOOT_ORDER_UTF16: [u16; 10] = uefi::utf16_const("BootOrder");
 
-fn open_file_ro(dir: *mut FileProtocol, name: &str) -> Option<*mut FileProtocol> {
-    let mut u16_name = [0u16; 64];
-    let name_ptr = ascii_to_utf16(name, &mut u16_name);
+const EFI_CRANOS_DIR_UTF16: [u16; 12] = uefi::utf16_const(r"\EFI\cranos");
+const NO_VNC_UTF16: [u16; 7] = uefi::utf16_const("no_vnc");
+const AIRGAP_UTF16: [u16; 7] = uefi::utf16_const("airgap");
+const ROOT_AIRGAP_UTF16: [u16; 8] = uefi::utf16_const(r"\airgap");
+const WATCHDOG_UTF16: [u16; 9] = uefi::utf16_const("watchdog");
+const ROOT_WATCHDOG_UTF16: [u16; 10] = uefi::utf16_const(r"\watchdog");
+const TRIALWDT_UTF16: [u16; 9] = uefi::utf16_const("TRIALWDT");
+const TOKEN_UTF16: [u16; 6] = uefi::utf16_const("token");
+const NET_CFG_UTF16: [u16; 8] = uefi::utf16_const("net.cfg");
+const MODEL_ROOT_UTF16: [u16; 12] = uefi::utf16_const(r"\model.gguf");
+const MODEL_MODELS_UTF16: [u16; 19] = uefi::utf16_const(r"\models\model.gguf");
+const MODEL_CRANOS_UTF16: [u16; 19] = uefi::utf16_const(r"\cranos\model.gguf");
+
+fn open_file_ro_u16(dir: *mut FileProtocol, name_u16: &[u16]) -> Option<*mut FileProtocol> {
     let mut file: *mut FileProtocol = core::ptr::null_mut();
-    let st = unsafe { ((*dir).open)(dir, &mut file, name_ptr, FILE_MODE_READ, 0) };
+    let st = unsafe { ((*dir).open)(dir, &mut file, name_u16.as_ptr(), FILE_MODE_READ, 0) };
     (st == EFI_SUCCESS && !file.is_null()).then_some(file)
 }
 
-fn dir_file_exists(dir: *mut FileProtocol, name: &str) -> bool {
-    if let Some(file) = open_file_ro(dir, name) {
+fn dir_file_exists_u16(dir: *mut FileProtocol, name_u16: &[u16]) -> bool {
+    if let Some(file) = open_file_ro_u16(dir, name_u16) {
         unsafe { ((*file).close)(file) };
         true
     } else {
@@ -227,8 +227,8 @@ fn dir_file_exists(dir: *mut FileProtocol, name: &str) -> bool {
     }
 }
 
-fn read_dir_small_file(dir: *mut FileProtocol, name: &str, out: &mut [u8]) -> usize {
-    let Some(file) = open_file_ro(dir, name) else {
+fn read_dir_small_file_u16(dir: *mut FileProtocol, name_u16: &[u16], out: &mut [u8]) -> usize {
+    let Some(file) = open_file_ro_u16(dir, name_u16) else {
         return 0;
     };
     let mut n = out.len();
@@ -237,18 +237,24 @@ fn read_dir_small_file(dir: *mut FileProtocol, name: &str, out: &mut [u8]) -> us
     if rd_st == EFI_SUCCESS && n > 0 { n } else { 0 }
 }
 
+fn read_dir_small_file(dir: *mut FileProtocol, name: &str, out: &mut [u8]) -> usize {
+    let mut u16_name = [0u16; 64];
+    let _ = ascii_to_utf16(name, &mut u16_name);
+    read_dir_small_file_u16(dir, &u16_name, out)
+}
+
 fn try_load_model_from_root(
     bs: &BootServices,
     st: &SystemTable,
     root: *mut FileProtocol,
 ) -> Option<LoadedModel> {
-    const CANDIDATES: &[&str] = &[
-        "\\model.gguf",
-        "\\models\\model.gguf",
-        "\\cranos\\model.gguf",
+    const CANDIDATES: &[(&str, &[u16])] = &[
+        ("\\model.gguf", &MODEL_ROOT_UTF16),
+        ("\\models\\model.gguf", &MODEL_MODELS_UTF16),
+        ("\\cranos\\model.gguf", &MODEL_CRANOS_UTF16),
     ];
-    for &cand in CANDIDATES {
-        let Some(file) = open_file_ro(root, cand) else {
+    for &(cand, cand_u16) in CANDIDATES {
+        let Some(file) = open_file_ro_u16(root, cand_u16) else {
             continue;
         };
         let mut info_buf = [0u8; 256];
@@ -296,7 +302,11 @@ fn try_load_model_from_root(
         while offset < file_size as usize {
             let mut chunk = (file_size as usize - offset).min(16 * 1024 * 1024);
             let rd_st = unsafe {
-                ((*file).read)(file, &mut chunk, (aligned as *mut u8).add(offset) as *mut c_void)
+                ((*file).read)(
+                    file,
+                    &mut chunk,
+                    (aligned as *mut u8).add(offset) as *mut c_void,
+                )
             };
             if rd_st != EFI_SUCCESS || chunk == 0 {
                 ok = false;
@@ -391,21 +401,33 @@ fn parse_positive_u32_bytes(buf: &[u8]) -> Option<u32> {
 
 /// Takes the pages of the list from the firmware, so nothing else gets them. `held` gets the ranges
 /// that worked. The firmware refuses a page that is already in use. Then it stays with its user.
-fn hold_bad_pages(bs: &BootServices, st: &SystemTable, root: *mut FileProtocol, modules: u64, held: &mut HeldPages) {
+fn hold_bad_pages(
+    bs: &BootServices,
+    st: &SystemTable,
+    root: *mut FileProtocol,
+    modules: u64,
+    held: &mut HeldPages,
+) {
     let mut raw = [0u8; bad_memory::MAX_BYTES + 1];
     let len = read_dir_small_file(root, bad_memory::FILE, &mut raw);
     if len == 0 {
         return;
     }
     let Some(list) = BadPages::decode(&raw[..len]).filter(|list| list.modules() == modules) else {
-        print_ascii(st, "[cranos-boot] The list of bad memory is damaged or belongs to other modules\n");
+        print_ascii(
+            st,
+            "[cranos-boot] The list of bad memory is damaged or belongs to other modules\n",
+        );
         return;
     };
     let mut refused = 0;
     for range in list.ranges() {
         let whole = held.take(bs, *range);
         for page in 0..if whole { 0 } else { range.pages } {
-            let one = bad_memory::Range { first: range.first + u64::from(page), pages: 1 };
+            let one = bad_memory::Range {
+                first: range.first + u64::from(page),
+                pages: 1,
+            };
             refused += u64::from(!held.take(bs, one));
         }
     }
@@ -425,12 +447,19 @@ struct HeldPages {
 impl HeldPages {
     fn take(&mut self, bs: &BootServices, range: bad_memory::Range) -> bool {
         // Two volumes can hold the same list.
-        if self.ranges[..self.count].iter().any(|held| held.start() <= range.start() && range.end() <= held.end()) {
+        if self.ranges[..self.count]
+            .iter()
+            .any(|held| held.start() <= range.start() && range.end() <= held.end())
+        {
             return true;
         }
         let mut address = range.start();
-        let taken = (bs.allocate_pages)(ALLOCATE_ADDRESS, EFI_LOADER_DATA, range.pages as usize, &mut address)
-            == EFI_SUCCESS;
+        let taken = (bs.allocate_pages)(
+            ALLOCATE_ADDRESS,
+            EFI_LOADER_DATA,
+            range.pages as usize,
+            &mut address,
+        ) == EFI_SUCCESS;
         if taken && let Some(place) = self.ranges.get_mut(self.count) {
             *place = range;
             self.count += 1;
@@ -503,8 +532,10 @@ fn load_esp_config_and_model(
         }
 
         hold_bad_pages(bs, st, root, modules, held);
-        cfg.exit_test |= drivers::test_wanted(root);
-        let cranos_dir = open_file_ro(root, "\\EFI\\cranos");
+        let cranos_dir = open_file_ro_u16(root, &EFI_CRANOS_DIR_UTF16);
+        if let Some(dir) = cranos_dir {
+            cfg.exit_test |= drivers::test_wanted_in(dir);
+        }
 
         if let Some(dir) = cranos_dir
             && let Some(file) = cfg.retired_keys.get_mut(cfg.retired_count)
@@ -515,29 +546,33 @@ fn load_esp_config_and_model(
 
         if !cfg.vnc_disabled
             && let Some(dir) = cranos_dir
-            && dir_file_exists(dir, "no_vnc")
+            && dir_file_exists_u16(dir, &NO_VNC_UTF16)
         {
             cfg.vnc_disabled = true;
         }
 
         if !cfg.airgap_mode
-            && (cranos_dir.is_some_and(|dir| dir_file_exists(dir, "airgap"))
-                || dir_file_exists(root, "\\airgap"))
+            && (cranos_dir.is_some_and(|dir| dir_file_exists_u16(dir, &AIRGAP_UTF16))
+                || dir_file_exists_u16(root, &ROOT_AIRGAP_UTF16))
         {
             cfg.airgap_mode = true;
-            print_ascii(st, "[cranos-boot] AIR-GAP MODE enabled (network hardware will remain disabled)\n");
+            print_ascii(
+                st,
+                "[cranos-boot] AIR-GAP MODE enabled (network hardware will remain disabled)\n",
+            );
         }
 
         if !saw_watchdog {
             let mut wbuf = [0u8; 32];
             let wn = cranos_dir
-                .map(|dir| read_dir_small_file(dir, "watchdog", &mut wbuf))
+                .map(|dir| read_dir_small_file_u16(dir, &WATCHDOG_UTF16, &mut wbuf))
                 .filter(|&n| n > 0)
-                .unwrap_or_else(|| read_dir_small_file(root, "\\watchdog", &mut wbuf));
+                .unwrap_or_else(|| read_dir_small_file_u16(root, &ROOT_WATCHDOG_UTF16, &mut wbuf));
             if wn > 0 {
                 saw_watchdog = true;
                 if let Some(val) = parse_positive_u32_bytes(&wbuf[..wn]) {
-                    cfg.watchdog_secs = cranos_boot_info::watchdog::clamp_explicit_watchdog_secs(val);
+                    cfg.watchdog_secs =
+                        cranos_boot_info::watchdog::clamp_explicit_watchdog_secs(val);
                     print_ascii(st, "[cranos-boot] Unattended watchdog: ");
                     print_u64(st, cfg.watchdog_secs as u64);
                     print_ascii(st, "s\n");
@@ -547,7 +582,7 @@ fn load_esp_config_and_model(
 
         if !saw_trial_wdt && let Some(dir) = cranos_dir {
             let mut tbuf = [0u8; 32];
-            let tn = read_dir_small_file(dir, "TRIALWDT", &mut tbuf);
+            let tn = read_dir_small_file_u16(dir, &TRIALWDT_UTF16, &mut tbuf);
             if tn > 0 {
                 saw_trial_wdt = true;
                 if let Some(val) = parse_positive_u32_bytes(&tbuf[..tn]) {
@@ -559,7 +594,7 @@ fn load_esp_config_and_model(
 
         if !saw_token && let Some(dir) = cranos_dir {
             let mut tbuf = [0u8; 64];
-            let tn = read_dir_small_file(dir, "token", &mut tbuf);
+            let tn = read_dir_small_file_u16(dir, &TOKEN_UTF16, &mut tbuf);
             if tn > 0 {
                 saw_token = true;
                 if let Ok(s) = core::str::from_utf8(&tbuf[..tn]) {
@@ -576,7 +611,7 @@ fn load_esp_config_and_model(
 
         if !saw_net_cfg && let Some(dir) = cranos_dir {
             let mut nbuf = [0u8; 256];
-            let nn = read_dir_small_file(dir, "net.cfg", &mut nbuf);
+            let nn = read_dir_small_file_u16(dir, &NET_CFG_UTF16, &mut nbuf);
             if nn > 0 {
                 saw_net_cfg = true;
                 if let Ok(s) = core::str::from_utf8(&nbuf[..nn]) {
@@ -599,7 +634,10 @@ fn load_esp_config_and_model(
                         }
                     }
                     if cfg.has_static_net {
-                        print_ascii(st, "[cranos-boot] Static IPv4 fallback loaded from \\EFI\\cranos\\net.cfg\n");
+                        print_ascii(
+                            st,
+                            "[cranos-boot] Static IPv4 fallback loaded from \\EFI\\cranos\\net.cfg\n",
+                        );
                     }
                 }
             }
@@ -659,14 +697,27 @@ fn hibernate_location(st: &SystemTable) -> HibernateLocation {
 /// Asks the random generator of the firmware.
 fn firmware_random(bs: &BootServices) -> FirmwareRandom {
     let mut found: *mut c_void = core::ptr::null_mut();
-    if (bs.locate_protocol)(&RNG_PROTOCOL_GUID, core::ptr::null_mut(), &mut found) != EFI_SUCCESS || found.is_null() {
+    if (bs.locate_protocol)(&RNG_PROTOCOL_GUID, core::ptr::null_mut(), &mut found) != EFI_SUCCESS
+        || found.is_null()
+    {
         return FirmwareRandom::NONE;
     }
     let generator = found as *mut RngProtocol;
     let mut bytes = [0; 64];
     // SAFETY: the firmware gave this protocol, and the buffer has the named length.
-    let status = unsafe { ((*generator).get_rng)(generator, core::ptr::null(), bytes.len(), bytes.as_mut_ptr()) };
-    if status == EFI_SUCCESS { FirmwareRandom::new(bytes) } else { FirmwareRandom::NONE }
+    let status = unsafe {
+        ((*generator).get_rng)(
+            generator,
+            core::ptr::null(),
+            bytes.len(),
+            bytes.as_mut_ptr(),
+        )
+    };
+    if status == EFI_SUCCESS {
+        FirmwareRandom::new(bytes)
+    } else {
+        FirmwareRandom::NONE
+    }
 }
 
 /// Captures Ventoy's `VentoyOsParam` UEFI variable and its referenced `ventoy_image_location`
@@ -759,7 +810,8 @@ fn collect_uefi_boot_entries(bs: &BootServices, st: &SystemTable) -> (u16, u64, 
     }
 
     let mut entries_phys = 0u64;
-    if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, 1, &mut entries_phys) != EFI_SUCCESS {
+    if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, 1, &mut entries_phys) != EFI_SUCCESS
+    {
         return (boot_current, 0, 0);
     }
     let out = unsafe { core::slice::from_raw_parts_mut(entries_phys as *mut UefiBootEntry, 32) };
@@ -769,7 +821,17 @@ fn collect_uefi_boot_entries(bs: &BootServices, st: &SystemTable) -> (u16, u64, 
     let order_cnt = (order_sz / 2).min(32);
     let mut count = 0u32;
     let mut opt_buf = [0u8; 256];
-    let mut var_u16: [u16; 9] = [b'B' as u16, b'o' as u16, b'o' as u16, b't' as u16, 0, 0, 0, 0, 0];
+    let mut var_u16: [u16; 9] = [
+        b'B' as u16,
+        b'o' as u16,
+        b'o' as u16,
+        b't' as u16,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
     for &id in &order[..order_cnt] {
         var_u16[4] = HEX[((id >> 12) & 0xF) as usize] as u16;
         var_u16[5] = HEX[((id >> 8) & 0xF) as usize] as u16;
@@ -898,7 +960,10 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     // Keep FAT32 USB `/model.gguf` support for standalone USB boot sticks;
     // NVMe ext4 models are discovered & loaded on demand by cranos-kernel's
     // bare-metal PCIe NVMe driver and Model Chooser UI so boot completes in < 1s!
-    let mut held = HeldPages { ranges: [bad_memory::Range { first: 0, pages: 0 }; 2 * bad_memory::MAX_RANGES], count: 0 };
+    let mut held = HeldPages {
+        ranges: [bad_memory::Range { first: 0, pages: 0 }; 2 * bad_memory::MAX_RANGES],
+        count: 0,
+    };
     let modules = unsafe { bad_memory::modules(smbios_addr) };
     let (esp_cfg, model) = load_esp_config_and_model(bs, st, modules, &mut held);
     let esp_tsc = cranos_boot_info::timing::stamp();
@@ -910,13 +975,17 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     let board_key = board_key::obtain(bs, st, &esp_cfg.retired_keys[..esp_cfg.retired_count]);
     use cranos_boot_info::slots::{BootInfoV2, BootUpdate, RECOVERY};
     let device = slot_ab::boot_device(bs, image_handle);
-    let esp_guid = device.and_then(|d| slot_ab::esp_guid(bs, d)).unwrap_or_default();
+    let esp_guid = device
+        .and_then(|d| slot_ab::esp_guid(bs, d))
+        .unwrap_or_default();
     let selected = device.and_then(|d| slot_ab::select(bs, st, d));
     let (kernel, active_slot, update) = selected.unwrap_or_else(|| {
         let kernel = elf::load_kernel_elf(bs, KERNEL_ELF).unwrap_or_else(|msg| {
             print_ascii(st, "[cranos-boot] FATAL ELF: ");
             print_ascii(st, msg);
-            loop { unsafe { asm!("hlt") }; }
+            loop {
+                unsafe { asm!("hlt") };
+            }
         });
         let hash = *include_bytes!(concat!(env!("OUT_DIR"), "/recovery.sha256"));
         (kernel, RECOVERY, BootUpdate::verified(0, hash))
@@ -955,50 +1024,30 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     }
     let (pci_tag, pci_roots) = pci::roots(bs);
 
-    // Pre-allocate BootInfo, copied MemoryRegion table, and UEFI memory map scratch
-    // BEFORE building page tables so everything lives in known physical memory.
-    let mut boot_info_phys = 0u64;
-    if (bs.allocate_pages)(ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, 1, &mut boot_info_phys)
-        != EFI_SUCCESS
-    {
-        loop {
-            unsafe { asm!("hlt") };
-        }
-    }
-    let mut regions_phys = 0u64;
+    // Batch BootInfo, copied MemoryRegion table, and UEFI memory map scratch into one
+    // contiguous EFI_LOADER_DATA page allocation before building page tables.
     let max_regions = 1024usize;
     let regions_pages = (max_regions * core::mem::size_of::<MemoryRegion>() + 4095) / 4096;
-    if (bs.allocate_pages)(
-        ALLOCATE_ANY_PAGES,
-        EFI_LOADER_DATA,
-        regions_pages,
-        &mut regions_phys,
-    ) != EFI_SUCCESS
-    {
-        loop {
-            unsafe { asm!("hlt") };
-        }
-    }
-
-    let mut mmap_buf_phys = 0u64;
     let mmap_buf_pages = 32usize; // 128 KiB
+    let total_scratch_pages = 1 + regions_pages + mmap_buf_pages;
+    let mut scratch_phys = 0u64;
     if (bs.allocate_pages)(
         ALLOCATE_ANY_PAGES,
         EFI_LOADER_DATA,
-        mmap_buf_pages,
-        &mut mmap_buf_phys,
+        total_scratch_pages,
+        &mut scratch_phys,
     ) != EFI_SUCCESS
     {
         loop {
             unsafe { asm!("hlt") };
         }
     }
+    let boot_info_phys = scratch_phys;
+    let regions_phys = boot_info_phys + 4096;
+    let mmap_buf_phys = regions_phys + (regions_pages as u64) * 4096;
 
-    // Probe highest physical address first.
-    let mut probe_size = mmap_buf_pages * 4096;
-    let mut probe_key = 0usize;
-    let mut desc_size = 0usize;
-    let mut desc_ver = 0u32;
+    // Only probe max physical address via GetMemoryMap when 1 GiB pages are unavailable
+    // (1 GiB huge-page identity mapping always covers the full 512 GiB slot 0).
     let mut max_phys = fb.phys_addr.saturating_add(fb.size);
     if let Some(wdt) = hw_wdt {
         let wdt_end = wdt.mmio_base.saturating_add(4096);
@@ -1006,23 +1055,29 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             max_phys = wdt_end;
         }
     }
-    if (bs.get_memory_map)(
-        &mut probe_size,
-        mmap_buf_phys as *mut MemoryDescriptor,
-        &mut probe_key,
-        &mut desc_size,
-        &mut desc_ver,
-    ) == EFI_SUCCESS
-        && desc_size > 0
-    {
-        let count = probe_size / desc_size;
-        for i in 0..count {
-            let d = unsafe {
-                &*((mmap_buf_phys as *const u8).add(i * desc_size) as *const MemoryDescriptor)
-            };
-            let end = d.physical_start.saturating_add(d.number_of_pages * 4096);
-            if end > max_phys {
-                max_phys = end;
+    if !paging::cpu_supports_1gib_pages() {
+        let mut probe_size = mmap_buf_pages * 4096;
+        let mut probe_key = 0usize;
+        let mut desc_size = 0usize;
+        let mut desc_ver = 0u32;
+        if (bs.get_memory_map)(
+            &mut probe_size,
+            mmap_buf_phys as *mut MemoryDescriptor,
+            &mut probe_key,
+            &mut desc_size,
+            &mut desc_ver,
+        ) == EFI_SUCCESS
+            && desc_size > 0
+        {
+            let count = probe_size / desc_size;
+            for i in 0..count {
+                let d = unsafe {
+                    &*((mmap_buf_phys as *const u8).add(i * desc_size) as *const MemoryDescriptor)
+                };
+                let end = d.physical_start.saturating_add(d.number_of_pages * 4096);
+                if end > max_phys {
+                    max_phys = end;
+                }
             }
         }
     }
@@ -1059,7 +1114,10 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
 
     let mut firmware_exit = FirmwareExit::begin();
     if esp_cfg.exit_test {
-        print_ascii(st, "[cranos-boot] The test of the power-on stops the drivers of the firmware\n");
+        print_ascii(
+            st,
+            "[cranos-boot] The test of the power-on stops the drivers of the firmware\n",
+        );
         drivers::stop(bs, &mut firmware_exit);
     }
 
@@ -1084,8 +1142,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         }
 
         let entries = map_size / dsize;
-        let out_regions =
-            unsafe { core::slice::from_raw_parts_mut(regions_phys as *mut MemoryRegion, max_regions) };
+        let out_regions = unsafe {
+            core::slice::from_raw_parts_mut(regions_phys as *mut MemoryRegion, max_regions)
+        };
         region_count = 0;
         for i in 0..entries {
             if region_count >= max_regions {
@@ -1123,7 +1182,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         }
     }
 
-    let map = unsafe { core::slice::from_raw_parts_mut(regions_phys as *mut MemoryRegion, max_regions) };
+    let map =
+        unsafe { core::slice::from_raw_parts_mut(regions_phys as *mut MemoryRegion, max_regions) };
     region_count = bad_memory::mark(map, region_count, &held.ranges[..held.count]);
 
     let exit = cranos_boot_info::timing::stamp();
@@ -1183,12 +1243,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             firmware_random,
             board_key: BoardKey::NONE,
             loader_timing: LoaderTiming::new(
-                loader,
-                gop_tsc,
-                esp_tsc,
-                kernel_tsc,
-                paging_tsc,
-                exit,
+                loader, gop_tsc, esp_tsc, kernel_tsc, paging_tsc, exit,
             ),
             firmware_exit,
         });

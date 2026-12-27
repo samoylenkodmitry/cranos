@@ -7,7 +7,7 @@
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -16,10 +16,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use cranos_runtime::host_desktop::DesktopPixelFormat;
 use cranos_runtime::kernel_apps_bridge_hotpath::{
     set_rgbx_alpha_opaque_in_place, swizzle_bgrx_to_rgba_in_place, write_capture_filename_into,
-    write_lowercase_ext_into, write_string_map_json_into,
+    write_string_map_json_into,
 };
 use cranos_runtime::kernel_client_tasks_tray_hotpath::{
     write_prefixed_display_into, write_prefixed_str_into,
+};
+use cranos_runtime::kernel_ui_registry_launcher_hotpath::{
+    CompactCaptureExt, apply_pref_batch_in_map, classify_capture_sink, remove_pref_in_map,
+    upsert_pref_in_map,
 };
 use cranos_runtime::ui_frame_hotpath::write_prefixed_u64_into;
 use cranpose_services::{
@@ -150,7 +154,7 @@ impl CranosPreferences {
         let mut out = String::with_capacity(est);
         write_string_map_json_into(&mut out, map);
         fat32::save(PREFS_ESP_PATH, out.as_bytes())
-            .map_err(|e| PreferencesError::Io(e.to_string()))
+            .map_err(|e| PreferencesError::Io(String::from(e)))
     }
 }
 
@@ -161,8 +165,9 @@ impl PreferencesStore for CranosPreferences {
 
     fn set(&self, key: &str, value: &str) -> Result<(), PreferencesError> {
         let mut map = self.data.lock();
-        map.insert(String::from(key), String::from(value));
-        let _ = Self::persist_locked(&map);
+        if upsert_pref_in_map(&mut map, key, value) {
+            let _ = Self::persist_locked(&map);
+        }
         Ok(())
     }
 
@@ -172,20 +177,17 @@ impl PreferencesStore for CranosPreferences {
         removed: &[String],
     ) -> Result<(), PreferencesError> {
         let mut map = self.data.lock();
-        for key in removed {
-            map.remove(key);
+        if apply_pref_batch_in_map(&mut map, values, removed) {
+            let _ = Self::persist_locked(&map);
         }
-        for (k, v) in values {
-            map.insert(k.clone(), v.clone());
-        }
-        let _ = Self::persist_locked(&map);
         Ok(())
     }
 
     fn remove(&self, key: &str) -> Result<(), PreferencesError> {
         let mut map = self.data.lock();
-        map.remove(key);
-        let _ = Self::persist_locked(&map);
+        if remove_pref_in_map(&mut map, key) {
+            let _ = Self::persist_locked(&map);
+        }
         Ok(())
     }
 
@@ -195,15 +197,17 @@ impl PreferencesStore for CranosPreferences {
 
     fn clear(&self) -> Result<(), PreferencesError> {
         let mut map = self.data.lock();
-        map.clear();
-        let _ = Self::persist_locked(&map);
+        if !map.is_empty() {
+            map.clear();
+            let _ = Self::persist_locked(&map);
+        }
         Ok(())
     }
 }
 
 struct CranosCaptureSink {
-    prefix: String,
-    ext: String,
+    prefix: &'static str,
+    ext: CompactCaptureExt,
     mime: String,
     buf: RefCell<Vec<u8>>,
 }
@@ -221,32 +225,24 @@ impl ContentSink for CranosCaptureSink {
 
     fn finish(&self) -> ContentFuture<'_, Result<(), ContentError>> {
         let bytes = core::mem::take(&mut *self.buf.borrow_mut());
-        let prefix = self.prefix.clone();
+        let prefix = self.prefix;
         let ext = self.ext.clone();
-        let mime_static: &'static str = match self.mime.as_str() {
-            "image/jpeg" | "image/jpg" => "image/jpeg",
-            "image/webp" => "image/webp",
-            "video/mp4" => "video/mp4",
-            "video/x-matroska" => "video/x-matroska",
-            "" | "image/png" => "image/png",
-            _ => "application/octet-stream",
-        };
-        let is_video = mime_static == "video/mp4"
-            || mime_static == "video/x-matroska"
-            || ext.eq_ignore_ascii_case("mp4")
-            || ext.eq_ignore_ascii_case("mkv");
-        let kind = if is_video {
-            "video"
-        } else if prefix == "cranshot" {
-            "cutout"
-        } else {
-            "screenshot"
-        };
-        let verb = if is_video { "Saved recording" } else { "Saved cut" };
+        let spec = classify_capture_sink(&self.mime, ext.as_str(), prefix);
+        let mime_static = spec.mime;
+        let kind = spec.kind;
+        let verb = spec.verb;
+        let resolved_prefix = spec.prefix;
+        let fallback_ext = spec.fallback_ext;
+        let use_default_ext = ext.as_str().is_empty();
         Box::pin(async move {
+            let final_ext = if use_default_ext {
+                fallback_ext
+            } else {
+                ext.as_str()
+            };
             vr_captures::save_capture(
-                if prefix.is_empty() { "cranshot" } else { &prefix },
-                if ext.is_empty() { if is_video { "mp4" } else { "png" } } else { &ext },
+                resolved_prefix,
+                final_ext,
                 mime_static,
                 kind,
                 bytes,
@@ -279,11 +275,9 @@ impl FilePicker for CranosFilePicker {
         &self,
         request: SaveDocumentRequest,
     ) -> PickerFuture<Result<Option<ContentSinkRef>, FilePickerError>> {
-        let mut ext = String::with_capacity(8);
-        write_lowercase_ext_into(&mut ext, &request.file_name, "png");
         let sink: ContentSinkRef = Rc::new(CranosCaptureSink {
-            prefix: String::from("cranshot"),
-            ext,
+            prefix: "cranshot",
+            ext: CompactCaptureExt::from_filename(&request.file_name, "png"),
             mime: request.mime_type,
             buf: RefCell::new(Vec::new()),
         });
@@ -314,7 +308,7 @@ pub fn copy_image_to_clipboard(source: &str, image: &ImageBitmap) -> Result<(), 
         DesktopPixelFormat::Rgbx8,
         &rgba,
     )?;
-    clipboard::set_host_png(source, png).map_err(|e| e.to_string())?;
+    clipboard::set_host_png(source, png).map_err(String::from)?;
     Ok(())
 }
 

@@ -11,13 +11,14 @@ use cranos_runtime::desktop_services_hotpath::{
 use cranos_runtime::kernel_client_tasks_tray_hotpath::{
     LauncherCommandKind, write_launcher_command_label_into,
 };
+use cranos_runtime::kernel_ui_registry_launcher_hotpath::move_indexed_items_into;
 use cranos_runtime::system_config::{BootApp, BuiltinBootApp, container_key};
 use cranos_runtime::text_edit::{EditKey, History, TextEdit};
 use cranos_runtime::ui_frame_hotpath::write_prefixed_u64_into;
 use cranos_shell::controls::Action;
 use cranos_shell::icons::AppIcon;
 use cranos_shell::launcher::{
-    Board, LaunchItem, Launcher, LauncherPanel, MenuSink, Step, WIDTH, search,
+    Board, LaunchItem, Launcher, LauncherPanel, MenuSink, Step, WIDTH, search_indices_into,
 };
 use cranos_shell::menu::{Command, MenuItem};
 use cranos_shell::text_mouse::OnEdit;
@@ -108,11 +109,12 @@ fn builtin(shared: &Shared, s: &UiShared, id: AppId) -> LaunchItem {
     }
 }
 
-/// Applications, built-in apps and the pages of System Settings.
-fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
+/// Applications, built-in apps and, when searching, the pages of System Settings.
+fn all_items(shared: &Shared, s: &UiShared, include_settings: bool) -> Vec<LaunchItem> {
     let pinned = named_programs(|entry| entry.pinned);
     let catalog = crate::live_window::catalog();
-    let mut items = Vec::with_capacity(pinned.len() + catalog.len() + 24);
+    let settings_cap = if include_settings { 12 } else { 0 };
+    let mut items = Vec::with_capacity(pinned.len() + catalog.len() + 13 + settings_cap);
     for (entry, name) in pinned {
         let mut tag = String::with_capacity(28);
         write_prefixed_u64_into(&mut tag, "launcher:run:", entry.status.handle);
@@ -173,29 +175,31 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
     for id in SYSTEM_APPS.into_iter().chain(TOOL_APPS).chain([AppId::Guest]) {
         items.push(builtin(shared, s, id));
     }
-    for (tab, words) in [
-        (SystemTab::General, "about computer startup boot performance memory"),
-        (SystemTab::Appearance, "dark light mode theme accent color wallpaper"),
-        (SystemTab::Apps, "linux windows programs steam"),
-        (SystemTab::Storage, "containers disk share folder"),
-        (SystemTab::Keyboard, "layout language input german french spanish polish russian ukrainian"),
-        (SystemTab::Shortcuts, "keyboard hotkey keys"),
-        (SystemTab::Audio, "audio volume speaker microphone"),
-        (SystemTab::Network, "wifi wlan ethernet internet address"),
-        (SystemTab::Displays, "screen monitor resolution"),
-        (SystemTab::LockScreen, "password lock security"),
-        (SystemTab::Triage, "hardware report diagnostics about"),
-    ] {
-        items.push(LaunchItem {
-            tag: String::from(settings_launcher_tag(tab)),
-            name: String::from(tab.name()),
-            detail: "System Settings".into(),
-            icon: AppIcon::Settings,
-            running: false,
-            section: None,
-            words,
-            open: Action::new(open_settings(shared, tab)),
-        });
+    if include_settings {
+        for (tab, words) in [
+            (SystemTab::General, "about computer startup boot performance memory"),
+            (SystemTab::Appearance, "dark light mode theme accent color wallpaper"),
+            (SystemTab::Apps, "linux windows programs steam"),
+            (SystemTab::Storage, "containers disk share folder"),
+            (SystemTab::Keyboard, "layout language input german french spanish polish russian ukrainian"),
+            (SystemTab::Shortcuts, "keyboard hotkey keys"),
+            (SystemTab::Audio, "audio volume speaker microphone"),
+            (SystemTab::Network, "wifi wlan ethernet internet address"),
+            (SystemTab::Displays, "screen monitor resolution"),
+            (SystemTab::LockScreen, "password lock security"),
+            (SystemTab::Triage, "hardware report diagnostics about"),
+        ] {
+            items.push(LaunchItem {
+                tag: String::from(settings_launcher_tag(tab)),
+                name: String::from(tab.name()),
+                detail: String::from("System Settings"),
+                icon: AppIcon::Settings,
+                running: false,
+                section: None,
+                words,
+                open: Action::new(open_settings(shared, tab)),
+            });
+        }
     }
     items
 }
@@ -254,16 +258,39 @@ fn push_commands_into(out: &mut Vec<LaunchItem>, shared: &Shared, s: &UiShared, 
     }
 }
 
+fn dummy_launch_item(noop: Action) -> LaunchItem {
+    LaunchItem {
+        tag: String::new(),
+        name: String::new(),
+        detail: String::new(),
+        icon: AppIcon::Settings,
+        running: false,
+        section: None,
+        words: "",
+        open: noop,
+    }
+}
+
+fn collect_matched_items(mut all: Vec<LaunchItem>, query: &str) -> Vec<LaunchItem> {
+    let mut scored = Vec::with_capacity(16);
+    let mut indices = Vec::with_capacity(16);
+    search_indices_into(&all, query, &mut scored, &mut indices);
+    let mut out = Vec::with_capacity(indices.len() + 3);
+    let noop = Action::new(|| {});
+    move_indexed_items_into(&mut all, &indices, &mut out, || dummy_launch_item(noop.clone()));
+    out
+}
+
 // Computes visible items, layout board, and empty-query grid height in one pass over `all_items`.
 fn visible_with_grid_height(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Board, f32) {
-    let mut all = all_items(shared, s);
     let query = query.trim();
     if query.is_empty() {
-        all.retain(|item| item.section.is_some());
+        let all = all_items(shared, s, false);
         let board = Board::grid(&all);
         let grid_height = board.height();
         return (all, board, grid_height);
     }
+    let all = all_items(shared, s, true);
     let grid_height = match all.iter().position(|item| item.section.is_none()) {
         Some(first_none) if all[first_none..].iter().all(|item| item.section.is_none()) => {
             Board::grid(&all[..first_none]).height()
@@ -275,7 +302,7 @@ fn visible_with_grid_height(shared: &Shared, s: &UiShared, query: &str) -> (Vec<
         }
         None => Board::grid(&all).height(),
     };
-    let mut items = search(&all, query);
+    let mut items = collect_matched_items(all, query);
     push_commands_into(&mut items, shared, s, query);
     let board = Board::list(items.len());
     (items, board, grid_height)
@@ -283,14 +310,14 @@ fn visible_with_grid_height(shared: &Shared, s: &UiShared, query: &str) -> (Vec<
 
 /// Items that the panel shows and their places.
 fn visible(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Board) {
-    let mut all = all_items(shared, s);
     let query = query.trim();
     if query.is_empty() {
-        all.retain(|item| item.section.is_some());
+        let all = all_items(shared, s, false);
         let board = Board::grid(&all);
         return (all, board);
     }
-    let mut items = search(&all, query);
+    let all = all_items(shared, s, true);
+    let mut items = collect_matched_items(all, query);
     push_commands_into(&mut items, shared, s, query);
     let board = Board::list(items.len());
     (items, board)
@@ -306,9 +333,6 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
         let Some(state) = &s.desktop.launcher else {
             return false;
         };
-        let mut next = state.clone();
-        let mut open = None;
-        let mut close = false;
         // The arrow keys go to the applications. With Shift they select a part of the text.
         let edit_key = crate::fields::edit_key(key).filter(|key| match key {
             EditKey::Left | EditKey::Right => shift,
@@ -316,6 +340,26 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
             EditKey::Enter | EditKey::Up | EditKey::Down => false,
             _ => true,
         });
+        if edit_key.is_none()
+            && !matches!(
+                key,
+                KeyCode::Escape
+                    | KeyCode::Enter
+                    | KeyCode::Backspace
+                    | KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Tab
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+            )
+        {
+            return false;
+        }
+        let mut next = state.clone();
+        let mut open = None;
+        let mut close = false;
         match key {
             _ if let Some(key) = edit_key => {
                 let mut query = next.query.clone();
@@ -344,7 +388,6 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
                 next.menu = None;
             }
             KeyCode::PageUp | KeyCode::PageDown => {}
-            // The function keys keep their work.
             _ => return false,
         }
         drop(s);
@@ -371,11 +414,15 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
     let _ = rev;
     let shared = shared.0;
     let s = shared.borrow();
-    let Some(state) = s.desktop.launcher.clone() else {
+    let Some(state) = s.desktop.launcher.as_ref() else {
         return;
     };
+    let query = state.query.clone();
+    let edit = state.edit;
+    let selected = state.selected;
+    let menu_pos = state.menu.clone();
     let screen = Size::new(s.desktop.screen_w, s.desktop.screen_h);
-    let (items, board, grid_height) = visible_with_grid_height(&shared, &s, &state.query);
+    let (items, board, grid_height) = visible_with_grid_height(&shared, &s, &query);
     let limit = screen.height - TOP_BAR_H - DOCK_AREA_H - 4.0 * GAP;
     // The search field keeps its place while the list below it changes.
     let grid = grid_height.min(limit);
@@ -386,18 +433,24 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
         width: WIDTH,
         height,
     };
-    let menu = state.menu.clone().map(|(tag, x, y)| (item_menu(&shared, &tag, &items), x, y));
+    let menu = menu_pos.map(|(tag, x, y)| (item_menu(&shared, &tag, &items), x, y));
     let sink = {
         let shared = Rc::clone(&shared);
-        let tags: Vec<String> = items.iter().map(|item| item.tag.clone()).collect();
         MenuSink::new(move |index, at| {
-            let mut s = shared.borrow_mut();
-            if let Some(state) = s.desktop.launcher.as_mut()
-                && let Some(tag) = tags.get(index)
-            {
-                state.selected = Some(index);
-                state.menu = Some((tag.clone(), place.x + at.x, place.y + at.y));
-                s.notify();
+            let tag = {
+                let s = shared.borrow();
+                s.desktop.launcher.as_ref().and_then(|st| {
+                    let (items, _) = visible(&shared, &s, &st.query);
+                    items.get(index).map(|item| item.tag.clone())
+                })
+            };
+            if let Some(tag) = tag {
+                let mut s = shared.borrow_mut();
+                if let Some(state) = s.desktop.launcher.as_mut() {
+                    state.selected = Some(index);
+                    state.menu = Some((tag, place.x + at.x, place.y + at.y));
+                    s.notify();
+                }
             }
         })
     };
@@ -410,11 +463,11 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
         }
     });
     let panel = Launcher {
-        query: state.query,
-        edit: state.edit,
+        query,
+        edit,
         items,
         board,
-        selected: state.selected,
+        selected,
         keys: crate::shell_ui::shortcut(&cranos_runtime::hotkeys::HotkeyAction::OpenLauncher),
         height,
         on_menu: sink,

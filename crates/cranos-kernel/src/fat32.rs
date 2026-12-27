@@ -25,6 +25,9 @@ use cranos_runtime::kernel_core_npt_fat32_hotpath::{
     fat32_delete_entries, fat32_is_valid_dir_entry, fat32_lfn_checksum, fat32_used_entries,
     write_fat32_backup_note_into, write_fat32_data_mount_into, write_fat32_write_receipt_into,
 };
+use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
+    fat32_cluster_disk_byte, parse_fat32_bpb,
+};
 use cranos_runtime::storage_fs_hotpath::{
     is_preferred_fat32_data_label, write_fat32_full_path_into, write_fat32_summary_line_into,
 };
@@ -42,16 +45,12 @@ pub(crate) use snapshot::{Snapshot, read_complete_later};
 type Result<T> = core::result::Result<T, &'static str>;
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
-/// Counts the start and the end of each write.
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
-/// A reader that takes more than one step compares this number before and after. A change can move the
-/// data under it.
 pub(crate) fn writes() -> u64 {
     WRITES.load(Ordering::Acquire)
 }
 
-/// True for a range with data of a volume with a FAT.
 pub(crate) fn holds(disk: usize, range: core::ops::Range<u64>) -> bool {
     let volumes = [unsafe { &*(&raw const ESP_VOLUMES) }, unsafe { &*(&raw const DATA_VOLUMES) }];
     volumes.into_iter().flatten().any(|volume| {
@@ -71,18 +70,12 @@ const FAT32_MASK: u32 = 0x0FFF_FFFF;
 const DAMAGED: &str = "the folder on the EFI partition has unknown bytes after its end";
 pub(crate) const NOT_FOUND: &str = "path not found on ESP FAT32";
 pub(crate) const EXISTS: &str = "a file with this name exists";
-/// The driver uses at most this number of clusters of one folder.
 const MAX_FOLDER_CLUSTERS: usize = 64;
-/// The first byte of a deleted entry.
 const DELETED: u8 = 0xE5;
-/// The type of an entry with a part of a long name.
 const LONG_NAME: u8 = 0x0F;
 const MAX_SAFE_WRITE_BYTES: usize = 512 * 1024;
-/// A change with a wait gives the changes of [`save`] this time.
 const FINISH_NS: u64 = 30_000_000_000;
-/// The search for free clusters reads this part of the table at once.
 const SCAN: usize = 64 * 1024;
-/// The check of a new file compares this part at once.
 const VERIFY: usize = 256 * 1024;
 
 #[derive(Clone)]
@@ -138,11 +131,9 @@ impl ClusterBuf {
     }
 }
 
-/// The disk of a volume during one operation.
 struct Io {
     disk: OpenDisk,
     index: usize,
-    /// The caller waits for each request. Otherwise the desktop core does other work until the answer.
     now: bool,
 }
 
@@ -167,7 +158,6 @@ impl Io {
     }
 }
 
-/// Runs an operation with [`Io::now`]. It never pauses.
 fn now<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     match pin!(work).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(result) => result,
@@ -175,17 +165,13 @@ fn now<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     }
 }
 
-/// A free place in a folder for one name.
 struct Place {
     // The parts of the long name (up to 20), then the entry with the short name.
     entries: [[u8; 32]; 21],
     entry_count: usize,
     cluster: u32,
-    /// The entries of `cluster` after the change.
     bytes: ClusterBuf,
-    /// The first free entry. `None`: the folder gets new clusters after `cluster`.
     start: Option<usize>,
-    /// `bytes` is different from the cluster on the disk.
     changed: bool,
 }
 
@@ -205,65 +191,34 @@ fn le32(b: &[u8], off: usize) -> u32 {
 fn try_mount_fat32(disk_idx: usize, part_num: usize, part_byte_start: u64, guid: [u8; 16]) -> Option<Fat32Volume> {
     let mut bpb = [0u8; 512];
     nvme::read_bytes(disk_idx, part_byte_start, &mut bpb).ok()?;
-    if bpb[510] != 0x55 || bpb[511] != 0xAA {
-        return None;
-    }
-    let bytes_per_sec = le16(&bpb, 11) as u32;
-    let secs_per_clus = bpb[13] as u32;
-    let rsvd_secs = le16(&bpb, 14) as u32;
-    let num_fats = bpb[16];
-    let root_entries = le16(&bpb, 17);
-    let fat16_secs = le16(&bpb, 22);
-    let tot16 = le16(&bpb, 19) as u32;
-    let tot32 = le32(&bpb, 32);
-    let fat32_secs = le32(&bpb, 36);
-    let root_cluster = le32(&bpb, 44);
-
-    if bytes_per_sec != 512
-        || secs_per_clus == 0
-        || !secs_per_clus.is_power_of_two()
-        || num_fats == 0
-        || root_entries != 0
-        || fat16_secs != 0
-        || fat32_secs == 0
-        || root_cluster < 2
-    {
-        return None;
-    }
-    let total_secs = if tot16 != 0 { tot16 } else { tot32 };
-    let data_start_sec = rsvd_secs.saturating_add((num_fats as u32).saturating_mul(fat32_secs));
-    if total_secs <= data_start_sec {
-        return None;
-    }
-    let total_clusters = (total_secs - data_start_sec) / secs_per_clus;
-    if total_clusters < 65525 || (total_clusters as u64 + 2) * 4 > fat32_secs as u64 * 512 {
-        return None; // Not FAT32 per Microsoft spec
-    }
+    let info = parse_fat32_bpb(&bpb, part_byte_start)?;
     let label = core::str::from_utf8(&bpb[71..82]).unwrap_or("").trim();
     Some(Fat32Volume {
         guid,
         disk_idx,
         part_num,
-        cluster_bytes: (bytes_per_sec * secs_per_clus) as usize,
-        fat_byte_start: part_byte_start + (rsvd_secs as u64) * (bytes_per_sec as u64),
-        fat_bytes: (fat32_secs as u64) * (bytes_per_sec as u64),
-        num_fats,
-        data_byte_start: part_byte_start + (data_start_sec as u64) * (bytes_per_sec as u64),
-        root_cluster,
-        total_clusters,
+        cluster_bytes: info.cluster_bytes,
+        fat_byte_start: info.fat_byte_start,
+        fat_bytes: info.fat_bytes,
+        num_fats: info.num_fats,
+        data_byte_start: info.data_byte_start,
+        root_cluster: info.root_cluster,
+        total_clusters: info.total_clusters,
         label: String::from(label),
     })
 }
 
 impl Fat32Volume {
     fn cluster_disk_byte(&self, cluster: u32) -> Result<u64> {
-        if cluster < 2 || cluster >= self.total_clusters + 2 {
-            return Err("FAT32 cluster out of range");
-        }
-        Ok(self.data_byte_start + ((cluster - 2) as u64) * (self.cluster_bytes as u64))
+        fat32_cluster_disk_byte(
+            self.data_byte_start,
+            self.cluster_bytes,
+            self.total_clusters,
+            cluster,
+        )
+        .ok_or("FAT32 cluster out of range")
     }
 
-    /// Continues the chain that ends in `last` with `next`. The clusters of `next` are ready.
     async fn link(&self, io: &mut Io, last: u32, next: u32) -> Result<()> {
         if last < 2 || last >= self.total_clusters + 2 {
             return Err("FAT32 cluster out of range");
@@ -658,7 +613,6 @@ impl Fat32Volume {
         Ok(chain[0])
     }
 
-    /// Looks for enough free entries in one cluster. It changes nothing.
     async fn find_place(&self, io: &mut Io, folder: u32, name: &str) -> Result<Place> {
         if name.encode_utf16().count() > 255 {
             return Err("the file name has more than 255 characters");
@@ -748,8 +702,8 @@ impl Fat32Volume {
         } else {
             // The new clusters are complete before the folder gets them.
             let padded = entry_bytes_len.next_multiple_of(self.cluster_bytes);
-            let mut flat = vec![0u8; padded];
-            for (slot_dst, slot_src) in flat[..entry_bytes_len]
+            let mut flat = ClusterBuf::new(padded);
+            for (slot_dst, slot_src) in flat.as_mut_slice()[..entry_bytes_len]
                 .as_chunks_mut::<32>()
                 .0
                 .iter_mut()
@@ -763,7 +717,7 @@ impl Fat32Volume {
                 let run_bytes = run.count * self.cluster_bytes;
                 let base = self.cluster_disk_byte(run.start_cluster)?;
                 self.cluster_disk_byte(run.start_cluster + run.count as u32 - 1)?;
-                io.write(base, &flat[off..off + run_bytes]).await?;
+                io.write(base, &flat.as_slice()[off..off + run_bytes]).await?;
                 off += run_bytes;
             }
             self.set_chain(io, &new, true).await?;
@@ -776,7 +730,6 @@ impl Fat32Volume {
         Ok(())
     }
 
-    /// Looks up one entry in a folder before a change, repairing hidden entries first if needed.
     async fn find_entry_in_open_folder(
         &self,
         io: &mut Io,
@@ -787,26 +740,24 @@ impl Fat32Volume {
         self.find_entry_in_dir(io, folder, name).await
     }
 
-    /// Older versions of CranOS left the end mark in place when a folder grew. Readers stop at this
-    /// mark, so the files in the next clusters are hidden. A folder with other bytes after its end
-    /// mark stays as it is.
     async fn show_hidden_files(&self, io: &mut Io, folder: u32) -> Result<()> {
         if self.next_cluster(io, folder).await? >= FAT32_EOC {
             return Ok(());
         }
         let chain = self.cluster_chain(io, folder, MAX_FOLDER_CLUSTERS).await?;
-        let mut old = vec![0u8; self.cluster_bytes];
+        let mut cbuf = ClusterBuf::new(self.cluster_bytes);
         for (i, &cluster) in chain.iter().enumerate() {
-            io.read(self.cluster_disk_byte(cluster)?, &mut old).await?;
-            let end = used_entries(&old) * 32;
-            if end == old.len() {
+            io.read(self.cluster_disk_byte(cluster)?, cbuf.as_mut_slice()).await?;
+            let end = used_entries(cbuf.as_slice()) * 32;
+            if end == cbuf.as_slice().len() {
                 continue;
             }
             let chain = &chain[i..];
             if chain.len() == 1 {
                 return Ok(());
             }
-            old.resize(chain.len() * self.cluster_bytes, 0);
+            let mut old = vec![0u8; chain.len() * self.cluster_bytes];
+            old[..self.cluster_bytes].copy_from_slice(cbuf.as_slice());
             let mut off = self.cluster_bytes;
             for run in Fat32ClusterRunIter::new(&chain[1..]) {
                 let bytes = run.count * self.cluster_bytes;
@@ -835,11 +786,6 @@ impl Fat32Volume {
         Ok(())
     }
 
-    /// Prepares the entries of a folder after its end mark. Returns `None` when some bytes are no
-    /// entries of good files.
-    ///
-    /// Each save of a hidden file failed, and the next save added the same name again. The last copy
-    /// stays. The result has the other copies. Hidden files can also have the same short name.
     async fn repair_hidden_entries(
         &self,
         io: &mut Io,
@@ -903,7 +849,6 @@ impl Fat32Volume {
         Ok(Some(copies))
     }
 
-    /// Looks for files in a folder and in the folders below it.
     fn has_files<'a>(
         &'a self,
         io: &'a mut Io,
@@ -920,7 +865,6 @@ impl Fat32Volume {
         })
     }
 
-    /// The clusters of the file are in use, and their number fits to its size.
     async fn has_whole_chain(&self, io: &mut Io, file: &FatDirEntry) -> bool {
         let len = (file.size as usize).div_ceil(self.cluster_bytes);
         let limit = if file.is_dir { MAX_FOLDER_CLUSTERS } else { len + 1 };
@@ -985,8 +929,6 @@ impl Fat32Volume {
         Ok(new_cl)
     }
 
-    /// The new contents are durable at the end. After a power loss the name has the old contents or
-    /// the new ones as a whole.
     async fn update_or_create_in_dir(
         &self,
         io: &mut Io,
@@ -1022,8 +964,6 @@ impl Fat32Volume {
         self.add_entry(io, place, 0x20, new_first, data.len() as u32).await
     }
 
-    /// Durably removes a single file if present (marks its short + LFN directory entries deleted
-    /// first, then frees its FAT32 cluster chain). Succeeds silently when the file is already gone.
     async fn remove_file(&self, io: &mut Io, rel: &str) -> Result<()> {
         let (dir_parts, file_name) = split_name(rel)?;
         let mut dir_cluster = self.root_cluster;
@@ -1077,8 +1017,6 @@ impl Fat32Volume {
     }
 }
 
-/// Writes the bytes that make earlier writes visible, such as a directory entry. The earlier
-/// writes are durable before it. It is durable at the end.
 async fn commit(
     io: &mut Io,
     places: impl IntoIterator<Item = u64>,
@@ -1093,7 +1031,6 @@ async fn commit(
     io.flush().await
 }
 
-/// The number of entries before the end mark of a folder.
 fn used_entries(cluster: &[u8]) -> usize {
     fat32_used_entries(cluster)
 }
@@ -1102,7 +1039,6 @@ fn delete_entries(entries: &mut [u8]) {
     fat32_delete_entries(entries);
 }
 
-/// These 32 bytes can be an entry of a file, of a folder or of a long name, or a deleted entry.
 fn is_entry(entry: &[u8]) -> bool {
     entry.try_into().is_ok_and(|slot: &[u8; 32]| fat32_is_valid_dir_entry(slot))
 }
@@ -1241,7 +1177,6 @@ pub fn summary_line() -> String {
     s
 }
 
-/// A cloned GPT can have two ESPs with the same ID. Never guess which is live.
 pub(crate) fn mounted_esp(guid: [u8; 16]) -> Option<usize> {
     let vols = unsafe { &*(&raw const ESP_VOLUMES) };
     let mut matches = vols.iter().enumerate().filter(|(_, v)| v.guid == guid);
@@ -1301,7 +1236,6 @@ fn resolve_esp(raw: &str) -> Result<(&'static Fat32Volume, String)> {
     Ok((vol, String::from(rel)))
 }
 
-/// One name for each path of a file, for example `/esp0/EFI/cranos/LINUX.CFG`.
 fn full_path(volume: &Fat32Volume, rel: &str) -> String {
     let place = |list: *const Vec<Fat32Volume>| unsafe { &*list }.iter().position(|v| core::ptr::eq(v, volume));
     let (kind, index) = match place(&raw const DATA_VOLUMES) {
@@ -1313,7 +1247,6 @@ fn full_path(volume: &Fat32Volume, rel: &str) -> String {
     path
 }
 
-/// The folder and the name of a file.
 fn split_name(rel: &str) -> Result<(&str, &str)> {
     let trimmed = rel.trim().trim_matches('/');
     let (folder, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
@@ -1324,7 +1257,6 @@ fn split_name(rel: &str) -> Result<(&str, &str)> {
 }
 
 impl Fat32Volume {
-    /// The first cluster of a folder.
     async fn folder(&self, io: &mut Io, rel: &str, missing: &'static str) -> Result<u32> {
         match self.resolve_path(io, rel).await {
             Ok(Some(entry)) if !entry.is_dir => Err("path is not a directory"),
@@ -1335,7 +1267,6 @@ impl Fat32Volume {
         }
     }
 
-    /// Reads one bounded file from the disk. A larger or a damaged file is an error.
     async fn read_whole(&self, io: &mut Io, rel: &str, limit: usize) -> Result<Vec<u8>> {
         let entry = self.resolve_path(io, rel).await?.ok_or(NOT_FOUND)?;
         if entry.size as usize > limit {
@@ -1348,7 +1279,6 @@ impl Fat32Volume {
         Ok(bytes)
     }
 
-    /// The disk returns the same bytes for a new file. The desktop goes on after each part.
     async fn verify(&self, io: &mut Io, rel: &str, data: &[u8]) -> Result<()> {
         const WRONG: Result<()> = Err("FAT32 write readback verification mismatch");
         let entry = self.resolve_path(io, rel).await?.ok_or(NOT_FOUND)?;
@@ -1357,11 +1287,22 @@ impl Fat32Volume {
         }
         let chain = self.cluster_chain(io, entry.first_cluster, data.len().div_ceil(self.cluster_bytes)).await?;
         let mut rest = data;
-        let mut part = vec![0; VERIFY.max(self.cluster_bytes).min(data.len())];
+        let buf_len = VERIFY.max(self.cluster_bytes).min(data.len());
+        let mut stack_part = [0u8; 4096];
+        let mut heap_part = if buf_len > stack_part.len() {
+            vec![0u8; buf_len]
+        } else {
+            Vec::new()
+        };
+        let part_buf: &mut [u8] = if buf_len <= stack_part.len() {
+            &mut stack_part[..buf_len]
+        } else {
+            &mut heap_part
+        };
         let max_run = (VERIFY / self.cluster_bytes).max(1);
         for run in Fat32ClusterRunIter::with_max_run(&chain, max_run) {
             let (expected, next) = rest.split_at((run.count * self.cluster_bytes).min(rest.len()));
-            let part = &mut part[..expected.len()];
+            let part = &mut part_buf[..expected.len()];
             io.read(self.cluster_disk_byte(run.start_cluster)?, part).await?;
             if part != expected {
                 return WRONG;
@@ -1371,8 +1312,6 @@ impl Fat32Volume {
         if rest.is_empty() { Ok(()) } else { WRONG }
     }
 
-    /// Writes a file that can be large. The volume keeps `free` bytes free. An older file with this name
-    /// stays.
     async fn write_new(&self, io: &mut Io, rel: &str, data: &[u8], free: u64) -> Result<()> {
         let (folder, name) = split_name(rel)?;
         let needed = (data.len() as u64).saturating_add(self.cluster_bytes as u64 * 4).saturating_add(free);
@@ -1390,8 +1329,6 @@ impl Fat32Volume {
         self.verify(io, rel, data).await
     }
 
-    /// Writes a file. The old contents of a small file go into a file with the end `.BAK` before it.
-    /// Returns the text about this copy.
     async fn replace(&self, io: &mut Io, rel: &str, data: &[u8]) -> Result<String> {
         let (folder, name) = split_name(rel)?;
         let folder = self.folder(io, folder, "parent directory not found on ESP").await?;
@@ -1412,7 +1349,6 @@ impl Fat32Volume {
         Ok(note)
     }
 
-    /// Writes a file and no copy of its old contents.
     async fn replace_only(&self, io: &mut Io, rel: &str, data: &[u8]) -> Result<()> {
         let (folder, name) = split_name(rel)?;
         let folder = self.folder(io, folder, "parent directory not found on ESP").await?;
@@ -1448,7 +1384,6 @@ pub fn read_file(path: &str, max_bytes: usize) -> Result<Vec<u8>> {
     })
 }
 
-/// Runs one change. The caller waits for the disk. The changes of [`save`] go first.
 fn change<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
     if !finish(FINISH_NS) {
         return Err("the boot disk still saves earlier changes");
@@ -1474,7 +1409,6 @@ pub fn ensure_dir(path: &str) -> Result<()> {
     })
 }
 
-/// Read exactly one bounded file. Never accept a prefix of a larger or damaged file.
 pub(crate) fn read_complete(path: &str, limit: usize) -> Result<Vec<u8>> {
     let (vol, rel) = resolve_esp_borrowed(path)?;
     match queue::newest_state(&full_path(vol, rel)) {
@@ -1493,8 +1427,6 @@ pub fn write_file_safe(path: &str, data: &[u8]) -> Result<String> {
     replace_verified(path, data, MAX_SAFE_WRITE_BYTES)
 }
 
-/// Writes a small file and waits for the disk. The caller has a second file for the time of a power loss, so the
-/// old contents go nowhere. See also [`replace_only_later`].
 pub(crate) fn replace_only(path: &str, data: &[u8]) -> Result<()> {
     if data.len() > MAX_SAFE_WRITE_BYTES {
         return Err("ESP write exceeds size limit");
@@ -1503,8 +1435,6 @@ pub(crate) fn replace_only(path: &str, data: &[u8]) -> Result<()> {
     change(async { vol.replace_only(&mut Io::new(vol, true)?, rel, data).await })
 }
 
-/// Internal copy-on-write path for a caller that keeps its own previous generation.
-/// The public rescue API retains the smaller file limit and automatic backups.
 pub(crate) fn replace_verified(path: &str, data: &[u8], limit: usize) -> Result<String> {
     if data.len() > limit || data.len() > u32::MAX as usize {
         return Err("ESP write exceeds size limit");
@@ -1516,15 +1446,11 @@ pub(crate) fn replace_verified(path: &str, data: &[u8], limit: usize) -> Result<
     Ok(receipt)
 }
 
-/// Durably removes a single file on a mounted FAT32 volume if present.
-/// Succeeds silently when the file is already absent.
 pub(crate) fn remove_file_sync(path: &str) -> Result<()> {
     let (vol, rel) = resolve_esp_borrowed(path)?;
     change(async { vol.remove_file(&mut Io::new(vol, true)?, rel).await })
 }
 
-/// Durably replaces or creates a file (creating missing parent folders) without creating a `.BAK`
-/// sibling, using crash-safe copy-on-write cluster allocation and readback verification.
 pub(crate) fn write_blob_file(path: &str, data: &[u8], limit: usize) -> Result<()> {
     if data.len() > limit || data.len() > u32::MAX as usize {
         return Err("ESP write exceeds size limit");

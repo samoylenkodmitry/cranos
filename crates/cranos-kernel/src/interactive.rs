@@ -5,7 +5,6 @@ use crate::{
     app_window::{AppWindow, first_place},
     build_service, cpu, elf_loader, sandbox,
 };
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::application::{Content, Package, Session};
 use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
@@ -15,19 +14,23 @@ use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
 use cranos_runtime::kernel_services_hotpath::{
     InteractiveAppReportView, write_interactive_app_report_into,
 };
+use cranos_runtime::kernel_ui_registry_launcher_hotpath::{
+    StackOrSpillList, append_debug_str_into,
+};
 use cranos_runtime::lifecycle::{Command, Lifecycle};
 use cranos_runtime::saved_apps::{Disk, ELF_MAX, Image, Journal, Rollback, SLOTS};
 use cranos_shell::controls::{Action, ButtonKind, PushButton, ToggleButton};
 use cranos_shell::theme::{palette, radius, size, space, text};
 use cranpose::{BasicTextField, TextFieldState, prelude::*, rememberWindowStateAt};
 use std::rc::Rc;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const BUILD: &[u8] = include_bytes!("../../../scripts/build_rust_app.sh");
 
 struct Revision {
     build: u64,
     program: Package,
+    labels: Arc<[String]>,
     bytes: Vec<u8>,
     plan: elf_loader::LoadedElfPlan,
     needs_preview: bool,
@@ -58,7 +61,7 @@ impl Revision {
             .map(|run| run.rax)
             .map_err(|e| {
                 let mut msg = String::with_capacity(32);
-                let _ = write!(msg, "{e:?}");
+                append_debug_str_into(&mut msg, &e);
                 msg
             })
     }
@@ -109,9 +112,11 @@ pub fn restore() {
             let bytes = image.elf.to_vec();
             let plan =
                 elf_loader::parse_and_validate(&bytes).map_err(|_| "invalid app executable")?;
+            let labels = Arc::<[String]>::from(program.labels().to_vec().into_boxed_slice());
             Ok(Revision {
                 build,
                 program,
+                labels,
                 bytes,
                 plan,
                 needs_preview: true,
@@ -477,9 +482,11 @@ pub async fn install(
         return Err("app ELF exceeds 128 KiB".into());
     }
     let plan = elf_loader::parse_and_validate(&bytes)?;
+    let labels = Arc::<[String]>::from(candidate.program.labels().to_vec().into_boxed_slice());
     let mut next = Revision {
         build: id,
         program: candidate.program,
+        labels,
         bytes,
         plan,
         needs_preview: true,
@@ -642,7 +649,7 @@ fn click(surface: u64, control: Control) {
                 && let Some(value) = app.session.input()
                 && Some(value) != input.as_deref()
             {
-                replace = Some((editor, value.to_owned()));
+                replace = Some((editor, String::from(value)));
             }
             result
         }
@@ -728,10 +735,10 @@ pub fn Launcher(revision: u64) {
     if items.is_empty() {
         return;
     }
-    let mut tag = String::with_capacity(32);
     for (handle, name, active) in items {
+        let mut tag = String::with_capacity(28);
         write_app_open_tag_into(&mut tag, handle);
-        ToggleButton(tag.clone(), name, active, move || {
+        ToggleButton(tag, name, active, move || {
             let _ = crate::applications::open(handle);
         });
     }
@@ -743,26 +750,29 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
     if !HAS_VISIBLE.load(Ordering::Acquire) {
         return;
     }
-    let views: Vec<_> = apps()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, app)| {
+    let mut views = StackOrSpillList::<_, SLOTS>::new();
+    {
+        let guard = apps();
+        for (index, app) in guard.iter().enumerate() {
+            let Some(surface) = app.life.status().surface else {
+                continue;
+            };
             let r = &app.current;
-            Some((
-                app.life.status().surface?,
+            views.push((
+                surface,
                 index,
                 app.name.clone(),
                 r.build,
-                Rc::<[String]>::from(r.program.labels().to_vec().into_boxed_slice()),
+                Arc::clone(&r.labels),
                 app.session.view(now(), r.program.metadata()),
                 app.draft.clone(),
                 app.fault,
                 app.saved.is_some(),
                 app.previous.is_some(),
-            ))
-        })
-        .collect();
-    for (surface, index, name, build, labels, view, draft, fault, saved, undo) in views {
+            ));
+        }
+    }
+    views.drain_each(|(surface, index, name, build, labels, view, draft, fault, saved, undo)| {
         cranpose::key(0x5255_5354_0000_0000u64 ^ surface, move || {
             let height = if matches!(view.content, Content::Input(_)) {
                 308.0
@@ -833,7 +843,7 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                 },
                 move || {
                     let (editor, display) = (editor.clone(), display.clone());
-                    let (count, labels) = (count.clone(), Rc::clone(&labels));
+                    let (count, labels) = (count.clone(), Arc::clone(&labels));
                     Column(
                         Modifier::empty().fill_max_size().padding(space::L),
                         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::M)),
@@ -861,14 +871,14 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                                 RowSpec::default().horizontal_arrangement(LinearArrangement::SpaceBetween),
                                 move || {
                                     Text(
-                                        status.to_owned(),
+                                        String::from(status),
                                         Modifier::empty(),
                                         text(if active { p.green } else { p.label_secondary }, size::BODY),
                                     );
                                     Text(count.clone(), Modifier::empty(), text(p.label, size::BODY));
                                 },
                             );
-                            let labels = Rc::clone(&labels);
+                            let labels = Arc::clone(&labels);
                             let editor = editor.clone();
                             Row(
                                 Modifier::empty().fill_max_width(),
@@ -889,5 +899,5 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                 },
             );
         });
-    }
+    });
 }

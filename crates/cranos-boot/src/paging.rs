@@ -3,7 +3,9 @@ use core::arch::x86_64::__cpuid;
 use cranos_boot_info::{KERNEL_STACK_PAGES, KERNEL_STACK_TOP};
 
 use crate::elf::LoadedKernel;
-use crate::uefi::{ALLOCATE_ANY_PAGES, ALLOCATE_MAX_ADDRESS, BootServices, EFI_LOADER_DATA, EFI_SUCCESS};
+use crate::uefi::{
+    ALLOCATE_ANY_PAGES, ALLOCATE_MAX_ADDRESS, BootServices, EFI_LOADER_DATA, EFI_SUCCESS,
+};
 
 const PRESENT: u64 = 1 << 0;
 const WRITABLE: u64 = 1 << 1;
@@ -22,29 +24,64 @@ fn alloc_low_pages(bs: &BootServices, pages: usize) -> Result<u64, &'static str>
     Ok(addr)
 }
 
-fn alloc_zero_page(bs: &BootServices) -> Result<u64, &'static str> {
-    let addr = alloc_low_pages(bs, 1)?;
-    unsafe {
-        core::ptr::write_bytes(addr as *mut u8, 0, 4096);
+struct PageTablePool<'a> {
+    bs: &'a BootServices,
+    next: u64,
+    remaining: usize,
+}
+
+impl<'a> PageTablePool<'a> {
+    fn new(bs: &'a BootServices, pages: usize) -> Result<Self, &'static str> {
+        let base = alloc_low_pages(bs, pages)?;
+        Ok(Self {
+            bs,
+            next: base,
+            remaining: pages,
+        })
     }
-    Ok(addr)
+
+    fn alloc_raw(&mut self) -> Result<u64, &'static str> {
+        if self.remaining > 0 {
+            let addr = self.next;
+            self.next += 4096;
+            self.remaining -= 1;
+            return Ok(addr);
+        }
+        alloc_low_pages(self.bs, 1)
+    }
+
+    fn alloc_zero(&mut self) -> Result<u64, &'static str> {
+        let addr = self.alloc_raw()?;
+        unsafe {
+            core::ptr::write_bytes(addr as *mut u8, 0, 4096);
+        }
+        Ok(addr)
+    }
 }
 
 unsafe fn table_mut(phys: u64) -> &'static mut [u64; 512] {
     unsafe { &mut *(phys as *mut [u64; 512]) }
 }
 
-fn ensure_table(bs: &BootServices, entry: &mut u64) -> Result<u64, &'static str> {
+fn ensure_table(
+    pool: &mut PageTablePool<'_>,
+    entry: &mut u64,
+    zero_new: bool,
+) -> Result<u64, &'static str> {
     if (*entry & PRESENT) != 0 && (*entry & HUGE) == 0 {
         return Ok(*entry & ADDR_MASK);
     }
-    let next = alloc_zero_page(bs)?;
+    let next = if zero_new {
+        pool.alloc_zero()?
+    } else {
+        pool.alloc_raw()?
+    };
     *entry = next | PRESENT | WRITABLE;
     Ok(next)
 }
 
 fn map_contiguous_4k(
-    bs: &BootServices,
+    pool: &mut PageTablePool<'_>,
     pml4: u64,
     virt_base: u64,
     phys_base: u64,
@@ -59,12 +96,14 @@ fn map_contiguous_4k(
         let i3 = ((virt >> 30) & 0x1FF) as usize;
         let i2 = ((virt >> 21) & 0x1FF) as usize;
         let i1_start = ((virt >> 12) & 0x1FF) as usize;
-
-        let pdpt = ensure_table(bs, unsafe { &mut table_mut(pml4)[i4] })?;
-        let pd = ensure_table(bs, unsafe { &mut table_mut(pdpt)[i3] })?;
-        let pt = ensure_table(bs, unsafe { &mut table_mut(pd)[i2] })?;
-        let pt_tbl = unsafe { table_mut(pt) };
         let chunk = (pages - page).min((512 - i1_start) as u64) as usize;
+
+        let pdpt = ensure_table(pool, unsafe { &mut table_mut(pml4)[i4] }, true)?;
+        let pd = ensure_table(pool, unsafe { &mut table_mut(pdpt)[i3] }, true)?;
+        // When filling an entire brand-new 2 MiB PT slice (all 512 entries), skip dead zero-fill.
+        let zero_pt = !(i1_start == 0 && chunk == 512);
+        let pt = ensure_table(pool, unsafe { &mut table_mut(pd)[i2] }, zero_pt)?;
+        let pt_tbl = unsafe { table_mut(pt) };
         for (step, slot) in pt_tbl[i1_start..i1_start + chunk].iter_mut().enumerate() {
             *slot = ((phys + (step as u64) * 4096) & ADDR_MASK) | flags;
         }
@@ -92,16 +131,32 @@ pub fn build_page_tables(
     kernel: &LoadedKernel,
     max_phys_addr: u64,
 ) -> Result<BuiltPageTables, &'static str> {
-    let pml4 = alloc_zero_page(bs)?;
     let has_1gib = cpu_supports_1gib_pages();
+    let map_gib_usize = if has_1gib {
+        0
+    } else {
+        (max_phys_addr
+            .max(64 * 1024 * 1024 * 1024)
+            .saturating_add((1 << 30) - 1)
+            >> 30)
+            .min(128) as usize
+    };
+    let kernel_pages = kernel.size / 4096;
+    let kernel_pts = (kernel_pages as usize).div_ceil(512) + 2;
+    let stack_pts = (KERNEL_STACK_PAGES as usize).div_ceil(512) + 2;
+    // Batch PML4 + identity PDPT/PDs + higher-half PDPT/PD/PTs into one < 4 GiB UEFI allocation.
+    let pool_pages = 2 + map_gib_usize + kernel_pts + stack_pts + 8;
+    let mut pool = PageTablePool::new(bs, pool_pages)?;
+
+    let pml4 = pool.alloc_zero()?;
 
     // Identity-map physical address space: when 1 GiB pages are available, map
     // the full 512 GiB slot 0 (costs just one 4 KiB PDPT page!) so high 64-bit
     // PCIe MMIO BARs (e.g. xHCI at 0x70_0000_0000) are always reachable.
     let id_pdpt = if has_1gib {
-        alloc_low_pages(bs, 1)?
+        pool.alloc_raw()?
     } else {
-        alloc_zero_page(bs)?
+        pool.alloc_zero()?
     };
     unsafe {
         table_mut(pml4)[0] = id_pdpt | PRESENT | WRITABLE;
@@ -113,16 +168,9 @@ pub fn build_page_tables(
             *slot = ((g as u64) << 30) | PRESENT | WRITABLE | HUGE;
         }
     } else {
-        let map_gib = (max_phys_addr
-            .max(64 * 1024 * 1024 * 1024)
-            .saturating_add((1 << 30) - 1)
-            >> 30)
-            .min(128);
-        let map_gib_usize = map_gib as usize;
-        let pd_base = alloc_low_pages(bs, map_gib_usize)?;
         let id_pdpt_tbl = unsafe { table_mut(id_pdpt) };
         for (g, pdpt_slot) in id_pdpt_tbl[..map_gib_usize].iter_mut().enumerate() {
-            let pd = pd_base + (g as u64) * 4096;
+            let pd = pool.alloc_raw()?;
             *pdpt_slot = pd | PRESENT | WRITABLE;
             let pd_tbl = unsafe { table_mut(pd) };
             let gib_base = (g as u64) << 30;
@@ -134,11 +182,11 @@ pub fn build_page_tables(
 
     // Map higher-half kernel image at 4 KiB granularity (walking PD/PT once per 2 MiB slice).
     map_contiguous_4k(
-        bs,
+        &mut pool,
         pml4,
         kernel.virt_base,
         kernel.phys_base,
-        kernel.size / 4096,
+        kernel_pages,
         PRESENT | WRITABLE,
     )?;
 
@@ -155,11 +203,15 @@ pub fn build_page_tables(
         return Err("failed to allocate kernel stack");
     }
     unsafe {
-        core::ptr::write_bytes(stack_phys as *mut u8, 0, (KERNEL_STACK_PAGES * 4096) as usize);
+        core::ptr::write_bytes(
+            stack_phys as *mut u8,
+            0,
+            (KERNEL_STACK_PAGES * 4096) as usize,
+        );
     }
     let stack_bottom = KERNEL_STACK_TOP - KERNEL_STACK_PAGES * 4096;
     map_contiguous_4k(
-        bs,
+        &mut pool,
         pml4,
         stack_bottom,
         stack_phys,

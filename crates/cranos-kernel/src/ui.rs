@@ -20,7 +20,7 @@ use cranpose_foundation::PointerButton;
 
 use crate::desktop::{
     ALL_APPS, APP_COUNT, AppId, DOCK_AREA_H, DesktopState, EditorUiState,
-    InputTarget, KiwixUiState, LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState,
+    InputTarget, KiwixUiState, LayoutMode, TOP_BAR_H, TerminalUiState, WebUiState, WinRect,
 };
 
 use cranos_runtime::text_edit::{History, TextEdit};
@@ -49,7 +49,7 @@ pub struct ModelLoadProgress {
     pub stage: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SystemSummary {
     pub cpu_brand: String,
     pub logical_cores: usize,
@@ -723,11 +723,184 @@ impl PartialEq for UiHandle {
     }
 }
 
+fn empty_audio_snapshot() -> crate::audio::AudioUiSnapshot {
+    crate::audio::AudioUiSnapshot {
+        cfg: cranos_runtime::audio::AudioConfig::default_const(),
+        hda_ready: false,
+        hda_summary: String::new(),
+        headset_connected: false,
+        speakers_active: false,
+        headset_active: false,
+        out_peak_pct: 0,
+        mic_peak_pct: 0,
+        mic_packets: 0,
+        mic_buffered_bytes: 0,
+        underruns: 0,
+        causes: cranos_runtime::audio::gaps::Causes::default(),
+        dropped_frames: 0,
+        start_ahead: None,
+        output: "none",
+        output_restarts: 0,
+        active_streams: Vec::new(),
+    }
+}
+
+fn empty_wifi_info() -> crate::wifi::WifiInterfaceInfo {
+    crate::wifi::WifiInterfaceInfo {
+        available: false,
+        airgap_blocked: false,
+        state: "idle",
+        data_port_open: false,
+        mac: [0; 6],
+        fw_version: String::new(),
+        ssid: None,
+        bssid: None,
+        channel: 0,
+        freq_mhz: 0,
+        rssi_dbm: 0,
+        security: None,
+        retry_attempts: 0,
+        last_error: None,
+        tx_packets: 0,
+        rx_packets: 0,
+        tx_errors: 0,
+        rx_ccmp_errors: 0,
+        rx_replays: 0,
+        rx_duplicates: 0,
+        rx_replays_ooo: 0,
+        link_mode: "",
+        channel_width_mhz: 0,
+        link_speed_mbps: 0,
+    }
+}
+
+fn build_system_view_props(
+    sh_b: &UiShared,
+    active_input: InputTarget,
+    cursor: TextEdit,
+) -> crate::system_ui::SystemViewProps {
+    use crate::system_ui::SystemTab;
+    let tab = sh_b.system_tab;
+    let needs_cfg = matches!(
+        tab,
+        SystemTab::General
+            | SystemTab::Appearance
+            | SystemTab::Apps
+            | SystemTab::Storage
+            | SystemTab::Keyboard
+            | SystemTab::Shortcuts
+            | SystemTab::Displays
+    );
+    let needs_storage = tab == SystemTab::Storage;
+    let needs_installer = tab == SystemTab::Installer;
+    let needs_triage = tab == SystemTab::Triage;
+    let needs_network = tab == SystemTab::Network;
+    let needs_audio = tab == SystemTab::Audio;
+    let needs_displays = tab == SystemTab::Displays;
+    let needs_sys = matches!(tab, SystemTab::General | SystemTab::Triage);
+    let needs_hotkeys = matches!(tab, SystemTab::Keyboard | SystemTab::Shortcuts);
+    crate::system_ui::SystemViewProps {
+        tab,
+        cfg: if needs_cfg {
+            crate::system_config::snapshot()
+        } else {
+            cranos_runtime::system_config::SystemConfig::default()
+        },
+        storage: if needs_storage {
+            sh_b.storage_snapshot.clone()
+        } else {
+            crate::system_config::StorageSnapshot::default()
+        },
+        container_editor: if needs_storage {
+            sh_b.container_editor.clone()
+        } else {
+            None
+        },
+        installer_query: if needs_installer {
+            sh_b.installer_query.clone()
+        } else {
+            String::new()
+        },
+        installer: Rc::new(if needs_installer {
+            crate::app_installer::snapshot()
+        } else {
+            crate::app_installer::empty_snapshot()
+        }),
+        report: if needs_triage {
+            sh_b.triage_report.clone()
+        } else {
+            String::new()
+        },
+        memory: if needs_triage {
+            crate::memory_check::report()
+        } else {
+            cranos_runtime::memory_check::Report::default()
+        },
+        has_model: sh_b.sys.has_model,
+        sys: if needs_sys {
+            sh_b.sys.clone()
+        } else {
+            SystemSummary::default()
+        },
+        power_label: if tab == SystemTab::General {
+            sh_b.power_label.clone()
+        } else {
+            String::new()
+        },
+        ring0_unlocked: sh_b.ring0_unlocked,
+        vr_connected: needs_displays && crate::vr_runtime::is_connected(),
+        display_outputs: if needs_displays {
+            sh_b.display_outputs.clone()
+        } else {
+            None
+        },
+        virtual_displays: Rc::clone(&sh_b.virtual_displays),
+        interfaces: if needs_network {
+            crate::net::interface_summaries()
+        } else {
+            Vec::new()
+        },
+        wifi_info: if needs_network {
+            crate::wifi::status_info()
+        } else {
+            empty_wifi_info()
+        },
+        wifi_scans: if needs_network {
+            crate::wifi::scan_results()
+        } else {
+            Vec::new()
+        },
+        wifi_saved: if needs_network {
+            crate::wifi::saved_profiles()
+        } else {
+            Vec::new()
+        },
+        wifi_ui: if needs_network {
+            sh_b.wifi.redacted_snapshot()
+        } else {
+            WifiUiSnapshot::default()
+        },
+        audio: if needs_audio {
+            crate::audio::snapshot()
+        } else {
+            empty_audio_snapshot()
+        },
+        input: (active_input, cursor),
+        hotkey_recording_id: if needs_hotkeys {
+            sh_b.hotkey_recording_id.clone()
+        } else {
+            None
+        },
+    }
+}
+
 #[composable]
 pub fn CranosApp(handle: UiHandle) {
     let shared = handle.0;
     cranos_shell::theme::FollowLook();
     let rev = rememberMutableStateOf(|| 0u64);
+    let rects_scratch =
+        remember(|| Rc::new(RefCell::new(Vec::with_capacity(APP_COUNT)))).with(|r| Rc::clone(r));
     // Unconditional fixed slot order for per-window ScrollStates
     let sc0 = remember(|| ScrollState::new(0.0)).with(|s| *s);
     let sc1 = remember(|| ScrollState::new(0.0)).with(|s| *s);
@@ -783,6 +956,7 @@ pub fn CranosApp(handle: UiHandle) {
             shell_ui::Wallpaper(ws_w, screen_h);
             let shared = Rc::clone(&shared);
             let bar = handle.clone();
+            let rects_col = Rc::clone(&rects_scratch);
             Column(
                 Modifier::empty().fill_max_size(),
                 ColumnSpec::default(),
@@ -792,6 +966,7 @@ pub fn CranosApp(handle: UiHandle) {
                     // Workspace: windows and the launcher
                     let s_ws = Rc::clone(&shared);
                     let s_bg = Rc::clone(&s_ws);
+                    let rects_ws = Rc::clone(&rects_col);
                     Box(
                         Modifier::empty()
                             .fill_max_width()
@@ -825,8 +1000,17 @@ pub fn CranosApp(handle: UiHandle) {
                         move || {
                             // Snapshot lightweight desktop layout metadata once; heavy per-app
                             // payloads are borrowed only for windows that are actually visible.
+                            let mut rects = [(
+                                AppId::Chat,
+                                WinRect {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    w: 0.0,
+                                    h: 0.0,
+                                },
+                            ); APP_COUNT];
                             let (
-                                rects,
+                                rect_count,
                                 focused_app,
                                 floating,
                                 active_input,
@@ -837,8 +1021,15 @@ pub fn CranosApp(handle: UiHandle) {
                                 let s = s_ws.borrow();
                                 let max_flags =
                                     ALL_APPS.map(|id| s.desktop.windows[id.index()].maximized);
+                                let n = {
+                                    let mut buf = rects_ws.borrow_mut();
+                                    s.desktop.visible_rects_into(&mut buf);
+                                    let n = buf.len().min(APP_COUNT);
+                                    rects[..n].copy_from_slice(&buf[..n]);
+                                    n
+                                };
                                 (
-                                    s.desktop.visible_rects(),
+                                    n,
                                     s.desktop.focused(),
                                     s.desktop.layout == LayoutMode::Floating,
                                     s.desktop.active_input,
@@ -848,7 +1039,7 @@ pub fn CranosApp(handle: UiHandle) {
                                 )
                             };
                             let guest_ends = crate::live_window::common_window_ends();
-                            for &(id, rect) in &rects {
+                            for &(id, rect) in &rects[..rect_count] {
                                 if id == AppId::Guest && guest_ends {
                                     continue;
                                 }
@@ -1106,45 +1297,11 @@ pub fn CranosApp(handle: UiHandle) {
                                             move || {
                                                 let props = {
                                                     let sh_b = sh.borrow();
-                                                    crate::system_ui::SystemViewProps {
-                                                        tab: sh_b.system_tab,
-                                                        cfg: crate::system_config::snapshot(),
-                                                        storage: sh_b.storage_snapshot.clone(),
-                                                        container_editor: sh_b
-                                                            .container_editor
-                                                            .clone(),
-                                                        installer_query: sh_b
-                                                            .installer_query
-                                                            .clone(),
-                                                        installer: Rc::new(
-                                                            crate::app_installer::snapshot(),
-                                                        ),
-                                                        report: sh_b.triage_report.clone(),
-                                                        memory: crate::memory_check::report(),
-                                                        has_model: sh_b.sys.has_model,
-                                                        sys: sh_b.sys.clone(),
-                                                        power_label: sh_b.power_label.clone(),
-                                                        ring0_unlocked: sh_b.ring0_unlocked,
-                                                        vr_connected:
-                                                            crate::vr_runtime::is_connected(),
-                                                        display_outputs: sh_b
-                                                            .display_outputs
-                                                            .clone(),
-                                                        virtual_displays: Rc::clone(
-                                                            &sh_b.virtual_displays,
-                                                        ),
-                                                        interfaces:
-                                                            crate::net::interface_summaries(),
-                                                        wifi_info: crate::wifi::status_info(),
-                                                        wifi_scans: crate::wifi::scan_results(),
-                                                        wifi_saved: crate::wifi::saved_profiles(),
-                                                        wifi_ui: sh_b.wifi.redacted_snapshot(),
-                                                        audio: crate::audio::snapshot(),
-                                                        input: (active_input, cursor),
-                                                        hotkey_recording_id: sh_b
-                                                            .hotkey_recording_id
-                                                            .clone(),
-                                                    }
+                                                    build_system_view_props(
+                                                        &sh_b,
+                                                        active_input,
+                                                        cursor,
+                                                    )
                                                 };
                                                 crate::system_ui::SystemWindowView(
                                                     props,

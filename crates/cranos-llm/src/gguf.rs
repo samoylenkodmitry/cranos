@@ -773,41 +773,70 @@ impl<'a> GgufFile<'a> {
         self.tensor_bytes_raw(&buf[..end])
     }
 
-    /// Looks up KV `"{arch}.{suffix}"` as `u64` using a stack buffer with zero heap allocations.
     #[inline]
-    pub fn get_arch_u64(&self, arch: &str, suffix: &str) -> Option<u64> {
+    fn get_arch_value(&self, arch: &str, suffix: &str) -> Option<&GgufValue<'a>> {
         let a = arch.as_bytes();
         let s = suffix.as_bytes();
         let total = a.len().checked_add(1)?.checked_add(s.len())?;
-        if total > 96 {
+        if total > 128 {
             return None;
         }
-        let mut buf = [0u8; 96];
+        let mut buf = [0u8; 128];
         buf[..a.len()].copy_from_slice(a);
         buf[a.len()] = b'.';
         buf[a.len() + 1..total].copy_from_slice(s);
-        self.kv.get_bytes(&buf[..total]).and_then(GgufValue::as_u64)
+        self.kv.get_bytes(&buf[..total])
+    }
+
+    /// Looks up KV `"{arch}.{suffix}"` as `u64` using a stack buffer with zero heap allocations.
+    #[inline]
+    pub fn get_arch_u64(&self, arch: &str, suffix: &str) -> Option<u64> {
+        self.get_arch_value(arch, suffix)
+            .and_then(GgufValue::as_u64)
     }
 
     /// Looks up KV `"{arch}.{suffix}"` as `f32` using a stack buffer with zero heap allocations.
     #[inline]
     pub fn get_arch_f32(&self, arch: &str, suffix: &str) -> Option<f32> {
-        let a = arch.as_bytes();
-        let s = suffix.as_bytes();
-        let total = a.len().checked_add(1)?.checked_add(s.len())?;
-        if total > 96 {
-            return None;
-        }
-        let mut buf = [0u8; 96];
-        buf[..a.len()].copy_from_slice(a);
-        buf[a.len()] = b'.';
-        buf[a.len() + 1..total].copy_from_slice(s);
-        self.kv.get_bytes(&buf[..total]).and_then(GgufValue::as_f32)
+        self.get_arch_value(arch, suffix)
+            .and_then(GgufValue::as_f32)
     }
 
-    /// Writes a compact JSON summary of this parsed GGUF header into `out` with zero heap allocations.
-    pub fn write_summary_json_into(&self, out: &mut String) {
+    /// Looks up KV `"{arch}.{suffix}"` as `bool` using a stack buffer with zero heap allocations.
+    #[inline]
+    pub fn get_arch_bool(&self, arch: &str, suffix: &str) -> Option<bool> {
+        self.get_arch_value(arch, suffix)
+            .and_then(GgufValue::as_bool)
+    }
+
+    /// Looks up KV `"{arch}.{suffix}"` as a `u32` slice using a stack buffer with zero heap allocations.
+    #[inline]
+    pub fn get_arch_u32_slice(&self, arch: &str, suffix: &str) -> Option<&[u32]> {
+        match self.get_arch_value(arch, suffix)? {
+            GgufValue::U32Array(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Reads `"{arch}.{suffix}"` as a `u32` array (or replicated scalar) into caller-owned `out`.
+    #[inline]
+    pub fn read_arch_u32_or_array_into(
+        &self,
+        arch: &str,
+        suffix: &str,
+        len: usize,
+        out: &mut Vec<u32>,
+    ) -> bool {
         out.clear();
+        let Some(val) = self.get_arch_value(arch, suffix) else {
+            return false;
+        };
+        read_u32_or_array_val_into(val, len, out)
+    }
+
+    /// Appends a compact JSON summary of this parsed GGUF header into `out` without clearing
+    /// existing contents.
+    pub fn append_summary_json_into(&self, out: &mut String) {
         out.push_str("{\"version\":");
         push_u64_dec(out, self.version as u64);
         out.push_str(",\"kv_count\":");
@@ -819,6 +848,12 @@ impl<'a> GgufFile<'a> {
         out.push_str(",\"file_bytes\":");
         push_u64_dec(out, self.data.len() as u64);
         out.push('}');
+    }
+
+    /// Writes a compact JSON summary of this parsed GGUF header into `out` with zero heap allocations.
+    pub fn write_summary_json_into(&self, out: &mut String) {
+        out.clear();
+        self.append_summary_json_into(out);
     }
 
     #[inline]
@@ -904,23 +939,7 @@ impl<'a> GgufFile<'a> {
         let Some(val) = self.kv.get(key) else {
             return false;
         };
-        match val {
-            GgufValue::U32Array(v) => {
-                out.extend_from_slice(v);
-                true
-            }
-            GgufValue::I32Array(v) => {
-                out.extend(v.iter().map(|&x| x as u32));
-                true
-            }
-            other => match other.as_u64() {
-                Some(x) => {
-                    out.resize(len, x as u32);
-                    true
-                }
-                None => false,
-            },
-        }
+        read_u32_or_array_val_into(val, len, out)
     }
 
     /// Writes a `u64` array from integer array metadata into `out`, reusing capacity.
@@ -987,5 +1006,26 @@ impl<'a> GgufFile<'a> {
     pub fn get_bool_array(&self, key: &str) -> Option<Vec<bool>> {
         let mut out = Vec::new();
         self.read_bool_array_into(key, &mut out).then_some(out)
+    }
+}
+
+#[inline]
+fn read_u32_or_array_val_into(val: &GgufValue<'_>, len: usize, out: &mut Vec<u32>) -> bool {
+    match val {
+        GgufValue::U32Array(v) => {
+            out.extend_from_slice(v);
+            true
+        }
+        GgufValue::I32Array(v) => {
+            out.extend(v.iter().map(|&x| x as u32));
+            true
+        }
+        other => match other.as_u64() {
+            Some(x) => {
+                out.resize(len, x as u32);
+                true
+            }
+            None => false,
+        },
     }
 }

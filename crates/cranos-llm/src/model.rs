@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use crate::gguf::{GgmlType, GgufFile, TensorInfo};
 use crate::inkling2::{Inkling2Model, Inkling2State, LogitsMode, LoopCdMode};
 use crate::math::{
-    add_in_place, apply_rope_in_place, exp_sub_sum_in_place, f32_exp, f32_sqrt, f64_pow,
-    f64_sin_cos, rms_norm_in_place, rms_norm_slice, scale_in_place, silu_mul_in_place,
+    add_in_place, apply_rope_in_place, build_rope_tables_recurrence, exp_sub_sum_in_place, f32_exp,
+    f32_sqrt, rms_norm_in_place, rms_norm_slice, scale_in_place, silu_mul_in_place,
 };
 use crate::quant::{
     QuantInput, SimdCaps, axpy_f16_vec_group4, dequantize_row, dot_f16_vec_group4,
@@ -768,80 +768,20 @@ impl<'a> Model<'a> {
         }
 
         // Precompute RoPE cos/sin table for positions 0..ctx_len using f64 angle recurrence
-        // re-anchored every 64 positions (64x fewer sincos calls, 0 ULP drift in f32).
+        // re-anchored every 32 positions (zero temporary heap allocations).
         let half = head_dim / 2;
         let rope_elems = ctx_len
             .checked_mul(half)
             .ok_or("RoPE table size overflow")?;
         let mut rope_cos = vec![0.0f32; rope_elems];
         let mut rope_sin = vec![0.0f32; rope_elems];
-        let mut inv_stack = [0.0f64; 128];
-        let mut step_c_stack = [1.0f64; 128];
-        let mut step_s_stack = [0.0f64; 128];
-        let mut cur_c_stack = [1.0f64; 128];
-        let mut cur_s_stack = [0.0f64; 128];
-        let (mut inv_heap, mut step_c_heap, mut step_s_heap, mut cur_c_heap, mut cur_s_heap) =
-            if half > inv_stack.len() {
-                (
-                    vec![0.0f64; half],
-                    vec![1.0f64; half],
-                    vec![0.0f64; half],
-                    vec![1.0f64; half],
-                    vec![0.0f64; half],
-                )
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            };
-        let (inv_freq, step_c, step_s, cur_c, cur_s) = if half <= inv_stack.len() {
-            (
-                &mut inv_stack[..half],
-                &mut step_c_stack[..half],
-                &mut step_s_stack[..half],
-                &mut cur_c_stack[..half],
-                &mut cur_s_stack[..half],
-            )
-        } else {
-            (
-                &mut inv_heap[..half],
-                &mut step_c_heap[..half],
-                &mut step_s_heap[..half],
-                &mut cur_c_heap[..half],
-                &mut cur_s_heap[..half],
-            )
-        };
-        for i in 0..half {
-            let inv = 1.0 / f64_pow(rope_freq_base as f64, (2 * i) as f64 / (head_dim as f64));
-            inv_freq[i] = inv;
-            let (ss, sc) = f64_sin_cos(inv);
-            step_s[i] = ss;
-            step_c[i] = sc;
-        }
-        for pos in 0..ctx_len {
-            let row = pos * half;
-            let cos_row = &mut rope_cos[row..row + half];
-            let sin_row = &mut rope_sin[row..row + half];
-            if (pos & 63) == 0 {
-                let p = pos as f64;
-                for i in 0..half {
-                    let (s, c) = f64_sin_cos(p * inv_freq[i]);
-                    cur_s[i] = s;
-                    cur_c[i] = c;
-                    sin_row[i] = s as f32;
-                    cos_row[i] = c as f32;
-                }
-            } else {
-                for i in 0..half {
-                    let c = cur_c[i];
-                    let s = cur_s[i];
-                    let nc = c * step_c[i] - s * step_s[i];
-                    let ns = s * step_c[i] + c * step_s[i];
-                    cur_c[i] = nc;
-                    cur_s[i] = ns;
-                    cos_row[i] = nc as f32;
-                    sin_row[i] = ns as f32;
-                }
-            }
-        }
+        build_rope_tables_recurrence(
+            &mut rope_cos,
+            &mut rope_sin,
+            ctx_len,
+            head_dim,
+            rope_freq_base,
+        );
 
         Ok(Self {
             config: ModelConfig {
@@ -2349,13 +2289,44 @@ impl Sampler {
         };
 
         if !self.temperature.is_finite() || self.temperature <= 0.01 || self.top_k <= 1 {
+            // Fast path: finite `repeat_penalty > 1.0` never increases any finite logit, so if
+            // the raw argmax is not penalized, no penalized token can beat it.
+            if pen.is_finite() {
+                let arg = argmax_logits(logits);
+                if lookup_pen(arg as usize).is_none() {
+                    return arg;
+                }
+            }
             let mut best_idx = 0usize;
             let mut best_val = f32::NEG_INFINITY;
-            for (i, &raw) in logits.iter().enumerate() {
-                let v = lookup_pen(i).unwrap_or(raw);
-                if v > best_val {
-                    best_val = v;
-                    best_idx = i;
+            let (chunks, rem) = logits.as_chunks::<8>();
+            let mut base = 0usize;
+            for c in chunks {
+                let m01 = c[0].max(c[1]);
+                let m23 = c[2].max(c[3]);
+                let m45 = c[4].max(c[5]);
+                let m67 = c[6].max(c[7]);
+                let cmax = m01.max(m23).max(m45.max(m67));
+                if cmax > best_val {
+                    for (lane, &raw) in c.iter().enumerate() {
+                        if raw > best_val {
+                            let v = lookup_pen(base + lane).unwrap_or(raw);
+                            if v > best_val {
+                                best_val = v;
+                                best_idx = base + lane;
+                            }
+                        }
+                    }
+                }
+                base += 8;
+            }
+            for (lane, &raw) in rem.iter().enumerate() {
+                if raw > best_val {
+                    let v = lookup_pen(base + lane).unwrap_or(raw);
+                    if v > best_val {
+                        best_val = v;
+                        best_idx = base + lane;
+                    }
                 }
             }
             return best_idx as u32;
@@ -2374,12 +2345,36 @@ impl Sampler {
             sift_down_min_heap(heap, start_i);
         }
         let mut thresh = heap[0].1;
-        for (i, &raw) in logits.iter().enumerate().skip(k) {
-            let v = lookup_pen(i).unwrap_or(raw);
-            if v > thresh {
-                heap[0] = (i, v);
-                sift_down_min_heap(heap, 0);
-                thresh = heap[0].1;
+        let (chunks, rem) = logits[k..].as_chunks::<8>();
+        let mut base = k;
+        for c in chunks {
+            let m01 = c[0].max(c[1]);
+            let m23 = c[2].max(c[3]);
+            let m45 = c[4].max(c[5]);
+            let m67 = c[6].max(c[7]);
+            let cmax = m01.max(m23).max(m45.max(m67));
+            if cmax > thresh {
+                for (lane, &raw) in c.iter().enumerate() {
+                    if raw > thresh {
+                        let v = lookup_pen(base + lane).unwrap_or(raw);
+                        if v > thresh {
+                            heap[0] = (base + lane, v);
+                            sift_down_min_heap(heap, 0);
+                            thresh = heap[0].1;
+                        }
+                    }
+                }
+            }
+            base += 8;
+        }
+        for (lane, &raw) in rem.iter().enumerate() {
+            if raw > thresh {
+                let v = lookup_pen(base + lane).unwrap_or(raw);
+                if v > thresh {
+                    heap[0] = (base + lane, v);
+                    sift_down_min_heap(heap, 0);
+                    thresh = heap[0].1;
+                }
             }
         }
         self.finish_top_p_sample(&mut top[..k])
@@ -2545,5 +2540,295 @@ fn sift_down_min_heap(heap: &mut [(usize, f32)], mut idx: usize) {
         }
         heap.swap(idx, smallest);
         idx = smallest;
+    }
+}
+
+// Computes `out[t * out_stride + r] = dot(wf[r], x_buf[t * x_stride..])` for
+// `r in row_start..row_end` and `t in 0..b` using 2-row x 4-token / 4-row x 2-token blocking.
+//
+// Safety:
+// - `wf.len()` must be at least `row_end * cols`.
+// - `x_buf.len()` must be at least `(b - 1) * x_stride + cols` when `b > 0`.
+// - `out_ptr.add(t * out_stride + r)` must be valid, writable, and uniquely owned by this call.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn matmul_f32_batch_ptr(
+    wf: &[f32],
+    cols: usize,
+    row_start: usize,
+    row_end: usize,
+    x_buf: &[f32],
+    x_stride: usize,
+    b: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+) {
+    if b == 0 || row_start >= row_end || cols == 0 {
+        return;
+    }
+    let mut t_base = 0usize;
+    while t_base + 4 <= b {
+        let x0 = &x_buf[t_base * x_stride..t_base * x_stride + cols];
+        let x1 = &x_buf[(t_base + 1) * x_stride..(t_base + 1) * x_stride + cols];
+        let x2 = &x_buf[(t_base + 2) * x_stride..(t_base + 2) * x_stride + cols];
+        let x3 = &x_buf[(t_base + 3) * x_stride..(t_base + 3) * x_stride + cols];
+        let (x0c, x0r) = x0.as_chunks::<4>();
+        let (x1c, x1r) = x1.as_chunks::<4>();
+        let (x2c, x2r) = x2.as_chunks::<4>();
+        let (x3c, x3r) = x3.as_chunks::<4>();
+
+        let mut r = row_start;
+        while r + 2 <= row_end {
+            let w0 = &wf[r * cols..(r + 1) * cols];
+            let w1 = &wf[(r + 1) * cols..(r + 2) * cols];
+            let (w0c, w0r) = w0.as_chunks::<4>();
+            let (w1c, w1r) = w1.as_chunks::<4>();
+            let (mut a00, mut a01, mut a02, mut a03) =
+                ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+            let (mut a10, mut a11, mut a12, mut a13) =
+                ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+            for (((((p0, p1), q0), q1), q2), q3) in
+                w0c.iter().zip(w1c).zip(x0c).zip(x1c).zip(x2c).zip(x3c)
+            {
+                for j in 0..4 {
+                    let v0 = p0[j];
+                    let v1 = p1[j];
+                    let u0 = q0[j];
+                    let u1 = q1[j];
+                    let u2 = q2[j];
+                    let u3 = q3[j];
+                    a00[j] += v0 * u0;
+                    a01[j] += v0 * u1;
+                    a02[j] += v0 * u2;
+                    a03[j] += v0 * u3;
+                    a10[j] += v1 * u0;
+                    a11[j] += v1 * u1;
+                    a12[j] += v1 * u2;
+                    a13[j] += v1 * u3;
+                }
+            }
+            let mut s00 = (a00[0] + a00[1]) + (a00[2] + a00[3]);
+            let mut s01 = (a01[0] + a01[1]) + (a01[2] + a01[3]);
+            let mut s02 = (a02[0] + a02[1]) + (a02[2] + a02[3]);
+            let mut s03 = (a03[0] + a03[1]) + (a03[2] + a03[3]);
+            let mut s10 = (a10[0] + a10[1]) + (a10[2] + a10[3]);
+            let mut s11 = (a11[0] + a11[1]) + (a11[2] + a11[3]);
+            let mut s12 = (a12[0] + a12[1]) + (a12[2] + a12[3]);
+            let mut s13 = (a13[0] + a13[1]) + (a13[2] + a13[3]);
+            for (((((&v0, &v1), &u0), &u1), &u2), &u3) in
+                w0r.iter().zip(w1r).zip(x0r).zip(x1r).zip(x2r).zip(x3r)
+            {
+                s00 += v0 * u0;
+                s01 += v0 * u1;
+                s02 += v0 * u2;
+                s03 += v0 * u3;
+                s10 += v1 * u0;
+                s11 += v1 * u1;
+                s12 += v1 * u2;
+                s13 += v1 * u3;
+            }
+            unsafe {
+                *out_ptr.add(t_base * out_stride + r) = s00;
+                *out_ptr.add((t_base + 1) * out_stride + r) = s01;
+                *out_ptr.add((t_base + 2) * out_stride + r) = s02;
+                *out_ptr.add((t_base + 3) * out_stride + r) = s03;
+                *out_ptr.add(t_base * out_stride + r + 1) = s10;
+                *out_ptr.add((t_base + 1) * out_stride + r + 1) = s11;
+                *out_ptr.add((t_base + 2) * out_stride + r + 1) = s12;
+                *out_ptr.add((t_base + 3) * out_stride + r + 1) = s13;
+            }
+            r += 2;
+        }
+        if r < row_end {
+            let w0 = &wf[r * cols..(r + 1) * cols];
+            let (w0c, w0r) = w0.as_chunks::<4>();
+            let (mut a0, mut a1, mut a2, mut a3) =
+                ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+            for ((((p0, q0), q1), q2), q3) in w0c.iter().zip(x0c).zip(x1c).zip(x2c).zip(x3c) {
+                for j in 0..4 {
+                    let v0 = p0[j];
+                    a0[j] += v0 * q0[j];
+                    a1[j] += v0 * q1[j];
+                    a2[j] += v0 * q2[j];
+                    a3[j] += v0 * q3[j];
+                }
+            }
+            let mut s0 = (a0[0] + a0[1]) + (a0[2] + a0[3]);
+            let mut s1 = (a1[0] + a1[1]) + (a1[2] + a1[3]);
+            let mut s2 = (a2[0] + a2[1]) + (a2[2] + a2[3]);
+            let mut s3 = (a3[0] + a3[1]) + (a3[2] + a3[3]);
+            for ((((&v0, &u0), &u1), &u2), &u3) in w0r.iter().zip(x0r).zip(x1r).zip(x2r).zip(x3r) {
+                s0 += v0 * u0;
+                s1 += v0 * u1;
+                s2 += v0 * u2;
+                s3 += v0 * u3;
+            }
+            unsafe {
+                *out_ptr.add(t_base * out_stride + r) = s0;
+                *out_ptr.add((t_base + 1) * out_stride + r) = s1;
+                *out_ptr.add((t_base + 2) * out_stride + r) = s2;
+                *out_ptr.add((t_base + 3) * out_stride + r) = s3;
+            }
+        }
+        t_base += 4;
+    }
+
+    let rem_t = b - t_base;
+    if rem_t >= 2 {
+        let x0 = &x_buf[t_base * x_stride..t_base * x_stride + cols];
+        let x1 = &x_buf[(t_base + 1) * x_stride..(t_base + 1) * x_stride + cols];
+        let (x0c, x0r) = x0.as_chunks::<4>();
+        let (x1c, x1r) = x1.as_chunks::<4>();
+        let mut r = row_start;
+        while r + 4 <= row_end {
+            let w0 = &wf[r * cols..(r + 1) * cols];
+            let w1 = &wf[(r + 1) * cols..(r + 2) * cols];
+            let w2 = &wf[(r + 2) * cols..(r + 3) * cols];
+            let w3 = &wf[(r + 3) * cols..(r + 4) * cols];
+            let (mut a00, mut a10, mut a20, mut a30) =
+                ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+            let (mut a01, mut a11, mut a21, mut a31) =
+                ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+            let (w0c, w0r) = w0.as_chunks::<4>();
+            let (w1c, w1r) = w1.as_chunks::<4>();
+            let (w2c, w2r) = w2.as_chunks::<4>();
+            let (w3c, w3r) = w3.as_chunks::<4>();
+            for (((((p0, p1), p2), p3), q0), q1) in
+                w0c.iter().zip(w1c).zip(w2c).zip(w3c).zip(x0c).zip(x1c)
+            {
+                for j in 0..4 {
+                    let u0 = q0[j];
+                    let u1 = q1[j];
+                    let v0 = p0[j];
+                    let v1 = p1[j];
+                    let v2 = p2[j];
+                    let v3 = p3[j];
+                    a00[j] += v0 * u0;
+                    a01[j] += v0 * u1;
+                    a10[j] += v1 * u0;
+                    a11[j] += v1 * u1;
+                    a20[j] += v2 * u0;
+                    a21[j] += v2 * u1;
+                    a30[j] += v3 * u0;
+                    a31[j] += v3 * u1;
+                }
+            }
+            let mut s00 = (a00[0] + a00[1]) + (a00[2] + a00[3]);
+            let mut s01 = (a01[0] + a01[1]) + (a01[2] + a01[3]);
+            let mut s10 = (a10[0] + a10[1]) + (a10[2] + a10[3]);
+            let mut s11 = (a11[0] + a11[1]) + (a11[2] + a11[3]);
+            let mut s20 = (a20[0] + a20[1]) + (a20[2] + a20[3]);
+            let mut s21 = (a21[0] + a21[1]) + (a21[2] + a21[3]);
+            let mut s30 = (a30[0] + a30[1]) + (a30[2] + a30[3]);
+            let mut s31 = (a31[0] + a31[1]) + (a31[2] + a31[3]);
+            for (((((&v0, &v1), &v2), &v3), &u0), &u1) in
+                w0r.iter().zip(w1r).zip(w2r).zip(w3r).zip(x0r).zip(x1r)
+            {
+                s00 += v0 * u0;
+                s01 += v0 * u1;
+                s10 += v1 * u0;
+                s11 += v1 * u1;
+                s20 += v2 * u0;
+                s21 += v2 * u1;
+                s30 += v3 * u0;
+                s31 += v3 * u1;
+            }
+            unsafe {
+                *out_ptr.add(t_base * out_stride + r) = s00;
+                *out_ptr.add((t_base + 1) * out_stride + r) = s01;
+                *out_ptr.add(t_base * out_stride + r + 1) = s10;
+                *out_ptr.add((t_base + 1) * out_stride + r + 1) = s11;
+                *out_ptr.add(t_base * out_stride + r + 2) = s20;
+                *out_ptr.add((t_base + 1) * out_stride + r + 2) = s21;
+                *out_ptr.add(t_base * out_stride + r + 3) = s30;
+                *out_ptr.add((t_base + 1) * out_stride + r + 3) = s31;
+            }
+            r += 4;
+        }
+        while r < row_end {
+            let w0 = &wf[r * cols..(r + 1) * cols];
+            let (w0c, w0r) = w0.as_chunks::<4>();
+            let (mut a0, mut a1) = ([0.0f32; 4], [0.0f32; 4]);
+            for ((p0, q0), q1) in w0c.iter().zip(x0c).zip(x1c) {
+                for j in 0..4 {
+                    let v0 = p0[j];
+                    a0[j] += v0 * q0[j];
+                    a1[j] += v0 * q1[j];
+                }
+            }
+            let mut s0 = (a0[0] + a0[1]) + (a0[2] + a0[3]);
+            let mut s1 = (a1[0] + a1[1]) + (a1[2] + a1[3]);
+            for ((&v0, &u0), &u1) in w0r.iter().zip(x0r).zip(x1r) {
+                s0 += v0 * u0;
+                s1 += v0 * u1;
+            }
+            unsafe {
+                *out_ptr.add(t_base * out_stride + r) = s0;
+                *out_ptr.add((t_base + 1) * out_stride + r) = s1;
+            }
+            r += 1;
+        }
+        t_base += 2;
+    }
+
+    if t_base < b {
+        let x0 = &x_buf[t_base * x_stride..t_base * x_stride + cols];
+        let (x0c, x0r) = x0.as_chunks::<4>();
+        let mut r = row_start;
+        while r + 4 <= row_end {
+            let w0 = &wf[r * cols..(r + 1) * cols];
+            let w1 = &wf[(r + 1) * cols..(r + 2) * cols];
+            let w2 = &wf[(r + 2) * cols..(r + 3) * cols];
+            let w3 = &wf[(r + 3) * cols..(r + 4) * cols];
+            let (mut a0, mut a1, mut a2, mut a3) =
+                ([0.0f32; 4], [0.0f32; 4], [0.0f32; 4], [0.0f32; 4]);
+            let (w0c, w0r) = w0.as_chunks::<4>();
+            let (w1c, w1r) = w1.as_chunks::<4>();
+            let (w2c, w2r) = w2.as_chunks::<4>();
+            let (w3c, w3r) = w3.as_chunks::<4>();
+            for ((((p0, p1), p2), p3), q0) in w0c.iter().zip(w1c).zip(w2c).zip(w3c).zip(x0c) {
+                for j in 0..4 {
+                    let u0 = q0[j];
+                    a0[j] += p0[j] * u0;
+                    a1[j] += p1[j] * u0;
+                    a2[j] += p2[j] * u0;
+                    a3[j] += p3[j] * u0;
+                }
+            }
+            let mut s0 = (a0[0] + a0[1]) + (a0[2] + a0[3]);
+            let mut s1 = (a1[0] + a1[1]) + (a1[2] + a1[3]);
+            let mut s2 = (a2[0] + a2[1]) + (a2[2] + a2[3]);
+            let mut s3 = (a3[0] + a3[1]) + (a3[2] + a3[3]);
+            for ((((&v0, &v1), &v2), &v3), &u0) in w0r.iter().zip(w1r).zip(w2r).zip(w3r).zip(x0r) {
+                s0 += v0 * u0;
+                s1 += v1 * u0;
+                s2 += v2 * u0;
+                s3 += v3 * u0;
+            }
+            unsafe {
+                *out_ptr.add(t_base * out_stride + r) = s0;
+                *out_ptr.add(t_base * out_stride + r + 1) = s1;
+                *out_ptr.add(t_base * out_stride + r + 2) = s2;
+                *out_ptr.add(t_base * out_stride + r + 3) = s3;
+            }
+            r += 4;
+        }
+        while r < row_end {
+            let w0 = &wf[r * cols..(r + 1) * cols];
+            let (w0c, w0r) = w0.as_chunks::<4>();
+            let mut a0 = [0.0f32; 4];
+            for (p0, q0) in w0c.iter().zip(x0c) {
+                for j in 0..4 {
+                    a0[j] += p0[j] * q0[j];
+                }
+            }
+            let mut s0 = (a0[0] + a0[1]) + (a0[2] + a0[3]);
+            for (&v0, &u0) in w0r.iter().zip(x0r) {
+                s0 += v0 * u0;
+            }
+            unsafe {
+                *out_ptr.add(t_base * out_stride + r) = s0;
+            }
+            r += 1;
+        }
     }
 }

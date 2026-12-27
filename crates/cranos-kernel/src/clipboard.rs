@@ -20,6 +20,7 @@ use cranos_runtime::clipboard::{
     encode_bundle_into,
 };
 use cranos_runtime::kernel_client_tasks_tray_hotpath::write_clipboard_status_json_iter_into;
+use cranos_runtime::kernel_cranpose_clip_search_hotpath::clipboard_chunk_slice;
 use cranos_runtime::surface::Binding;
 
 use crate::sync::SpinMutex;
@@ -164,7 +165,10 @@ pub fn guest_put_bundle(binding: Binding, raw_wire: &[u8]) -> Result<u64, &'stat
 pub fn guest_poll(binding: Binding) -> Option<(u64, usize)> {
     let mut st = CLIPBOARD.lock();
     let idx = st.slot_index(binding)?;
-    let KernelClipboard { history, containers } = &mut *st;
+    let KernelClipboard {
+        history,
+        containers,
+    } = &mut *st;
     let host_gen = history.current_generation();
     let slot = &mut containers[idx];
     let pending_gen = slot.gate.pending_delivery(host_gen)?;
@@ -193,11 +197,10 @@ pub fn guest_read_chunk(binding: Binding, offset: usize, max_len: usize) -> Opti
         bump_revision();
         return Some(Vec::new());
     }
-    if slot.cached_gen == 0 || offset > slot.cached_wire.len() {
+    if slot.cached_gen == 0 {
         return None;
     }
-    let end = offset.saturating_add(max_len).min(slot.cached_wire.len());
-    Some(slot.cached_wire[offset..end].to_vec())
+    clipboard_chunk_slice(&slot.cached_wire, offset, max_len).map(<[u8]>::to_vec)
 }
 
 /// Sets plain UTF-8 text on CranOS's clipboard (e.g. from native Cranpose `Ctrl+C` or HTTP API).
@@ -221,10 +224,11 @@ pub fn set_host_png(source: &str, png_bytes: Vec<u8>) -> Result<u64, &'static st
         mime: String::from("image/png"),
         data: png_bytes,
     }];
-    let generation = CLIPBOARD
-        .lock()
-        .history
-        .push_offerings(String::from(source), None, now, offerings)?;
+    let generation =
+        CLIPBOARD
+            .lock()
+            .history
+            .push_offerings(String::from(source), None, now, offerings)?;
     bump_revision();
     Ok(generation)
 }
@@ -240,7 +244,10 @@ pub fn current_text() -> Option<String> {
 
 /// Approves the current host clipboard entry for delivery into `binding`. `shown` is the entry
 /// on the screen at the click. Another current entry needs a new click.
-pub fn approve_container(binding: Binding, shown: Option<u64>) -> Result<(u64, String), &'static str> {
+pub fn approve_container(
+    binding: Binding,
+    shown: Option<u64>,
+) -> Result<(u64, String), &'static str> {
     let mut st = CLIPBOARD.lock();
     let host_gen = st.history.current_generation();
     let slot = st.slot_mut(binding).ok_or("Container is not running")?;
@@ -286,7 +293,10 @@ pub fn toggle_container_policy(binding: Binding) -> Option<(ClipboardPolicy, Str
 /// Promotes an older history entry to be the active clipboard entry.
 pub fn select_history(generation: u64) -> Option<u64> {
     let now = crate::cpu::now_nanos();
-    let new_gen = CLIPBOARD.lock().history.select_generation(generation, now)?;
+    let new_gen = CLIPBOARD
+        .lock()
+        .history
+        .select_generation(generation, now)?;
     bump_revision();
     Some(new_gen)
 }
@@ -316,16 +326,6 @@ pub fn clear_history() {
 pub fn ui_snapshot(focused_guest: Option<Binding>) -> ClipboardUiSnapshot {
     let st = CLIPBOARD.lock();
     let current_gen = st.history.current_generation();
-    let (current_preview, current_mimes) = match st.history.current() {
-        Some(e) => {
-            let mut preview = String::with_capacity(40);
-            e.write_preview(36, &mut preview);
-            let mut mimes = String::with_capacity(32);
-            e.write_mime_summary(&mut mimes);
-            (preview, mimes)
-        }
-        None => (String::new(), String::new()),
-    };
     let mut entries = Vec::with_capacity(st.history.entries().len());
     for e in st.history.entries() {
         let mut mime_summary = String::with_capacity(32);
@@ -346,9 +346,24 @@ pub fn ui_snapshot(focused_guest: Option<Binding>) -> ClipboardUiSnapshot {
             has_text: e.primary_text().is_some(),
         });
     }
-    let (focused_binding, focused_label, focused_policy, focused_needs_approval) = focused_guest
-        .and_then(|b| st.slot(b))
-        .map_or_else(
+    let (current_preview, current_mimes) = match st.history.current() {
+        Some(e) => {
+            let mut preview = String::with_capacity(40);
+            e.write_preview(36, &mut preview);
+            let mimes =
+                if let Some(first) = entries.first().filter(|x| x.generation == e.generation) {
+                    first.mime_summary.clone()
+                } else {
+                    let mut mimes = String::with_capacity(32);
+                    e.write_mime_summary(&mut mimes);
+                    mimes
+                };
+            (preview, mimes)
+        }
+        None => (String::new(), String::new()),
+    };
+    let (focused_binding, focused_label, focused_policy, focused_needs_approval) =
+        focused_guest.and_then(|b| st.slot(b)).map_or_else(
             || (None, String::new(), ClipboardPolicy::Manual, false),
             |s| {
                 (

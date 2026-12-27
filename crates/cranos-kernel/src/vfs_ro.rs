@@ -21,6 +21,9 @@ use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     CompactVolName, vfs_ancestor_folder, vfs_checked_read_end, vfs_pack_two_bases,
     vfs_path_buf_capacity, vfs_slice_bounds, vfs_split_parent_name, vfs_stat_reply_flags,
 };
+use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
+    write_vfs_doc_path_into, write_vfs_doc_payload_into, write_vfs_doc_replace_payload_into,
+};
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     write_u64_string_into, write_vfs_grant_path_into, write_vfs_service_path_into,
 };
@@ -36,8 +39,8 @@ use cranos_runtime::vfs_bridge::{
     OP_MKDIR, OP_READ, OP_RENAME, OP_REPLACE, OP_RMDIR, OP_STAT, OP_SYMLINK, OP_TRUNCATE,
     OP_UNLINK, OP_WRITE, REPLACE_KEEP_OLD, STATUS_EACCES, STATUS_EEXIST, STATUS_EIO, STATUS_EISDIR,
     STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_EXDEV, STATUS_OK,
-    ScopedAccess, ScopedVfsTarget, ServicePath, Vfs2Request, VfsDirEntry, VfsStatFs,
-    pack_readdir_page, parse_host_path, resolve_scoped_access, resolve_scoped_access_into,
+    ScopedAccess, ScopedVfsTarget, Vfs2Request, VfsDirEntry, VfsStatFs, pack_readdir_page,
+    parse_host_path, resolve_scoped_access, resolve_scoped_access_into,
     resolve_scoped_rename_into, sanitize_grant_display_name,
 };
 
@@ -78,15 +81,12 @@ struct SessionLease {
     mounts: Vec<ContainerMount>,
     grants: Vec<DynamicGrant>,
     documents: Vec<OpenDocument>,
-    /// The file bridge of this guest came from an earlier CranOS. It cannot save a document.
     old_bridge: bool,
 }
 
-/// A granted file that the guest can change.
 struct OpenDocument {
     grant: u64,
     vol: String,
-    /// The folder of the document in the storage service.
     folder: String,
     rules: Document,
 }
@@ -97,7 +97,6 @@ impl OpenDocument {
         crate::documents::remove(&self.vol, &self.folder, hidden);
     }
 
-    /// A slow volume keeps the files in the list of the document. The list has a limit.
     fn clean(&mut self) {
         if crate::documents::has_room() {
             crate::documents::remove(&self.vol, &self.folder, self.rules.take_waste());
@@ -106,7 +105,6 @@ impl OpenDocument {
 }
 
 impl SessionLease {
-    /// Lets the guest change a granted file, or shows it again when the guest can already do it.
     fn allow_changes(&mut self, grant: u64) {
         if self.old_bridge {
             return;
@@ -123,8 +121,6 @@ impl SessionLease {
         self.documents.push(OpenDocument { grant, vol, folder, rules });
     }
 
-    /// A request that already runs can still change the file. The document stays until the end of this
-    /// request, see [`AfterStep`].
     fn stop_changes(&mut self, grant: u64) {
         if let Some(g) = self.grants.iter_mut().find(|g| g.id == grant) {
             g.writable = false;
@@ -136,7 +132,6 @@ impl SessionLease {
         }
     }
 
-    /// The guest can change this file, or its last change still runs.
     fn changes(&self, grant: u64) -> bool {
         self.documents.iter().any(|d| d.grant == grant)
     }
@@ -179,7 +174,6 @@ fn visit_session_places(
     false
 }
 
-/// Tells if another guest can change this file: through a grant, a folder or its home.
 fn other_writer(sessions: &[SessionLease], id: Binding, target: &HostVfsTarget) -> bool {
     let Some((vol, tail)) = target_vol_and_tail(target) else {
         return false;
@@ -192,9 +186,6 @@ fn other_writer(sessions: &[SessionLease], id: Binding, target: &HostVfsTarget) 
     })
 }
 
-/// The desktop core and the processors of guests take this lock, so its holder reads no disk and waits
-/// for nothing else. Its holder can lock the queue of `documents` and the list of volumes in
-/// `storage_bridge`. Their holders do not take this lock.
 static GRANTS: SpinMutex<Vec<SessionLease>> = SpinMutex::new(Vec::new());
 
 /// Scoped host VFS capability lease tied to one Linux container's lifetime.
@@ -311,8 +302,6 @@ pub fn guest_paths() -> Vec<GuestPath> {
     out
 }
 
-/// Tells if this guest has a home that nothing else in a guest can change. The desktop itself can still
-/// change a file there. The guest finds this at the next search for the name of the file.
 fn is_only_writer(sessions: &[SessionLease], id: Binding) -> bool {
     let Some((vol, home_tail)) = sessions
         .iter()
@@ -455,8 +444,6 @@ struct SessionSnapshot {
     grants: Vec<DynamicGrant>,
 }
 
-/// Checks a target before the kernel reads it from the disk. That reader follows links, so the file
-/// must still be in the granted folder.
 fn check_direct_read(acc: &ScopedAccess) -> Result<(), i16> {
     let ScopedVfsTarget::Host(HostVfsTarget::Ext4 { path, .. }) = &acc.target else {
         return Ok(());
@@ -518,7 +505,6 @@ impl VfsReply {
 #[derive(Clone, Copy)]
 enum StorageReplyKind {
     Raw,
-    /// A change of the content or of the name of a file. The answer has the time.
     Changed,
     Stat { writable: bool, one_writer: bool },
     Read,
@@ -532,14 +518,9 @@ pub struct PendingStorageReply {
     vol: CompactVolName,
     sent: Time,
     after: Option<AfterStep>,
-    /// The file of a save to the drive.
     save: Option<String>,
 }
 
-/// A request that changes a file of a document. The names in its folder change only after the volume did
-/// its part. The end of this value ends the request, also without an answer.
-///
-/// The processor of the guest or the desktop core runs this.
 struct AfterStep {
     guest: Binding,
     grant: u64,
@@ -791,9 +772,6 @@ pub fn prepare_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsR
     }
 }
 
-/// After a crash of the service its volumes come back in a moment. The file on the disk can be older than
-/// the file that the program has open, or another file can have its name. The program gets an error for
-/// such a file until it closes it.
 fn wait_or_refuse(op: u16, vol: &str, unsaved: Unsaved) -> Option<VfsRpcDispatch> {
     if comes_back(vol) {
         return Some(VfsRpcDispatch::Later { op });
@@ -978,7 +956,6 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
     }
 }
 
-/// Answers a request that reads a file which `storage-service` does not hold.
 fn read_on_host(
     snap: Option<&SessionSnapshot>,
     acc: &ScopedAccess,
@@ -1029,7 +1006,6 @@ fn read_on_host(
     reply.unwrap_or_else(|status| VfsReply::error(op, status))
 }
 
-/// The path of a request for one file.
 fn one_path(req: &Vfs2Request) -> &str {
     match req {
         Vfs2Request::Stat { path, .. }
@@ -1123,20 +1099,87 @@ fn one_file_from_buf(
     StorageVfsForward { vol, require_rw, op, arg0, arg1, aux0, aux1: base, payload, kind, after: None, touch }
 }
 
-// Builds the request for one file on a volume of `storage-service`.
-fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize) -> StorageVfsForward {
-    let vol_rw = matches!(&req, Vfs2Request::Stat { .. })
-        .then(|| active_service_vol(&place.vol).is_some_and(|(_, rw)| rw))
-        .unwrap_or(true);
-    one_file_from_buf(
-        CompactVolName::from_str_inline(&place.vol),
-        place.base,
-        place.path,
-        req,
-        writable,
-        vol_rw,
-        max_pay,
-    )
+struct DocTarget<'a> {
+    vol: CompactVolName,
+    base: u32,
+    folder: &'a str,
+    name: Option<&'a str>,
+    vol_rw: bool,
+    extra_create_flags: u32,
+}
+
+// Builds the request for one document file directly from `&Vfs2Request` without cloning the
+// request payload, volume name, intermediate path `String`, or throwaway `Touch` paths.
+fn one_doc_file_from_ref(
+    target: DocTarget<'_>,
+    req: &Vfs2Request,
+    max_pay: usize,
+    touch: Option<Touch>,
+) -> StorageVfsForward {
+    let DocTarget { vol, base, folder, name, vol_rw, extra_create_flags } = target;
+    let (op, require_rw) = (req.opcode(), req.is_mutating());
+    let changes = op == OP_CREATE || matches!(op, OP_WRITE | OP_TRUNCATE | OP_FALLOCATE);
+    let mut kind = if changes { StorageReplyKind::Changed } else { StorageReplyKind::Raw };
+    let path_bytes = folder.len() + name.map_or(0, |n| 1 + n.len());
+    let mut payload = Vec::with_capacity(path_bytes + extra_payload_len(req));
+    let (arg0, arg1, aux0) = match req {
+        Vfs2Request::Stat { .. } => {
+            write_vfs_doc_payload_into(folder, name, &[], &mut payload);
+            kind = StorageReplyKind::Stat { writable: vol_rw, one_writer: false };
+            (0, 0, 0)
+        }
+        Vfs2Request::ReadDir { cursor, .. } => {
+            write_vfs_doc_payload_into(folder, name, &[], &mut payload);
+            (*cursor, max_pay as u32, 0)
+        }
+        Vfs2Request::Read { offset, max_len, .. } => {
+            write_vfs_doc_payload_into(folder, name, &[], &mut payload);
+            kind = StorageReplyKind::Read;
+            (*offset, (*max_len as usize).min(max_pay) as u32, 0)
+        }
+        Vfs2Request::Readlink { .. } => {
+            write_vfs_doc_payload_into(folder, name, &[], &mut payload);
+            (0, max_pay as u32, 0)
+        }
+        Vfs2Request::Write { offset, flags, data, .. } => {
+            let path_len = write_vfs_doc_payload_into(folder, name, data, &mut payload);
+            (*offset, *flags, path_len)
+        }
+        Vfs2Request::Create { mode, flags, .. } => {
+            write_vfs_doc_payload_into(folder, name, &[], &mut payload);
+            (0, *mode, *flags | extra_create_flags)
+        }
+        Vfs2Request::Mkdir { mode, .. } | Vfs2Request::Chmod { mode, .. } => {
+            write_vfs_doc_payload_into(folder, name, &[], &mut payload);
+            (0, *mode, 0)
+        }
+        Vfs2Request::Truncate { size, .. } => {
+            write_vfs_doc_payload_into(folder, name, &[], &mut payload);
+            (*size, 0, 0)
+        }
+        Vfs2Request::Utimens { mtime_sec, mtime_nsec, .. } => {
+            write_vfs_doc_payload_into(folder, name, &[], &mut payload);
+            (*mtime_sec, *mtime_nsec, 0)
+        }
+        Vfs2Request::Symlink { target, .. } => {
+            let path_len = write_vfs_doc_payload_into(folder, name, target.as_bytes(), &mut payload);
+            (0, 0, path_len)
+        }
+        Vfs2Request::Fallocate { offset, len, mode, .. } => {
+            let len_bytes = len.to_le_bytes();
+            let path_len = write_vfs_doc_payload_into(folder, name, &len_bytes, &mut payload);
+            (*offset, *mode, path_len)
+        }
+        Vfs2Request::Unlink { .. }
+        | Vfs2Request::Rmdir { .. }
+        | Vfs2Request::Fsync { .. }
+        | Vfs2Request::StatFs { .. }
+        | Vfs2Request::Rename { .. } => {
+            write_vfs_doc_payload_into(folder, name, &[], &mut payload);
+            (0, 0, 0)
+        }
+    };
+    StorageVfsForward { vol, require_rw, op, arg0, arg1, aux0, aux1: base, payload, kind, after: None, touch }
 }
 
 // Builds a request for two files on one volume from resolved path buffers.
@@ -1166,19 +1209,6 @@ fn two_paths_from_bufs(
         after: None,
         touch: Some(Touch::Moved { from: old_path, to: new_path }),
     }
-}
-
-// Builds a request for two files on one volume.
-fn two_paths(op: u16, old: ServicePath, new: ServicePath, arg1: u32) -> StorageVfsForward {
-    two_paths_from_bufs(
-        op,
-        CompactVolName::from_str_inline(&old.vol),
-        old.base,
-        old.path,
-        new.base,
-        new.path,
-        arg1,
-    )
 }
 
 // Answers a request for a document that the guest can change while `GRANTS` is already locked.
@@ -1232,8 +1262,19 @@ fn prepare_document_locked(
         Some(VfsRpcDispatch::Immediate(VfsReply { op, status: STATUS_OK, arg0: 0, arg1, aux0, aux1: 0, payload }))
     };
     if let Vfs2Request::StatFs { .. } = req {
-        let folder = ServicePath { vol: open.vol.clone(), path: open.folder.clone(), base: open.folder.len() as u32 };
-        return Some(VfsRpcDispatch::StorageService(one_file(folder, req.clone(), true, max_pay)));
+        return Some(VfsRpcDispatch::StorageService(one_doc_file_from_ref(
+            DocTarget {
+                vol: CompactVolName::from_str_inline(&open.vol),
+                base: open.folder.len() as u32,
+                folder: &open.folder,
+                name: None,
+                vol_rw: true,
+                extra_create_flags: 0,
+            },
+            req,
+            max_pay,
+            None,
+        )));
     }
     if name.is_empty() {
         return match req {
@@ -1268,45 +1309,72 @@ fn prepare_document_locked(
     };
     // The program can read a document that is a link, as before. A change follows no link.
     let document = open.rules.real();
-    let service = |real: &str| {
-        let mut path = String::with_capacity(open.folder.len() + 1 + real.len());
-        path.push_str(&open.folder);
-        path.push('/');
-        path.push_str(real);
+    let vol = CompactVolName::from_str_inline(&open.vol);
+    let vol_rw = matches!(req, Vfs2Request::Stat { .. })
+        .then(|| active_service_vol(&open.vol).is_some_and(|(_, rw)| rw))
+        .unwrap_or(true);
+    let shown_path = || {
+        let mut shown = String::with_capacity(open.folder.len() + 1 + document.len());
+        write_vfs_doc_path_into(&open.folder, document, &mut shown);
+        shown
+    };
+    let doc_base = |real: &str| {
+        let path_len = open.folder.len() + 1 + real.len();
         let only_reads = !req.is_mutating() && real == document;
-        let base = if only_reads { path.len() } else { open.folder.len() };
-        ServicePath { vol: open.vol.clone(), base: base as u32, path }
+        if only_reads { path_len as u32 } else { open.folder.len() as u32 }
+    };
+    let doc_touch = match op {
+        OP_WRITE | OP_TRUNCATE | OP_FALLOCATE => Some(Touch::Changed(shown_path())),
+        OP_FSYNC => Some(Touch::Saved(shown_path())),
+        _ => None,
     };
     let mut forward = match plan.step {
         Step::Nothing => return reply(0, 0, Vec::new()),
-        Step::Same(ref real) => one_file(service(real), req.clone(), true, max_pay),
-        Step::Create(ref hidden) => {
-            let mut new = req.clone();
-            if let Vfs2Request::Create { flags, .. } = &mut new {
-                *flags |= O_EXCL;
-            }
-            one_file(service(hidden), new, true, max_pay)
-        }
-        Step::Remove(ref hidden) => one_file(service(hidden), req.clone(), true, max_pay),
+        Step::Same(ref real) | Step::Remove(ref real) => one_doc_file_from_ref(
+            DocTarget {
+                vol,
+                base: doc_base(real),
+                folder: &open.folder,
+                name: Some(real),
+                vol_rw,
+                extra_create_flags: 0,
+            },
+            req,
+            max_pay,
+            doc_touch,
+        ),
+        Step::Create(ref hidden) => one_doc_file_from_ref(
+            DocTarget {
+                vol,
+                base: doc_base(hidden),
+                folder: &open.folder,
+                name: Some(hidden),
+                vol_rw,
+                extra_create_flags: O_EXCL,
+            },
+            req,
+            max_pay,
+            doc_touch,
+        ),
         Step::Replace { ref hidden, keep_old } => {
             let keep = if keep_old { REPLACE_KEEP_OLD } else { 0 };
-            two_paths(OP_REPLACE, service(hidden), service(document), keep)
+            let mut payload = Vec::new();
+            let aux0 = write_vfs_doc_replace_payload_into(&open.folder, hidden, document, &mut payload);
+            StorageVfsForward {
+                vol,
+                require_rw: true,
+                op: OP_REPLACE,
+                arg0: 0,
+                arg1: keep,
+                aux0,
+                aux1: vfs_pack_two_bases(doc_base(hidden), doc_base(document)),
+                payload,
+                kind: StorageReplyKind::Changed,
+                after: None,
+                touch: Some(Touch::Saved(shown_path())),
+            }
         }
     };
-    // The person knows only the document. A replace returns after the disk has everything.
-    if matches!(forward.touch, Some(Touch::Changed(_) | Touch::Moved { .. } | Touch::Saved(_))) {
-        let mut shown = String::with_capacity(open.folder.len() + 1 + document.len());
-        shown.push_str(&open.folder);
-        shown.push('/');
-        shown.push_str(document);
-        forward.touch = match forward.touch {
-            Some(Touch::Changed(_)) => Some(Touch::Changed(shown)),
-            Some(Touch::Moved { .. } | Touch::Saved(_)) => Some(Touch::Saved(shown)),
-            _ => None,
-        };
-    } else {
-        forward.touch = None;
-    }
     if plan.change != Change::None || req.is_mutating() {
         open.rules.began();
         forward.after = Some(AfterStep { guest, grant, change: plan.change });

@@ -13,7 +13,7 @@ use crate::math::{
     sigmoid_mul_in_place, situ_into, softmax_in_place, softmax_with_sink_in_place, sum_sq_slice,
     tanh_softcap_in_place,
 };
-use crate::model::ParallelRunner;
+use crate::model::{ParallelRunner, matmul_f32_batch_ptr};
 use crate::quant::{
     QuantInput, SimdCaps, axpy_f16_vec_group4, dequantize_row, dot_f16_vec_group4, dot_f32_vec,
     f32_to_f16_slice, matmul_batch_row_range_ptr, matvec_row_range, needs_q8_0, needs_q8_k,
@@ -22,6 +22,7 @@ use crate::quant::{
 pub const INKLING2_MAX_BATCH: usize = 32;
 pub const INKLING2_MAX_SPEC_BATCH: usize = 6;
 const MAX_BLOCKS: usize = 8;
+const CTRL_BATCH: usize = 8;
 
 /// Apple LoopCD (`arXiv:2610.02185`) extrapolation mode for looped transformers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -311,6 +312,7 @@ pub struct Inkling2State {
     ctrl_gate: Vec<f32>,
     ctrl_gain: Vec<f32>,
     ctrl_forget: Vec<f32>,
+    ctrl_qs: Vec<QuantInput>,
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
@@ -326,7 +328,6 @@ pub struct Inkling2State {
     exp_hidden: Vec<f32>, // [INKLING2_MAX_BATCH * max_expert_used * max_ff_exp]
     quant_in: [Vec<QuantInput>; 3],
     exp_quant_in: Vec<QuantInput>, // [max_expert_used.max(INKLING2_MAX_BATCH)]
-    empty_quant_in: QuantInput,
     moe: Inkling2MoeScratch,
     pub logits_batch: Vec<f32>, // [INKLING2_MAX_BATCH * vocab_size_unpadded]
     logits_ref: Vec<f32>,       // [INKLING2_MAX_BATCH * vocab_size_unpadded]
@@ -444,22 +445,30 @@ impl Inkling2State {
             ],
             messages: [empty_msg(), empty_msg(), empty_msg(), empty_msg()],
             ctrl_cat: if is_loop {
-                vec![0.0; 2 * embed_dim]
+                vec![0.0; CTRL_BATCH * 2 * embed_dim]
             } else {
                 Vec::new()
             },
             ctrl_gate: if is_loop {
-                vec![0.0; cfg.gate_rank.max(1)]
+                vec![0.0; CTRL_BATCH * cfg.gate_rank.max(1)]
             } else {
                 Vec::new()
             },
             ctrl_gain: if is_loop {
-                vec![0.0; embed_dim]
+                vec![0.0; CTRL_BATCH * embed_dim]
             } else {
                 Vec::new()
             },
             ctrl_forget: if is_loop {
-                vec![0.0; embed_dim]
+                vec![0.0; CTRL_BATCH * embed_dim]
+            } else {
+                Vec::new()
+            },
+            ctrl_qs: if is_loop {
+                let cmax = (2 * embed_dim).max(cfg.gate_rank);
+                (0..CTRL_BATCH)
+                    .map(|_| QuantInput::with_max_dim(cmax))
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -478,7 +487,6 @@ impl Inkling2State {
             exp_hidden: vec![0.0; INKLING2_MAX_BATCH * max_exp_used * max_ff_exp],
             quant_in: [make_qvec(), make_qvec(), make_qvec()],
             exp_quant_in,
-            empty_quant_in: QuantInput::with_max_dim(0),
             moe: Inkling2MoeScratch::new(cfg.n_expert, max_exp_used),
             logits_batch: vec![0.0; INKLING2_MAX_BATCH * cfg.vocab_size_unpadded],
             logits_ref: if has_loopcd_ref {
@@ -650,53 +658,49 @@ impl<'a> Inkling2Model<'a> {
             return Err("inkling2: zero model dimension");
         }
 
-        let n_heads: Vec<usize> = gguf
-            .get_u32_or_array(
-                arch_key(&mut key_buf, &arch, "attention.head_count"),
-                n_phys,
-            )
-            .ok_or("missing head_count")?
-            .into_iter()
-            .map(|v| v as usize)
-            .collect();
-        let n_kv_heads: Vec<usize> = gguf
-            .get_u32_or_array(
-                arch_key(&mut key_buf, &arch, "attention.head_count_kv"),
-                n_phys,
-            )
-            .ok_or("missing head_count_kv")?
-            .into_iter()
-            .map(|v| v as usize)
-            .collect();
+        let mut u32_tmp = Vec::with_capacity(n_phys);
+        let mut load_u32_vec =
+            |suffix: &str, err: &'static str| -> Result<Vec<usize>, &'static str> {
+                if let Some(s) = gguf
+                    .get_arch_u32_slice(&arch, suffix)
+                    .or_else(|| gguf.get_u32_slice(arch_key(&mut key_buf, &arch, suffix)))
+                {
+                    return Ok(s.iter().map(|&v| v as usize).collect());
+                }
+                if gguf.read_arch_u32_or_array_into(&arch, suffix, n_phys, &mut u32_tmp)
+                    || gguf.read_u32_or_array_into(
+                        arch_key(&mut key_buf, &arch, suffix),
+                        n_phys,
+                        &mut u32_tmp,
+                    )
+                {
+                    return Ok(u32_tmp.iter().map(|&v| v as usize).collect());
+                }
+                Err(err)
+            };
+        let n_heads = load_u32_vec("attention.head_count", "missing head_count")?;
+        let n_kv_heads = load_u32_vec("attention.head_count_kv", "missing head_count_kv")?;
         if n_heads.contains(&0) || n_kv_heads.contains(&0) {
             return Err("inkling2: zero attention head count");
         }
-        let n_ff_exp: Vec<usize> = gguf
-            .get_u32_or_array(
-                arch_key(&mut key_buf, &arch, "expert_feed_forward_length"),
-                n_phys,
-            )
-            .ok_or("missing expert_feed_forward_length")?
-            .into_iter()
-            .map(|v| v as usize)
-            .collect();
-        let n_expert_used: Vec<usize> = gguf
-            .get_u32_or_array(arch_key(&mut key_buf, &arch, "expert_used_count"), n_phys)
-            .ok_or("missing expert_used_count")?
-            .into_iter()
-            .map(|v| v as usize)
-            .collect();
+        let n_ff_exp = load_u32_vec(
+            "expert_feed_forward_length",
+            "missing expert_feed_forward_length",
+        )?;
+        let n_expert_used = load_u32_vec("expert_used_count", "missing expert_used_count")?;
         if n_expert_used.iter().any(|&k| k > 16 || k > n_expert) {
             return Err("inkling2: expert_used_count exceeds supported bounds");
         }
 
-        let is_swa = gguf
-            .get_bool_array(arch_key(
-                &mut key_buf,
-                &arch,
-                "attention.sliding_window_pattern",
-            ))
-            .ok_or("missing sliding_window_pattern")?;
+        let is_swa: Vec<bool> = {
+            let k = arch_key(&mut key_buf, &arch, "attention.sliding_window_pattern");
+            if let Some(s) = gguf.get_bool_slice(k) {
+                s.to_vec()
+            } else {
+                gguf.get_bool_array(k)
+                    .ok_or("missing sliding_window_pattern")?
+            }
+        };
         if is_swa.len() != n_phys {
             return Err("inkling2: sliding_window_pattern length mismatch");
         }
@@ -1140,6 +1144,52 @@ impl<'a> Inkling2Model<'a> {
         let caps = self.caps;
         let workers = runner.worker_count().max(1);
         let out_addr = out_buf.as_mut_ptr() as usize;
+        if b > 1
+            && w.ty == GgmlType::F32
+            && (w.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<f32>())
+            && w.data.len() >= rows * cols * 4
+        {
+            let wf =
+                unsafe { core::slice::from_raw_parts(w.data.as_ptr() as *const f32, rows * cols) };
+            if workers == 1 || rows < 64 {
+                unsafe {
+                    matmul_f32_batch_ptr(
+                        wf,
+                        cols,
+                        0,
+                        rows,
+                        x_buf,
+                        cols,
+                        b,
+                        out_addr as *mut f32,
+                        rows,
+                    );
+                }
+                return;
+            }
+            runner.run_parallel(&|wid, total| {
+                let chunk_raw = rows.div_ceil(total);
+                let chunk = ((chunk_raw + 3) & !3).max(4);
+                let start = (wid * chunk).min(rows);
+                let end = (start + chunk).min(rows);
+                if start < end {
+                    unsafe {
+                        matmul_f32_batch_ptr(
+                            wf,
+                            cols,
+                            start,
+                            end,
+                            x_buf,
+                            cols,
+                            b,
+                            out_addr as *mut f32,
+                            rows,
+                        );
+                    }
+                }
+            });
+            return;
+        }
         if workers == 1 || rows < 64 {
             unsafe {
                 matmul_batch_row_range_ptr(
@@ -1617,7 +1667,7 @@ impl<'a> Inkling2Model<'a> {
                     &mut state.ctrl_gate,
                     &mut state.ctrl_gain,
                     &mut state.ctrl_forget,
-                    &state.empty_quant_in,
+                    &mut state.ctrl_qs,
                     self.caps,
                     runner,
                 );
@@ -2022,7 +2072,7 @@ impl<'a> Inkling2Model<'a> {
                 &mut state.ctrl_gate,
                 &mut state.ctrl_gain,
                 &mut state.ctrl_forget,
-                &state.empty_quant_in,
+                &mut state.ctrl_qs,
                 self.caps,
                 runner,
             );
@@ -2145,6 +2195,10 @@ impl<'a> Inkling2Model<'a> {
         let x1q = &x1_q[..b];
         let x2q = &x2_q[..b];
 
+        let x0_buf = &state.inputs[0][..b * embed_dim];
+        let x1_buf = &state.inputs[k_idx][..b * embed_dim];
+        let x2_buf = &state.inputs[v_idx][..b * embed_dim];
+
         let proj_work = |wid: usize, total: usize| {
             let chunk = ((total_rows.div_ceil(total) + 3) & !3).max(4);
             let s = (wid * chunk).min(total_rows);
@@ -2161,6 +2215,35 @@ impl<'a> Inkling2Model<'a> {
                 let rs = s.saturating_sub(ms);
                 let re = e.min(me) - ms;
                 let (w, out_addr, stride, inp_sel) = mats[i];
+                if b > 1
+                    && w.ty == GgmlType::F32
+                    && w.cols == embed_dim
+                    && (w.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<f32>())
+                    && w.data.len() >= re * w.cols * 4
+                {
+                    let wf = unsafe {
+                        core::slice::from_raw_parts(w.data.as_ptr() as *const f32, re * w.cols)
+                    };
+                    let x_buf = match inp_sel {
+                        0 => x0_buf,
+                        1 => x1_buf,
+                        _ => x2_buf,
+                    };
+                    unsafe {
+                        matmul_f32_batch_ptr(
+                            wf,
+                            w.cols,
+                            rs,
+                            re,
+                            x_buf,
+                            embed_dim,
+                            b,
+                            out_addr as *mut f32,
+                            stride,
+                        );
+                    }
+                    continue;
+                }
                 let (xf, xq) = match inp_sel {
                     0 => (x0f, x0q),
                     1 => (x1f, x1q),
@@ -2983,6 +3066,56 @@ fn mix_into_array<const N: usize>(
     }
 }
 
+// Batch matrix multiply helper for small controllers: loads aligned F32 weight rows ONCE across
+// all tokens in `0..b` (`<= CTRL_BATCH`) and delegates quantized types to `matmul_batch_row_range_ptr`.
+#[allow(clippy::too_many_arguments)]
+fn matmul_ctrl_range(
+    w: WeightMatrix<'_>,
+    row_start: usize,
+    row_end: usize,
+    x_buf: &[f32],
+    x_qs: &[QuantInput],
+    b: usize,
+    out_ptr: *mut f32,
+    out_stride: usize,
+    caps: SimdCaps,
+) {
+    let cols = w.cols;
+    if w.ty == GgmlType::F32
+        && (w.data.as_ptr() as usize).is_multiple_of(core::mem::align_of::<f32>())
+        && w.data.len() >= row_end * cols * 4
+    {
+        let wf =
+            unsafe { core::slice::from_raw_parts(w.data.as_ptr() as *const f32, row_end * cols) };
+        unsafe {
+            matmul_f32_batch_ptr(
+                wf, cols, row_start, row_end, x_buf, cols, b, out_ptr, out_stride,
+            );
+        }
+        return;
+    }
+    let mut xf: [&[f32]; CTRL_BATCH] = [&[]; CTRL_BATCH];
+    let mut xq: [&QuantInput; CTRL_BATCH] = [&x_qs[0]; CTRL_BATCH];
+    for t in 0..b {
+        xf[t] = &x_buf[t * cols..(t + 1) * cols];
+        xq[t] = &x_qs[t];
+    }
+    unsafe {
+        matmul_batch_row_range_ptr(
+            w.ty,
+            w.data,
+            cols,
+            row_start,
+            row_end,
+            &xf[..b],
+            &xq[..b],
+            out_ptr,
+            out_stride,
+            caps,
+        );
+    }
+}
+
 // Cross-pass loop controller: `(1 - forget) * cur + gain * message`.
 #[allow(clippy::too_many_arguments)]
 fn apply_control(
@@ -2996,7 +3129,7 @@ fn apply_control(
     gate: &mut [f32],
     gain: &mut [f32],
     forget: &mut [f32],
-    dummy_q: &QuantInput,
+    ctrl_qs: &mut [QuantInput],
     caps: SimdCaps,
     runner: &dyn ParallelRunner,
 ) {
@@ -3004,14 +3137,24 @@ fn apply_control(
     let w_gain = lw.ctrl_gain[ctrl];
     let w_forget = lw.ctrl_forget[ctrl];
     let rank = w_down.rows;
+    let workers = runner.worker_count().max(1);
+    let down_q8_0 = needs_q8_0(w_down.ty);
+    let down_q8_k = needs_q8_k(w_down.ty);
+    let up_q8_0 = needs_q8_0(w_gain.ty) || needs_q8_0(w_forget.ty);
+    let up_q8_k = needs_q8_k(w_gain.ty) || needs_q8_k(w_forget.ty);
 
-    for t in 0..b {
-        let c_t = &mut cur[t * embed_dim..(t + 1) * embed_dim];
-        let m_t = &message[t * embed_dim..(t + 1) * embed_dim];
+    if b == 1 {
+        let c_t = &mut cur[..embed_dim];
+        let m_t = &message[..embed_dim];
         rms_norm_unit_into(c_t, 1e-6, &mut cat[..embed_dim], caps);
         rms_norm_unit_into(m_t, 1e-6, &mut cat[embed_dim..2 * embed_dim], caps);
-
-        let workers = runner.worker_count().max(1);
+        if down_q8_0 {
+            ctrl_qs[0].prepare_q8_0(&cat[..2 * embed_dim]);
+        }
+        if down_q8_k {
+            ctrl_qs[0].prepare_q8_k_fast(&cat[..2 * embed_dim], caps);
+        }
+        let dummy_q = &ctrl_qs[0];
         if workers > 1 && rank >= 32 {
             let cat_s = &cat[..2 * embed_dim];
             let gate_addr = gate.as_mut_ptr() as usize;
@@ -3050,6 +3193,13 @@ fn apply_control(
             );
         }
 
+        if up_q8_0 {
+            ctrl_qs[0].prepare_q8_0(&gate[..rank]);
+        }
+        if up_q8_k {
+            ctrl_qs[0].prepare_q8_k_fast(&gate[..rank], caps);
+        }
+        let gate_q = &ctrl_qs[0];
         if workers > 1 && embed_dim >= 256 {
             let g_addr = gain.as_mut_ptr() as usize;
             let f_addr = forget.as_mut_ptr() as usize;
@@ -3072,7 +3222,7 @@ fn apply_control(
                         s,
                         e,
                         gate_s,
-                        dummy_q,
+                        gate_q,
                         g_dst,
                         caps,
                     );
@@ -3083,7 +3233,7 @@ fn apply_control(
                         s,
                         e,
                         gate_s,
-                        dummy_q,
+                        gate_q,
                         f_dst,
                         caps,
                     );
@@ -3097,7 +3247,7 @@ fn apply_control(
                 0,
                 embed_dim,
                 &gate[..rank],
-                dummy_q,
+                gate_q,
                 &mut gain[..embed_dim],
                 caps,
             );
@@ -3108,13 +3258,162 @@ fn apply_control(
                 0,
                 embed_dim,
                 &gate[..rank],
-                dummy_q,
+                gate_q,
                 &mut forget[..embed_dim],
                 caps,
             );
         }
-
         apply_loop_control_gate(c_t, m_t, &gain[..embed_dim], &forget[..embed_dim], caps);
+        return;
+    }
+
+    let mut t0 = 0usize;
+    while t0 < b {
+        let c_len = (b - t0).min(CTRL_BATCH);
+        let cat_stride = 2 * embed_dim;
+        for ti in 0..c_len {
+            let t = t0 + ti;
+            let c_t = &cur[t * embed_dim..(t + 1) * embed_dim];
+            let m_t = &message[t * embed_dim..(t + 1) * embed_dim];
+            let dst = &mut cat[ti * cat_stride..(ti + 1) * cat_stride];
+            rms_norm_unit_into(c_t, 1e-6, &mut dst[..embed_dim], caps);
+            rms_norm_unit_into(m_t, 1e-6, &mut dst[embed_dim..cat_stride], caps);
+            if down_q8_0 {
+                ctrl_qs[ti].prepare_q8_0(dst);
+            }
+            if down_q8_k {
+                ctrl_qs[ti].prepare_q8_k_fast(dst, caps);
+            }
+        }
+
+        let gate_addr = gate.as_mut_ptr() as usize;
+        let cat_active = &cat[..c_len * cat_stride];
+        let qs_active = &ctrl_qs[..c_len];
+        if workers > 1 && rank >= 32 {
+            runner.run_parallel(&|wid, total| {
+                let chunk = ((rank.div_ceil(total) + 3) & !3).max(4);
+                let s = (wid * chunk).min(rank);
+                let e = (s + chunk).min(rank);
+                if s < e {
+                    matmul_ctrl_range(
+                        w_down,
+                        s,
+                        e,
+                        cat_active,
+                        qs_active,
+                        c_len,
+                        gate_addr as *mut f32,
+                        rank,
+                        caps,
+                    );
+                }
+            });
+        } else {
+            matmul_ctrl_range(
+                w_down,
+                0,
+                rank,
+                cat_active,
+                qs_active,
+                c_len,
+                gate_addr as *mut f32,
+                rank,
+                caps,
+            );
+        }
+
+        if up_q8_0 || up_q8_k {
+            for (ti, xq) in ctrl_qs.iter_mut().take(c_len).enumerate() {
+                let g_t = &gate[ti * rank..(ti + 1) * rank];
+                if up_q8_0 {
+                    xq.prepare_q8_0(g_t);
+                }
+                if up_q8_k {
+                    xq.prepare_q8_k_fast(g_t, caps);
+                }
+            }
+        }
+
+        let g_addr = gain.as_mut_ptr() as usize;
+        let f_addr = forget.as_mut_ptr() as usize;
+        let gate_active = &gate[..c_len * rank];
+        let qs_active = &ctrl_qs[..c_len];
+        let total_rows = 2 * embed_dim;
+        if workers > 1 && embed_dim >= 128 {
+            runner.run_parallel(&|wid, total| {
+                let chunk = ((total_rows.div_ceil(total) + 3) & !3).max(4);
+                let s = (wid * chunk).min(total_rows);
+                let e = (s + chunk).min(total_rows);
+                if s < e {
+                    if s < embed_dim {
+                        matmul_ctrl_range(
+                            w_gain,
+                            s,
+                            e.min(embed_dim),
+                            gate_active,
+                            qs_active,
+                            c_len,
+                            g_addr as *mut f32,
+                            embed_dim,
+                            caps,
+                        );
+                    }
+                    if e > embed_dim {
+                        let fs = s.saturating_sub(embed_dim);
+                        let fe = e - embed_dim;
+                        matmul_ctrl_range(
+                            w_forget,
+                            fs,
+                            fe,
+                            gate_active,
+                            qs_active,
+                            c_len,
+                            f_addr as *mut f32,
+                            embed_dim,
+                            caps,
+                        );
+                    }
+                }
+            });
+        } else {
+            matmul_ctrl_range(
+                w_gain,
+                0,
+                embed_dim,
+                gate_active,
+                qs_active,
+                c_len,
+                g_addr as *mut f32,
+                embed_dim,
+                caps,
+            );
+            matmul_ctrl_range(
+                w_forget,
+                0,
+                embed_dim,
+                gate_active,
+                qs_active,
+                c_len,
+                f_addr as *mut f32,
+                embed_dim,
+                caps,
+            );
+        }
+
+        for ti in 0..c_len {
+            let t = t0 + ti;
+            let c_t = &mut cur[t * embed_dim..(t + 1) * embed_dim];
+            let m_t = &message[t * embed_dim..(t + 1) * embed_dim];
+            let go = ti * embed_dim;
+            apply_loop_control_gate(
+                c_t,
+                m_t,
+                &gain[go..go + embed_dim],
+                &forget[go..go + embed_dim],
+                caps,
+            );
+        }
+        t0 += c_len;
     }
 }
 

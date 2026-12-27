@@ -23,6 +23,9 @@ use cranos_runtime::host_desktop::DesktopPixelFormat;
 use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::{
     format_capture_limit_err, join_slash_into, write_vr_capture_filename_into,
 };
+use cranos_runtime::kernel_cranpose_clip_search_hotpath::{
+    InlineKeyMap, parse_paired_keys_hex_into,
+};
 use cranos_runtime::live_surface_batch::write_hex_lower;
 use cranos_runtime::vr_host_hotpath::{
     AnnexBCodec, ends_with_ascii_ignore_case, inspect_annex_b_bitstream, write_capture_answer_json,
@@ -32,7 +35,7 @@ use cranos_runtime::work_state::{SaveToken, WorkState};
 use cranvr_host_core::{
     CutoutOutput, Mp4Summary, Mp4VideoCodec, Mp4Writer, PackedImage, PixelFormat, cut_from_packed,
 };
-use cranvr_proto::identity::{Identity, KEY_LEN, from_hex};
+use cranvr_proto::identity::{Identity, KEY_LEN};
 use cranvr_proto::message::{CaptureKind, CaptureOrigin, ClientCaptureEvent};
 use cranvr_proto::wire::Codec;
 
@@ -90,17 +93,7 @@ pub fn load_paired_keys() -> Vec<[u8; KEY_LEN]> {
         return Vec::new();
     };
     let mut keys = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(key) = from_hex(trimmed)
-            && !keys.contains(&key)
-        {
-            keys.push(key);
-        }
-    }
+    parse_paired_keys_hex_into(text, &mut keys);
     keys
 }
 
@@ -233,7 +226,11 @@ impl Job {
     /// Gives the file to the writer of the volume.
     fn write(&mut self, mut target: CaptureTarget) -> Result<Option<String>, &'static str> {
         join_slash_into(&mut target.full_path, &target.full_dir, &self.name);
-        let number = fat32::save_new(&target.full_path, Arc::clone(&self.bytes), target.min_free_reserve)?;
+        let number = fat32::save_new(
+            &target.full_path,
+            Arc::clone(&self.bytes),
+            target.min_free_reserve,
+        )?;
         self.step = Step::Write(number, target);
         Ok(None)
     }
@@ -293,7 +290,11 @@ pub fn save_capture(
     Ok(name)
 }
 
-async fn find_target(name: String, kind: &'static str, size: usize) -> Result<CaptureTarget, &'static str> {
+async fn find_target(
+    name: String,
+    kind: &'static str,
+    size: usize,
+) -> Result<CaptureTarget, &'static str> {
     let sizes = fat32::sizes_later().await;
     set_storage_root(storage_root(&sizes));
     choose_capture_target(&sizes.data, sizes.esp_free, kind, &name, size as u64)
@@ -302,7 +303,9 @@ async fn find_target(name: String, kind: &'static str, size: usize) -> Result<Ca
 /// Works on the first capture on its way to the disk. Returns `true` while there is one.
 pub fn poll() -> bool {
     let mut jobs = lock(&JOBS);
-    let Some(job) = jobs.front_mut() else { return false };
+    let Some(job) = jobs.front_mut() else {
+        return false;
+    };
     let result = match &mut job.step {
         Step::New => {
             let mut look = Look::new();
@@ -317,15 +320,19 @@ pub fn poll() -> bool {
         },
         Step::Write(number, target) => match fat32::result(*number) {
             None => return true,
-            Some(Ok(())) => Ok(Some(target.full_path.clone())),
+            Some(Ok(())) => Ok(Some(core::mem::take(&mut target.full_path))),
             // A clock that went back can give the name of an older picture.
             Some(Err(fat32::EXISTS)) => {
                 if job.collision_retries >= MAX_COLLISION_RETRIES {
                     Err((false, fat32::EXISTS))
                 } else {
-                    let target = target.clone();
                     match store_lock().rename_on_collision(&job.name) {
                         Ok(renamed) => {
+                            let Step::Write(_, target) =
+                                core::mem::replace(&mut job.step, Step::New)
+                            else {
+                                unreachable!()
+                            };
                             job.name = renamed;
                             job.collision_retries = job.collision_retries.saturating_add(1);
                             job.write(target).map_err(|why| (false, why))
@@ -343,7 +350,14 @@ pub fn poll() -> bool {
         Err((true, why)) => CaptureSaveOutcome::Volatile(String::from(why)),
         Err((false, why)) => CaptureSaveOutcome::Failed(String::from(why)),
     };
-    let Some(Job { name, bytes, save_token, then, .. }) = jobs.pop_front() else {
+    let Some(Job {
+        name,
+        bytes,
+        save_token,
+        then,
+        ..
+    }) = jobs.pop_front()
+    else {
         return false;
     };
     let last_try = match then {
@@ -360,7 +374,11 @@ pub fn poll() -> bool {
     if let Some(ref path) = saved.persisted_path {
         kprintln!("[vr] persisted capture: {path} ({} B)", bytes.len());
     } else if let Some(ref why) = saved.persist_error {
-        kprintln!("[vr] capture kept in RAM only ({why}): {} ({} B)", saved.name, bytes.len());
+        kprintln!(
+            "[vr] capture kept in RAM only ({why}): {} ({} B)",
+            saved.name,
+            bytes.len()
+        );
     }
     tell(saved, then, last_try);
     true
@@ -425,8 +443,8 @@ pub fn take_headset_note() -> Option<(CaptureKind, String)> {
 
 /// Takes a picture of the desktop and gives it to the disk in the background. See [`save_capture`].
 pub fn capture_desktop_screenshot(prefix: &str, then: Then) -> Result<String, String> {
-    let (w, h, stride, fmt, pixels) =
-        fb::snapshot_shadow_bytes().ok_or_else(|| String::from("Desktop framebuffer unavailable."))?;
+    let (w, h, stride, fmt, pixels) = fb::snapshot_shadow_bytes()
+        .ok_or_else(|| String::from("Desktop framebuffer unavailable."))?;
     let png = encode_desktop_screenshot_png(w, h, stride, fmt, &pixels)?;
     save_capture(prefix, "png", "image/png", "screenshot", png, then)
 }
@@ -599,10 +617,7 @@ pub enum RecordingTarget {
     /// Taps an existing encoded stream (`0` = VR eye stream, `1` = CranOS desktop stream).
     Stream(u8),
     /// Drives dedicated Host NVENC channel 3 encoding a cropped display rectangle `[x, y, w, h]`.
-    CropChannel {
-        stream: u8,
-        crop_px: [u32; 4],
-    },
+    CropChannel { stream: u8, crop_px: [u32; 4] },
 }
 
 /// Active zero-reencode HEVC/H.264 + 48 kHz stereo PCM MP4 recorder backed by `Cursor<Vec<u8>>`.
@@ -686,19 +701,14 @@ impl ActiveMp4Recording {
         if self.full || !self.got_keyframe {
             return;
         }
-        if self
-            .approx_bytes
-            .saturating_add(pcm_s16le_48k_stereo.len())
-            + 512 * 1024
+        if self.approx_bytes.saturating_add(pcm_s16le_48k_stereo.len()) + 512 * 1024
             > MAX_SINGLE_CAPTURE_BYTES
         {
             self.full = true;
             return;
         }
         if self.writer.push_audio_s16le(pcm_s16le_48k_stereo).is_ok() {
-            self.approx_bytes = self
-                .approx_bytes
-                .saturating_add(pcm_s16le_48k_stereo.len());
+            self.approx_bytes = self.approx_bytes.saturating_add(pcm_s16le_48k_stereo.len());
         }
     }
 
@@ -751,7 +761,7 @@ struct InFlightTransfer {
 /// bounded RAM `CaptureStore`.
 #[derive(Default)]
 pub struct BareMetalClientCaptureReceiver {
-    transfers: BTreeMap<u32, InFlightTransfer>,
+    transfers: InlineKeyMap<u32, InFlightTransfer, MAX_INFLIGHT_TRANSFERS>,
 }
 
 impl BareMetalClientCaptureReceiver {
@@ -800,30 +810,35 @@ impl BareMetalClientCaptureReceiver {
                 if expected == 0 || expected > MAX_SINGLE_CAPTURE_BYTES {
                     return Some(ClientCaptureNotice::Error {
                         kind,
-                        message: format_capture_limit_err(
-                            MAX_SINGLE_CAPTURE_BYTES / (1024 * 1024),
-                        ),
+                        message: format_capture_limit_err(MAX_SINGLE_CAPTURE_BYTES / (1024 * 1024)),
                     });
                 }
                 let (ext, content_type) = choose_ext_and_mime(kind, &name);
-                let prefix = match (origin, kind) {
-                    (CaptureOrigin::ScreenShare, CaptureKind::Screenshot) => "cranvr-headset",
-                    (CaptureOrigin::ScreenShare, CaptureKind::Video) => "cranvr-headset",
-                    (CaptureOrigin::LibrarySync, CaptureKind::Screenshot) => "quest-sync",
-                    (CaptureOrigin::LibrarySync, CaptureKind::Video) => "quest-sync",
+                let prefix = match origin {
+                    CaptureOrigin::ScreenShare => "cranvr-headset",
+                    CaptureOrigin::LibrarySync => "quest-sync",
                 };
-                self.transfers.insert(
-                    transfer_id,
-                    InFlightTransfer {
+                if self
+                    .transfers
+                    .insert(
+                        transfer_id,
+                        InFlightTransfer {
+                            kind,
+                            origin,
+                            prefix,
+                            ext,
+                            content_type,
+                            expected_bytes: expected,
+                            data: Vec::with_capacity(expected.min(4 * 1024 * 1024)),
+                        },
+                    )
+                    .is_err()
+                {
+                    return Some(ClientCaptureNotice::Error {
                         kind,
-                        origin,
-                        prefix,
-                        ext,
-                        content_type,
-                        expected_bytes: expected,
-                        data: Vec::with_capacity(expected.min(4 * 1024 * 1024)),
-                    },
-                );
+                        message: String::from("Too many concurrent headset capture transfers."),
+                    });
+                }
                 None
             }
             ClientCaptureEvent::FileChunk { transfer_id, data } => {

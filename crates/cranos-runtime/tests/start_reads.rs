@@ -1,0 +1,227 @@
+//! The list of the parts that a program reads at its start, and the reads before the program needs them.
+use cranos_runtime::start_reads::{Ahead, Answer, Lists, PIECE, Reads, is_over};
+
+const KIB: u64 = 1 << 10;
+
+fn reads(parts: &[(u64, usize)]) -> Reads {
+    let mut reads = Reads::default();
+    for &(at, len) in parts {
+        reads.add(at, len);
+    }
+    reads
+}
+
+/// The disk gives the lowest byte of the number of each 4 KiB block.
+fn disk(at: u64, len: usize) -> Vec<u8> {
+    (at..at + len as u64).map(|at| (at / 4096) as u8).collect()
+}
+
+fn answer(ahead: &mut Ahead) -> bool {
+    let next = ahead.next();
+    if let Some((at, len)) = next {
+        ahead.came(Some(disk(at, len)));
+    }
+    next.is_some()
+}
+
+#[test]
+fn near_parts_join() {
+    let list = reads(&[(0, 4096), (900 * KIB, 4096), (4096, 8192), (40 * KIB, 4096), (8192, 4096)]);
+    assert_eq!(list.parts(), [0..44 * KIB, 900 * KIB..904 * KIB]);
+    assert_eq!(list.bytes(), 48 * KIB);
+}
+
+#[test]
+fn a_part_between_two_joins_both() {
+    let list = reads(&[(0, 4096), (100 * KIB, 4096), (32 * KIB, 40 << 10)]);
+    assert_eq!(list.parts(), [0..104 * KIB]);
+    assert_eq!(list.bytes(), 104 * KIB);
+}
+
+#[test]
+fn no_part_is_larger_than_a_piece() {
+    let step = 256 * KIB;
+    let list = reads(&(0..10).map(|n| (n * step, step as usize)).collect::<Vec<_>>());
+    assert!(list.parts().iter().all(|part| part.end - part.start <= PIECE));
+    assert_eq!(list.bytes(), 10 * step);
+}
+
+#[test]
+fn a_list_has_limits() {
+    let mut list = Reads::default();
+    for n in 0..10_000 {
+        list.add(n * PIECE, 4096);
+    }
+    assert_eq!(list.parts().len(), 4096);
+    let mut list = Reads::default();
+    for n in 0..1000 {
+        list.add(n * 2 * PIECE, PIECE as usize);
+    }
+    assert_eq!(list.bytes(), 256 << 20);
+    list.add(u64::MAX - 10, 4096);
+    assert_eq!(list.bytes(), 256 << 20);
+}
+
+#[test]
+fn a_small_change_is_no_reason_for_a_write() {
+    let old = reads(&(0..100).map(|n| (n * PIECE, 100 << 10)).collect::<Vec<_>>());
+    let mut new = old.clone();
+    assert!(!new.differs(&old));
+    new.add(500 * PIECE, 100 << 10);
+    assert!(!new.differs(&old));
+    for n in 0..5 {
+        new.add((600 + n) * PIECE, 100 << 10);
+    }
+    assert!(new.differs(&old));
+    let half = reads(&(0..50).map(|n| (n * PIECE, 100 << 10)).collect::<Vec<_>>());
+    assert!(half.differs(&old));
+    assert!(old.differs(&Reads::default()));
+}
+
+#[test]
+fn lists_survive_the_disk() {
+    let mut lists = Lists::default();
+    for program in 0..10 {
+        lists.put(program, reads(&[(program * PIECE, 4096), ((program + 50) * PIECE, 8192)]));
+    }
+    // The first two left, because an image keeps eight lists.
+    assert!(lists.get(1).is_none());
+    lists.put(2, reads(&[(0, 4096)]));
+    let read = Lists::from_text(&lists.text()).unwrap();
+    assert_eq!(read, lists);
+    assert_eq!(read.get(2).unwrap().parts(), [0..4096]);
+    assert_eq!(read.get(9).unwrap().bytes(), 12288);
+}
+
+#[test]
+fn a_broken_file_gives_no_list() {
+    let mut lists = Lists::default();
+    lists.put(7, reads(&[(0, 4096)]));
+    let good = lists.text();
+    assert!(Lists::from_text(&good).is_some());
+    for bad in [
+        "",
+        "\n",
+        "another file\n",
+        &good[..good.len() - 1],
+        &good.replace("program 7", "0 1000"),
+        &good.replace("program 7", "program x"),
+        &format!("{good}0 0\n"),
+        &format!("{good}0 100001\n"),
+        &format!("{good}ffffffffffffffff 1000\n"),
+        &format!("{good}nonsense\n"),
+        &format!("{good}{}", "program 1\n".repeat(8)),
+    ] {
+        assert!(Lists::from_text(bad).is_none(), "{bad:?}");
+    }
+}
+
+#[test]
+fn the_program_gets_its_data_from_the_memory() {
+    let list = reads(&[(0, 64 << 10), (4 * PIECE, 128 << 10)]);
+    let mut ahead = Ahead::new(&list, 8 * PIECE);
+    assert!(answer(&mut ahead) && answer(&mut ahead) && !answer(&mut ahead));
+    assert!(ahead.is_done());
+    for (at, len) in [(4 * PIECE + 4096, 8192), (0, 64 << 10), (4 * PIECE, 4096), (4 * PIECE + 12288, 116 << 10)] {
+        assert_eq!(ahead.read(at, len), Answer::Data(disk(at, len)));
+    }
+    // Each byte left the memory after its read.
+    assert_eq!(ahead.read(0, 4096), Answer::None);
+    assert_eq!(ahead.given(), (4, 192 << 10));
+}
+
+#[test]
+fn a_read_waits_for_its_piece() {
+    let list = reads(&[(0, 4096), (2 * PIECE, 4096), (4 * PIECE, 4096)]);
+    let mut ahead = Ahead::new(&list, 8 * PIECE);
+    assert_eq!(ahead.next(), Some((0, 4096)));
+    assert_eq!(ahead.next(), None);
+    assert_eq!(ahead.read(0, 4096), Answer::Soon);
+    // The program needs the last part first.
+    assert_eq!(ahead.read(4 * PIECE, 4096), Answer::Soon);
+    ahead.came(Some(disk(0, 4096)));
+    assert_eq!(ahead.next(), Some((4 * PIECE, 4096)));
+    ahead.came(Some(disk(4 * PIECE, 4096)));
+    assert_eq!(ahead.read(4 * PIECE, 4096), Answer::Data(disk(4 * PIECE, 4096)));
+    // No part of the list has these bytes.
+    assert_eq!(ahead.read(6 * PIECE, 4096), Answer::None);
+    assert_eq!(ahead.read(0, 8192), Answer::None);
+    assert_eq!(ahead.read(u64::MAX, 4096), Answer::None);
+}
+
+#[test]
+fn an_error_ends_the_list() {
+    let list = reads(&[(0, 4096), (2 * PIECE, 4096)]);
+    for bad in [None, Some(vec![0; 100])] {
+        let mut ahead = Ahead::new(&list, 8 * PIECE);
+        ahead.next();
+        ahead.came(bad);
+        assert!(ahead.is_done());
+        assert_eq!(ahead.read(0, 4096), Answer::None);
+        assert_eq!(ahead.read(2 * PIECE, 4096), Answer::None);
+    }
+}
+
+#[test]
+fn a_smaller_image_gets_no_read_past_its_end() {
+    let list = reads(&[(0, 4096), (2 * PIECE, 4096)]);
+    let mut ahead = Ahead::new(&list, 2 * PIECE);
+    assert_eq!(ahead.next(), Some((0, 4096)));
+    ahead.came(Some(disk(0, 4096)));
+    assert_eq!(ahead.next(), None);
+}
+
+#[test]
+fn the_memory_has_a_limit() {
+    let list = reads(&(0..100).map(|n| (2 * n * PIECE, PIECE as usize)).collect::<Vec<_>>());
+    let mut ahead = Ahead::new(&list, 1000 * PIECE);
+    let piece = |n: u64| 2 * n * PIECE;
+    let fill = |ahead: &mut Ahead| core::iter::from_fn(|| answer(ahead).then_some(())).count();
+    assert_eq!(fill(&mut ahead), 64);
+
+    // The program reads three whole pieces, almost all of another one, and a small part of one more. The fifth
+    // one stays, because the program still reads it.
+    for n in 0..3 {
+        assert_eq!(ahead.read(piece(n), PIECE as usize), Answer::Data(disk(piece(n), PIECE as usize)));
+    }
+    assert_eq!(ahead.read(piece(3), 1000 << 10), Answer::Data(disk(piece(3), 1000 << 10)));
+    assert_eq!(ahead.read(piece(4), 4096), Answer::Data(disk(piece(4), 4096)));
+    assert_eq!(fill(&mut ahead), 4);
+    assert_eq!(ahead.read(piece(3), 4096), Answer::None);
+    assert_eq!(ahead.read(piece(4), 4096), Answer::Data(disk(piece(4), 4096)));
+
+    // The program waits for a later piece. The oldest one in use leaves for it.
+    assert_eq!(ahead.read(piece(90), 4096), Answer::Soon);
+    assert!(answer(&mut ahead));
+    assert_eq!(ahead.read(piece(90), 4096), Answer::Data(disk(piece(90), 4096)));
+    assert_eq!(ahead.read(piece(4), 4096), Answer::None);
+    assert_eq!(ahead.read(piece(5), 4096), Answer::Data(disk(piece(5), 4096)));
+}
+
+/// The storage service has the data in memory, so it answers faster than the program reads.
+#[test]
+fn a_long_start_gets_all_its_data_from_the_memory() {
+    let list = reads(&(0..200).map(|n| (2 * n * PIECE, 900 << 10)).collect::<Vec<_>>());
+    let mut ahead = Ahead::new(&list, 1000 * PIECE);
+    // The program reads two pieces in turn and leaves the last blocks of each one out.
+    for pair in 0..100 {
+        for step in 0..7 {
+            for n in [2 * pair, 2 * pair + 1] {
+                while answer(&mut ahead) {}
+                let at = 2 * n * PIECE + step * (128 << 10);
+                assert_eq!(ahead.read(at, 124 << 10), Answer::Data(disk(at, 124 << 10)));
+            }
+        }
+    }
+    assert_eq!(ahead.given().0, 1400);
+}
+
+#[test]
+fn a_start_ends_also_without_a_picture() {
+    const SECOND: u64 = 1_000_000_000;
+    assert!(!is_over(5 * SECOND, SECOND, None));
+    assert!(!is_over(5 * SECOND, SECOND, Some(5 * SECOND - 1)));
+    assert!(is_over(6 * SECOND, SECOND, Some(5 * SECOND)));
+    assert!(!is_over(31 * SECOND - 1, SECOND, None));
+    assert!(is_over(31 * SECOND, SECOND, None));
+}

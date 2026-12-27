@@ -134,8 +134,8 @@ def main():
     if args.driver_files:
         env["VK_DRIVER_FILES"] = args.driver_files
 
-    if driver_files := env.get("VK_DRIVER_FILES"):
-        check_files(args.service, env, driver_files)
+    software = sorted(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
+    check_files(args.service, env, env.get("VK_DRIVER_FILES") or software[0])
     service = Service(args.service, env)
     try:
         first = Guest(service, 1, lambda guest: guest.ready(2))

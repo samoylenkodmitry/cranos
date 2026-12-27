@@ -22,6 +22,7 @@ mod boot_slots;
 mod boot_trace;
 mod brightness;
 mod buttons;
+mod start_reads;
 mod startup;
 mod build_graph;
 mod build_job;

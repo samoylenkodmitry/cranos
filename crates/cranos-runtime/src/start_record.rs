@@ -191,6 +191,11 @@ impl StartRecord {
         at.compare_exchange(0, now, Relaxed, Relaxed).is_ok()
     }
 
+    /// The time of the first picture.
+    pub fn picture(&self) -> Option<u64> {
+        Some(self.steps[Step::Picture as usize].load(Relaxed)).filter(|&at| at != 0)
+    }
+
     /// The processor `cpu` of the guest has no work from now on.
     #[inline]
     pub fn sleeps(&self, cpu: u8, now: impl FnOnce() -> u64) {

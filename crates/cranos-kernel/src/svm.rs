@@ -6824,6 +6824,9 @@ async fn workspace_job_with_blk(
         (None, Some(p)) if !p.is_empty() => Some(crate::svm_mmio::GuestDiskFile::open_later(p).await?),
         (None, _) => None,
     };
+    if let (Some(file), Some(Window::Application(..)), Some(label)) = (&mut opened_blk_ro, &window, label) {
+        file.begin_start(cranos_runtime::start_reads::key(label)).await;
+    }
     if !diskless && let Some(cfg) = &smp_snapshot_capture {
         let current = match opened_blk_ro.as_mut() {
             Some(file) => read_later(|| file.snapshot_image()).await,

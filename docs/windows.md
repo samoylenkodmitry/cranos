@@ -13,7 +13,7 @@ mkdir -p dist/linux
 python3 scripts/linux_app/build.py --out dist/linux/wine --wine 6.18.65-1-lts --no-chrome
 ```
 
-The builder creates an empty prefix in a private mount namespace with no network. It runs the 64-bit and 32-bit Windows command interpreters before it imports any client. The initialization step has its own display. The [boot instructions](linux-window.md#installed-linux-applications) describe installation of the image and catalog.
+The builder creates an empty prefix in a private mount namespace with no network. It runs the 64-bit and 32-bit Windows command interpreters before it imports any client. The initialization step has its own display. The image holds the prefix in the folder `/prefix`. CranOS gives a program from a Windows disk only to an image with this folder. The name of a program has no meaning here. The [boot instructions](linux-window.md#installed-linux-applications) describe installation of the image and catalog.
 
 ## The stored Windows
 

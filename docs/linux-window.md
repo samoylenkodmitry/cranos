@@ -193,7 +193,7 @@ One home folder is open in one guest at a time. Two guests cannot see the file l
 - Quit asks all applications to end and keeps nothing. After 10 seconds it stops the guest.
 - A launch fails with a message when the guest has other settings, takes no more applications or closes at this moment. It never starts a second guest with the same home.
 - A guest gets a live grant for a file from Files. It cannot open a copy of a file.
-- A dedicated launch and a temporary launch do not use the home of the group. Wine, Steam and a container with one application keep their own guest.
+- A dedicated launch and a temporary launch do not use the home of the group. A program with a headset and a container with one application keep their own guest.
 - An older image has no file `/cran-group-home-v1`. Its applications run one at a time until the installer builds the image again.
 
 `LINUX.CFG` holds the home in one row. The line `#group-home` before another row of the group gives it the same home. An older CranOS version skips this line. It starts the application from Files and at boot with a temporary home.

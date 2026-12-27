@@ -113,7 +113,7 @@ def main():
         settings = SETTINGS.encode()
         (tmp / "CRANCFG.DAT").write_bytes(b"CRNCFG01" + struct.pack("<I", zlib.crc32(settings)) + settings)
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
-            (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANCFG.DAT", "CRANOSBL.CPO", "STORAGE.CPO")])
+            (at, str(tmp / at.strip("/"))) for at in ("LINUX.CFG", "/CRANCFG.DAT", "CRANOSBL.CPO", "STORAGE.CPO")])
         proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8, memory_mib=16384)
         try:
             client = CranosClient("127.0.0.1", port)

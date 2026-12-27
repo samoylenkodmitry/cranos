@@ -50,6 +50,9 @@ use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     write_compose_unknown_ns_method_into, write_compose_unknown_sensor_into,
     write_scoped_i64_key_into,
 };
+use cranos_runtime::kernel_compose_vr_livewin_wgpu_pass2_hotpath::{
+    ComposeSnapshotHasher, collect_unique_app_tabs_into, str_slice_differs,
+};
 use cranos_runtime::kernel_ui_compose_shell_files_hotpath::{
     compose_needs_hydrate, compose_window_initial_x, preview_diagnostic_string,
     write_compose_tab_tag_into,
@@ -915,6 +918,41 @@ struct PersistentStore {
     color_anim_index: ComposeSlotIndex,
     scrolls: Vec<ScrollState>,
     text_states: Vec<TextFieldState>,
+    last_synced_fingerprint: Option<u64>,
+}
+
+fn hash_val_for_snapshot(h: &mut ComposeSnapshotHasher, v: &Val) {
+    match v {
+        Val::Null => h.write_u64(0),
+        Val::Bool(b) => {
+            h.write_u64(1);
+            h.write_u64(u64::from(*b));
+        }
+        Val::Int(i) => {
+            h.write_u64(2);
+            h.write_u64(*i as u64);
+        }
+        Val::Float(f) => {
+            h.write_u64(3);
+            h.write_u64(if *f == 0.0 { 0 } else { f.to_bits() });
+        }
+        Val::Str(s) => {
+            h.write_u64(4);
+            h.write_str_framed(s);
+        }
+        Val::List(items) => {
+            h.write_u64(5);
+            h.write_u64(items.len() as u64);
+            for item in items {
+                hash_val_for_snapshot(h, item);
+            }
+        }
+        Val::Opaque(id) => {
+            h.write_u64(6);
+            h.write_u64(u64::from(*id));
+        }
+        Val::Closure(_) => h.write_u64(7),
+    }
 }
 
 impl PersistentStore {
@@ -939,7 +977,60 @@ impl PersistentStore {
             color_anim_index: ComposeSlotIndex::new(),
             scrolls: Vec::new(),
             text_states: Vec::new(),
+            last_synced_fingerprint: None,
         }
+    }
+
+    fn snapshot_fingerprint(&self, schema_version: u64) -> u64 {
+        let mut h = ComposeSnapshotHasher::new();
+        h.write_u64(schema_version);
+        h.write_u64(self.remembers.len() as u64);
+        for (key, val) in &self.remembers {
+            h.write_str_framed(key);
+            match val {
+                Val::Opaque(id) if (*id & TAG_MASK) == TAG_STATE => {
+                    h.write_u64(10);
+                    let idx = (*id & IDX_MASK) as usize;
+                    if let Some(cell) = self.states.get(idx) {
+                        hash_val_for_snapshot(&mut h, cell);
+                    }
+                }
+                Val::Opaque(id) if (*id & TAG_MASK) == TAG_TEXT_STATE => {
+                    h.write_u64(11);
+                    let idx = (*id & IDX_MASK) as usize;
+                    if let Some(ts) = self.text_states.get(idx) {
+                        let txt = ts.text();
+                        h.write_str_framed(&txt);
+                    }
+                }
+                Val::Opaque(id) if (*id & TAG_MASK) == TAG_SCROLL => {
+                    h.write_u64(12);
+                    let idx = (*id & IDX_MASK) as usize;
+                    if let Some(sc) = self.scrolls.get(idx) {
+                        h.write_f32(sc.value());
+                    }
+                }
+                other => {
+                    h.write_u64(13);
+                    hash_val_for_snapshot(&mut h, other);
+                }
+            }
+        }
+        h.write_u64(self.effects.len() as u64);
+        for (k, v) in &self.effects {
+            h.write_str_framed(k);
+            h.write_str_framed(v);
+        }
+        h.finish()
+    }
+
+    fn export_snapshot_if_dirty(&mut self, schema_version: u64) -> Option<AppStateSnapshot> {
+        let fp = self.snapshot_fingerprint(schema_version);
+        if self.last_synced_fingerprint == Some(fp) {
+            return None;
+        }
+        self.last_synced_fingerprint = Some(fp);
+        Some(self.export_snapshot(schema_version))
     }
 
     fn export_snapshot(&self, schema_version: u64) -> AppStateSnapshot {
@@ -1003,6 +1094,7 @@ impl PersistentStore {
         self.color_anim_index.clear();
         self.scrolls.clear();
         self.text_states.clear();
+        self.last_synced_fingerprint = None;
         let now = cpu::now_nanos();
         self.start_ns = now;
         self.last_frame_ns = now;
@@ -1099,6 +1191,7 @@ struct FrameArena {
     key_prefix: Vec<String>,
     key_seg_pool: Vec<String>,
     key_scratch: String,
+    dep_scratch: String,
     slot_seq: u32,
     node_seq: u64,
     first_error: Option<String>,
@@ -1135,6 +1228,19 @@ impl FrameArena {
         if let Some(mut seg) = self.key_prefix.pop() {
             seg.clear();
             self.key_seg_pool.push(seg);
+        }
+    }
+
+    fn take_dep_scratch(&mut self) -> String {
+        let mut out = core::mem::take(&mut self.dep_scratch);
+        out.clear();
+        out
+    }
+
+    fn restore_dep_scratch(&mut self, mut buf: String) {
+        if buf.capacity() > self.dep_scratch.capacity() {
+            buf.clear();
+            self.dep_scratch = buf;
         }
     }
 
@@ -1319,23 +1425,43 @@ enum ScriptDrawOp {
     Line(Point, Point, f32, Brush),
 }
 
-fn replay_draw_ops(ops: &[ScriptDrawOp], scope: &mut dyn DrawScope) {
-    for op in ops {
+fn replay_draw_ops(ops: &mut Vec<ScriptDrawOp>, scope: &mut dyn DrawScope) {
+    for op in ops.drain(..) {
         match op {
             ScriptDrawOp::Content => scope.draw_content(),
-            ScriptDrawOp::Rect(r, b) => scope.draw_rect_at(*r, b.clone()),
+            ScriptDrawOp::Rect(r, b) => scope.draw_rect_at(r, b),
             ScriptDrawOp::RoundRect(r, rad, b) => {
-                scope.draw_round_rect_at(*r, b.clone(), CornerRadii::uniform(*rad));
+                scope.draw_round_rect_at(r, b, CornerRadii::uniform(rad));
             }
-            ScriptDrawOp::StrokeRect(r, w, b) => scope.draw_rect_at_stroked(*r, b.clone(), Stroke::new(*w)),
+            ScriptDrawOp::StrokeRect(r, w, b) => scope.draw_rect_at_stroked(r, b, Stroke::new(w)),
             ScriptDrawOp::StrokeRoundRect(r, rad, w, b) => {
-                scope.draw_round_rect_at_stroked(*r, b.clone(), CornerRadii::uniform(*rad), Stroke::new(*w));
+                scope.draw_round_rect_at_stroked(r, b, CornerRadii::uniform(rad), Stroke::new(w));
             }
-            ScriptDrawOp::Circle(c, rad, b) => scope.draw_circle(b.clone(), *c, *rad),
+            ScriptDrawOp::Circle(c, rad, b) => scope.draw_circle(b, c, rad),
             ScriptDrawOp::StrokeCircle(c, rad, w, b) => {
-                scope.draw_circle_stroked(b.clone(), *c, *rad, Stroke::new(*w));
+                scope.draw_circle_stroked(b, c, rad, Stroke::new(w));
             }
-            ScriptDrawOp::Line(a, b, w, br) => scope.draw_line(br.clone(), *a, *b, Stroke::new(*w)),
+            ScriptDrawOp::Line(a, b, w, br) => scope.draw_line(br, a, b, Stroke::new(w)),
+        }
+    }
+}
+
+fn val_display_str<'a>(val: &'a Val, scratch: &'a mut String) -> &'a str {
+    match val {
+        Val::Str(s) => s.as_str(),
+        Val::Bool(b) => {
+            if *b {
+                "true"
+            } else {
+                "false"
+            }
+        }
+        Val::Closure(_) => "<closure>",
+        Val::Null => "null",
+        other => {
+            scratch.clear();
+            other.write_display_into(scratch);
+            scratch.as_str()
         }
     }
 }
@@ -1420,11 +1546,12 @@ struct LiveBackend {
 
 impl LiveBackend {
     fn sync_state(&self) {
-        let snap = self.store.borrow().export_snapshot(1);
-        if let Some(inst) = self.sync_instance {
-            sync_instance_snapshot(inst, snap);
-        } else if !self.sync_name.is_empty() {
-            sync_live_snapshot(&self.sync_name, snap);
+        if let Some(snap) = self.store.borrow_mut().export_snapshot_if_dirty(1) {
+            if let Some(inst) = self.sync_instance {
+                sync_instance_snapshot(inst, snap);
+            } else if !self.sync_name.is_empty() {
+                sync_live_snapshot(&self.sync_name, snap);
+            }
         }
     }
 }
@@ -1479,18 +1606,22 @@ impl<'h> ComposeHost<'h> {
             unreachable!("make_event_callback called on headless host");
         };
         let live = live.clone();
+        let arena = Rc::new(RefCell::new(FrameArena::default()));
+        let steps = Rc::new(Cell::new(0));
         Rc::new(move |args: Vec<Val>| {
-            let arena = Rc::new(RefCell::new(FrameArena::default()));
-            let steps = Rc::new(Cell::new(0));
+            arena.borrow_mut().reset_for_frame(Size::ZERO);
+            steps.set(0);
             let rev_state = live.rev_state;
             let store = Rc::clone(&live.store);
             let mut host = ComposeHost {
                 backend: HostBackend::Live(live.clone()),
-                arena,
+                arena: Rc::clone(&arena),
                 steps: Rc::clone(&steps),
                 phase: EvalPhase::Event,
             };
-            if let Err(err) = invoke_closure_hosted(&cl, args, EVENT_STEP_LIMIT, steps, &mut host) {
+            if let Err(err) =
+                invoke_closure_hosted(&cl, args, EVENT_STEP_LIMIT, Rc::clone(&steps), &mut host)
+            {
                 store.borrow_mut().last_error = Some(err);
                 rev_state.set(rev_state.get().wrapping_add(1));
                 NEEDS_RECOMPOSE.store(true, Ordering::Release);
@@ -1506,10 +1637,11 @@ impl<'h> ComposeHost<'h> {
         };
         let live = live.clone();
         let arena = Rc::new(RefCell::new(FrameArena::default()));
+        let steps = Rc::new(Cell::new(0));
         let replay_ops: RefCell<Vec<ScriptDrawOp>> = RefCell::new(Vec::new());
         Rc::new(move |scope: &mut dyn DrawScope| {
             arena.borrow_mut().reset_for_frame(scope.size());
-            let steps = Rc::new(Cell::new(0));
+            steps.set(0);
             let mut host = ComposeHost {
                 backend: HostBackend::Live(live.clone()),
                 arena: Rc::clone(&arena),
@@ -1520,13 +1652,13 @@ impl<'h> ComposeHost<'h> {
                 &cl,
                 vec![tag_id(TAG_DRAW, 0)],
                 DRAW_STEP_LIMIT,
-                steps,
+                Rc::clone(&steps),
                 &mut host,
             );
             let mut ops = replay_ops.borrow_mut();
             ops.clear();
             core::mem::swap(&mut arena.borrow_mut().draw_ops, &mut *ops);
-            replay_draw_ops(&ops, scope);
+            replay_draw_ops(&mut ops, scope);
             ops.clear();
         })
     }
@@ -2820,20 +2952,22 @@ impl ScriptHost for ComposeHost<'_> {
                 }
             }
             "launched_effect" => {
-                let (slot_k, dep_val, cl_opt) = if args.len() >= 3 {
+                let mut dep_buf = self.arena.borrow_mut().take_dep_scratch();
+                let (slot_k, dep_val_ref, cl_opt) = if args.len() >= 3 {
                     let k = match &args[0] {
                         Val::Str(s) => self.arena.borrow_mut().take_scoped_key_scratch(s),
                         Val::Int(i) => self.arena.borrow_mut().take_scoped_i64_key_scratch(*i),
                         other => self.arena.borrow_mut().take_scoped_key_scratch(&other.to_display()),
                     };
-                    (k, args[1].to_display(), args[2].as_closure())
+                    (k, val_display_str(&args[1], &mut dep_buf), args[2].as_closure())
                 } else if args.len() == 2 {
                     (
                         self.arena.borrow_mut().take_auto_key_scratch("eff"),
-                        args[0].to_display(),
+                        val_display_str(&args[0], &mut dep_buf),
                         args[1].as_closure(),
                     )
                 } else {
+                    self.arena.borrow_mut().restore_dep_scratch(dep_buf);
                     return Some(Err(String::from("launched_effect(key, || { ... })")));
                 };
                 let changed = match &mut self.backend {
@@ -2845,15 +2979,17 @@ impl ScriptHost for ComposeHost<'_> {
                         };
                         if let Some(pos) = found {
                             let prev = &mut st.effects[pos].1;
-                            if *prev != dep_val {
-                                *prev = dep_val;
+                            if prev.as_str() != dep_val_ref {
+                                prev.clear();
+                                prev.push_str(dep_val_ref);
                                 true
                             } else {
                                 false
                             }
                         } else {
                             let idx = st.effects.len();
-                            st.effects.push((String::from(slot_k.as_str()), dep_val));
+                            st.effects
+                                .push((String::from(slot_k.as_str()), String::from(dep_val_ref)));
                             let st_ref = &mut *st;
                             let effects = &st_ref.effects;
                             st_ref.effect_index.insert_index(idx, |i| effects[i].0.as_str());
@@ -2861,14 +2997,16 @@ impl ScriptHost for ComposeHost<'_> {
                         }
                     }
                     HostBackend::Headless(h) => {
-                        let differs = h.snap.effect(&slot_k) != Some(dep_val.as_str());
+                        let differs = h.snap.effect(&slot_k) != Some(dep_val_ref);
                         if differs {
-                            h.snap.set_effect(String::from(slot_k.as_str()), dep_val);
+                            h.snap
+                                .set_effect(String::from(slot_k.as_str()), String::from(dep_val_ref));
                         }
                         differs
                     }
                 };
                 self.arena.borrow_mut().restore_key_scratch(slot_k);
+                self.arena.borrow_mut().restore_dep_scratch(dep_buf);
                 if changed && let Some(cl) = cl_opt {
                     if self.is_headless() {
                         self.run_headless_closure(&cl, Vec::new(), FRAME_STEP_LIMIT)
@@ -3930,9 +4068,20 @@ impl ScriptHost for ComposeHost<'_> {
     }
 }
 
-#[derive(Default)]
 struct KernelComposeEvaluator {
     last_frame: EvaluatedFrame,
+    arena: Rc<RefCell<FrameArena>>,
+    steps: Rc<Cell<usize>>,
+}
+
+impl Default for KernelComposeEvaluator {
+    fn default() -> Self {
+        Self {
+            last_frame: EvaluatedFrame::default(),
+            arena: Rc::new(RefCell::new(FrameArena::default())),
+            steps: Rc::new(Cell::new(0)),
+        }
+    }
 }
 
 impl AppEvaluator for KernelComposeEvaluator {
@@ -3953,8 +4102,10 @@ impl AppEvaluator for KernelComposeEvaluator {
         host: &mut dyn AppHost,
     ) -> Result<EvaluatedFrame, PreviewDiagnostic> {
         let prog = parse_app(code).map_err(format_preview_err)?;
-        let arena = Rc::new(RefCell::new(FrameArena::default()));
-        let steps = Rc::new(Cell::new(0));
+        self.arena.borrow_mut().reset_for_frame(Size::ZERO);
+        self.steps.set(0);
+        let arena = Rc::clone(&self.arena);
+        let steps = Rc::clone(&self.steps);
         let mut compose_host = ComposeHost {
             backend: HostBackend::Headless(HeadlessSession::new(state, host)),
             arena: Rc::clone(&arena),
@@ -3976,13 +4127,13 @@ impl AppEvaluator for KernelComposeEvaluator {
         for (sz, draw_cl) in draws {
             arena.borrow_mut().draw_size = sz;
             arena.borrow_mut().draw_ops.clear();
-            let draw_steps = Rc::new(Cell::new(0));
-            compose_host.steps = Rc::clone(&draw_steps);
+            steps.set(0);
+            compose_host.steps = Rc::clone(&steps);
             invoke_closure_hosted(
                 &draw_cl,
                 vec![tag_id(TAG_DRAW, 0)],
                 DRAW_STEP_LIMIT,
-                draw_steps,
+                Rc::clone(&steps),
                 &mut compose_host,
             )
             .map_err(format_preview_err)?;
@@ -4010,8 +4161,10 @@ impl AppEvaluator for KernelComposeEvaluator {
         host: &mut dyn AppHost,
     ) -> Result<EvaluatedFrame, PreviewDiagnostic> {
         let prog = parse_app(code).map_err(format_preview_err)?;
-        let arena = Rc::new(RefCell::new(FrameArena::default()));
-        let steps = Rc::new(Cell::new(0));
+        self.arena.borrow_mut().reset_for_frame(Size::ZERO);
+        self.steps.set(0);
+        let arena = Rc::clone(&self.arena);
+        let steps = Rc::clone(&self.steps);
         let mut compose_host = ComposeHost {
             backend: HostBackend::Headless(HeadlessSession::new(state, host)),
             arena: Rc::clone(&arena),
@@ -4035,11 +4188,11 @@ impl AppEvaluator for KernelComposeEvaluator {
             })?;
 
         compose_host.phase = EvalPhase::Event;
-        let evt_steps = Rc::new(Cell::new(0));
-        compose_host.steps = Rc::clone(&evt_steps);
+        steps.set(0);
+        compose_host.steps = Rc::clone(&steps);
         match found.kind {
             HeadlessControlKind::Button(cl) | HeadlessControlKind::Clickable(cl) => {
-                invoke_closure_hosted(&cl, Vec::new(), EVENT_STEP_LIMIT, evt_steps, &mut compose_host)
+                invoke_closure_hosted(&cl, Vec::new(), EVENT_STEP_LIMIT, steps, &mut compose_host)
                     .map_err(|e| map_interaction_err(control, e))?;
             }
             HeadlessControlKind::Toggle { cl, next } => {
@@ -4047,7 +4200,7 @@ impl AppEvaluator for KernelComposeEvaluator {
                     &cl,
                     vec![Val::Bool(next)],
                     EVENT_STEP_LIMIT,
-                    evt_steps,
+                    steps,
                     &mut compose_host,
                 )
                 .map_err(|e| map_interaction_err(control, e))?;
@@ -4060,7 +4213,7 @@ impl AppEvaluator for KernelComposeEvaluator {
                     &cl,
                     vec![Val::Float(parsed)],
                     EVENT_STEP_LIMIT,
-                    evt_steps,
+                    steps,
                     &mut compose_host,
                 )
                 .map_err(|e| map_interaction_err(control, e))?;
@@ -4183,13 +4336,31 @@ pub fn ComposeAppsView(host_rev: u64) {
         (st.program.clone(), st.last_error.clone(), hydrate)
     };
 
-    let mut tabs = vec![String::from("showcase")];
-    for name in list_saved_apps() {
-        if name != "showcase" {
-            tabs.push(name);
+    let tabs_cache = remember(|| {
+        Rc::new(RefCell::new((
+            Vec::<String>::new(),
+            Rc::new(vec![String::from("showcase")]),
+        )))
+    })
+    .with(|r| Rc::clone(r));
+    let tabs = {
+        let ram = cranscript::ram_list();
+        let mut cache = tabs_cache.borrow_mut();
+        let (ref mut scratch, ref mut published) = *cache;
+        collect_unique_app_tabs_into(
+            ram.iter().map(|(p, _)| p.as_str()),
+            APP_DIR_PREFIX,
+            APP_EXT,
+            "showcase",
+            scratch,
+        );
+        if str_slice_differs(published.as_slice(), scratch.as_slice()) {
+            *published = Rc::new(scratch.clone());
         }
-    }
-    let tabs = Rc::new(tabs);
+        Rc::clone(published)
+    };
+    let eval_steps = remember(|| Rc::new(Cell::new(0))).with(|r| Rc::clone(r));
+    let top_err_cell = remember(|| Rc::new(RefCell::new(None::<String>))).with(|r| Rc::clone(r));
     let active_rc = Rc::new(active_name);
     let parse_err: Option<Rc<str>> = parse_err.map(Rc::<str>::from);
     let rights = Rc::new(rights);
@@ -4266,6 +4437,8 @@ pub fn ComposeAppsView(host_rev: u64) {
             let prog_box = program.clone();
             let store_box = Rc::clone(&store);
             let arena_box = Rc::clone(&frame_arena);
+            let steps_box = Rc::clone(&eval_steps);
+            let err_box = Rc::clone(&top_err_cell);
             let perr_box = parse_err.clone();
             let rights_box = Rc::clone(&rights);
             let active_box = Rc::clone(&active_rc);
@@ -4283,14 +4456,15 @@ pub fn ComposeAppsView(host_rev: u64) {
                     arena_box.borrow_mut().reset_for_frame(Size::ZERO);
                     let arena = Rc::clone(&arena_box);
                     let runtime_err = if let Some(ref prog) = prog_box {
-                        let steps = Rc::new(Cell::new(0));
+                        steps_box.set(0);
+                        let steps = Rc::clone(&steps_box);
                         let prog_c = Rc::clone(prog);
                         let store_c = Rc::clone(&store_box);
                         let arena_c = Rc::clone(&arena);
                         let rights_c = (*rights_box).clone();
                         let name_c = (*active_box).clone();
-                        let top_err_cell: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-                        let tec = Rc::clone(&top_err_cell);
+                        let tec = Rc::clone(&err_box);
+                        *tec.borrow_mut() = None;
                         cranpose::key((active_rev, state_gen), move || {
                             let mut host = ComposeHost {
                                 backend: HostBackend::Live(LiveBackend {
@@ -4307,11 +4481,12 @@ pub fn ComposeAppsView(host_rev: u64) {
                             let err = exec_program_hosted(&prog_c, FRAME_STEP_LIMIT, Rc::clone(&steps), &mut host).err();
                             *tec.borrow_mut() = err;
                         });
-                        if !needs_hydrate {
-                            let snap = store_box.borrow().export_snapshot(1);
+                        if !needs_hydrate
+                            && let Some(snap) = store_box.borrow_mut().export_snapshot_if_dirty(1)
+                        {
                             sync_live_snapshot(&active_box, snap);
                         }
-                        let top_err = top_err_cell.borrow_mut().take();
+                        let top_err = err_box.borrow_mut().take();
                         let nested_err = arena.borrow().first_error.clone();
                         top_err.or(nested_err)
                     } else {
@@ -4402,6 +4577,7 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                 remember(|| Rc::new(RefCell::new(PersistentStore::new()))).with(|r| Rc::clone(r));
             let frame_arena =
                 remember(|| Rc::new(RefCell::new(FrameArena::default()))).with(|r| Rc::clone(r));
+            let eval_steps = remember(|| Rc::new(Cell::new(0))).with(|r| Rc::clone(r));
             let rev_tick = rememberMutableStateOf(|| 0u64);
             let _t = rev_tick.get();
             let (program, parse_err) = {
@@ -4463,7 +4639,8 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                     arena_box.borrow_mut().reset_for_frame(Size::ZERO);
                     let arena = Rc::clone(&arena_box);
                     let runtime_err = if let Some(ref prog) = prog_box {
-                        let steps = Rc::new(Cell::new(0));
+                        eval_steps.set(0);
+                        let steps = Rc::clone(&eval_steps);
                         let mut host = ComposeHost {
                             backend: HostBackend::Live(LiveBackend {
                                 store: Rc::clone(&store_box),
@@ -4477,8 +4654,9 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                             phase: EvalPhase::Compose,
                         };
                         let top = exec_program_hosted(prog, FRAME_STEP_LIMIT, Rc::clone(&steps), &mut host).err();
-                        let snap = store_box.borrow().export_snapshot(1);
-                        sync_instance_snapshot(run, snap);
+                        if let Some(snap) = store_box.borrow_mut().export_snapshot_if_dirty(1) {
+                            sync_instance_snapshot(run, snap);
+                        }
                         top.or_else(|| arena.borrow().first_error.clone())
                     } else {
                         None

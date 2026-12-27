@@ -1254,6 +1254,11 @@ pub async fn acquire_venus_client(
                     .bridge
                     .as_mut()
                     .ok_or_else(|| String::from("GPU-service bridge missing"))?;
+                if let (Some(name), Some(number), Some(set)) = (container, number, &shaders)
+                    && !bridge.knows_container(number)
+                {
+                    crate::kprintln!("[shaders] '{name}' gets {} KiB from the last power-on", set.len() >> 10);
+                }
                 let grant = bridge.register_container(
                     shm,
                     VENUS_CLIENT_QUOTA_BYTES,

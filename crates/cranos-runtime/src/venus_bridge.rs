@@ -1246,6 +1246,11 @@ impl VenusBridge {
         }
     }
 
+    /// The service has the files of this container from an earlier worker.
+    pub fn knows_container(&self, container: NonZeroU64) -> bool {
+        self.shaders.knows(container)
+    }
+
     /// The compiled shaders of a container after the end of its worker.
     pub fn take_ready_shaders(&mut self) -> Option<(NonZeroU64, Vec<u8>)> {
         self.shaders.take_ready()

@@ -131,9 +131,13 @@ pub struct ShaderLink {
 }
 
 impl ShaderLink {
+    pub fn knows(&self, container: NonZeroU64) -> bool {
+        self.known.contains(&container)
+    }
+
     /// A worker of the container starts. Returns true when the service needs the stored set.
     pub fn opens(&mut self, container: NonZeroU64) -> bool {
-        let is_new = !self.known.contains(&container);
+        let is_new = !self.knows(container);
         if is_new {
             self.known.push(container);
         }

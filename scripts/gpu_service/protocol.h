@@ -53,7 +53,8 @@ enum cranos_gpu_opcode {
     CRANOS_GPU_OP_CARD_CLOSE             = 38,
     CRANOS_GPU_OP_CARD_LOST              = 39,
     CRANOS_GPU_OP_GPU_TELEMETRY          = 40,
-    /* The files of a container from an earlier power-on. The next CLIENT_OPEN of this container uses them. */
+    /* The files of a container from an earlier power-on. The next CLIENT_OPEN of this container uses them. The next
+     * CLIENT_OPEN without a container uses the files for the number 0. An older service refuses them. */
     CRANOS_GPU_OP_SHADERS_GIVE           = 41,
     /* The files of a container after the end of its worker. */
     CRANOS_GPU_OP_SHADERS_TAKE           = 42,

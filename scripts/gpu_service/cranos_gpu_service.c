@@ -586,7 +586,8 @@ static bool display_drained(void) {
     return true;
 }
 
-/* The files of one container on their way from CranOS or to it. */
+/* The files of one container on their way from CranOS or to it. The number 0 stands for the next start without a
+ * container. */
 struct moved_shaders {
     uint64_t container;
     size_t len;
@@ -612,7 +613,7 @@ static enum cranos_gpu_status give_shaders(const uint8_t *payload, size_t len) {
         g_given.fd = memfd_create("shaders", MFD_CLOEXEC);
         g_given.container = req.container;
     }
-    if (g_given.fd < 0 || !req.container || req.container != g_given.container || req.offset != g_given.len
+    if (g_given.fd < 0 || req.container != g_given.container || req.offset != g_given.len
         || len > CRANOS_GPU_MAX_SHADER_FILES - g_given.len
         || !write_exact_deadline(g_given.fd, payload, len, -1)) {
         drop_shaders(&g_given);
@@ -1752,8 +1753,8 @@ static bool end_ready_worker(void) {
     return true;
 }
 
-/* Gives a program to the ready worker. Its folder gets the files of the last start of the container. `named` tells
- * that the container keeps the folder. */
+/* Gives a program to the ready worker. Its folder gets the files of the last start of the container. A start without
+ * a container gets only the files from CranOS. `named` tells that the container keeps the folder. */
 static bool take_ready_worker(struct worker *worker, uint32_t gen, uint32_t offered, uint64_t container, bool *named) {
     if (g_ready.sock_fd < 0 || !(offered & CRANOS_GPU_CLIENT_FLAG_FENCE_READY)
         || (scanout.fd >= 0 && scanout.generation == gen)) return false;
@@ -1762,7 +1763,7 @@ static bool take_ready_worker(struct worker *worker, uint32_t gen, uint32_t offe
     *named = container && !(last && shader_store_in_use(last));
     if (*named && last) read_shaders(container, &files);
     const struct moved_shaders *from = files.len ? &files : &g_given;
-    if (!*named || from->container != container) from = NULL;
+    if ((container && !*named) || from->container != container) from = NULL;
     uint64_t len = from ? from->len : 0;
     bool sent = send_msg_with_fd_deadline(g_ready.sock_fd, CRANOS_GPU_OP_CLIENT_OPEN, offered, gen, 0, &len, sizeof(len),
                                           len ? from->fd : -1, deadline_after_ms(g_worker_init_timeout_ms));
@@ -2437,8 +2438,10 @@ int main(int argc, char **argv) {
             }
             bool ok_open = ready;
             if (!ready) {
-                shaders = shader_store_open(container);
-                named = shaders != NULL;
+                bool given = !container && !g_given.container && g_given.len;
+                shaders = given ? shader_store_new() : shader_store_open(container);
+                if (given && shaders) shaders->left = true;
+                named = container && shaders;
                 if (!start_worker(&worker, gen, hdr.status_or_flags, shaders, in_fd, out_fd)) {
                     send_msg(out_fd, hdr.opcode, CRANOS_GPU_ERR_RENDERER, gen, hdr.seq, NULL, 0);
                     continue;
@@ -2449,7 +2452,7 @@ int main(int argc, char **argv) {
                 }
                 ok_open = worker_answers(&worker, gen, &init_hdr, resp_buf);
             }
-            if (named && g_given.container == container) drop_shaders(&g_given);
+            if ((named || !container) && g_given.container == container) drop_shaders(&g_given);
             if (!ok_open) {
                 g_highest_generation = gen;
                 if (!drop_worker(&worker)) {

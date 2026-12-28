@@ -181,8 +181,23 @@ def run(exe, env, store):
     assert first.worker == worker
     end(first)
     assert take(service, 7) == saved, "the first start compiled the same shader again"
-    service.close()
     print("PASS the first start after a power-off gives the stored shaders to the ready worker")
+
+    worker, _, _ = service.ready(other.worker)
+    kept = next(found for path in after.iterdir() if (found := files(path)))
+    give(service, 0, saved)
+    temporary = Container(service, 3, 0).compile()
+    assert temporary.worker == worker
+    place = after / str(temporary.user() - FIRST_USER)
+    assert files(place) == kept, "the start compiled the same shader again"
+    worker, _, _ = service.ready(other.worker, worker)
+    second = Container(service, 4, 0)
+    assert second.worker == worker and is_empty(after / str(second.user() - FIRST_USER)), "a second start got files"
+    end(second)
+    end(temporary)
+    wait_for("end of the files of a temporary program", lambda: is_empty(place))
+    service.close()
+    print("PASS a temporary start gets the files of a clean start in the ready worker and leaves nothing")
 
 
 if __name__ == "__main__":

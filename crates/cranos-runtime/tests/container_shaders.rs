@@ -1,7 +1,9 @@
 //! The compiled shaders of containers in the RAM, in the record for the disk and on their way to the service.
 use core::num::NonZeroU64;
 
-use cranos_runtime::container_shaders::{MOST_IN_ALL, MOST_IN_SET, ShaderLink, ShaderSets, parts};
+use cranos_runtime::container_shaders::{
+    MOST_IN_ALL, MOST_IN_SET, ShaderLink, ShaderSets, clean_name, clean_program, parts,
+};
 use cranos_runtime::gpu_protocol::MAX_PAYLOAD;
 
 fn number(n: u64) -> NonZeroU64 {
@@ -40,6 +42,21 @@ fn the_set_with_the_longest_wait_goes_first() {
     assert!(sets.start("a").is_some());
     assert!(sets.put("c", vec![0; 1]));
     assert!(sets.start("b").is_none() && sets.start("a").is_some() && sets.start("c").is_some());
+}
+
+#[test]
+fn a_program_has_one_set_from_a_clean_start() {
+    let (old, new) = (clean_name("image/program+venus", 1), clean_name("image/program+venus", u64::MAX));
+    let other = clean_name("image/program", 1);
+    assert_eq!(clean_program(&old), Some("image/program+venus"));
+    assert_eq!(clean_program("image/program+venus"), None);
+    let mut sets = ShaderSets::new();
+    for name in [&old, &other, "image/program+venus"] {
+        assert!(sets.put(name, vec![1]));
+    }
+    // A new version of the image replaces only the set of the old version.
+    assert!(sets.put(&new, vec![2]) && !sets.put(&new, vec![2]));
+    assert!(!sets.has(&old) && sets.has(&new) && sets.has(&other) && sets.has("image/program+venus"));
 }
 
 #[test]
@@ -93,7 +110,7 @@ fn a_wrong_answer_ends_only_its_set() {
 fn a_large_set_goes_in_parts() {
     let set: Vec<u8> = (0..2 * MAX_PAYLOAD + 5).map(|at| at as u8).collect();
     let mut back = Vec::new();
-    for (place, bytes) in parts(number(7), &set) {
+    for (place, bytes) in parts(Some(number(7)), &set) {
         assert_eq!(place, *[7u64.to_le_bytes(), (back.len() as u64).to_le_bytes()].concat());
         assert!(place.len() + bytes.len() <= MAX_PAYLOAD);
         back.extend_from_slice(bytes);

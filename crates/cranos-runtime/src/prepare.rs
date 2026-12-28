@@ -1,7 +1,9 @@
 //! CranOS starts a program before a person needs it and keeps its memory. The first click then
 //! continues the program. The work goes on only while nobody needs the computer.
 
+use crate::linux_app::Entry;
 use crate::program_note::ProgramNote;
+use crate::render::Backend;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -24,6 +26,22 @@ pub const STILL_NS: u64 = 3 * SECOND;
 /// A program without a picture after this time never shows one.
 pub const FIRST_NS: u64 = 120 * SECOND;
 const PASS_NS: u64 = SECOND / 4;
+
+/// A start of this program with an empty home leaves files for the starts of its other containers, see
+/// [`crate::container_shaders::clean_name`].
+pub fn can_start_clean(entry: &Entry) -> bool {
+    entry.render == Some(Backend::Venus) && entry.program() != "zygote" && !entry.vrbus && entry.vr_grant.is_none()
+}
+
+/// The program without anything of the person. It runs alone, without a home, a folder or a shared container.
+pub fn clean_entry(entry: &Entry) -> Entry {
+    let mut clean = entry.clone();
+    (clean.home, clean.home_dir, clean.share_group) = (None, None, None);
+    (clean.vfs_ro, clean.allow_grants) = (false, false);
+    clean.clipboard_policy = Default::default();
+    clean.mounts.clear();
+    clean
+}
 
 /// The state of a program in its preparation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,6 +348,22 @@ mod tests {
             Look::Works
         );
         assert_eq!(run(&mut pictures, &mut now, 2, |_| 1), Some(Look::Complete));
+    }
+
+    #[test]
+    fn a_clean_start_has_nothing_of_the_person() {
+        let text = "image program+web+render=venus+vfs=ro+share=group+home=dir:/vol0/homes/one+mount=music=/vol0/music:ro \
+                    A program\nimage other+web Another program\nimage zygote+render=venus A group\n";
+        let entries = crate::linux_app::parse(text.as_bytes()).unwrap();
+        let clean = clean_entry(&entries[0]);
+        assert_eq!((clean.home, &clean.home_dir, &clean.share_group), (None, &None, &None));
+        assert!(clean.mounts.is_empty() && !clean.vfs_ro && !clean.allow_grants);
+        assert_eq!((clean.image(), clean.program(), clean.render), ("image", "program", entries[0].render));
+        // Its files belong to each container of this program.
+        use crate::system_config::container_key;
+        assert_eq!(container_key(&clean), container_key(&entries[0]));
+        // Only a program with the card of the graphics service leaves files there.
+        assert_eq!(entries.iter().map(can_start_clean).collect::<Vec<_>>(), [true, false, false]);
     }
 
     #[test]

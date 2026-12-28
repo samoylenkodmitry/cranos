@@ -6,11 +6,16 @@
 //! itself leaves the card in the service, see [`crate::kept_cards::takes_prepared`]. A program that CranOS
 //! cannot keep gets one try for each version of its image. Nothing of the person is in such a guest, so CranOS can end
 //! it at any time.
+//!
+//! A clean start is a preparation with an empty home. CranOS makes one for each version of a program that uses the
+//! graphics card. It keeps only the files of the graphics driver. A temporary start, a new container and a program
+//! that keeps no memory start with these files, see [`crate::compiled_shaders`].
 
 use crate::cpu::now_nanos;
 use crate::home_mark;
 use crate::live_window::{self, catalog};
 use crate::session_end::{memory_name, own_name};
+use crate::svm::Session;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_host as copies;
 use crate::vm_snapshot_store as store;
@@ -22,6 +27,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::close_wait::{CloseWait, Step};
+use cranos_runtime::container_shaders::clean_name;
 use cranos_runtime::kernel_client_tasks_tray_hotpath::select_first_prepare_candidate;
 use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::SnapshotCacheNameBuf;
 use cranos_runtime::kernel_zim_config_hotpath::{
@@ -29,9 +35,10 @@ use cranos_runtime::kernel_zim_config_hotpath::{
     write_prepare_tried_suffix,
 };
 use cranos_runtime::linux_app::Entry;
-use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs};
+use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs, can_start_clean, clean_entry};
 use cranos_runtime::program_note::{ProgramNote, change, use_now};
 use cranos_runtime::render::Backend;
+use cranos_runtime::system_config::container_key;
 use cranos_runtime::vm_snapshot::SnapshotImage;
 
 const SECOND: u64 = 1_000_000_000;
@@ -57,6 +64,8 @@ struct Job {
     instance: u64,
     surface: u64,
     began_ns: u64,
+    /// This start is a clean one, and its files get this name.
+    clean: Option<String>,
     pictures: Pictures,
     wanted: bool,
     still: bool,
@@ -69,6 +78,7 @@ struct Candidate {
     key: String,
     own: String,
     version: u64,
+    clean: Option<String>,
 }
 
 type Search = Pin<Box<dyn Future<Output = Option<Candidate>> + Send>>;
@@ -171,6 +181,7 @@ pub fn click(index: usize, entry: &Entry) -> Option<u64> {
     let mut slot = JOB.lock();
     let job = slot.take_if(|job| {
         (job.entry == *entry || group.as_ref() == Some(&job.key))
+            && job.clean.is_none()
             && matches!(job.phase, Phase::Starts)
     })?;
     JOB_ACTIVE.store(false, Ordering::Release);
@@ -239,9 +250,10 @@ pub fn note_opened(entry: &Entry) {
 /// This program starts now. CranOS uses its home for nothing else.
 pub async fn make_way(target: &Entry, key: &str) {
     let same_home = |job: &Job| {
-        job.key == key
-            || (target.home.is_some() && job.entry.home == target.home)
-            || (target.home_dir.is_some() && job.entry.home_dir == target.home_dir)
+        job.clean.is_none()
+            && (job.key == key
+                || (target.home.is_some() && job.entry.home == target.home)
+                || (target.home_dir.is_some() && job.entry.home_dir == target.home_dir))
     };
     loop {
         if !JOB_ACTIVE.load(Ordering::Acquire) {
@@ -387,13 +399,7 @@ async fn next_program() -> Option<Candidate> {
         }
         let (key, own) = (memory_name(entry), own_name(entry));
         drop_changed(&key);
-        let disk = entry.disk();
-        let image = crate::read_later::read_later(|| {
-            crate::svm_mmio::GuestDiskFile::open(&disk)
-                .ok()
-                .and_then(|mut file| file.snapshot_image())
-        });
-        let Some(image) = image.await.filter(|image| image.has_identity()) else {
+        let Some(image) = image_of(entry).await else {
             continue;
         };
         let version = image.version();
@@ -417,7 +423,10 @@ async fn next_program() -> Option<Candidate> {
             notes,
             BUILD,
         )
-    })?;
+    });
+    let Some(first) = first else {
+        return next_clean_start().await;
+    };
     let (index, key, own, version) = found.swap_remove(first);
     let entry = catalog().get(index)?.clone();
     Some(Candidate {
@@ -426,7 +435,71 @@ async fn next_program() -> Option<Candidate> {
         key,
         own,
         version,
+        clean: None,
     })
+}
+
+/// The last used program without files from a clean start. Programs with one image and one command have the same
+/// files, also when their homes are different.
+async fn next_clean_start() -> Option<Candidate> {
+    let mut found: Option<(u32, Candidate)> = None;
+    for (index, entry) in catalog().iter().enumerate() {
+        if !can_start_clean(entry) || !gets_card(entry) {
+            continue;
+        }
+        let own = own_name(entry);
+        let used = store::with_notes(|notes| {
+            let note = notes.iter().find(|note| note.key == own && note.is_wanted());
+            // A person chose this mode for the program. A temporary start leaves no note.
+            note.map(|note| note.used).or(leaves_home(entry).then_some(0))
+        });
+        let Some(used) = used else { continue };
+        if found.as_ref().is_some_and(|(other, _)| *other >= used) {
+            continue;
+        }
+        let Some(image) = image_of(entry).await else { continue };
+        let version = image.version();
+        let program = container_key(entry);
+        let clean = clean_name(&program, version);
+        let key = clean_key(&program);
+        if !crate::compiled_shaders::needs(&clean)
+            || TRIED.lock().iter().any(|(tried, of)| *tried == key && *of == version)
+            || store::with_notes(|notes| {
+                notes.iter().any(|note| note.key == key && note.refuses(version, BUILD))
+            })
+        {
+            continue;
+        }
+        let candidate = Candidate {
+            entry: entry.clone(),
+            index,
+            own: key.clone(),
+            key,
+            version,
+            clean: Some(clean),
+        };
+        found = Some((used, candidate));
+        cranos_runtime::checkpoint().await;
+    }
+    found.map(|(_, candidate)| candidate)
+}
+
+/// The name of the notes about the clean starts of a program.
+fn clean_key(program: &str) -> String {
+    let mut key = String::with_capacity(6 + program.len());
+    key.push_str("clean:");
+    key.push_str(program);
+    key
+}
+
+async fn image_of(entry: &Entry) -> Option<SnapshotImage> {
+    let disk = entry.disk();
+    let image = crate::read_later::read_later(|| {
+        crate::svm_mmio::GuestDiskFile::open(&disk)
+            .ok()
+            .and_then(|mut file| file.snapshot_image())
+    });
+    image.await.filter(|image| image.has_identity())
 }
 
 fn leaves_home(entry: &Entry) -> bool {
@@ -491,6 +564,7 @@ fn start(
         key,
         own,
         version,
+        clean,
     }: Candidate,
     now: u64,
 ) {
@@ -499,9 +573,14 @@ fn start(
         return;
     }
     TRIED.lock().push((own.clone(), version));
-    match crate::tools::prepare_guest(index, entry.clone()) {
+    let guest = match &clean {
+        Some(_) => crate::tools::prepare_guest(index, clean_entry(&entry), Session::Clean),
+        None => crate::tools::prepare_guest(index, entry.clone(), Session::Saved),
+    };
+    match guest {
         Ok((instance, surface)) => {
-            crate::kprintln!("[prepare] '{}' starts without a window", entry.label);
+            let home = if clean.is_some() { " and with an empty home" } else { "" };
+            crate::kprintln!("[prepare] '{}' starts without a window{home}", entry.label);
             let mut slot = JOB.lock();
             *slot = Some(Job {
                 entry,
@@ -511,6 +590,7 @@ fn start(
                 instance,
                 surface,
                 began_ns: now,
+                clean,
                 pictures: Pictures::default(),
                 wanted: false,
                 still: false,
@@ -531,7 +611,7 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
     match &mut job.phase {
         Phase::Starts => {
             let needed = job.wanted
-                || leaves_home(&job.entry)
+                || job.clean.is_none() && leaves_home(&job.entry)
                 || !catalog().contains(&job.entry)
                 || crate::session_end::is_active()
                 || crate::app_installer::is_installing()
@@ -567,7 +647,14 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
                     crate::kprintln!("[prepare] '{label}' shows no window");
                     refuse(job);
                 }
-                Look::Complete => save(job, now),
+                Look::Complete => match job.clean.clone() {
+                    Some(clean) => {
+                        crate::kprintln!("[prepare] the clean start of '{label}' is complete");
+                        crate::compiled_shaders::keep_clean(clean);
+                        end(job);
+                    }
+                    None => save(job, now),
+                },
             }
         }
         Phase::Saves(wait) => {
@@ -625,7 +712,8 @@ fn refuse(job: &mut Job) {
 
 fn end(job: &mut Job) {
     wake(job);
-    if !job.entry.has_persistent_home() || !live_window::end_hidden(job.surface) {
+    let ends_itself = job.clean.is_some() || job.entry.has_persistent_home();
+    if !ends_itself || !live_window::end_hidden(job.surface) {
         stop(job);
         return;
     }

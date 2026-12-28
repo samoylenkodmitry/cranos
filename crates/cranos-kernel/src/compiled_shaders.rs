@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::checkpoint;
-use cranos_runtime::container_shaders::{MOST_IN_ALL, RECORD, ShaderSets};
+use cranos_runtime::container_shaders::{MOST_IN_ALL, RECORD, ShaderSets, clean_program};
 use cranos_runtime::packed_chunk::CHUNK;
 use cranos_runtime::store_keys::Kind;
 
@@ -28,6 +28,9 @@ const START_WAIT_NS: u64 = 300_000_000;
 /// The end of a session does not wait longer. Only the next start of a program gets slower.
 const END_WAIT_NS: u64 = 3_000_000_000;
 
+/// The clean starts with a complete first picture. Their files can still be on their way.
+static COMPLETE: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+
 type Load = Pin<Box<dyn Future<Output = Result<ShaderSets, Missing>> + Send>>;
 
 static SETS: SpinMutex<ShaderSets> = SpinMutex::new(ShaderSets::new());
@@ -39,13 +42,32 @@ static CHANGED_NS: AtomicU64 = AtomicU64::new(0);
 /// The end of a session waits since this time, or 0.
 static WAITS_SINCE_NS: AtomicU64 = AtomicU64::new(0);
 
-/// The stored set for the first start of a container after a power-on.
-pub async fn of(container: &str) -> Option<Arc<[u8]>> {
+/// The stored set for the first start of a container after a power-on, with its name. The first one of `names`
+/// with a set gives it.
+pub async fn of<'a>(names: &[&'a str]) -> Option<(&'a str, Arc<[u8]>)> {
     let limit = now_nanos() + START_WAIT_NS;
     while !IS_LOADED.load(Ordering::Acquire) && vm_snapshot_store::is_open() && now_nanos() < limit {
         checkpoint().await;
     }
-    SETS.lock().start(container)
+    let mut sets = SETS.lock();
+    names.iter().find_map(|name| Some((*name, sets.start(name)?)))
+}
+
+/// CranOS has no set from a clean start with this name.
+pub fn needs(clean: &str) -> bool {
+    IS_LOADED.load(Ordering::Acquire) && !SETS.lock().has(clean)
+}
+
+/// The clean start with this name is complete, so its files stay after its end.
+pub fn keep_clean(clean: String) {
+    COMPLETE.lock().push(clean);
+}
+
+/// A clean start that ended early has only a part of the files. The next one makes all of them.
+fn is_whole(name: &str) -> bool {
+    let mut complete = COMPLETE.lock();
+    let at = complete.iter().position(|clean| clean == name);
+    at.map(|at| complete.swap_remove(at)).is_some() || clean_program(name).is_none()
 }
 
 fn changed() {
@@ -67,7 +89,7 @@ pub fn step() {
     }
     while let Some((container, set)) = gpu_bridge::take_ready_shaders() {
         let bytes = set.len();
-        if vm_snapshot_store::wipe::allows(&container) && SETS.lock().put(&container, set) {
+        if vm_snapshot_store::wipe::allows(&container) && is_whole(&container) && SETS.lock().put(&container, set) {
             kprintln!("[shaders] '{container}' has {} KiB of compiled shaders", bytes >> 10);
             changed();
         }

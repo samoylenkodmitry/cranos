@@ -481,74 +481,84 @@ def third_boot(session, before):
     print("PASS after a power cut the program starts new, and the desktop says why", flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def options(text):
+    parser = argparse.ArgumentParser(description=text, formatter_class=argparse.RawDescriptionHelpFormatter)
     for option in ("efi", "kernel", "initrd", "image", "service", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--work", type=Path, help="folder for the temporary disks")
     parser.add_argument("--store", type=int, default=3072, help="MiB for the memory of closed programs on the disk")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
+    return args
+
+
+def build_disks(tmp, args, rows, homes):
+    """`rows`: the options and the label of each program."""
+    checker = build_client(tmp, HERE / "test_card_memory.c", ("-lvulkan",))
+    (tmp / "cube.sh").write_text(START)
+    (tmp / "stays.sh").write_text(STAYS)
+    (tmp / "wide.sh").write_text(WIDE)
+    (tmp / "gears.sh").write_text(GEARS)
+    # The programs of a shared container reach their home through this service.
+    folders, mark = tmp / "vfs_ro", tmp / "mark"
+    subprocess.run(["cc", "-O2", str(HERE / "linux_app/vfs_ro.c"), "-o", str(folders)], check=True)
+    mark.write_text("1\n")
+    scripts = {"stays": "stays.sh", "wide": "wide.sh", "gears": "gears.sh"}
+    image = tmp / "cards.img"
+    shutil.copyfile(args.image, image)
+    add_files(image, {"/card_memory": checker, "/usr/bin/eglgears_wayland": Path("/usr/bin/eglgears_wayland"),
+                      "/vfs_ro": folders, "/etc/cran-vfs-ro-v1": mark, "/etc/cran-vfs-daemon-v1": mark, **{
+        f"/apps/{name}.sh": tmp / scripts.get(name, "cube.sh") for name in rows}})
+    (tmp / "more/cranos").mkdir(parents=True)
+    for home in homes:
+        (tmp / "more" / home.removeprefix("/vol0/")).mkdir(parents=True)
+    shutil.copyfile(args.service, tmp / "more/cranos/software-gpu-service.img")
+    store = tmp / "snapshots.img"
+    with store.open("wb") as file:
+        for _ in range(args.store):
+            file.write(b"\1" * (1 << 20))
+    build_data_disk(image, tmp / "data.img", tmp / "root", args.kernel, args.kernel, extra=tmp / "more", store=store)
+    shutil.rmtree(tmp / "root")
+    store.unlink()
+    build_storage_initrd(tmp / "STORAGE.CPO")
+    # The second program of the container takes the home of the first one.
+    (tmp / "LINUX.CFG").write_text("".join(
+        f"{'#group-home' + chr(10) if name == 'pair2' else ''}cards {name}+render=venus{more} {label}\n"
+        for name, (more, label) in rows.items()))
+    build_image(str(args.efi), str(tmp / "esp.img"), None, extra_esp_files=[
+        ("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(tmp / "LINUX.CFG")),
+        ("STORAGE.CPO", str(tmp / "STORAGE.CPO"))])
+
+
+def boot(tmp, args, name, case, *more, **computer):
+    print(f"--- {name}", flush=True)
+
+    def exercise(port):
+        session = Session(port, tmp / "serial.log", args.capture)
+        try:
+            return case(session, *more)
+        except BaseException:
+            (args.capture / f"{name}-state.txt").write_text(
+                f"{session.desktop.get('/vm/window')}\n{session.service()}\n")
+            session.desktop.screen(f"{name}-failed", settle=0)
+            raise
+
+    try:
+        return probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=16384, cpus=8, exercise=exercise,
+                     **computer)
+    finally:
+        shutil.copyfile(tmp / "serial.log", args.capture / f"{name}.log")
+
+
+def main():
+    args = options(__doc__)
+    more = {"gears": f"+home=dir:{HOME}", "pair1": f"+share=pair+home=dir:{PAIR_HOME}", "pair2": "+share=pair"}
     with tempfile.TemporaryDirectory(prefix="cranos-card-", dir=args.work) as directory:
         tmp = Path(directory)
-        checker = build_client(tmp, HERE / "test_card_memory.c", ("-lvulkan",))
-        (tmp / "cube.sh").write_text(START)
-        (tmp / "stays.sh").write_text(STAYS)
-        (tmp / "wide.sh").write_text(WIDE)
-        (tmp / "gears.sh").write_text(GEARS)
-        # The programs of a shared container reach their home through this service.
-        folders, mark = tmp / "vfs_ro", tmp / "mark"
-        subprocess.run(["cc", "-O2", str(HERE / "linux_app/vfs_ro.c"), "-o", str(folders)], check=True)
-        mark.write_text("1\n")
-        scripts = {"stays": "stays.sh", "wide": "wide.sh", "gears": "gears.sh"}
-        image = tmp / "cards.img"
-        shutil.copyfile(args.image, image)
-        add_files(image, {"/card_memory": checker, "/usr/bin/eglgears_wayland": Path("/usr/bin/eglgears_wayland"),
-                          "/vfs_ro": folders, "/etc/cran-vfs-ro-v1": mark, "/etc/cran-vfs-daemon-v1": mark, **{
-            f"/apps/{name}.sh": tmp / scripts.get(name, "cube.sh") for name in PROGRAMS}})
-        (tmp / "more/cranos").mkdir(parents=True)
-        for home in (HOME, PAIR_HOME):
-            (tmp / "more" / home.removeprefix("/vol0/")).mkdir(parents=True)
-        shutil.copyfile(args.service, tmp / "more/cranos/software-gpu-service.img")
-        store = tmp / "snapshots.img"
-        with store.open("wb") as file:
-            for _ in range(args.store):
-                file.write(b"\1" * (1 << 20))
-        build_data_disk(image, tmp / "data.img", tmp / "root", args.kernel, args.kernel, extra=tmp / "more", store=store)
-        shutil.rmtree(tmp / "root")
-        store.unlink()
-        build_storage_initrd(tmp / "STORAGE.CPO")
-        # The second program of the container takes the home of the first one.
-        more = {"gears": f"+home=dir:{HOME}", "pair1": f"+share=pair+home=dir:{PAIR_HOME}", "pair2": "+share=pair"}
-        (tmp / "LINUX.CFG").write_text("".join(
-            f"{'#group-home' + chr(10) if name == 'pair2' else ''}cards {name}+render=venus{more.get(name, '')} {label}\n"
-            for name, label in PROGRAMS.items()))
-        build_image(str(args.efi), str(tmp / "esp.img"), None, extra_esp_files=[
-            ("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(tmp / "LINUX.CFG")),
-            ("STORAGE.CPO", str(tmp / "STORAGE.CPO"))])
-
-        def boot(name, case, *more):
-            print(f"--- {name}", flush=True)
-
-            def exercise(port):
-                session = Session(port, tmp / "serial.log", args.capture)
-                try:
-                    return case(session, *more)
-                except BaseException:
-                    (args.capture / f"{name}-state.txt").write_text(
-                        f"{session.desktop.get('/vm/window')}\n{session.service()}\n")
-                    session.desktop.screen(f"{name}-failed", settle=0)
-                    raise
-
-            try:
-                return probe(tmp, tmp / "esp.img", model_disk=tmp / "data.img", memory_mib=16384, cpus=8,
-                             exercise=exercise)
-            finally:
-                shutil.copyfile(tmp / "serial.log", args.capture / f"{name}.log")
-
-        boot("first", first_boot)
-        runs = boot("second", second_boot)
-        boot("third", third_boot, runs)
+        build_disks(tmp, args, {name: (more.get(name, ""), label) for name, label in PROGRAMS.items()}, (HOME, PAIR_HOME))
+        boot(tmp, args, "first", first_boot)
+        runs = boot(tmp, args, "second", second_boot)
+        boot(tmp, args, "third", third_boot, runs)
     print("PASS KEPT CARD")
 
 

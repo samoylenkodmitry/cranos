@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use alloc::collections::VecDeque;
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -27,6 +28,21 @@ const PLACE: usize = 16;
 /// The size of the set before the bytes of an answer.
 const SIZE: usize = 8;
 
+const CLEAN: &str = "clean:";
+
+/// The name of the set from a clean start: CranOS started this version of the image by itself, with an empty home
+/// and without the network. The set has nothing of a person, so each container without a set starts with it.
+/// `program` is the key of the program in the catalog.
+pub fn clean_name(program: &str, version: u64) -> String {
+    format!("{CLEAN}{program}@{version:016x}")
+}
+
+/// The program of a set from a clean start.
+pub fn clean_program(name: &str) -> Option<&str> {
+    let (program, _) = name.strip_prefix(CLEAN)?.rsplit_once('@')?;
+    Some(program)
+}
+
 /// The sets of all containers. The container that started last is at the end.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ShaderSets(Vec<(String, Arc<[u8]>)>);
@@ -38,6 +54,10 @@ impl ShaderSets {
 
     fn place(&self, container: &str) -> Option<usize> {
         self.0.iter().position(|(name, _)| name == container)
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.place(name).is_some()
     }
 
     /// The set for a start of the container.
@@ -52,6 +72,10 @@ impl ShaderSets {
         // A container without a name is gone.
         if container.is_empty() || set.is_empty() || set.len() > MOST_IN_SET {
             return false;
+        }
+        // An update of the image makes the set from the old version useless.
+        if let Some(program) = clean_program(container) {
+            self.0.retain(|(name, _)| name == container || clean_program(name) != Some(program));
         }
         let old = self.place(container).map(|at| self.0.remove(at));
         let changed = old.as_ref().is_none_or(|(_, old)| old[..] != set[..]);
@@ -199,15 +223,17 @@ impl ShaderLink {
     }
 }
 
-fn place(container: NonZeroU64, at: usize) -> [u8; PLACE] {
+fn place(container: impl Into<Option<NonZeroU64>>, at: usize) -> [u8; PLACE] {
     let mut bytes = [0; PLACE];
-    bytes[..8].copy_from_slice(&container.get().to_le_bytes());
+    let number = container.into().map_or(0, NonZeroU64::get);
+    bytes[..8].copy_from_slice(&number.to_le_bytes());
     bytes[8..].copy_from_slice(&(at as u64).to_le_bytes());
     bytes
 }
 
-/// The messages that give a set to the service: the place and the bytes of each part.
-pub fn parts(container: NonZeroU64, set: &[u8]) -> impl Iterator<Item = ([u8; PLACE], &[u8])> {
+/// The messages that give a set to the service: the place and the bytes of each part. A temporary start has no
+/// number. The service removes its files after its end.
+pub fn parts(container: Option<NonZeroU64>, set: &[u8]) -> impl Iterator<Item = ([u8; PLACE], &[u8])> {
     let part = MAX_PAYLOAD - PLACE;
     set.chunks(part).enumerate().map(move |(number, bytes)| (place(container, number * part), bytes))
 }

@@ -72,13 +72,19 @@ class Fake:
         slots = [] if "nothing stored" in self.faults else [dict(app_key="base:@linux", prepared=False)]
         if self.used and not self.bare():
             self.used = False
-        if self.used and "refuses" not in self.faults and time.monotonic() - self.quiet > 0.3:
+        if self.used and "refuses" not in self.faults and self.heat() < 95 and time.monotonic() - self.quiet > 0.3:
             self.copy = True
         if self.copy:
             slots.append(dict(app_key="tools/calc", prepared=True))
         elif "kept" in self.faults or "prepared" in self.faults:
             slots.append(dict(app_key="tools/calc", prepared="prepared" in self.faults))
         return slots + [dict(app_key="tools/calc~home", prepared=False)]
+
+    def heat(self):
+        """The processor gets hot after the first start. With "cools" it is cold again a second later."""
+        hot = self.used and not self.copy and ("hot" in self.faults or
+                                               "cools" in self.faults and time.monotonic() - self.quiet < 1)
+        return 96 if hot else 70
 
     def bare(self):
         return any(not row["has_home"] for row in self.rows)
@@ -118,14 +124,15 @@ class Fake:
         cache = 0 if "older" in self.faults else min(self.next - 2, 3) * (300 << 20)
         lost = (self.next - 2) * (300 << 20) if "loses memory" in self.faults else 0
         return {
-            "/health": lambda: dict(os="CranOS", uptime_s=60, cpu_c=70, model=self.model, loading=False,
+            "/health": lambda: dict(os="CranOS", uptime_s=60, cpu_c=self.heat(), model=self.model, loading=False,
                                     inference=dict(backend="cpu" if "no card" in self.faults else "gpu")),
             "/boot/slots": lambda: dict(active_kernel_sha256=self.version and f"{self.version:0<64}"),
             "/boot/trace": lambda: dict(milestones=dict(first_desktop_frame_us=200000, ready_us=900000)),
             "/vm/snapshots": lambda: ({} if "older" in self.faults else dict(storage_service_bytes=cache)) | dict(
                 store=dict(slots=self.stored()), prepare=dict(
                     now=dict(app_key="tools/other", step="starts") if time.monotonic() < self.busy else
-                    dict(app_key="tools/calc", step="starts") if self.used and not self.copy else None),
+                    dict(app_key="tools/calc", step="starts") if self.used and not self.copy and self.heat() < 95
+                    else None),
                 snapshots=[dict(name="app:tools/calc")] if "kept in memory" in self.faults else [],
                 vm_arena_used_bytes=(len(self.programs) << 27) + cache + lost, snapshot_bytes=0,
                 sparse_guest_ram_bytes=0),
@@ -439,7 +446,7 @@ def versions():
             assert states(folder)["a Windows program"][0] == "pass", (fault, words, out)
         code, out = run(folder, Fake("hot card", version="c3"), *ALL)
         assert code == 0 and "waited for a cooler graphics card" in out, out
-        for faults in ((), ("home",), ("home", "left over")):
+        for faults in ((), ("home",), ("home", "left over"), ("home", "cools")):
             code, out = run(folder, Fake(*faults, version="f6"), "--prepare", LINUX, "--need", "prepare")
             assert code == 0 and "prepared Linux program, click" in out, (faults, out)
         code, out = run(folder, Fake("busy", version="c3"), "--linux", LINUX)
@@ -457,6 +464,7 @@ FAULTS = (
     ("other disk", [*ALL, "--disk", "vol0:/x.img"], "a Windows program", "not run", "another disk"),
     ("late", ["--linux", LINUX], "a Linux program", "fail", "no session after 10 s"),
     ("home software", ["--prepare", LINUX], "a prepared Linux program", "not run", "no second entry"),
+    ("home hot", ["--prepare", LINUX], "a prepared Linux program", "not run", "the processor was too hot for"),
     ("home refuses", ["--prepare", LINUX], "a prepared Linux program", "fail", "preparation of the program"),
     ("deaf", ALL, "a Linux program", "fail", "typed text"),
     ("stays open", ALL, "a Linux program", "fail", "end of the own program"),

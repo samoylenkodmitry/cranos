@@ -129,13 +129,13 @@ def build_minimal_builder_rootfs(out_img: Path) -> None:
                 raise RuntimeError(f"required host utility not found for builder rootfs: {tool}")
 
         total = sum(p.stat().st_size for p in tree.rglob("*") if p.is_file())
-        size = ((total + (24 << 20)) + (MIB - 1)) // MIB * MIB
+        size = max(64 * MIB, ((total * 2 + (48 * MIB)) + (MIB - 1)) // MIB * MIB)
         if out_img.exists():
             out_img.unlink()
         with out_img.open("wb") as f:
             f.truncate(size)
         subprocess.run(
-            ["mkfs.ext4", "-q", "-F", "-b", "4096", "-m", "0", "-d", str(tree), str(out_img)],
+            ["mkfs.ext4", "-q", "-F", "-b", "4096", "-m", "0", "-O", "^has_journal", "-d", str(tree), str(out_img)],
             check=True,
         )
 
@@ -154,7 +154,7 @@ def build_offline_toolchain_image(out_img: Path) -> None:
         with out_img.open("wb") as f:
             f.truncate(16 * MIB)
         subprocess.run(
-            ["mkfs.ext4", "-q", "-F", "-b", "4096", "-m", "0", "-d", str(tree), str(out_img)],
+            ["mkfs.ext4", "-q", "-F", "-b", "4096", "-m", "0", "-O", "^has_journal", "-d", str(tree), str(out_img)],
             check=True,
         )
 
@@ -230,7 +230,7 @@ def build_data_disk(
         if p.exists():
             p.unlink()
     total_bytes = sum(p.stat().st_size for p in stage_root.rglob("*") if p.is_file())
-    model_mb = ((total_bytes + MIB - 1) >> 20) + 48
+    model_mb = ((total_bytes + MIB - 1) >> 20) + 64
     subprocess.check_call(["truncate", "-s", f"{model_mb}M", str(part_img)])
     subprocess.check_call(
         ["mkfs.ext4", "-q", "-F", "-b", "4096", "-m", "0", "-d", str(stage_root), str(part_img)]

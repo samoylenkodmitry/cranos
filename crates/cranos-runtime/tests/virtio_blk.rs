@@ -143,6 +143,28 @@ mod guest_volume {
     }
 }
 
+mod builder_volumes {
+    pub struct BuilderScratchDisk;
+
+    impl BuilderScratchDisk {
+        pub fn byte_len(&self) -> u64 {
+            0
+        }
+        pub fn failed(&self) -> bool {
+            false
+        }
+        pub fn read(&mut self, _: u64, _: &mut [u8]) -> bool {
+            false
+        }
+        pub fn write(&mut self, _: u64, _: &[u8]) -> bool {
+            false
+        }
+        pub fn flush(&mut self) -> bool {
+            true
+        }
+    }
+}
+
 /// The parts of an image that are in the memory.
 mod start_reads {
     use super::*;

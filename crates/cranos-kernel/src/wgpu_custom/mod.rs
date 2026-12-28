@@ -1,8 +1,6 @@
 // Bare-metal `wgpu::custom` external GPU backend for CranOS, decomposed into single-concept
 // submodules behind a thin re-export root.
 
-#[path = "../wgpu_naga_hash.rs"]
-mod naga_hash;
 #[path = "../wgpu_wgsl.rs"]
 mod wgsl_compiler;
 
@@ -10,6 +8,7 @@ mod backdrop;
 mod bench;
 mod device;
 mod encoder;
+mod naga_hash;
 mod probes;
 mod render_pass;
 mod resources;

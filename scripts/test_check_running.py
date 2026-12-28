@@ -62,7 +62,8 @@ class Fake:
         self.log += (f"[start] first picture after {surface} ms: guest runs 1, first read 3, window 4, "
                      "5 reads with 20 KiB took 2 ms, processors worked 7 ms\n"
                      "[start] work of CranOS for the stops of the guest: device 9 in 1.2 ms, cpuid 40 in 0.1 ms\n"
-                     "[start] no processor worked for 3 ms: 3 ms from 1 until device 5\n")
+                     "[start] no processor worked for 3 ms: 3 ms from 1 until device 5\n"
+                     f"[start] these {surface} waits by their end: device 5: {surface} in 3.1 ms\n")
         if "panic" in self.faults:
             self.log += "KERNEL PANIC\n"
 
@@ -412,6 +413,7 @@ def versions():
         assert all(state == "pass" for state, _ in found.values()), out
         assert "guest runs 1, first read 3" in out and "stops of the guest: device 9 in 1.2 ms, cpuid 40 in 0.1 ms\n" in out, out
         assert "no processor worked for 3 ms: 3 ms from 1 until device 5\n" in out, out
+        assert re.search(r"these (\d+) waits by their end: device 5: \1 in 3\.1 ms\n", out), out
         assert not list(folder.glob("*/*.png")), "a picture without --pictures"
         code, out = run(folder, Fake(version="b2"), *ALL)
         assert code == 0 and "before: a10000000000, now: b20000000000" in out, out

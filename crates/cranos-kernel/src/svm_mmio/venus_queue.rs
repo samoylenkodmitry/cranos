@@ -91,6 +91,9 @@ impl VenusDevice {
         if off == 0x070 && val == 0 {
             self.shm_sel = 0;
             self.pending.clear();
+            if let Some(start) = &self.start {
+                start.card_worked(0);
+            }
         }
         let Some(qidx) = self.dev.write32(off, val) else {
             return;
@@ -134,6 +137,9 @@ impl VenusDevice {
                 Ok(()) => {
                     if self.pending.is_empty() {
                         self.busy_since_ns = asked_ns;
+                        if let Some(start) = &self.start {
+                            start.card_asked();
+                        }
                     }
                     let kind = self.req_scratch.first_chunk().copied().unwrap_or_default();
                     self.pending.push(PendingResponse {

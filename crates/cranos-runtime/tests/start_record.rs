@@ -47,25 +47,31 @@ fn a_start_names_the_times_in_which_no_processor_worked() {
     let none = || None;
     start.works(0, none, || 510 * MS);
     start.works(1, none, || panic!("another processor worked"));
-    start.sleeps(0, || panic!("the other processor goes on"));
+    start.sleeps(0, || false, || panic!("the other processor goes on"));
     // The last processor goes to sleep. It tells this at each look for work.
-    start.sleeps(1, || 520 * MS);
-    start.sleeps(1, || panic!("the processor sleeps already"));
+    start.sleeps(1, || false, || 520 * MS);
+    start.sleeps(1, || false, || panic!("the processor sleeps already"));
     start.works(0, || Some(0xEC), || 580 * MS);
     start.works(0, || panic!("the processor works already"), || panic!("the processor works already"));
     for (at, ms, end) in [(600, 12, Some(0x35)), (620, 1, Some(0x35)), (640, 30, None), (680, 5, Some(0xFD))] {
-        start.sleeps(0, || at * MS);
+        start.sleeps(0, || false, || at * MS);
         start.works(0, || end, || (at + ms) * MS);
     }
-    start.sleeps(0, || 700 * MS);
+    start.card_asked();
+    start.sleeps(0, || true, || 700 * MS);
     assert_eq!(start.waits(), None, "the start has no picture yet");
     assert!(start.mark(Step::Picture, || 708 * MS));
     let line = "no processor worked for 116 ms: 60 ms from 20 until the timer, \
                 30 ms from 140 until a step without an interrupt, 12 ms from 100 until device 5, \
-                8 ms from 200 until the picture, 5 ms from 180 until interrupt 0xfd";
+                8 ms from 200 until the picture with requests to the card and a disk, \
+                5 ms from 180 until another processor";
     assert_eq!(start.waits().as_deref(), Some(line));
+    let ends = "these 6 waits by their end: the timer: 1 in 60.0 ms, a step without an interrupt: 1 in 30.0 ms, \
+                device 5: 2 in 13.0 ms, the picture: 1 in 8.0 ms, another processor: 1 in 5.0 ms. \
+                Open requests in them: nothing: 5 in 108.0 ms, the card and a disk: 1 in 8.0 ms";
+    assert_eq!(start.ends().as_deref(), Some(ends));
     start.works(0, none, || panic!("the start is over"));
-    start.sleeps(0, || panic!("the start is over"));
+    start.sleeps(0, || false, || panic!("the start is over"));
     assert_eq!(start.waits().as_deref(), Some(line));
 }
 
@@ -74,7 +80,7 @@ fn a_record_keeps_the_longest_waits() {
     let start = StartRecord::new(MS);
     start.works(3, || None, || 2 * MS);
     for nr in 1..=20 {
-        start.sleeps(3, || nr * 1000 * MS);
+        start.sleeps(3, || false, || nr * 1000 * MS);
         start.works(3, || Some(0xEC), || (nr * 1000 + 2 + nr) * MS);
     }
     assert!(start.mark(Step::Picture, || 30_000 * MS));
@@ -87,17 +93,26 @@ fn a_record_keeps_the_longest_waits() {
 #[test]
 fn a_wait_goes_on_after_a_short_work() {
     let start = StartRecord::new(500 * MS);
-    // The program looks for its display every 4 ms, and each look takes 0.2 ms.
+    // The program waits for the card, and a helper looks for work every 4 ms. Each look takes 0.2 ms.
+    start.card_asked();
     start.works(0, || None, || 550 * MS);
-    start.sleeps(0, || 550 * MS);
+    start.sleeps(0, || false, || 550 * MS);
     for look in 1..=50 {
         start.works(0, || Some(if look == 50 { 0x32 } else { 0xEC }), || (550 + look * 4) * MS);
-        start.sleeps(0, || (550 + look * 4) * MS + if look == 50 { 10 * MS } else { MS / 5 });
+        if look == 50 {
+            start.card_worked(200 * MS);
+        }
+        start.sleeps(0, || look == 50, || (550 + look * 4) * MS + if look == 50 { 10 * MS } else { MS / 5 });
     }
     start.works(0, || Some(0xEC), || 763 * MS);
     assert!(start.mark(Step::Picture, || 800 * MS));
-    let line = "no processor worked for 193 ms: 190 ms in 50 pieces from 50 until device 2, 3 ms from 260 until the timer";
+    let line = "no processor worked for 193 ms: 190 ms in 50 pieces from 50, most until the timer with a request to the card, \
+                3 ms from 260 until the timer with a request to a disk";
     assert_eq!(start.waits().as_deref(), Some(line));
+    // Only the last piece ended with the device.
+    let ends = "these 51 waits by their end: the timer: 50 in 189.4 ms, device 2: 1 in 3.8 ms. \
+                Open requests in them: the card: 50 in 190.2 ms, a disk: 1 in 3.0 ms";
+    assert_eq!(start.ends().as_deref(), Some(ends));
 }
 
 #[test]
@@ -194,10 +209,10 @@ fn a_start_in_another_system_names_only_what_happened() {
     start.part(Part::Inside, || MS);
     start.part(Part::Lock, || 3 * MS);
     start.part(Part::Lock, || 4 * MS);
-    start.sleeps(0, || 600 * MS);
+    start.sleeps(0, || false, || 600 * MS);
     // Linux would call them the timer and a device.
     start.works(0, || Some(0xEC), || 640 * MS);
-    start.sleeps(0, || 700 * MS);
+    start.sleeps(0, || false, || 700 * MS);
     start.works(0, || Some(0x35), || 720 * MS);
     assert!(start.mark(Step::Opened, || 730 * MS));
     assert_eq!(start.lines().count(), 0, "the start has no picture yet");

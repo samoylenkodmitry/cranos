@@ -2333,7 +2333,11 @@ pub(super) unsafe fn run_vcpu_slice(
                         local_exits.inc(ExitStat::HaltWake);
                         continue;
                     }
-                    shared.start.sleeps(vcpu_id, crate::cpu::now_nanos);
+                    shared.start.sleeps(
+                        vcpu_id,
+                        || shared.pooled_slot.is_some_and(has_disk_request),
+                        crate::cpu::now_nanos,
+                    );
                     if let Some(ap_idx) = pool_ap_idx
                         && (pool::needs_worker(check_now) || pool::is_worker_draining_fast(ap_idx))
                     {
@@ -3605,6 +3609,11 @@ pub(super) unsafe fn run_vcpu_slice(
                                                 }
                                                 direct_vfs::Direct::Desktop => {
                                                     waiting_pooled_vfs = true;
+                                                    shared.start.sleeps(
+                                                        vcpu_id,
+                                                        || true,
+                                                        crate::cpu::now_nanos,
+                                                    );
                                                     crate::smp::wake_bsp();
                                                     slice_result = VcpuSliceResult::Halted {
                                                         deadline_tsc: None,
@@ -3618,6 +3627,11 @@ pub(super) unsafe fn run_vcpu_slice(
                                             }
                                         }
                                         PooledVfsSubmit::BusyYield => {
+                                            shared.start.sleeps(
+                                                vcpu_id,
+                                                || true,
+                                                crate::cpu::now_nanos,
+                                            );
                                             slice_result =
                                                 VcpuSliceResult::Halted { deadline_tsc: None };
                                             break;

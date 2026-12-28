@@ -57,6 +57,7 @@ QUIET = 3  # The check begins after this time without a new program and without 
 START_STEPS = re.compile(r"\[start\] (first picture after (\d+) ms: .* processors worked \d+ ms.*)")
 START_STOPS = re.compile(r"\[start\] (work of CranOS for the stops of the guest: .*)")
 START_WAITS = re.compile(r"\[start\] (no processor worked for \d+ ms.*)")
+START_ENDS = re.compile(r"\[start\] (these \d+ waits by their end: .*)")
 HOT_CARD = re.compile(r"\[power\] graphics card \d+ C, work of the model")
 
 
@@ -250,7 +251,7 @@ class Live(Machine):
                         f"{seconds * 1000:.0f} ms, the longest one asked for {path}")
         log = self.log_after(mark)
         # `/vm/status` counts the stops of all guests together, also of the storage service.
-        for more in (START_STOPS, START_WAITS):
+        for more in (START_STOPS, START_WAITS, START_ENDS):
             if found := more.search(log):
                 self.steps.note(found[1])
         # The seconds also hold the answers of the network interface, and a desktop at rest answers later.
@@ -340,7 +341,7 @@ class Live(Machine):
         assert state["started_from"] == "copy", f"the start came from: {state['started_from']}"
         self.steps.note({key: state.get(key) for key in ("in_pool", "nvme_reads", "nvme_read_us", "unseen_events", "processors")})
         log = self.log_after(mark)
-        for line in (START_STEPS, START_STOPS, START_WAITS):
+        for line in (START_STEPS, START_STOPS, START_WAITS, START_ENDS):
             if found := line.search(log):
                 self.steps.note(found[1])
         assert not state.get("unseen_events"), "an interrupt woke no processor"

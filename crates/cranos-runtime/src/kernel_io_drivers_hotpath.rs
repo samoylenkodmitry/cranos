@@ -598,6 +598,16 @@ where
     out.write_str("]}")
 }
 
+/// Primary CranOS-owned ext4 directories searched first for Intel AX200 Wi-Fi firmware.
+pub const CRANOS_WIFI_EXT4_DIRS: &[&str] = &["/cranos/firmware/intel/iwlwifi", "/cranos/firmware"];
+
+/// Primary CranOS-owned ESP FAT32 directories searched before any host-Linux fallback.
+pub const CRANOS_WIFI_ESP_DIRS: &[&str] = &[
+    "/esp/EFI/cranos/firmware/intel/iwlwifi",
+    "/esp/EFI/cranos/firmware",
+    "/esp/EFI/cranos",
+];
+
 /// Formats an Intel AX200 firmware search path (`"{dir}/{base}"` or `"{dir}/{base}.zst"`) into
 /// `buf` with zero heap allocations, returning `None` if the formatted path exceeds `buf.len()`.
 pub fn format_fw_candidate_path_into<'a>(

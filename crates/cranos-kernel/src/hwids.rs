@@ -1,11 +1,12 @@
-//! Dynamic hardware identification using standard Linux `pci.ids` and `usb.ids` databases
+//! Dynamic hardware identification using CranOS-staged `pci.ids` and `usb.ids` databases
 //! plus general PCI configuration-space BAR and capability decoding for any bus/device/function.
 
 use alloc::string::String;
 use std::sync::Mutex;
 
 use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
-    PciFunctionBodyView, PciFunctionHeaderView, decode_ids_text_utf8_lossy,
+    HWIDS_MEDIA_DIRS, PCI_IDS_ESP_PATHS, PCI_IDS_EXT4_PATHS, PciFunctionBodyView,
+    PciFunctionHeaderView, USB_IDS_ESP_PATHS, USB_IDS_EXT4_PATHS, decode_ids_text_utf8_lossy,
     write_hwids_fallback_path_into, write_hwids_loaded_summary_into, write_hwids_not_found_into,
     write_hwids_source_suffix_into, write_hwids_vendor_prefix_into, write_no_pci_function_err_into,
     write_pci_bar_io_line_into, write_pci_bar_mem32_line_into, write_pci_bar_mem64_line_into,
@@ -16,24 +17,9 @@ use cranos_runtime::xapian_hwid_hotpath::{
     IdsIndex, parse_pci_bdf, pci_cap_name, query_ids_substr_into,
 };
 
-use crate::ext4;
-use crate::ring0;
+use crate::{ext4, fat32, ring0};
 
 const MAX_IDS_BYTES: usize = 4 * 1024 * 1024;
-
-const PCI_IDS_PATHS: &[&str] = &[
-    "/cranos/refs/pci.ids",
-    "/usr/share/hwdata/pci.ids",
-    "/usr/share/misc/pci.ids",
-    "/usr/share/pci.ids",
-];
-
-const USB_IDS_PATHS: &[&str] = &[
-    "/cranos/refs/usb.ids",
-    "/usr/share/hwdata/usb.ids",
-    "/usr/share/misc/usb.ids",
-    "/usr/share/usb.ids",
-];
 
 struct CachedIds {
     source: Option<String>,
@@ -55,15 +41,22 @@ impl CachedIds {
 static PCI_DB: Mutex<Option<CachedIds>> = Mutex::new(None);
 static USB_DB: Mutex<Option<CachedIds>> = Mutex::new(None);
 
-fn load_first_db(paths: &[&str]) -> CachedIds {
-    for &p in paths {
+fn load_first_db(ext4_paths: &[&str], esp_paths: &[&str]) -> CachedIds {
+    for &p in ext4_paths {
         if let Ok(raw) = ext4::read_file_all(p, MAX_IDS_BYTES)
             && !raw.is_empty()
         {
             return CachedIds::from_loaded(String::from(p), decode_ids_text_utf8_lossy(raw));
         }
     }
-    let fname = paths
+    for &p in esp_paths {
+        if let Ok(raw) = fat32::read_file(p, MAX_IDS_BYTES)
+            && !raw.is_empty()
+        {
+            return CachedIds::from_loaded(String::from(p), decode_ids_text_utf8_lossy(raw));
+        }
+    }
+    let fname = ext4_paths
         .first()
         .and_then(|p| p.rsplit('/').next())
         .unwrap_or("");
@@ -73,7 +66,7 @@ fn load_first_db(paths: &[&str]) -> CachedIds {
         ("iso", crate::iso9660::volume_count(), true),
     ] {
         for idx in 0..count {
-            for rel in ["/cranos/refs/", "/cranos/", "/"] {
+            for rel in HWIDS_MEDIA_DIRS {
                 write_hwids_fallback_path_into(&mut full, prefix, idx, rel, fname);
                 let res = if is_iso {
                     crate::iso9660::read_file_range(&full, 0, MAX_IDS_BYTES)
@@ -97,11 +90,12 @@ fn load_first_db(paths: &[&str]) -> CachedIds {
 
 fn with_db<R>(
     slot: &Mutex<Option<CachedIds>>,
-    paths: &[&str],
+    ext4_paths: &[&str],
+    esp_paths: &[&str],
     f: impl FnOnce(&CachedIds) -> R,
 ) -> R {
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    let db = guard.get_or_insert_with(|| load_first_db(paths));
+    let db = guard.get_or_insert_with(|| load_first_db(ext4_paths, esp_paths));
     f(db)
 }
 
@@ -120,23 +114,23 @@ fn lookup_in_db(
         .then_some(out)
 }
 
-/// Resolves a PCI vendor, device, and optional subsystem name from the installed `pci.ids` file.
+/// Resolves a PCI vendor, device, and optional subsystem name from the staged `pci.ids` file.
 pub fn lookup_pci(vendor: u16, device: u16, subsys: Option<(u16, u16)>) -> Option<String> {
-    with_db(&PCI_DB, PCI_IDS_PATHS, |db| {
+    with_db(&PCI_DB, PCI_IDS_EXT4_PATHS, PCI_IDS_ESP_PATHS, |db| {
         lookup_in_db(db, vendor, Some(device), subsys)
     })
 }
 
-/// Resolves a USB vendor and product name from the installed `usb.ids` file.
+/// Resolves a USB vendor and product name from the staged `usb.ids` file.
 pub fn lookup_usb(vendor: u16, product: u16) -> Option<String> {
-    with_db(&USB_DB, USB_IDS_PATHS, |db| {
+    with_db(&USB_DB, USB_IDS_EXT4_PATHS, USB_IDS_ESP_PATHS, |db| {
         lookup_in_db(db, vendor, Some(product), None)
     })
 }
 
 /// Resolves a USB class and subclass name dynamically from `usb.ids`.
 pub fn lookup_usb_class(class: u8, subclass: u8) -> Option<String> {
-    with_db(&USB_DB, USB_IDS_PATHS, |db| {
+    with_db(&USB_DB, USB_IDS_EXT4_PATHS, USB_IDS_ESP_PATHS, |db| {
         if hwids_db_is_empty(&db.text) {
             return None;
         }
@@ -149,7 +143,7 @@ pub fn lookup_usb_class(class: u8, subclass: u8) -> Option<String> {
 
 /// Resolves a PCI class and subclass name dynamically from `pci.ids`.
 pub fn lookup_pci_class(class: u8, subclass: u8) -> Option<String> {
-    with_db(&PCI_DB, PCI_IDS_PATHS, |db| {
+    with_db(&PCI_DB, PCI_IDS_EXT4_PATHS, PCI_IDS_ESP_PATHS, |db| {
         if hwids_db_is_empty(&db.text) {
             return None;
         }
@@ -169,16 +163,16 @@ pub fn query_ids(
     substr: Option<&str>,
     limit: usize,
 ) -> String {
-    let (slot, paths, label) = if bus.eq_ignore_ascii_case("usb") {
-        (&USB_DB, USB_IDS_PATHS, "usb.ids")
+    let (slot, ext4_paths, esp_paths, label) = if bus.eq_ignore_ascii_case("usb") {
+        (&USB_DB, USB_IDS_EXT4_PATHS, USB_IDS_ESP_PATHS, "usb.ids")
     } else {
-        (&PCI_DB, PCI_IDS_PATHS, "pci.ids")
+        (&PCI_DB, PCI_IDS_EXT4_PATHS, PCI_IDS_ESP_PATHS, "pci.ids")
     };
     let cap = limit.clamp(1, 50);
-    with_db(slot, paths, |db| {
+    with_db(slot, ext4_paths, esp_paths, |db| {
         let Some(ref src) = db.source else {
             let mut out = String::with_capacity(192);
-            write_hwids_not_found_into(&mut out, label, paths);
+            write_hwids_not_found_into(&mut out, label, ext4_paths);
             return out;
         };
         if let Some(v) = vendor {
@@ -205,11 +199,15 @@ pub fn query_ids(
 }
 
 pub fn pci_db_source() -> Option<String> {
-    with_db(&PCI_DB, PCI_IDS_PATHS, |db| db.source.clone())
+    with_db(&PCI_DB, PCI_IDS_EXT4_PATHS, PCI_IDS_ESP_PATHS, |db| {
+        db.source.clone()
+    })
 }
 
 pub fn usb_db_source() -> Option<String> {
-    with_db(&USB_DB, USB_IDS_PATHS, |db| db.source.clone())
+    with_db(&USB_DB, USB_IDS_EXT4_PATHS, USB_IDS_ESP_PATHS, |db| {
+        db.source.clone()
+    })
 }
 
 /// Parses `"BB:DD.F"` (hex) and returns standard PCI type-0/1 header fields, BARs, and capability list.
@@ -249,7 +247,7 @@ pub fn inspect_pci_bdf(bdf: &str) -> Result<String, String> {
             rev,
         },
     );
-    let found = with_db(&PCI_DB, PCI_IDS_PATHS, |db| {
+    let found = with_db(&PCI_DB, PCI_IDS_EXT4_PATHS, PCI_IDS_ESP_PATHS, |db| {
         db.index
             .lookup_vendor_into(&db.text, vendor, Some(device), subsys, &mut out)
     });

@@ -260,7 +260,7 @@ CranOS executes bare-metal Type-1 VMs natively on both major x86_64 virtualizati
 | VirtIO & Persistence | VirtIO-MMIO blk/net/console/balloon/vsock, `CRANSNP1`/`CRANDSK3` | `VtxVirtio{Blk,Net,Input,Fs,Snd,Gpu,Balloon}`, `VtxPciEcam`, `CRNVTXP1` cold reload (`9.26x`), `CRNVTXB1` (`16 MiB` reclaim in `256 us`) |
 | IOMMU Passthrough | AMD-Vi (`iommu.rs`) device quarantine & `ReadWindow` guards | VT-d reserved PCI domain validation (`iommu_domain.rs`) |
 
-- **Zero-Poll Interrupt-Driven Networking (`net_irq.rs`, `idt.rs`, `net.rs`, `wifi/ax200.rs`)**:
+- **Zero-Poll Interrupt-Driven Networking (`net_irq.rs`, `idt.rs`, `net.rs`, `wifi/ax200/mod.rs`)**:
   - Wired **Realtek RTL8168**, **Intel E1000e**, and wireless **Intel Wi-Fi 6 AX200** share host IDT vector `0x43` (`NET_RX_IRQ_VECTOR`) via PCI MSI (`cap_id = 0x05`, disabling MSI-X and setting PCI `INTx Disable`).
   - During active traffic and bursts, hardware RX interrupts stay **masked** (`0` IRQ storms). Right before Core 0 sleeps (`HLT`/CC6), `arm_for_idle` unmasks RX (with `64 us` hardware coalescing on AX200) and double-checks RX descriptor/ring state to catch packets arriving inside the race window — cutting idle wakeup deltas to **`-0.075 ms`** (RTL8168) and **`+0.304 ms`** (AX200) with clean ACPI S3 restore.
 

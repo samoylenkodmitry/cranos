@@ -9,10 +9,14 @@
 //! A device of the guest also writes into its memory. A disk request without a free block stays in the queue of the
 //! guest, and a call into CranOS runs again after the pause. The processors stop at [`ROOM_FOR_DEVICES`], so this
 //! seldom happens.
+//!
+//! The storage service takes the memory that the programs leave. It stands still at [`ROOM_FOR_ENDS`], so the person can
+//! still end a program. The desktop can wait for an answer of the service, so its processors look for memory
+//! themselves. [`PausedClock`] keeps the requests of the programs alive meanwhile.
 
 #![forbid(unsafe_code)]
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Poll interval while a paused Linux guest waits for free memory (`10 ms`, matching UEFI).
 pub const MEMORY_WAIT_POLL_NS: u64 = 10_000_000;
@@ -26,9 +30,15 @@ pub const ROOM_FOR_DEVICES: usize = 64 << 20;
 /// With this much free memory a program goes on. The distance keeps it from a stop after each single block.
 pub const ROOM_TO_GO_ON: usize = ROOM_FOR_DEVICES + (16 << 20);
 
+/// The storage service leaves this memory to the programs that end. Its file cache would take all of it.
+pub const ROOM_FOR_ENDS: usize = ROOM_FOR_DEVICES / 4 * 3;
+
 /// A program that the person ends leaves only this memory. It needs a few blocks for its end, and then it frees all of
-/// its own.
+/// its own. The same holds for the storage service when it closes its volumes.
 pub const ROOM_FOR_SERVICES: usize = ROOM_FOR_DEVICES / 2;
+
+/// A guest that looks for memory itself does it in this distance.
+pub const LOOK_NS: u64 = 5_000_000;
 
 /// CranOS can often free memory by itself, for example the kept memory of a closed program. The desktop asks the person
 /// only after this time.
@@ -47,7 +57,9 @@ pub struct MemoryWaitEligibility {
     pub has_sparse_ram: bool,
     /// Whether this VM is a host infrastructure service (`gpu-service` or `storage-service`).
     pub is_infra_service: bool,
-    /// The person ends this program.
+    /// This guest is the storage service. The programs wait for its files.
+    pub serves_disks: bool,
+    /// The person ends this program, or the storage service closes its volumes.
     pub ends: bool,
 }
 
@@ -58,20 +70,24 @@ impl MemoryWaitEligibility {
         self.is_app_slot && self.has_sparse_ram && !self.is_infra_service
     }
 
-    /// The free memory that the processors of this guest leave to others. The services take the memory that they need.
+    /// The free memory that the processors of this guest leave to others. The graphics service cannot wait, so it takes
+    /// all that it needs.
     #[inline]
     pub const fn leaves(self) -> usize {
         match (self.is_program(), self.ends) {
-            (false, _) => 0,
             (true, false) => ROOM_FOR_DEVICES,
             (true, true) => ROOM_FOR_SERVICES,
+            (false, false) if self.serves_disks => ROOM_FOR_ENDS,
+            (false, true) if self.serves_disks => ROOM_FOR_SERVICES,
+            (false, _) => 0,
         }
     }
 
-    /// Returns `true` only for visible, user-facing sparse Linux application containers.
+    /// Returns `true` for the storage service and for visible, user-facing sparse Linux application containers.
     #[inline]
     pub const fn can_pause(self) -> bool {
-        self.is_program() && self.has_surface && !self.hidden
+        self.has_sparse_ram && self.serves_disks
+            || self.is_program() && self.has_surface && !self.hidden
     }
 }
 
@@ -258,6 +274,70 @@ impl GuestMemoryWait {
     pub fn cancel(&mut self) -> MemoryWaitAction {
         self.phase = MemoryWaitPhase::Cancelled;
         MemoryWaitAction::AbortCleanly
+    }
+}
+
+/// The clock for the time limits of a service. It stops while the service stands still without memory, so a request does
+/// not fail only because of this pause. Each processor can read it. One at a time stops it or lets it go on.
+#[derive(Debug)]
+pub struct PausedClock {
+    /// The length of all pauses while the clock runs. With [`STANDS`]: the time that it shows in the pause. One word
+    /// holds both, so a reader beside [`PausedClock::go_on`] cannot count a pause twice.
+    state: AtomicU64,
+    /// The length of all pauses before this one.
+    before_ns: AtomicU64,
+}
+
+const STANDS: u64 = 1 << 63;
+
+impl PausedClock {
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            before_ns: AtomicU64::new(0),
+        }
+    }
+
+    pub fn stop(&self, now_ns: u64) {
+        let paused = self.state.load(Ordering::Acquire);
+        if paused & STANDS == 0 {
+            self.before_ns.store(paused, Ordering::Release);
+            let shows = now_ns.saturating_sub(paused);
+            self.state.store(STANDS | shows, Ordering::Release);
+        }
+    }
+
+    pub fn go_on(&self, now_ns: u64) {
+        let state = self.state.load(Ordering::Acquire);
+        if state & STANDS != 0 {
+            let paused = now_ns.saturating_sub(state & !STANDS);
+            self.state.store(paused, Ordering::Release);
+        }
+    }
+
+    /// The length of the pause until now. None: the service works.
+    pub fn stands_ns(&self, now_ns: u64) -> Option<u64> {
+        let state = self.state.load(Ordering::Acquire);
+        (state & STANDS != 0).then(|| {
+            let shows = state & !STANDS;
+            now_ns.saturating_sub(shows + self.before_ns.load(Ordering::Acquire))
+        })
+    }
+
+    /// The time of this clock at the time `now_ns` of the computer.
+    pub fn time(&self, now_ns: u64) -> u64 {
+        let state = self.state.load(Ordering::Acquire);
+        if state & STANDS != 0 {
+            state & !STANDS
+        } else {
+            now_ns.saturating_sub(state)
+        }
+    }
+}
+
+impl Default for PausedClock {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

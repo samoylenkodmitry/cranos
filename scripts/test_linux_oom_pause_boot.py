@@ -72,9 +72,12 @@ class Memory(Person):
 
     def end(self, name: str, session: int) -> None:
         self.quit_dock(name)
+        panel = f"{LABELS[name]} stands still"
+        # The program can stand still before its end too. It then gets memory from the reserve.
+        self.wait("memory for the end of the program", lambda: panel not in self.standing(), 5)
 
         def ended():
-            assert f"{LABELS[name]} stands still" not in self.standing(), "the program has no memory for its end"
+            assert panel not in self.standing(), "the program has no memory for its end"
             return session not in self.sessions()
         self.wait("the end of the program", ended, 60)
 

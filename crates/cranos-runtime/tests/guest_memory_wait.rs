@@ -3,7 +3,7 @@
 
 use cranos_runtime::guest_memory_wait::{
     ASKS_AFTER_NS, GuestMemoryWait, MEMORY_WAIT_POLL_NS, MemoryWaitAction, MemoryWaitEligibility,
-    MemoryWaitPhase, ParkedVcpuMask, ROOM_FOR_DEVICES, ROOM_FOR_SERVICES, ROOM_TO_GO_ON,
+    MemoryWaitPhase, ParkedVcpuMask, PausedClock, ROOM_FOR_DEVICES, ROOM_FOR_ENDS, ROOM_FOR_SERVICES, ROOM_TO_GO_ON,
     SPARSE_FRAME_BYTES,
 };
 use cranos_runtime::vcpu_sched::{InitialVcpuState, PickDecision, PoolScheduler, YieldOutcome};
@@ -16,6 +16,7 @@ fn eligibility_allows_only_visible_sparse_linux_app_containers() {
         hidden: false,
         has_sparse_ram: true,
         is_infra_service: false,
+        serves_disks: false,
         ends: false,
     };
     assert!(interactive.can_pause());
@@ -250,6 +251,7 @@ fn a_program_stops_before_the_devices_lack_memory() {
         hidden: false,
         has_sparse_ram: true,
         is_infra_service: false,
+        serves_disks: false,
         ends: false,
     };
     // A prepared program leaves the room too, but nobody can answer for it.
@@ -264,6 +266,68 @@ fn a_program_stops_before_the_devices_lack_memory() {
     assert!(program.leaves() == ROOM_FOR_DEVICES && program.can_pause());
     assert!(prepared.leaves() == ROOM_FOR_DEVICES && !prepared.can_pause());
     assert!(service.leaves() == 0 && !service.can_pause());
+    // The storage service has no window, and it waits all the same.
+    let disks = MemoryWaitEligibility {
+        has_surface: false,
+        serves_disks: true,
+        ..service
+    };
+    assert!(disks.leaves() == ROOM_FOR_ENDS && disks.can_pause() && !disks.is_program());
+    // It writes its last changes with the same memory as a program that ends.
+    let closes = MemoryWaitEligibility { ends: true, ..disks };
+    assert!(closes.leaves() == ROOM_FOR_SERVICES && closes.can_pause());
+    // Its files never take the memory for the end of a program.
+    const { assert!(ROOM_FOR_ENDS >= ROOM_FOR_SERVICES + 8 * SPARSE_FRAME_BYTES) };
+}
+
+#[test]
+fn the_time_limit_of_a_request_does_not_run_in_a_pause() {
+    let clock = PausedClock::new();
+    assert_eq!((clock.time(100), clock.stands_ns(100)), (100, None));
+    clock.stop(200);
+    // Another processor finds no memory either.
+    clock.stop(250);
+    assert_eq!((clock.time(900), clock.stands_ns(900)), (200, Some(700)));
+    clock.go_on(1_000);
+    clock.go_on(1_100);
+    assert_eq!((clock.time(1_000), clock.stands_ns(1_000)), (200, None));
+    assert_eq!(clock.time(1_300), 500);
+    // The second pause adds to the first one.
+    clock.stop(1_300);
+    assert_eq!(clock.time(5_000), 500);
+    clock.go_on(5_000);
+    assert_eq!(clock.time(5_001), 501);
+}
+
+/// The computer time goes on only in the pauses here, so the clock always shows its first time.
+#[test]
+fn a_reader_beside_the_end_of_a_pause_counts_it_once() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    const FIRST: u64 = 1 << 40;
+    const PAUSE: u64 = 40_000_000_000;
+    const PAUSES: u64 = 300_000;
+    let (clock, now) = (PausedClock::new(), AtomicU64::new(FIRST));
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                loop {
+                    let at = now.load(SeqCst);
+                    let shows = clock.time(at);
+                    // An earlier time of the computer says nothing about a pause after it.
+                    if now.load(SeqCst) == at {
+                        assert_eq!(shows, FIRST, "{} pauses", (at - FIRST) / PAUSE);
+                    }
+                    if at == FIRST + PAUSES * PAUSE {
+                        break;
+                    }
+                }
+            });
+        }
+        for _ in 0..PAUSES {
+            clock.stop(now.load(SeqCst));
+            clock.go_on(now.fetch_add(PAUSE, SeqCst) + PAUSE);
+        }
+    });
 }
 
 #[test]
@@ -288,6 +352,7 @@ fn a_program_that_ends_gets_memory_from_the_reserve() {
         hidden: false,
         has_sparse_ram: true,
         is_infra_service: false,
+        serves_disks: false,
         ends: true,
     };
     assert!(program.leaves() == ROOM_FOR_SERVICES && program.can_pause());

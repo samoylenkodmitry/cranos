@@ -69,6 +69,10 @@ fn step_linux_memory_wait(
     mem_wait: &mut GuestMemoryWait,
     memory_question: &mut Option<MemoryQuestion>,
 ) {
+    if let Some(service) = shared.storage_service {
+        service.tell_memory_wait();
+        return;
+    }
     if !shared.memory_wait.load(Ordering::Acquire) {
         return;
     }

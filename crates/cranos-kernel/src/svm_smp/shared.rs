@@ -5,7 +5,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cranos_runtime::ap_service::ReplyWait;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
-use cranos_runtime::guest_memory_wait::{MemoryWaitEligibility, ParkedVcpuMask, ROOM_FOR_DEVICES};
+use cranos_runtime::guest_memory_wait::{
+    LOOK_NS, MemoryWaitEligibility, ParkedVcpuMask, ROOM_FOR_DEVICES, SPARSE_FRAME_BYTES,
+};
 use cranos_runtime::mp_table::MAX_VM_VCPUS;
 use cranos_runtime::page_change::Changes;
 use cranos_runtime::start_record::{Part, StartRecord, Step};
@@ -153,7 +155,8 @@ impl<'a> SmpShared<'a> {
                 .is_some_and(|id| crate::live_window::is_hidden(id.surface)),
             has_sparse_ram: self.sparse_vm_id.is_some(),
             is_infra_service: self.gpu_service_ctrl || self.storage_service.is_some(),
-            ends: self.is_ending(),
+            serves_disks: self.storage_service.is_some(),
+            ends: self.is_ending() || self.storage_service.is_some_and(Service::closes_volumes),
         }
     }
 
@@ -169,16 +172,40 @@ impl<'a> SmpShared<'a> {
     }
 
     pub(super) fn request_memory_pause(&self) {
-        if let SmpSlot::App(slot_idx) = self.slot {
-            app_slot_entry(slot_idx)
-                .waits_memory
-                .store(true, Ordering::Release);
-        }
-        let was_waiting = self.memory_wait.swap(true, Ordering::SeqCst);
+        let was_waiting = if let Some(service) = self.storage_service {
+            service.stands_still(&self.memory_wait)
+        } else {
+            if let SmpSlot::App(slot_idx) = self.slot {
+                app_slot_entry(slot_idx)
+                    .waits_memory
+                    .store(true, Ordering::Release);
+            }
+            self.memory_wait.swap(true, Ordering::SeqCst)
+        };
         crate::smp::wake_bsp();
         if !was_waiting {
             self.wake_all_aps();
         }
+    }
+
+    /// The storage service goes on when it finds a block for itself. Its processors look for it themselves, because the
+    /// desktop can wait for an answer of the service.
+    pub(super) fn service_has_memory(&self, service: &Service) -> bool {
+        let now_ns = crate::cpu::now_nanos();
+        if service.clock.stands_ns(now_ns).is_some_and(|ns| ns < LOOK_NS)
+            || mem::free_guest_ram_bytes() < self.memory_rules().leaves() + SPARSE_FRAME_BYTES
+        {
+            return false;
+        }
+        if service.goes_on(&self.memory_wait) {
+            // The first processor starts the disk requests that found no memory.
+            self.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);
+            match self.pooled_slot {
+                Some(slot) => wake_vcpu_mask(slot, !0),
+                None => self.wake_all_aps(),
+            }
+        }
+        true
     }
 
     #[inline]
@@ -225,8 +252,8 @@ impl<'a> SmpShared<'a> {
     }
 
     /// Gives the guest own memory for a write of a device. `false`: no block is free, and the guest stands still or ends.
-    /// The caller leaves the request as it is, and the guest asks again when it goes on. A service cannot wait. It gets
-    /// `true`, and [`GuestMemTable`] refuses the write.
+    /// The caller leaves the request as it is, and the guest asks again when it goes on. The graphics service cannot
+    /// wait. It gets `true`, and [`GuestMemTable`] refuses the write.
     pub(super) fn ensure_ram_mapped(&self, gpa: u64, len: usize) -> bool {
         let Some(done) = self.map_ram(gpa, len) else {
             return true;
@@ -242,7 +269,7 @@ impl<'a> SmpShared<'a> {
             self.stop.store(true, Ordering::Release);
             self.wake_all_aps();
         }
-        done || !rules.is_program()
+        done || !rules.is_program() && !rules.can_pause()
     }
 
     /// Returns `None` when the guest already has the whole range, else the success.
@@ -614,6 +641,9 @@ impl Drop for DedicatedApGroupGuard<'_, '_> {
                 crate::gpu_bridge::set_service_dedicated_ap(false);
             }
         }
+        if let Some(service) = self.shared.storage_service {
+            service.goes_on(&self.shared.memory_wait);
+        }
         release_smp_slot_for(self.shared.slot);
     }
 }
@@ -638,6 +668,9 @@ impl Drop for PooledVmGuard<'_, '_> {
         wake_vcpu_mask(self.slot_idx, vfs_wakes);
         pool::stop_and_detach_pooled_vm(self.slot_idx);
         // No processor of the guest runs any more. A request that nobody took ends here.
+        if let Some(service) = self.shared.storage_service {
+            service.goes_on(&self.shared.memory_wait);
+        }
         drop(self.shared.handed_vfs.lock().take());
         crate::gpu_bridge::set_smp_client_wake_apic(self.slot_idx, None);
         release_smp_slot_for(self.shared.slot);

@@ -8,11 +8,20 @@ impl Service {
         let need_wake = self
             .broker
             .lock()
-            .advance(crate::cpu::now_nanos(), &self.rpc);
+            .advance(self.time(), &self.rpc);
         if need_wake {
             self.wake();
         }
         self.open_volumes();
+    }
+
+    /// The time for the limits of the requests, see [`PausedClock`].
+    pub(super) fn time(&self) -> u64 {
+        self.clock.time(crate::cpu::now_nanos())
+    }
+
+    pub(super) fn time_limit(&self) -> u64 {
+        self.time().saturating_add(VFS2_RPC_TIMEOUT_NS)
     }
 
     pub(super) fn enqueue(
@@ -41,7 +50,7 @@ impl Service {
         deadline_ns: u64,
     ) -> Result<(RpcTicket, bool), i16> {
         let ticket = broker.enqueue(generation, op, request, deadline_ns)?;
-        Ok((ticket, broker.advance(crate::cpu::now_nanos(), &self.rpc)))
+        Ok((ticket, broker.advance(self.time(), &self.rpc)))
     }
 
     pub(super) fn wake_for(&self, sent: Result<(RpcTicket, bool), i16>) -> Result<RpcTicket, i16> {
@@ -57,7 +66,7 @@ pub(crate) fn leave_message(generation: u64, op: u16, request: VfsMessage) {
     let Some(service) = service_with(generation) else {
         return;
     };
-    let now = crate::cpu::now_nanos();
+    let now = service.time();
     let need_wake = {
         let mut broker = service.broker.lock();
         if let Ok(ticket) = broker.enqueue(
@@ -138,7 +147,7 @@ pub fn submit_while(
             core::hint::spin_loop();
         },
     };
-    let deadline_ns = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
+    let deadline_ns = service.time_limit();
     // An eject on the desktop core closes the volume first and sends its request after that. This looks
     // at the volume again under the lock of the broker, so no request of a guest comes behind the eject.
     let sent = match generation_for(vol_name, require_rw) {
@@ -177,7 +186,7 @@ pub fn disks_have_work(ticket: Option<RpcTicket>) -> bool {
 pub fn try_take_reply(ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
     let service = service_for(ticket);
     let mut broker = service.broker.try_lock()?;
-    let need_wake = broker.advance(crate::cpu::now_nanos(), &service.rpc);
+    let need_wake = broker.advance(service.time(), &service.rpc);
     let reply = broker.take_completed(ticket);
     drop(broker);
     if need_wake {
@@ -316,6 +325,8 @@ pub fn execute_vfs2_rpc(
 }
 
 pub(super) const STICK_WAIT_NS: u64 = 3_000_000_000;
+/// The desktop waits this long for a service without memory. Only the desktop can close a program.
+const MEMORY_WAIT_NS: u64 = 3_000_000_000;
 
 /// Waits on the desktop core. See [`execute_vfs2_rpc`].
 pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
@@ -328,13 +339,21 @@ pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
     let mut last_power_ns = begin;
     // The guest of a stick waits for blocks, and only the desktop core reads them from USB.
     let reads_usb = ticket.broker() != 0 && crate::core_tls::is_bsp();
+    let service = service_for(ticket);
     loop {
         if let Some(result) = poll_vfs2_rpc(guard.ticket) {
             guard.completed = true;
             return result;
         }
+        let now = crate::cpu::now_nanos();
+        // A service that closes its volumes can use the last memory and soon goes on.
+        if service.clock.stands_ns(now).is_some_and(|ns| ns > MEMORY_WAIT_NS)
+            && (!service.closes_volumes() || now.saturating_sub(begin) > MEMORY_WAIT_NS)
+        {
+            return Err(STATUS_EIO);
+        }
         if reads_usb {
-            let slow = &service_for(ticket).slow;
+            let slow = &service.slow;
             if slow.load(Ordering::Acquire)
                 || crate::cpu::now_nanos().saturating_sub(begin) > STICK_WAIT_NS
             {
@@ -416,8 +435,8 @@ impl Service {
             return Ok(());
         }
         self.may_eject()?;
-        let _ = LEASES.lock().begin_unmount(generation);
-        let deadline_ns = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
+        self.begin_unmount(generation);
+        let deadline_ns = self.time_limit();
         let reply = self
             .enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, deadline_ns)
             .and_then(wait_for_rpc);
@@ -446,8 +465,8 @@ impl Service {
             drop(guard);
             return finish_immediate_eject(http_client, Err(why));
         }
-        let _ = LEASES.lock().begin_unmount(generation);
-        let deadline_ns = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
+        self.begin_unmount(generation);
+        let deadline_ns = self.time_limit();
         match self.enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, deadline_ns) {
             Ok(ticket) => {
                 self.eject_gen.store(generation, Ordering::Release);
@@ -487,6 +506,18 @@ impl Service {
         })
     }
 
+    pub(super) fn begin_unmount(&self, generation: u64) {
+        let _ = LEASES.lock().begin_unmount(generation);
+        self.unmount_gen.store(generation, Ordering::Release);
+    }
+
+    /// The service writes its last changes. It can use the memory for programs that end, see
+    /// [`cranos_runtime::guest_memory_wait`].
+    pub(crate) fn closes_volumes(&self) -> bool {
+        let generation = self.unmount_gen.load(Ordering::Acquire);
+        generation != 0 && generation == self.generation()
+    }
+
     pub(super) fn may_eject(&self) -> Result<(), String> {
         eject::may_eject(self.view(), self.eject_gen.load(Ordering::Acquire))
     }
@@ -505,6 +536,7 @@ impl Service {
         };
         if done.cancel_unmount {
             LEASES.lock().cancel_unmount(generation);
+            self.unmount_gen.store(0, Ordering::Release);
         }
         if done.result.is_ok() {
             LEASES.lock().unmounted(generation);
@@ -583,7 +615,7 @@ impl Service {
         match eject::step_last_eject(eject, view, user_eject_pending, saves_home) {
             LastStep::Status(status) => return status,
             LastStep::Submit(generation) => {
-                let _ = LEASES.lock().begin_unmount(generation);
+                self.begin_unmount(generation);
                 eject.ticket = self
                     .enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, u64::MAX)
                     .ok();

@@ -261,6 +261,10 @@ pub fn stick_not_opened(raw_reason: &str) -> &'static str {
     })
 }
 
+/// No block of memory is free, and the storage service waits for one.
+pub const FILES_WAIT_FOR_MEMORY: &str =
+    "The memory is full. CranOS opens and saves files again when you close a program.";
+
 /// Appends the missing memory refusal reason directly into `out`.
 pub fn memory_is_missing_into(bytes: u64, out: &mut String) {
     out.push_str(MEMORY_NEED);

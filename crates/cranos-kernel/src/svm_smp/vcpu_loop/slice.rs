@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::sync::atomic::Ordering;
 
+use cranos_runtime::guest_memory_wait::LOOK_NS;
 use cranos_runtime::start_record::{Part, Stop};
 use cranos_runtime::storage_rpc::PooledVfsResume;
 use cranos_runtime::vcpu_sched::DEFAULT_SLICE_US;
@@ -210,7 +211,19 @@ pub(in super::super) unsafe fn run_vcpu_slice(
                 break;
             }
             if shared.memory_wait.load(Ordering::Acquire) {
-                if pool_ap_idx.is_some() {
+                if let Some(service) = shared.storage_service {
+                    if shared.service_has_memory(service) {
+                        continue;
+                    }
+                    if pool_ap_idx.is_some() {
+                        let look = shared.tsc_hz / 1_000_000 * (LOOK_NS / 1000);
+                        let deadline = core::arch::x86_64::_rdtsc().saturating_add(look);
+                        slice_result = VcpuSliceResult::Halted {
+                            deadline_tsc: Some(deadline),
+                        };
+                        break;
+                    }
+                } else if pool_ap_idx.is_some() {
                     shared.memory_wait_parked.mark(vcpu_id);
                     if !shared.memory_wait.load(Ordering::SeqCst) {
                         shared.memory_wait_parked.clear(vcpu_id);
@@ -226,7 +239,7 @@ pub(in super::super) unsafe fn run_vcpu_slice(
                     shared.tsc_hz,
                     host_ticks_per_ms,
                     ApTimerFlags {
-                        need_1ms_poll: false,
+                        need_1ms_poll: shared.storage_service.is_some(),
                         halted: true,
                         pooled_preempt_cap: false,
                     },

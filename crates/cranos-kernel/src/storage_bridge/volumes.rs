@@ -298,7 +298,7 @@ impl Service {
 
     pub(super) fn mounted(&self, generation: u64, protects: bool, volumes: Vec<(String, bool)>) {
         let mut opening = self.opening.lock();
-        let now = crate::cpu::now_nanos();
+        let now = self.time();
         *opening = Some(Opening::new(
             &mut self.broker.lock(),
             generation,
@@ -411,7 +411,7 @@ impl Service {
                 aux1: 0,
                 payload,
             };
-            let deadline = crate::cpu::now_nanos().saturating_add(VFS2_RPC_TIMEOUT_NS);
+            let deadline = self.time_limit();
             let reply = match self.enqueue(generation, OP_OPEN_VOLUME, request, deadline) {
                 Ok(ticket) => wait_for_rpc_async(ticket).await,
                 Err(status) => Err(status),

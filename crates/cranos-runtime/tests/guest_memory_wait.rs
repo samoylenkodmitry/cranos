@@ -273,6 +273,9 @@ fn a_program_stops_before_the_devices_lack_memory() {
         ..service
     };
     assert!(disks.leaves() == ROOM_FOR_ENDS && disks.can_pause() && !disks.is_program());
+    // It writes its last changes with the same memory as a program that ends.
+    let closes = MemoryWaitEligibility { ends: true, ..disks };
+    assert!(closes.leaves() == ROOM_FOR_SERVICES && closes.can_pause());
     // Its files never take the memory for the end of a program.
     const { assert!(ROOM_FOR_ENDS >= ROOM_FOR_SERVICES + 8 * SPARSE_FRAME_BYTES) };
 }

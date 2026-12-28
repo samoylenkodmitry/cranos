@@ -118,6 +118,8 @@ pub struct Service {
     restart_ns: AtomicU64,
     back_until_ns: AtomicU64,
     eject_gen: AtomicU64,
+    /// The generation that closes its volumes, or 0.
+    unmount_gen: AtomicU64,
     polling: AtomicBool,
     pooled_slot: AtomicU32,
     pub(crate) disks: StoragePartBlkChannel,

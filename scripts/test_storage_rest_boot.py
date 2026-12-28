@@ -16,7 +16,8 @@ room    The same cache lies there while the first program stays open. Then the p
 full    The first program reads a file while a second one holds all free memory. The service stands still when it finds no
         memory for the file, and the desktop goes on. Then the person ends the second program. The same service goes on,
         and the first program gets its whole file.
-eject   The same, and the person ejects the disks while the service stands still.
+eject   The same, and the person ejects the disks while the service stands still. It writes its last changes with the
+        memory that it leaves to the programs that end, so the second program stays open.
 crash   The guest of the service ends during a rest. CranOS starts it again, and the next request works.
 end     The service ends at the first request after a rest. The request fails at once.
 
@@ -450,6 +451,14 @@ def full(args, tmp, service, ejects=False):
             waits = pool.submit(client.post_json, "/storage/vfs", dict(action="stat", path="/vol0/homes/times/ready", text=""),
                                 timeout=90)
             stop = pool.submit(client.post_json, "/storage/service/stop", {}, timeout=90) if ejects else None
+            if ejects:
+                code, reply = stop.result()
+                print(f"  the eject ended after {time.monotonic() - pause:.1f} s: {code} {reply}", flush=True)
+                if not args.no_check:
+                    assert code == 200 and json.loads(reply)["ok"], reply
+                    wait_stopped(client)
+                    assert holder in surfaces(desktop.get("/vm/window")), "another program had to end"
+                raise Ejected
             while time.monotonic() - pause < 5:
                 state = answer(desktop, longest)
                 time.sleep(0.1)
@@ -457,7 +466,7 @@ def full(args, tmp, service, ejects=False):
                   f"is {state}. The desktop answers after {longest[0]:.3f} s at most", flush=True)
             if not args.no_check:
                 assert state["generation"] == before and longest[0] < 1, "the service ended or the desktop stood still"
-                assert ejects or not waits.done(), "a request got its answer from a service that stands still"
+                assert not waits.done(), "a request got its answer from a service that stands still"
             began = time.monotonic()
             # The first program can stand still too, and it has the same button.
             panel = desktop.control(label="Second stands still", reachable=True)["window"]
@@ -466,13 +475,7 @@ def full(args, tmp, service, ejects=False):
             print(f"  the second program ended after {time.monotonic() - began:.1f} s", flush=True)
             code, reply = waits.result()
             print(f"  the request that waited: {code} {reply}", flush=True)
-            assert ejects or json.loads(reply)["ok"], reply
-            if ejects:
-                code, reply = stop.result()
-                print(f"  the eject ended after {time.monotonic() - began:.1f} s: {code} {reply}", flush=True)
-                assert code == 200 and json.loads(reply)["ok"], reply
-                wait_stopped(client)
-                raise Ejected
+            assert json.loads(reply)["ok"], reply
         wait("the end of the pause", lambda: said("the service has memory and goes on"), 20)
         ends.append((before, lambda: answer(desktop, longest)["generation"]))
 

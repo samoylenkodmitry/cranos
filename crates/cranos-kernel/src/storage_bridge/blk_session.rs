@@ -218,6 +218,7 @@ impl Service {
             restart_ns: AtomicU64::new(0),
             back_until_ns: AtomicU64::new(0),
             eject_gen: AtomicU64::new(0),
+            unmount_gen: AtomicU64::new(0),
             polling: AtomicBool::new(false),
             pooled_slot: AtomicU32::new(u32::MAX),
             disks: StoragePartBlkChannel::new(),
@@ -709,7 +710,7 @@ impl Service {
     pub(crate) async fn eject_later(&self) -> Result<(), String> {
         let generation = self.generation();
         self.may_eject()?;
-        let _ = LEASES.lock().begin_unmount(generation);
+        self.begin_unmount(generation);
         let ticket = self.enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, u64::MAX);
         let reply = match ticket {
             Ok(ticket) => wait_for_rpc_async(ticket).await,

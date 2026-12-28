@@ -156,7 +156,7 @@ impl<'a> SmpShared<'a> {
             has_sparse_ram: self.sparse_vm_id.is_some(),
             is_infra_service: self.gpu_service_ctrl || self.storage_service.is_some(),
             serves_disks: self.storage_service.is_some(),
-            ends: self.is_ending(),
+            ends: self.is_ending() || self.storage_service.is_some_and(Service::closes_volumes),
         }
     }
 

@@ -34,7 +34,7 @@ pub const ROOM_TO_GO_ON: usize = ROOM_FOR_DEVICES + (16 << 20);
 pub const ROOM_FOR_ENDS: usize = ROOM_FOR_DEVICES / 4 * 3;
 
 /// A program that the person ends leaves only this memory. It needs a few blocks for its end, and then it frees all of
-/// its own.
+/// its own. The same holds for the storage service when it closes its volumes.
 pub const ROOM_FOR_SERVICES: usize = ROOM_FOR_DEVICES / 2;
 
 /// A guest that looks for memory itself does it in this distance.
@@ -59,7 +59,7 @@ pub struct MemoryWaitEligibility {
     pub is_infra_service: bool,
     /// This guest is the storage service. The programs wait for its files.
     pub serves_disks: bool,
-    /// The person ends this program.
+    /// The person ends this program, or the storage service closes its volumes.
     pub ends: bool,
 }
 
@@ -77,7 +77,8 @@ impl MemoryWaitEligibility {
         match (self.is_program(), self.ends) {
             (true, false) => ROOM_FOR_DEVICES,
             (true, true) => ROOM_FOR_SERVICES,
-            (false, _) if self.serves_disks => ROOM_FOR_ENDS,
+            (false, false) if self.serves_disks => ROOM_FOR_ENDS,
+            (false, true) if self.serves_disks => ROOM_FOR_SERVICES,
             (false, _) => 0,
         }
     }

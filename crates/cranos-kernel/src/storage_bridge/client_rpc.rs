@@ -345,8 +345,11 @@ pub fn wait_for_rpc(ticket: RpcTicket) -> Result<VfsMessage, i16> {
             guard.completed = true;
             return result;
         }
-        let stands = service.clock.stands_ns(crate::cpu::now_nanos());
-        if stands.is_some_and(|ns| ns > MEMORY_WAIT_NS) {
+        let now = crate::cpu::now_nanos();
+        // A service that closes its volumes can use the last memory and soon goes on.
+        if service.clock.stands_ns(now).is_some_and(|ns| ns > MEMORY_WAIT_NS)
+            && (!service.closes_volumes() || now.saturating_sub(begin) > MEMORY_WAIT_NS)
+        {
             return Err(STATUS_EIO);
         }
         if reads_usb {
@@ -432,7 +435,7 @@ impl Service {
             return Ok(());
         }
         self.may_eject()?;
-        let _ = LEASES.lock().begin_unmount(generation);
+        self.begin_unmount(generation);
         let deadline_ns = self.time_limit();
         let reply = self
             .enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, deadline_ns)
@@ -462,7 +465,7 @@ impl Service {
             drop(guard);
             return finish_immediate_eject(http_client, Err(why));
         }
-        let _ = LEASES.lock().begin_unmount(generation);
+        self.begin_unmount(generation);
         let deadline_ns = self.time_limit();
         match self.enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, deadline_ns) {
             Ok(ticket) => {
@@ -503,6 +506,18 @@ impl Service {
         })
     }
 
+    pub(super) fn begin_unmount(&self, generation: u64) {
+        let _ = LEASES.lock().begin_unmount(generation);
+        self.unmount_gen.store(generation, Ordering::Release);
+    }
+
+    /// The service writes its last changes. It can use the memory for programs that end, see
+    /// [`cranos_runtime::guest_memory_wait`].
+    pub(crate) fn closes_volumes(&self) -> bool {
+        let generation = self.unmount_gen.load(Ordering::Acquire);
+        generation != 0 && generation == self.generation()
+    }
+
     pub(super) fn may_eject(&self) -> Result<(), String> {
         eject::may_eject(self.view(), self.eject_gen.load(Ordering::Acquire))
     }
@@ -521,6 +536,7 @@ impl Service {
         };
         if done.cancel_unmount {
             LEASES.lock().cancel_unmount(generation);
+            self.unmount_gen.store(0, Ordering::Release);
         }
         if done.result.is_ok() {
             LEASES.lock().unmounted(generation);
@@ -599,7 +615,7 @@ impl Service {
         match eject::step_last_eject(eject, view, user_eject_pending, saves_home) {
             LastStep::Status(status) => return status,
             LastStep::Submit(generation) => {
-                let _ = LEASES.lock().begin_unmount(generation);
+                self.begin_unmount(generation);
                 eject.ticket = self
                     .enqueue(generation, OP_SYNC_UNMOUNT, UNMOUNT, u64::MAX)
                     .ok();

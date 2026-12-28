@@ -597,9 +597,6 @@ void _start(void) {
     sc2(SYS_mkdir, (long)"/mnt", 0755);
     sc2(SYS_mkdir, (long)"/tmp", 0755);
     sc2(SYS_mkdir, (long)"/work", 0755);
-    sc2(SYS_mkdir, (long)"/cache", 0755);
-    sc2(SYS_mkdir, (long)"/opt", 0755);
-    sc2(SYS_mkdir, (long)"/opt/toolchain", 0755);
     sc2(SYS_mkdir, (long)"/proc", 0755);
 
     long rc_dev = sc5(SYS_mount, (long)"devtmpfs", (long)"/dev", (long)"devtmpfs", 0, 0);
@@ -650,6 +647,10 @@ void _start(void) {
             long check = sc3(SYS_ioctl, fd, BLKROGET, (long)&ro);
             if (check == 0 && ro && has_serial(j, "cranos-bld-tc")) {
                 if (rc_tc != 0) {
+                    /* Only a guest with a toolchain gets this folder. In all others cranos_root puts a link to
+                     * the programs of the image at /opt. */
+                    sc2(SYS_mkdir, (long)"/opt", 0755);
+                    sc2(SYS_mkdir, (long)"/opt/toolchain", 0755);
                     rc_tc = sc5(SYS_mount, (long)disks[j], (long)"/opt/toolchain", (long)"ext4", MS_RDONLY, 0);
                     if (rc_tc == 0) {
                         tc_mounted = 1;
@@ -662,6 +663,7 @@ void _start(void) {
                 ws_dev = disks[j];
             } else if (check == 0 && !ro && has_serial(j, "cranos-bld-cache")) {
                 if (rc_cache != 0) {
+                    sc2(SYS_mkdir, (long)"/cache", 0755);
                     rc_cache = sc5(SYS_mount, (long)disks[j], (long)"/cache", (long)"ext4", 0, 0);
                     if (rc_cache == 0) {
                         cache_mounted = 1;

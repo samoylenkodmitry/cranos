@@ -10,8 +10,9 @@ test says nothing about the driver or the speed of a card.
 2. A change of the program ends the clean start early. CranOS keeps none of its files and starts it again. A clean start shows nothing on the screen, leaves the home alone and leaves only the files of the driver.
 3. Each temporary start gets these files and leaves nothing.
 4. The first start of the container gets them too. The next one has the files of the container.
-5. All of it stays after a power-off, and CranOS makes no second clean start.
-6. The files go with the last container of the program.
+5. A shared container gets the files of its first program.
+6. All of it stays after a power-off, and CranOS makes no second clean start.
+7. The files go with the last container of the program.
 
 The host needs the same things as for test_kept_card_boot.py.
 """
@@ -22,7 +23,7 @@ import time
 
 from linux_guest import start_entry, surfaces
 from test_close_copy_boot import wait_for
-from test_kept_card_boot import HOME, boot, build_disks, options
+from test_kept_card_boot import HOME, PAIR_HOME, boot, build_disks, options
 
 CLEAN = r"clean:cards/gears\+venus@[0-9a-f]{16}"
 OWN = r"cards/gears\+venus[^']*"
@@ -34,8 +35,8 @@ def kept(session, name):
     return re.findall(rf"\[shaders\] '{name}' has (\d+) KiB", session.text())
 
 
-def usual(session, mode):
-    session.desktop.post("/config", dict(container_key="cards/gears+venus", persistence=mode))
+def usual(session, name, mode):
+    session.desktop.post("/config", dict(container_key=f"cards/{name}+venus", persistence=mode))
 
 
 def nobody_sees(session):
@@ -52,7 +53,7 @@ def files(session):
 def start(session, name, temporary):
     """Start the program and end it. Return the name of the set that it got. The card of the cube waits after it."""
     d, at = session.desktop, len(session.text())
-    title, how = {"gears": ("eglgears", "quit"), "cube1": ("vkcube", "close")}[name]
+    title, how = {"gears": ("eglgears", "quit"), "cube1": ("vkcube", "close"), "pair1": ("vkcube", "quit")}[name]
     index = [entry["program"] for entry in d.get("/config")["catalog"]].index(name)
     began = time.monotonic()
     # A program without a home has no Temporary start.
@@ -76,7 +77,7 @@ def first_boot(session):
     assert STARTS not in session.text() and session.kept() == ["cube1"], session.text()[-3000:]
     print("PASS a used program gets a clean start while its card waits, and an unused program gets none", flush=True)
 
-    usual(session, "temporary")
+    usual(session, "gears", "temporary")
     wait_for("clean start", lambda: session.text().count(STARTS) == 1, 120)
     nobody_sees(session)
     d.post("/config/containers", dict(action="upsert", index=0, vcpus=3))
@@ -101,7 +102,7 @@ def first_boot(session):
     assert not kept(session, OWN) and not files(session), files(session)
     print("PASS each temporary start gets the files and leaves nothing", flush=True)
 
-    usual(session, "saved")
+    usual(session, "gears", "saved")
     who, _, source = start(session, "gears", False)
     assert re.fullmatch(OWN, who) and re.fullmatch(CLEAN, source), (who, source)
     wait_for("files of the container", lambda: kept(session, OWN), 30)
@@ -112,6 +113,14 @@ def first_boot(session):
     assert session.text().count(STARTS) == 2 and len(kept(session, CLEAN)) == 1, session.text()[-3000:]
 
 
+    usual(session, "pair1", "temporary")
+    wait_for("clean start of the pair", lambda: kept(session, r"clean:cards/pair1\+venus@[0-9a-f]{16}"), 180)
+    usual(session, "pair1", "saved")
+    who, _, source = start(session, "pair1", False)
+    assert who.startswith("cards/zygote+venus+pair") and source.startswith("clean:cards/pair1+venus@"), (who, source)
+    print("PASS a shared container gets the files of its first program", flush=True)
+
+
 def second_boot(session):
     d = session.desktop
     who, _, source = start(session, "cube1", True)
@@ -119,8 +128,11 @@ def second_boot(session):
     assert who.startswith("cards/cube1+venus") and source.startswith("clean:cards/cube1+venus@"), (who, source)
     who, _, source = start(session, "gears", True)
     assert who == "a temporary start" and re.fullmatch(CLEAN, source), (who, source)
+    # The preparation of the program also counts as a start.
+    starts = int(session.starts())
     who, _, source = start(session, "gears", False)
-    assert re.fullmatch(OWN, who) and source == who and session.starts() == "3", (who, source, session.starts())
+    assert re.fullmatch(OWN, who) and source == who, (who, source)
+    assert int(session.starts()) == starts + 1, (starts, session.starts())
     time.sleep(40)
     assert "with an empty home" not in session.text() and session.kept() == ["cube1"], session.text()[-3000:]
     print("PASS the files stay after a power-off, and CranOS makes no second clean start", flush=True)
@@ -135,7 +147,9 @@ def main():
     args = options(__doc__)
     with tempfile.TemporaryDirectory(prefix="cranos-clean-", dir=args.work) as directory:
         tmp = Path(directory)
-        build_disks(tmp, args, {"gears": (f"+home=dir:{HOME}", "Gears"), "cube1": ("", "Cube 1")}, (HOME,))
+        build_disks(tmp, args, {"gears": (f"+home=dir:{HOME}", "Gears"), "cube1": ("", "Cube 1"),
+                                "pair1": (f"+share=pair+home=dir:{PAIR_HOME}", "Pair 1"),
+                                "pair2": ("+share=pair", "Pair 2")}, (HOME, PAIR_HOME))
         boot(tmp, args, "first", first_boot)
         # The firmware has the key for the disk.
         boot(tmp, args, "second", second_boot, keep_variables=True)

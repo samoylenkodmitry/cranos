@@ -90,30 +90,31 @@ impl Startup {
                 return;
             }
         }
-        let _ = xhci::step_init_deferred(info.pml4_phys_addr, false, false);
+        let allow_wifi = self.core_ready;
+        let wifi_started = &mut self.wifi_started;
+        let wifi_done = &mut self.wifi_done;
+        let network = &mut self.network;
+        let mut on_idle = || {
+            if allow_wifi {
+                let _ = advance_wifi_background(info, false, wifi_started, wifi_done, network);
+            }
+        };
+        let _ = xhci::step_init_deferred_with_idle(
+            info.pml4_phys_addr,
+            false,
+            false,
+            Some(&mut on_idle),
+        );
     }
 
     fn step_wifi_background(&mut self, info: &BootInfo, volumes_ready: bool) -> bool {
-        if !self.wifi_started {
-            self.wifi_started = true;
-            if wifi::begin_init(info.pml4_phys_addr, info.airgap_mode != 0) {
-                self.wifi_done = true;
-                return false;
-            }
-            return true;
-        }
-        if self.wifi_done {
-            return false;
-        }
-        match wifi::step_init(volumes_ready, false) {
-            WifiInitOutcome::Done { ready } => {
-                self.network |= ready;
-                self.wifi_done = true;
-                true
-            }
-            WifiInitOutcome::Progressed => true,
-            WifiInitOutcome::Waiting { .. } => false,
-        }
+        advance_wifi_background(
+            info,
+            volumes_ready,
+            &mut self.wifi_started,
+            &mut self.wifi_done,
+            &mut self.network,
+        )
     }
 
     fn step_with(&mut self, info: &BootInfo, trace: &mut Trace, blocking_settle: bool) {
@@ -156,6 +157,7 @@ impl Startup {
                 let wired = net::init(info.pml4_phys_addr, info);
                 self.network |= wired;
                 self.core_ready = true;
+                let _ = self.step_wifi_background(info, false);
                 trace.mark("ethernet");
                 Probe::Usb {
                     started: self.xhci_started,
@@ -172,10 +174,29 @@ impl Startup {
                         self.xhci_none = true;
                         true
                     } else {
-                        xhci::step_init(info.pml4_phys_addr, xhci_sleep)
+                        let wifi_started = &mut self.wifi_started;
+                        let wifi_done = &mut self.wifi_done;
+                        let network = &mut self.network;
+                        let mut on_idle = || {
+                            let _ = advance_wifi_background(
+                                info,
+                                false,
+                                wifi_started,
+                                wifi_done,
+                                network,
+                            );
+                        };
+                        xhci::step_init_with_idle(info.pml4_phys_addr, xhci_sleep, &mut on_idle)
                     }
                 } else {
-                    xhci::step_init(info.pml4_phys_addr, xhci_sleep)
+                    let wifi_started = &mut self.wifi_started;
+                    let wifi_done = &mut self.wifi_done;
+                    let network = &mut self.network;
+                    let mut on_idle = || {
+                        let _ =
+                            advance_wifi_background(info, false, wifi_started, wifi_done, network);
+                    };
+                    xhci::step_init_with_idle(info.pml4_phys_addr, xhci_sleep, &mut on_idle)
                 };
                 if usb_done {
                     trace.mark("usb");
@@ -312,5 +333,34 @@ impl Startup {
 
     pub fn load_root(s: &mut UiShared) {
         crate::files_ui::load_first(s);
+    }
+}
+
+fn advance_wifi_background(
+    info: &BootInfo,
+    volumes_ready: bool,
+    wifi_started: &mut bool,
+    wifi_done: &mut bool,
+    network: &mut bool,
+) -> bool {
+    if !*wifi_started {
+        *wifi_started = true;
+        if wifi::begin_init(info.pml4_phys_addr, info.airgap_mode != 0) {
+            *wifi_done = true;
+            return false;
+        }
+        return true;
+    }
+    if *wifi_done {
+        return false;
+    }
+    match wifi::step_init(volumes_ready, false) {
+        WifiInitOutcome::Done { ready } => {
+            *network |= ready;
+            *wifi_done = true;
+            true
+        }
+        WifiInitOutcome::Progressed => true,
+        WifiInitOutcome::Waiting { .. } => false,
     }
 }

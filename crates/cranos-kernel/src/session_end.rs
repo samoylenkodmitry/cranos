@@ -273,11 +273,17 @@ pub fn memory_name(entry: &Entry) -> String {
     own_name(entry)
 }
 
-/// All names that a copy of this program can have: alone and with the other programs of its home. The
-/// profiles and the catalog do not change at the same moment.
+/// The name of the prepared memory for the next Temporary start.
+pub fn temporary_name(entry: &Entry) -> String {
+    cranos_runtime::vm_snapshot::temporary_slot(&cranos_runtime::system_config::container_key(entry))
+}
+
+/// All names that a copy of this program can have: alone, with the other programs of its home and for a Temporary
+/// start. The profiles and the catalog do not change at the same moment.
 pub fn memory_names(entry: &Entry) -> impl Iterator<Item = String> + use<> {
     let host = entry.group_host().filter(|host| host.home_dir.is_some());
-    [Some(own_name(entry)), host.map(|host| own_name(&host))]
+    let temporary = entry.has_persistent_home().then(|| temporary_name(entry));
+    [Some(own_name(entry)), host.map(|host| own_name(&host)), temporary]
         .into_iter()
         .flatten()
 }

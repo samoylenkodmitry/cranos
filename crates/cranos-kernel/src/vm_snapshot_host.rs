@@ -678,6 +678,10 @@ fn follow_catalog() {
     if let Some(list) = catalog.as_ref() {
         for entry in list.iter() {
             for name in crate::session_end::memory_names(entry) {
+                if !entry.keep_memory {
+                    // This change removes its prepared copy. The person can switch it on again.
+                    crate::prepare::try_again(&name);
+                }
                 rule_rows.push((name, entry.keep_memory));
             }
         }

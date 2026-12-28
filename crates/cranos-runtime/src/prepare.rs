@@ -33,10 +33,17 @@ pub fn can_start_clean(entry: &Entry) -> bool {
     entry.render == Some(Backend::Venus) && entry.program() != "zygote" && !entry.vrbus && entry.vr_grant.is_none()
 }
 
+/// A Temporary start of the program. Its home is new and lies in the memory of the guest.
+pub fn temporary_entry(entry: &Entry) -> Entry {
+    let mut temporary = entry.clone();
+    (temporary.home, temporary.home_dir) = (None, None);
+    temporary
+}
+
 /// The program without anything of the person. It runs alone, without a home, a folder or a shared container.
 pub fn clean_entry(entry: &Entry) -> Entry {
-    let mut clean = entry.clone();
-    (clean.home, clean.home_dir, clean.share_group) = (None, None, None);
+    let mut clean = temporary_entry(entry);
+    clean.share_group = None;
     (clean.vfs_ro, clean.allow_grants) = (false, false);
     clean.clipboard_policy = Default::default();
     clean.mounts.clear();
@@ -348,6 +355,20 @@ mod tests {
             Look::Works
         );
         assert_eq!(run(&mut pictures, &mut now, 2, |_| 1), Some(Look::Complete));
+    }
+
+    #[test]
+    fn a_temporary_start_has_no_home_and_all_other_settings() {
+        let text = "image program+web+render=venus+vcpus=3+home=dir:/vol0/homes/one A program\nimage other Another\n";
+        let entries = crate::linux_app::parse(text.as_bytes()).unwrap();
+        let temporary = temporary_entry(&entries[0]);
+        assert!(!temporary.has_persistent_home() && entries[0].has_persistent_home());
+        assert!(temporary.web && temporary.vcpus == 3 && temporary.render == entries[0].render);
+        // Without a home nothing changes.
+        assert!(temporary_entry(&entries[1]) == entries[1]);
+        // The start of the program and the preparation use one name for the copy.
+        use crate::system_config::container_key;
+        assert_eq!(container_key(&temporary), container_key(&entries[0]));
     }
 
     #[test]

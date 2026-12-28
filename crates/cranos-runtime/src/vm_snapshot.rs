@@ -346,6 +346,11 @@ pub fn cache_name(slot: &str) -> String {
     }
 }
 
+/// The name of the prepared memory for the next Temporary start of a program. No home has this name.
+pub fn temporary_slot(container_key: &str) -> String {
+    app_slot(container_key, Some("temporary"))
+}
+
 /// The name of the saved memory of a program. A folder home is a part of the name, because two entries
 /// can start the same program with different homes.
 pub fn app_slot(container_key: &str, home: Option<&str>) -> String {

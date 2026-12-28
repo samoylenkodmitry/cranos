@@ -323,7 +323,8 @@ fn was_ended_by_memory_panel(guest: Binding) -> bool {
     }
 }
 
-fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
+/// Returns true when the person ends this guest, or this launch in it, in any way.
+pub fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
     session_end::is_wanted(guest, launch)
         || live_window::is_closing(guest)
         || (launch.is_none() && was_ended_by_memory_panel(guest))

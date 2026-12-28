@@ -214,6 +214,51 @@ static int stage_zygote_open_file(
     );
 }
 
+static int write_text_file(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_TRUNC);
+    if (fd < 0) return -1;
+    ssize_t n = write(fd, text, strlen(text));
+    close(fd);
+    return (n >= 0) ? 0 : -1;
+}
+
+static void apply_child_cgroup_in_root(
+    const char *root,
+    uint32_t app_id,
+    uint32_t mem_limit_mib,
+    char *out_cg,
+    size_t cap
+) {
+    out_cg[0] = '\0';
+    int n = snprintf(out_cg, cap, "%s/app-%u", root, app_id);
+    if (n < 0 || (size_t)n >= cap) {
+        out_cg[0] = '\0';
+        return;
+    }
+    if (mkdir(out_cg, 0755) != 0 && errno != EEXIST) {
+        out_cg[0] = '\0';
+        return;
+    }
+    char path[320];
+    char val[64];
+    if (mem_limit_mib >= 64U && mem_limit_mib <= 8192U) {
+        n = snprintf(path, sizeof(path), "%s/memory.max", out_cg);
+        if (n > 0 && (size_t)n < sizeof(path)) {
+            snprintf(val, sizeof(val), "%llu\n", (unsigned long long)mem_limit_mib * 1024ULL * 1024ULL);
+            (void)write_text_file(path, val);
+        }
+    }
+    n = snprintf(path, sizeof(path), "%s/pids.max", out_cg);
+    if (n > 0 && (size_t)n < sizeof(path)) {
+        (void)write_text_file(path, "512\n");
+    }
+    n = snprintf(path, sizeof(path), "%s/cgroup.procs", out_cg);
+    if (n > 0 && (size_t)n < sizeof(path)) {
+        snprintf(val, sizeof(val), "%d\n", (int)getpid());
+        (void)write_text_file(path, val);
+    }
+}
+
 #ifndef ZYGOTE_HOST_TEST
 
 struct child_slot {
@@ -308,14 +353,6 @@ static void send_event(uint16_t op, uint32_t app_id, uint64_t arg0, uint32_t arg
     uint8_t frame[512];
     size_t len = encode_event_frame(frame, sizeof(frame), op, app_id, arg0, arg1, msg);
     vmcall2(HC_ZYGOTE_EVENT, (uint64_t)(uintptr_t)frame, len);
-}
-
-static int write_text_file(const char *path, const char *text) {
-    int fd = open(path, O_WRONLY | O_TRUNC);
-    if (fd < 0) return -1;
-    ssize_t n = write(fd, text, strlen(text));
-    close(fd);
-    return (n >= 0) ? 0 : -1;
 }
 
 /* cranos_snap_wait stops and wakes the display processes in its own order. */
@@ -574,25 +611,11 @@ static void start_warm_display_stack(void) {
 }
 
 static void apply_child_cgroup(uint32_t app_id, uint32_t mem_limit_mib, char *out_cg, size_t cap) {
-    out_cg[0] = '\0';
-    if ((g_caps & CAP_CGROUP2) == 0) return;
-    snprintf(out_cg, cap, "/sys/fs/cgroup/app-%u", app_id);
-    if (mkdir(out_cg, 0755) != 0 && errno != EEXIST) {
+    if ((g_caps & CAP_CGROUP2) == 0) {
         out_cg[0] = '\0';
         return;
     }
-    char path[192];
-    char val[64];
-    if (mem_limit_mib >= 128) {
-        snprintf(path, sizeof(path), "%s/memory.high", out_cg);
-        snprintf(val, sizeof(val), "%llu\n", (unsigned long long)mem_limit_mib * 1024ULL * 1024ULL);
-        (void)write_text_file(path, val);
-    }
-    snprintf(path, sizeof(path), "%s/pids.max", out_cg);
-    (void)write_text_file(path, "512\n");
-    snprintf(path, sizeof(path), "%s/cgroup.procs", out_cg);
-    snprintf(val, sizeof(val), "%d\n", (int)getpid());
-    (void)write_text_file(path, val);
+    apply_child_cgroup_in_root("/sys/fs/cgroup", app_id, mem_limit_mib, out_cg, cap);
 }
 
 static void handle_spawn(const struct zygote_spawn_req *req) {

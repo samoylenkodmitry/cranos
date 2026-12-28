@@ -15,6 +15,7 @@ static pid_t late_waitpid(pid_t pid, int *status, int options) {
 #define main cranos_snap_wait_main
 #define CRANOS_MEMINFO_PATH "/tmp/meminfo"
 #define CRANOS_STAT_REFRESH_PATH "/tmp/none/stat_refresh"
+#define CRANOS_CGROUP_MEM_MAX_PATH "/tmp/cgroup_memory_max"
 #define FILES_WAIT_MS 100
 #include "cranos_snap_wait.c"
 #undef main
@@ -230,6 +231,63 @@ static void check_end(void) {
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 7);
 }
 
+static void read_file_text(const char *path, char *out, size_t cap) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    assert(fd >= 0);
+    ssize_t n = read(fd, out, cap - 1);
+    assert(n >= 0 && !close(fd));
+    out[n] = '\0';
+}
+
+static void check_cookie_memory_limit(void) {
+    struct cranos_snap_cookie cookie;
+    char buf[64];
+
+    /* Missing cgroup file must fail closed without creating one. */
+    (void)unlink(CRANOS_CGROUP_MEM_MAX_PATH);
+    memset(&cookie, 0, sizeof(cookie));
+    snprintf(cookie.launch_flags, sizeof(cookie.launch_flags), "mem=512");
+    apply_memory_limit_from_cookie(&cookie);
+    assert(access(CRANOS_CGROUP_MEM_MAX_PATH, F_OK) != 0);
+
+    put(CRANOS_CGROUP_MEM_MAX_PATH, "max\n");
+
+    /* Valid MiB caps and multi-token flags update memory.max in bytes. */
+    snprintf(cookie.launch_flags, sizeof(cookie.launch_flags), "mem=1024");
+    apply_memory_limit_from_cookie(&cookie);
+    read_file_text(CRANOS_CGROUP_MEM_MAX_PATH, buf, sizeof(buf));
+    assert(strcmp(buf, "1073741824\n") == 0);
+
+    snprintf(cookie.launch_flags, sizeof(cookie.launch_flags), "web,mem=64,audio");
+    apply_memory_limit_from_cookie(&cookie);
+    read_file_text(CRANOS_CGROUP_MEM_MAX_PATH, buf, sizeof(buf));
+    assert(strcmp(buf, "67108864\n") == 0);
+
+    snprintf(cookie.launch_flags, sizeof(cookie.launch_flags), "mem=8192");
+    apply_memory_limit_from_cookie(&cookie);
+    read_file_text(CRANOS_CGROUP_MEM_MAX_PATH, buf, sizeof(buf));
+    assert(strcmp(buf, "8589934592\n") == 0);
+
+    /* Switching back to Automatic / clamped clears the cap back to max. */
+    snprintf(cookie.launch_flags, sizeof(cookie.launch_flags), "mem=max");
+    apply_memory_limit_from_cookie(&cookie);
+    read_file_text(CRANOS_CGROUP_MEM_MAX_PATH, buf, sizeof(buf));
+    assert(strcmp(buf, "max\n") == 0);
+
+    /* Out-of-range, malformed, or absent flags leave memory.max unchanged. */
+    snprintf(cookie.launch_flags, sizeof(cookie.launch_flags), "mem=512");
+    apply_memory_limit_from_cookie(&cookie);
+    const char *bad[] = {"", "web,audio", "mem=", "mem=0", "mem=63", "mem=8193", "mem=-1", "mem=abc", "mem=512m"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        memset(&cookie, 0, sizeof(cookie));
+        snprintf(cookie.launch_flags, sizeof(cookie.launch_flags), "%s", bad[i]);
+        apply_memory_limit_from_cookie(&cookie);
+        read_file_text(CRANOS_CGROUP_MEM_MAX_PATH, buf, sizeof(buf));
+        assert(strcmp(buf, "536870912\n") == 0);
+    }
+    (void)unlink(CRANOS_CGROUP_MEM_MAX_PATH);
+}
+
 static int tests(void) {
     assert(!mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) && !mount("proc", "/proc", "proc", 0, NULL));
     const char *places[] = {"/sys", "/dev", "/tmp"};
@@ -248,6 +306,7 @@ static int tests(void) {
     assert(is_card_file("/dmabuf:") && is_card_file("/dmabuf:picture"));
     assert(!is_card_file("/memfd:cranos-dmabuf-fmt (deleted)") && !is_card_file("/home/person/dmabuf.txt"));
 
+    check_cookie_memory_limit();
     check_end();
 
     /* The program holds the card at a close, and at a copy of an open program. */

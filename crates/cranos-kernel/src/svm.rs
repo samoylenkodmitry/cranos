@@ -6182,6 +6182,9 @@ pub async fn run_installed_with_handoff_mode(
     // Every new clone has the CPU topology and physical address map of the same system.
     let common = guest_kernel == guest_kernel::OWN && !GUEST_TOOLS.is_empty() && layout.1 >= 2;
     let (guest_mem_mib, requested_vcpus) = if common { layout } else { prior };
+    let clone_mem = common.then(|| {
+        cranos_runtime::linux_base::resolve_clone_memory_limit(target.memory_mib, guest_mem_mib)
+    });
     let open_path_arg = match (&initial_grant_path, &handoff) {
         (Some(p), _) => Some(p.as_str()),
         (None, Some(OpenHandoff::CopiedFile(rel, _))) => Some(rel.as_str()),
@@ -6381,7 +6384,17 @@ pub async fn run_installed_with_handoff_mode(
             }
             // Wait until the calibrated TSC rate is known right before resuming guest clocks.
             crate::cpu::final_rate().await;
-            let cookie = crate::vm_snapshot_host::make_fresh_cookie(restore_gen, "", "");
+            let mut cookie = crate::vm_snapshot_host::make_fresh_cookie(restore_gen, "", "");
+            if common {
+                let limit = cranos_runtime::linux_base::resolve_clone_memory_limit(
+                    target.memory_mib,
+                    snap.manifest.mem_mib as usize,
+                );
+                cranos_runtime::linux_base::write_memory_limit_flag_into(
+                    limit,
+                    &mut cookie.launch_flags,
+                );
+            }
             let t_restore0 = crate::cpu::now_nanos();
             let res = unsafe {
                 run_guest_sliced_ex(
@@ -6507,8 +6520,36 @@ pub async fn run_installed_with_handoff_mode(
         });
         let _ = crate::vm_snapshot_store::forget(&app_key).await;
     }
-    let raw_script =
+    let mut raw_script =
         crate::local_time::zone().guest_script(target.script_with_open_file(open_path_arg));
+    if let Some(limit) = clone_mem {
+        raw_script = cranos_runtime::linux_base::prepend_memory_limit_script(raw_script, limit);
+        match limit {
+            cranos_runtime::linux_base::CloneMemoryLimit::Capped {
+                limit_mib,
+                common_mem_mib,
+            } => {
+                crate::kprintln!(
+                    "[linux-base] '{}' memory limit {} MiB (common={} MiB)",
+                    target.label,
+                    limit_mib,
+                    common_mem_mib,
+                );
+            }
+            cranos_runtime::linux_base::CloneMemoryLimit::ClampedToCommon {
+                requested_mib,
+                common_mem_mib,
+            } => {
+                crate::kprintln!(
+                    "[linux-base] '{}' requested {} MiB clamped to common Linux ceiling {} MiB",
+                    target.label,
+                    requested_mib,
+                    common_mem_mib,
+                );
+            }
+            cranos_runtime::linux_base::CloneMemoryLimit::Automatic { .. } => {}
+        }
+    }
     let needs_live_snap = direct_gpu_hw.is_none()
         && target.program() != "zygote"
         && target.program() != "pkgbuilder"

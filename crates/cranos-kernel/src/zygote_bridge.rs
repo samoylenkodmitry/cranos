@@ -590,6 +590,11 @@ pub fn enqueue_first_spawn(
     }
     let binding = slot.binding;
     let pooled = slot.pooled_slot;
+    let common_mem = crate::tools::template_size().0;
+    let mem_limit_mib =
+        cranos_runtime::linux_base::resolve_clone_memory_limit(entry.memory_mib, common_mem)
+            .cgroup_limit_mib()
+            .unwrap_or(0) as u32;
     let app_id = slot
         .table
         .enqueue_spawn_with_wine(
@@ -598,7 +603,7 @@ pub fn enqueue_first_spawn(
             String::from(entry.program()),
             entry.label.clone(),
             flags,
-            entry.memory_mib as u32,
+            mem_limit_mib,
             String::from(entry.home_dir.as_deref().unwrap_or("")),
             mounts_csv,
             String::from(open_file.unwrap_or("")),

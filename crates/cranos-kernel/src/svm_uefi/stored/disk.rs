@@ -17,12 +17,22 @@ use cranos_runtime::virtual_nvme::{COW_PAGE_BYTES, LayerBuilder};
 use cranos_runtime::win_snapshot::StoredWindows;
 use sha2::{Digest, Sha256};
 
-use super::super::Machine;
+use super::super::boot::Machine;
 use super::*;
+use crate::kprintln;
+use crate::mem;
 use crate::store_key::{self, Kind};
+use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::pack::{Bytes, Memory};
 use crate::vm_snapshot_store::save::{self, System};
 use crate::vm_snapshot_store::system::{self, Loaded, Missing};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::Ordering;
+use cranos_runtime::frame_pool::SparseVmId;
+use cranos_runtime::windows_container::MOST_PROCESSORS;
 
 const PAGES: usize = CHUNK / COW_PAGE_BYTES;
 const FULL: Missing = Missing::NotNow("the memory is full");

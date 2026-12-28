@@ -1,6 +1,22 @@
 //! The ways from the devices of a UEFI guest to its interrupts, its network and its logs.
 
-use super::*;
+use super::api::*;
+use crate::cpu;
+use crate::win_agent_host::WinAgentHost;
+use alloc::string::String;
+use alloc::vec::Vec;
+use cranos_runtime::guest_apics::Apics;
+use cranos_runtime::guest_eth::GuestEthBridge;
+use cranos_runtime::guest_eth::GuestNetRecovery;
+use cranos_runtime::guest_net::MTU as GUEST_NET_MTU;
+use cranos_runtime::ioapic::VirtualIoapic;
+use cranos_runtime::surface::Binding;
+use cranos_runtime::virtual_e1000::VIRTUAL_E1000_GSI;
+use cranos_runtime::virtual_e1000::VirtualE1000;
+use cranos_runtime::virtual_nvme::NvmeGuestMem;
+use cranos_runtime::virtual_nvme::VirtualNvme;
+use cranos_runtime::virtual_pci::VirtualPciBus;
+use cranos_runtime::virtual_xhci::VirtualXhci;
 
 use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
     NvmeMmioTraceView, push_capped_trace_line, write_nvme_intx_trace_into,

@@ -43,8 +43,30 @@ use cranos_runtime::win_snapshot::{
 
 use cranos_runtime::windows_container::partitions;
 
-use super::*;
+use super::api::*;
+use super::disks::*;
+use super::platform::*;
+use super::processors::*;
+use crate::kprintln;
+use crate::mem;
+use crate::npt::NptTable;
+use crate::svm::GuestRegs;
 use crate::svm::SAVE_ES;
+use crate::svm::SAVE_RAX;
+use crate::svm::SAVE_RSP;
+use crate::svm::VMCB_INT_CTL;
+use crate::svm::rd_u32;
+use crate::svm::rd_u64;
+use crate::svm::wr_u32;
+use crate::sync::SpinMutex;
+use cranos_runtime::guest_apics::Apic;
+use cranos_runtime::guest_apics::Apics;
+use cranos_runtime::guest_eth::GuestEthBridge;
+use cranos_runtime::ioapic::VirtualIoapic;
+use cranos_runtime::read_blocks::ReadBlocks;
+use cranos_runtime::virtual_e1000::VirtualE1000;
+use cranos_runtime::virtual_pci::VirtualPciBus;
+use cranos_runtime::virtual_xhci::VirtualXhci;
 
 pub(super) mod disk;
 

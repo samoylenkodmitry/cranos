@@ -46,13 +46,14 @@ def arena_bytes(desktop):
 def live_bytes(desktop):
     """Return the memory of running guests.
 
-    A closed application leaves a warm snapshot for its next start.
+    A closed application leaves a warm snapshot for its next start. The storage service keeps the files that it
+    read in its memory. This cache stays after the end of a program, so it does not count.
     """
     memory = desktop.get("/vm/snapshots")
     if "snapshot_bytes" in memory:
         # The Linux base and a saved program can share physical frames.
         assert 0 <= memory["snapshot_bytes"] <= memory["sparse_guest_ram_bytes"] <= memory["vm_arena_used_bytes"], memory
-        return memory["vm_arena_used_bytes"] - memory["snapshot_bytes"]
+        return memory["vm_arena_used_bytes"] - memory["snapshot_bytes"] - memory.get("storage_service_bytes", 0)
     # Earlier EFI images report only the size of each copy.
     return arena_bytes(desktop) - sum(s["footprint_mib"] << 20 for s in memory["snapshots"])
 

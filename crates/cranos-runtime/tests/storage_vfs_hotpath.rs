@@ -463,6 +463,7 @@ fn snapshot_helpers_extent_translation_and_json_parity() {
         100,
         200,
         300,
+        50,
         400,
         &host_snaps,
         &host_saving,
@@ -472,7 +473,7 @@ fn snapshot_helpers_extent_translation_and_json_parity() {
         &store_json,
     );
     assert!(host_out.starts_with(
-        "{\"count\":1,\"sparse_guest_ram_bytes\":100,\"vm_arena_used_bytes\":200,\"snapshot_bytes\":300,\"free_bytes\":400,\"snapshots\":[{\"name\":\"app:chrome\",\"version\":2,\"has_platform\":true,\"cookie_gpa\":\"0x4000\",\"ram_mib\":512,\"chunks\":16,\"footprint_mib\":32,\"manifest_bytes\":512,\"vcpus\":4,\"clones_spawned\":5,\"total_cow_faults\":12,\"created_ms\":9001}],\"saving\":[{\"label\":\"Chrome\",\"done_mib\":16,\"total_mib\":64}],\"loading_percent\":45,\"only_in_ram\":[\"Chrome \\\"1\\\"\"],\"prepare\":{\"busy\":false},\"store\":"
+        "{\"count\":1,\"sparse_guest_ram_bytes\":100,\"vm_arena_used_bytes\":200,\"snapshot_bytes\":300,\"storage_service_bytes\":50,\"free_bytes\":400,\"snapshots\":[{\"name\":\"app:chrome\",\"version\":2,\"has_platform\":true,\"cookie_gpa\":\"0x4000\",\"ram_mib\":512,\"chunks\":16,\"footprint_mib\":32,\"manifest_bytes\":512,\"vcpus\":4,\"clones_spawned\":5,\"total_cow_faults\":12,\"created_ms\":9001}],\"saving\":[{\"label\":\"Chrome\",\"done_mib\":16,\"total_mib\":64}],\"loading_percent\":45,\"only_in_ram\":[\"Chrome \\\"1\\\"\"],\"prepare\":{\"busy\":false},\"store\":"
     ));
 }
 
@@ -758,6 +759,7 @@ fn steady_state_hot_paths_zero_heap_allocations_over_10000_cycles() {
         10,
         20,
         30,
+        5,
         40,
         &snaps,
         &saving,
@@ -839,6 +841,7 @@ fn steady_state_hot_paths_zero_heap_allocations_over_10000_cycles() {
                 10,
                 20,
                 30,
+                5,
                 40,
                 &snaps,
                 &saving,

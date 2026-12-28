@@ -1104,6 +1104,7 @@ pub fn status_json() -> String {
     let busy = save::busy();
     let ram_only = only_in_ram();
     let (used, sparse, kept) = mem::guest_memory_usage();
+    let storage = crate::storage_bridge::guest_ram_bytes();
     let free = mem::free_guest_ram_bytes();
     let loading = crate::vm_snapshot_store::load_percent();
 
@@ -1141,6 +1142,7 @@ pub fn status_json() -> String {
         sparse,
         used,
         kept,
+        storage,
         free,
         snap_views,
         saving_views,

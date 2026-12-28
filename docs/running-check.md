@@ -35,6 +35,8 @@ The first start of a program can read the disk, so it has its own number. The sc
 
 CranOS starts a program that a person uses before the next click and keeps its memory. `--prepare` names a program for a measurement of this click. When this program has a home, the script adds the entry "CranOS check" to the launcher. The entry has no home, so no home changes. CranOS allows two entries of one program only when they draw in different ways. So the entry draws without the graphics card, and the program must have an entry with it. Otherwise the step counts as "not run". The script opens the program once, waits for the preparation and measures the clicks. CranOS prepares a program only when nobody has used the computer for 10 s and 4 GiB of memory are free. Then it removes the entry and its memory. The next run removes an entry that an interrupted run left there.
 
+The last step compares the memory of all guests with the memory before the check. The storage service keeps files that it read, up to 1 GiB, also after the end of a program. The check leaves this service out and prints its memory in a note. `GET /vm/snapshots` has it as `storage_service_bytes`.
+
 Windows can have one processor or two of them, see [the stored Windows](windows.md#the-stored-windows). `--processors` names the number for this run. When the stored Windows has another number, the step counts as "not run". Without `--processors` the step also counts as "not run" while CranOS replaces the stored Windows after a change of this setting.
 
 ## Result
@@ -59,4 +61,4 @@ The exit code is 0 without a finding, 1 after a failed step and 2 when only a ti
 
 ## Tests
 
-`scripts/test_check_running.py` runs the script against a small imitation of CranOS with 24 faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.
+`scripts/test_check_running.py` runs the script against a small imitation of CranOS with 26 faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.

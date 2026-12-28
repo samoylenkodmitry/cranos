@@ -674,6 +674,8 @@ def end_of_the_check(m, args):
     after = m.look()
     memory = after.pop("memory") - m.before["memory"]
     m.steps.value("memory that did not come back", max(0, memory), "MiB")
+    if cache := m.d.get("/vm/snapshots").get("storage_service_bytes"):
+        m.steps.note(f"the storage service uses {cache >> 20} MiB, most of it for files that it read")
     assert after == {key: m.before[key] for key in after}, (m.before, after)
     assert memory < 256, f"{memory} MiB did not come back"
     if not after["sessions"]:

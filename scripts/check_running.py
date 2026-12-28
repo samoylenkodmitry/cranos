@@ -58,6 +58,7 @@ START_STEPS = re.compile(r"\[start\] (first picture after (\d+) ms: .* processor
 START_STOPS = re.compile(r"\[start\] (work of CranOS for the stops of the guest: .*)")
 START_WAITS = re.compile(r"\[start\] (no processor worked for \d+ ms.*)")
 START_ENDS = re.compile(r"\[start\] (these \d+ waits by their end: .*)")
+START_SIZES = re.compile(r"\[start\] (\d+ requests to the image: .*)")
 HOT_CARD = re.compile(r"\[power\] graphics card \d+ C, work of the model")
 
 
@@ -251,7 +252,7 @@ class Live(Machine):
                         f"{seconds * 1000:.0f} ms, the longest one asked for {path}")
         log = self.log_after(mark)
         # `/vm/status` counts the stops of all guests together, also of the storage service.
-        for more in (START_STOPS, START_WAITS, START_ENDS):
+        for more in (START_STOPS, START_WAITS, START_ENDS, START_SIZES):
             if found := more.search(log):
                 self.steps.note(found[1])
         # The seconds also hold the answers of the network interface, and a desktop at rest answers later.

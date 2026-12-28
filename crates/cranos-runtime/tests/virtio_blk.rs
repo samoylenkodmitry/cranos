@@ -8,6 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use cranos_runtime::ap_service::{ApBlkMailbox, ReplyWait};
+use cranos_runtime::start_record::{StartRecord, Step};
 use cranos_runtime::virtio_blk::SHORT_WAIT;
 
 #[path = "../../cranos-kernel/src/blk_channel.rs"]
@@ -390,6 +391,17 @@ mod svm_mmio {
 
         pub fn notify(&mut self) {
             self.write32(0x050, 0);
+        }
+
+        pub fn record(&mut self, start: &Arc<StartRecord>) {
+            self.device.record = Some(start.clone());
+        }
+
+        /// The device finishes its work, and each place in the memory of the guest needs `time` to become ready.
+        pub fn pump_into_new_memory(&mut self, time: u64) -> bool {
+            let mut ready = |_, _| cpu::pass(time);
+            unsafe { self.device.pump(true, &self.mem, &mut ready, &mut self.counters) };
+            self.device.is_idle()
         }
 
         pub fn pump(&mut self, start: bool) -> bool {
@@ -1037,6 +1049,45 @@ fn known_data_needs_no_desktop_core() {
     start.hold(|| guest.notify());
     assert!(channel.has_pending() && channel.service_once(&mut file) && guest.pump(true));
     assert_eq!(guest.status(busy), 0);
+}
+
+#[test]
+fn a_start_counts_the_requests_to_the_image() {
+    let image: Vec<u8> = (0..4 * MIB).map(|i| (i / 7) as u8).collect();
+    let channel = ApBlkChannel::new();
+    let mut file = GuestDiskFile::new(image.clone(), false);
+    let mut guest = Guest::new(BlkBacking::ApProxy {
+        len: image.len() as u64,
+        channel: &channel,
+        start: Some(StartReads::of(&image, &[(0, 8192)])),
+        waits: false,
+    });
+    let start = Arc::new(StartRecord::new(1));
+    guest.record(&start);
+    // The first one comes from the memory, the second one from the disk in two steps.
+    guest.put(READ, 0, 0, 4096);
+    guest.notify();
+    guest.put_parts(4, READ, 8, &[(8192, 4096), (MIB as u64, MIB)]);
+    guest.notify();
+    while channel.service_once(&mut file) {
+        guest.pump_into_new_memory(300 * US);
+    }
+    assert_eq!(guest.answers(), 2);
+    assert_eq!(guest.data(MIB as u64, MIB), image[8192..][..MIB]);
+    start.mark(Step::Picture, cpu::now_nanos);
+    guest.put(READ, 0, 0, 4096);
+    guest.notify();
+    assert_eq!(guest.answers(), 3);
+    let line = start.sizes().unwrap();
+    assert!(
+        line.starts_with(
+            "2 requests to the image: 1 up to 4 KiB with 4 KiB, 1 above 1 MiB with 1028 KiB. \
+             Their memory lies in 3 places, 0 requests are full. The copy took "
+        ),
+        "{line}"
+    );
+    // The second place belongs to both steps.
+    assert!(line.ends_with(", the memory for it 0.9 ms"), "{line}");
 }
 
 const US: u64 = 1000;

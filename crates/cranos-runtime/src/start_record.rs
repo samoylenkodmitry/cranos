@@ -72,14 +72,16 @@ pub enum Stop {
     X2apicMsr,
     Cpuid,
     Vmmcall,
-    /// The guest used a register of a device. A request to a disk begins with it.
+    /// The guest used a register of a device.
     Device,
+    /// The guest used a register of a disk. A request begins with it, and the core of the guest copies the data here.
+    Disk,
     /// The guest used memory that it did not have yet. This work holds the copies and the empty memory too.
     Memory,
     Other,
 }
 
-const STOPS: [(Stop, &str); 11] = [
+const STOPS: [(Stop, &str); 12] = [
     (Stop::Intr, "intr"),
     (Stop::Vintr, "vintr"),
     (Stop::Hlt, "hlt"),
@@ -89,6 +91,7 @@ const STOPS: [(Stop, &str); 11] = [
     (Stop::Cpuid, "cpuid"),
     (Stop::Vmmcall, "vmmcall"),
     (Stop::Device, "device"),
+    (Stop::Disk, "disk"),
     (Stop::Memory, "memory"),
     (Stop::Other, "other"),
 ];
@@ -97,7 +100,7 @@ const DEVICES: core::ops::Range<u64> = 0xC000_0000..0x1_0000_0000;
 
 impl Stop {
     /// `code` is the reason of the processor, `address` belongs to a stop for memory, and `msr` to one for a
-    /// register of the processor.
+    /// register of the processor. The caller knows which devices are disks.
     pub fn of(code: u64, address: u64, msr: u32) -> Self {
         match code {
             0x60 | 0x61 => Self::Intr,
@@ -147,6 +150,16 @@ impl Request {
 }
 
 type Counts = (AtomicU64, AtomicU64);
+
+/// The size of a request to the image. Each kind holds the requests up to its number of bytes.
+const SIZES: [(u64, &str); 6] = [
+    (4 << 10, "up to 4 KiB"),
+    (16 << 10, "up to 16 KiB"),
+    (64 << 10, "up to 64 KiB"),
+    (256 << 10, "up to 256 KiB"),
+    (1 << 20, "up to 1 MiB"),
+    (u64::MAX, "above 1 MiB"),
+];
 
 /// Writes each kind of work with its count and its time. The one with the most time comes first.
 fn push_counts<const N: usize>(line: &mut String, counts: &[Counts; N], names: [&str; N]) {
@@ -334,6 +347,12 @@ pub struct StartRecord {
     reads: AtomicU64,
     read_bytes: AtomicU64,
     read_ns: AtomicU64,
+    /// The requests to the image by their size, with their bytes.
+    sizes: [Counts; SIZES.len()],
+    pieces: AtomicU64,
+    full: AtomicU64,
+    room_ns: AtomicU64,
+    copy_ns: AtomicU64,
     ran_ns: AtomicU64,
     /// The work of the cores that count their cycles, in cycles and in time.
     counted: Counts,
@@ -426,7 +445,7 @@ impl StartRecord {
 
     /// The whole description of a start that reached its first picture.
     pub fn lines(&self) -> impl Iterator<Item = String> {
-        [self.line(), self.stops(), self.waits(), self.ends(), self.clock(), self.card()]
+        [self.line(), self.stops(), self.waits(), self.ends(), self.clock(), self.card(), self.sizes()]
             .into_iter()
             .flatten()
     }
@@ -578,6 +597,65 @@ impl StartRecord {
         self.reads.fetch_add(1, Relaxed);
         self.read_bytes.fetch_add(bytes, Relaxed);
         self.read_ns.fetch_add(ns, Relaxed);
+    }
+
+    /// The guest has the whole answer to one request of `bytes` to the image. Its memory for them lies in `pieces`
+    /// places. `full`: the guest cannot name more places in one request.
+    pub fn answered_read(&self, bytes: u64, pieces: u64, full: bool) {
+        if self.is_over() {
+            return;
+        }
+        let kind = SIZES.iter().position(|&(most, _)| bytes <= most).unwrap_or(SIZES.len() - 1);
+        let (count, sum) = &self.sizes[kind];
+        count.fetch_add(1, Relaxed);
+        sum.fetch_add(bytes, Relaxed);
+        self.pieces.fetch_add(pieces, Relaxed);
+        self.full.fetch_add(u64::from(full), Relaxed);
+    }
+
+    /// Data of the image came into the memory of the guest. `room_ns` is the time in which this memory became
+    /// ready, and `copy_ns` is the time of the copy alone.
+    pub fn copied(&self, room_ns: u64, copy_ns: u64) {
+        if self.is_over() {
+            return;
+        }
+        self.room_ns.fetch_add(room_ns, Relaxed);
+        self.copy_ns.fetch_add(copy_ns, Relaxed);
+    }
+
+    /// Describes the requests to the image. A start without one has no line.
+    pub fn sizes(&self) -> Option<String> {
+        self.at(Step::Picture).filter(|_| self.asked != 0)?;
+        let count: u64 = self.sizes.iter().map(|(count, _)| count.load(Relaxed)).sum();
+        if count == 0 {
+            return None;
+        }
+        let mut line = String::with_capacity(256);
+        push_u64_dec(&mut line, count);
+        line.push_str(" requests to the image:");
+        for ((count, bytes), (_, name)) in self.sizes.iter().zip(SIZES) {
+            let count = count.load(Relaxed);
+            if count == 0 {
+                continue;
+            }
+            line.push(' ');
+            push_u64_dec(&mut line, count);
+            line.push(' ');
+            line.push_str(name);
+            line.push_str(" with ");
+            push_u64_dec(&mut line, bytes.load(Relaxed) >> 10);
+            line.push_str(" KiB,");
+        }
+        line.pop();
+        line.push_str(". Their memory lies in ");
+        push_u64_dec(&mut line, self.pieces.load(Relaxed));
+        line.push_str(" places, ");
+        push_u64_dec(&mut line, self.full.load(Relaxed));
+        line.push_str(" requests are full. The copy took ");
+        push_ms(&mut line, self.copy_ns.load(Relaxed));
+        line.push_str(", the memory for it ");
+        push_ms(&mut line, self.room_ns.load(Relaxed));
+        Some(line)
     }
 
     /// The count of this core for [`StartRecord::ran`]. Nobody reads it after the first picture.

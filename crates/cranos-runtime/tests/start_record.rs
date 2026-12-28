@@ -116,6 +116,34 @@ fn a_wait_goes_on_after_a_short_work() {
 }
 
 #[test]
+fn a_start_names_the_sizes_of_its_requests_to_the_image() {
+    let start = StartRecord::new(500 * MS);
+    for (count, bytes, pieces) in [(3, 4096, 1), (2, 4097, 2), (40, 131_072, 32), (5, 253_952, 62), (1, 1 << 20, 4), (1, 4 << 20, 62)] {
+        (0..count).for_each(|_| start.answered_read(bytes, pieces, pieces >= 62));
+    }
+    start.copied(2 * MS, 7 * MS);
+    start.copied(MS / 2, 4 * MS + MS / 10);
+    assert_eq!(start.sizes(), None, "the start has no picture yet");
+    assert!(start.mark(Step::Picture, || 900 * MS));
+    let sizes = "52 requests to the image: 3 up to 4 KiB with 12 KiB, 2 up to 16 KiB with 8 KiB, \
+                 45 up to 256 KiB with 6360 KiB, 1 up to 1 MiB with 1024 KiB, 1 above 1 MiB with 4096 KiB. \
+                 Their memory lies in 1663 places, 6 requests are full. The copy took 11.1 ms, the memory for it 2.5 ms";
+    assert_eq!(start.sizes().as_deref(), Some(sizes));
+    // The open program reads more. This is no part of its start.
+    start.answered_read(4096, 1, false);
+    start.copied(MS, MS);
+    assert_eq!(start.sizes().as_deref(), Some(sizes));
+    assert_eq!(start.lines().last().as_deref(), Some(sizes));
+}
+
+#[test]
+fn a_start_without_a_request_to_the_image_names_no_sizes() {
+    let start = StartRecord::new(500 * MS);
+    assert!(start.mark(Step::Picture, || 900 * MS));
+    assert_eq!(start.sizes(), None);
+}
+
+#[test]
 fn a_start_names_the_clock_of_its_processors() {
     let start = StartRecord::new(500 * MS);
     let slow = Clock { mhz: 2200, boost: false, celsius: 85 };

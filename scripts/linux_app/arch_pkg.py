@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Package any installed Arch Linux or AUR GUI application as a standalone
-isolated CranOS Linux container image and LINUX.CFG catalog entry.
+"""Package an Arch Linux or AUR GUI application as a standalone isolated CranOS
+Linux container image and LINUX.CFG catalog entry.
+
+Supports the unified App Installer mirror/sysroot path (`--mirror`, `--mirrorlist`,
+or `--sysroot`) with zero host Arch package dependency. Copying packages from an
+installed host Arch filesystem (`/`) is retained for tests only (`--from-host-for-tests`).
 
 Each packaged application receives its own read-only ext4 image (<image>.img)
 with zero host home/credential files. Optional --web, --venus, --home, --ram,
@@ -25,6 +29,7 @@ if str(HERE) not in sys.path:
 
 import build as linux_build
 import image_packages
+import mirror_sysroot
 
 IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 HOME_ID_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
@@ -66,18 +71,7 @@ EXCLUDED_PREFIXES = (
 )
 
 # Host-only system packages that add bloat or are provided by CranOS's guest init/kernel.
-SKIP_DEP_PACKAGES = {
-    "filesystem",
-    "linux",
-    "linux-lts",
-    "linux-zen",
-    "linux-firmware",
-    "mkinitcpio",
-    "systemd",
-    "systemd-sysvcompat",
-    "pacman",
-    "base",
-}
+SKIP_DEP_PACKAGES = set(mirror_sysroot.SKIP_DEP_PACKAGES)
 
 
 def sanitize_ident(raw: str, *, fallback: str = "app") -> str:
@@ -656,19 +650,13 @@ def _run_pacman(cmd: list[str], *, runner=subprocess.check_output) -> str:
     return runner(cmd, text=True, env=env)
 
 
-def pacman_dependency_closure(
+def _closure_from_maps(
     packages: list[str],
+    depends_map: dict[str, list[str]],
+    provides_map: dict[str, list[str]],
     *,
-    sysroot: Path | None = None,
-    runner=subprocess.check_output,
+    location: str,
 ) -> list[str]:
-    """Compute transitive runtime package closure (including virtual Provides) from local pacman DB."""
-    base_cmd = ["pacman"]
-    if sysroot is not None and sysroot != Path("/"):
-        base_cmd.extend(["--root", str(sysroot), "--dbpath", str(sysroot / "var/lib/pacman")])
-    db_text = _run_pacman([*base_cmd, "-Qi"], runner=runner)
-    depends_map, provides_map = parse_pacman_qi_db(db_text)
-
     queue: list[str] = []
     for pkg in packages:
         if pkg in depends_map:
@@ -676,7 +664,7 @@ def pacman_dependency_closure(
         elif pkg in provides_map:
             queue.extend(provides_map[pkg])
         else:
-            raise RuntimeError(f"Arch/AUR package is not installed locally: {pkg}")
+            raise RuntimeError(f"Arch/AUR package is not installed {location}: {pkg}")
 
     visited: list[str] = []
     seen: set[str] = set()
@@ -697,6 +685,30 @@ def pacman_dependency_closure(
     return visited
 
 
+def pacman_dependency_closure(
+    packages: list[str],
+    *,
+    sysroot: Path | None = None,
+    runner=subprocess.check_output,
+) -> list[str]:
+    """Compute transitive runtime package closure (including virtual Provides) from local pacman DB."""
+    if (
+        sysroot is not None
+        and sysroot != Path("/")
+        and runner is subprocess.check_output
+        and (sysroot / "var/lib/pacman/local").is_dir()
+    ):
+        depends_map, provides_map, _ = mirror_sysroot.read_local_pacman_db(sysroot)
+        return _closure_from_maps(packages, depends_map, provides_map, location=f"in sysroot {sysroot}")
+
+    base_cmd = ["pacman"]
+    if sysroot is not None and sysroot != Path("/"):
+        base_cmd.extend(["--root", str(sysroot), "--dbpath", str(sysroot / "var/lib/pacman")])
+    db_text = _run_pacman([*base_cmd, "-Qi"], runner=runner)
+    depends_map, provides_map = parse_pacman_qi_db(db_text)
+    return _closure_from_maps(packages, depends_map, provides_map, location="locally")
+
+
 def collect_package_files(
     packages: list[str],
     *,
@@ -705,6 +717,34 @@ def collect_package_files(
     runner=subprocess.check_output,
 ) -> tuple[list[str], list[str]]:
     """Return (primary_files, all_allowed_files) from installed Arch/AUR packages."""
+    if (
+        sysroot is not None
+        and sysroot != Path("/")
+        and runner is subprocess.check_output
+        and (sysroot / "var/lib/pacman/local").is_dir()
+    ):
+        depends_map, provides_map, files_map = mirror_sysroot.read_local_pacman_db(sysroot)
+        all_pkgs = (
+            _closure_from_maps(packages, depends_map, provides_map, location=f"in sysroot {sysroot}")
+            if include_deps
+            else list(packages)
+        )
+        for req in packages:
+            if req not in files_map and req not in provides_map:
+                raise RuntimeError(f"Arch/AUR package is not installed in sysroot {sysroot}: {req}")
+        primary_pkg = all_pkgs[0] if all_pkgs else packages[0]
+        primary_files = [
+            f for f in files_map.get(primary_pkg, ()) if is_allowed_package_path(f)
+        ]
+        seen: set[str] = set()
+        all_files: list[str] = []
+        for pkg in all_pkgs:
+            for path in files_map.get(pkg, ()):
+                if is_allowed_package_path(path) and path not in seen:
+                    seen.add(path)
+                    all_files.append(path)
+        return primary_files, all_files
+
     base_cmd = ["pacman"]
     prefix = ""
     if sysroot is not None and sysroot != Path("/"):
@@ -785,11 +825,38 @@ def parse_args(argv=None):
                         help="replace an existing catalog row matching (image, program, render, vrbus, openvr)")
     parser.add_argument("--clear-home", action="store_true",
                         help="explicitly remove an existing saved home binding when used with --replace")
-    parser.add_argument("--sysroot", type=Path, default=Path("/"),
-                        help="alternate Arch pacman sysroot containing installed packages (for in-CranOS pkgbuilder)")
+    parser.add_argument("--sysroot", type=Path, default=None,
+                        help="isolated Arch sysroot containing staged packages (used by App Installer and mirror staging)")
+    parser.add_argument("--mirror", action="append", default=[], metavar="URL",
+                        help="Arch mirror URL template or local path (repeatable); stages packages into an isolated sysroot with zero host Arch dependency")
+    parser.add_argument("--mirrorlist", type=Path,
+                        help="pacman mirrorlist file for mirror-based sysroot staging")
+    parser.add_argument("--repo", action="append", default=[], metavar="REPO",
+                        help="repository name for --mirror/--mirrorlist (repeatable; default: core, extra)")
+    parser.add_argument("--cache-dir", type=Path,
+                        help="optional local package download cache for --mirror/--mirrorlist")
+    parser.add_argument("--gpg-dir", type=Path,
+                        help="trusted GnuPG home directory for verifying mirror package signatures")
+    parser.add_argument("--verify-sig", action="store_true",
+                        help="require valid trusted PGP signatures from --gpg-dir for mirror packages")
+    parser.add_argument("--from-host-for-tests", action="store_true",
+                        help="test-only: copy packages from the installed host Arch filesystem (/)")
     parser.add_argument("--prebuilt-dir", type=Path,
                         help="directory of precompiled CranOS guest helpers (x11, wl_headless, .ko) for headless packaging")
     args = parser.parse_args(argv)
+    use_mirror = bool(args.mirror or args.mirrorlist)
+    if use_mirror and args.sysroot is not None:
+        parser.error("--mirror/--mirrorlist cannot be combined with --sysroot")
+    if use_mirror and args.from_host_for_tests:
+        parser.error("--mirror/--mirrorlist cannot be combined with --from-host-for-tests")
+    if args.from_host_for_tests and args.sysroot is not None and args.sysroot != Path("/"):
+        parser.error("--from-host-for-tests cannot be combined with a non-root --sysroot")
+    if args.verify_sig and (not use_mirror or args.gpg_dir is None):
+        parser.error("--verify-sig requires --mirror/--mirrorlist and --gpg-dir")
+    if not use_mirror and (args.repo or args.cache_dir or args.gpg_dir):
+        parser.error("--repo, --cache-dir, and --gpg-dir require --mirror or --mirrorlist")
+    if args.mirrorlist is not None and not args.mirrorlist.is_file():
+        parser.error(f"--mirrorlist file not found: {args.mirrorlist}")
     if args.venus_core_driver and not args.venus:
         parser.error("--venus-core-driver needs --venus")
     if args.ram is not None and (args.ram % 2 or not 256 <= args.ram <= 8192):
@@ -947,9 +1014,9 @@ def package_members(listed, *, sysroot: Path, terminal_argv, x11: bool):
     return members, packages, label
 
 
-def build_container(args) -> tuple[Path, str]:
-    sysroot = getattr(args, "sysroot", Path("/")) or Path("/")
+def _build_container_from_sysroot(args, sysroot: Path, *, strict_sysroot: bool = False) -> tuple[Path, str]:
     prebuilt_dir = getattr(args, "prebuilt_dir", None)
+    isolated = sysroot != Path("/")
     primary_files, all_files = collect_package_files(
         args.pkg, include_deps=not args.no_deps, sysroot=sysroot,
     )
@@ -964,7 +1031,8 @@ def build_container(args) -> tuple[Path, str]:
         for spec in args.member:
             prog, raw_argv, member_x11 = parse_shared_member(spec)
             resolved = resolve_executable(raw_argv, root=sysroot)
-            if not (sysroot / resolved[0].lstrip("/")).exists() and not Path(resolved[0]).exists():
+            member_bin = sysroot / resolved[0].lstrip("/")
+            if not member_bin.exists():
                 raise SystemExit(f"Resolved member executable does not exist: {resolved[0]}")
             # The builder of the image wrote this command. It got a file as its last argument before.
             icon = Path(resolved[0]).name
@@ -989,8 +1057,6 @@ def build_container(args) -> tuple[Path, str]:
             )
         argv = resolve_executable(argv, root=sysroot)
         entry_bin = sysroot / argv[0].lstrip("/")
-        if not entry_bin.exists():
-            entry_bin = Path(argv[0])
         if not entry_bin.exists():
             raise SystemExit(f"Resolved executable does not exist: {argv[0]}")
         program_name = args.program or sanitize_ident(entry_bin.name, fallback="app")
@@ -1032,7 +1098,12 @@ def build_container(args) -> tuple[Path, str]:
     with tempfile.TemporaryDirectory(dir=args.out.parent) as temporary:
         temp = Path(temporary)
         tree = temp / "tree"
-        img = linux_build.Image(tree, prebuilt_dir=prebuilt_dir, sysroot=sysroot)
+        img = linux_build.Image(
+            tree,
+            prebuilt_dir=prebuilt_dir,
+            sysroot=sysroot if isolated else None,
+            strict_sysroot=strict_sysroot,
+        )
         img.base(temp)
         if args.venus:
             img.gpu_graphics(temp)
@@ -1050,15 +1121,13 @@ def build_container(args) -> tuple[Path, str]:
         # Ensure all dynamic libraries required by ELF entrypoints are present.
         for m_argv in (m.argv for m in members):
             m_bin = sysroot / m_argv[0].lstrip("/")
-            if not m_bin.exists():
-                m_bin = Path(m_argv[0])
             if is_elf_file(m_bin):
                 img.binary(str(m_bin), m_argv[0].lstrip("/"))
             elif m_bin.is_file():
                 img.put(m_bin, m_argv[0].lstrip("/"))
-        # Ensure standard X11 fonts for non-fontconfig X11 clients when installed on the host.
+        # Ensure standard X11 fonts for non-fontconfig X11 clients when present in the sysroot.
         for family in ("75dpi", "misc"):
-            font_dir = Path("/usr/share/fonts") / family
+            font_dir = sysroot / "usr/share/fonts" / family
             dst_font_dir = tree / "usr/share/fonts" / family
             if font_dir.is_dir() and not dst_font_dir.exists():
                 shutil.copytree(font_dir, dst_font_dir)
@@ -1071,9 +1140,9 @@ def build_container(args) -> tuple[Path, str]:
                 img.takes_files(member.program, member.types)
             img.icon(member.program, member.icon)
         if any("keepassxc" in p.lower() for p in args.pkg) or (tree / "usr/bin/keepassxc-proxy").exists():
-            proxy_src = Path("/usr/bin/keepassxc-proxy")
+            proxy_src = sysroot / "usr/bin/keepassxc-proxy"
             if proxy_src.is_file() and is_elf_file(proxy_src):
-                img.binary(str(proxy_src))
+                img.binary(str(proxy_src), "usr/bin/keepassxc-proxy")
             install_keepassxc_native_messaging(tree)
         if packages:
             img.write(image_packages.NAME, image_packages.render(packages))
@@ -1091,16 +1160,52 @@ def build_container(args) -> tuple[Path, str]:
         disk = result / f"{image_name}.img"
         with disk.open("xb") as f:
             f.truncate((size + (1 << 20) - 1) // (1 << 20) * (1 << 20))
-        subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tree, disk], check=True)
+        subprocess.run([str(linux_build.host_program("mkfs.ext4")), "-q", "-F", "-d", tree, disk], check=True)
         (result / "LINUX.CFG").write_text(catalog_text, encoding="utf-8")
         result.rename(args.out)
     return args.out / f"{image_name}.img", catalog_text
 
 
+def build_container(args) -> tuple[Path, str]:
+    mirrors = getattr(args, "mirror", None) or []
+    mirrorlist = getattr(args, "mirrorlist", None)
+    if mirrors or mirrorlist is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="cranos-mirror-sysroot-", dir=args.out.parent) as tmp_root:
+            staged = Path(tmp_root) / "sysroot"
+            try:
+                mirror_sysroot.stage_sysroot(
+                    args.pkg,
+                    staged,
+                    mirrors=mirrors or None,
+                    mirrorlist=mirrorlist,
+                    repos=getattr(args, "repo", None) or mirror_sysroot.DEFAULT_REPOS,
+                    include_deps=not args.no_deps,
+                    cache_dir=getattr(args, "cache_dir", None),
+                    verify_sig=bool(getattr(args, "verify_sig", False)),
+                    gpg_dir=getattr(args, "gpg_dir", None),
+                )
+            except mirror_sysroot.MirrorSysrootError as err:
+                raise SystemExit(str(err)) from err
+            return _build_container_from_sysroot(args, staged, strict_sysroot=False)
+
+    sysroot = getattr(args, "sysroot", None)
+    if sysroot is None or sysroot == Path("/"):
+        if not getattr(args, "from_host_for_tests", False):
+            print(
+                "note: copying installed host packages from / is for tests only; "
+                "use the CranOS App Installer or pass --mirror / --sysroot "
+                "(pass --from-host-for-tests to silence this note)",
+                file=sys.stderr,
+            )
+        sysroot = Path("/")
+    return _build_container_from_sysroot(args, sysroot, strict_sysroot=False)
+
+
 def main():
     args = parse_args()
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
-        raise SystemExit("build on the x86_64 Arch Linux machine with the installed packages")
+        raise SystemExit("build on an x86_64 Linux machine (pass --mirror or --sysroot to avoid host Arch dependencies)")
     disk, _ = build_container(args)
     print(f"Wrote {args.out} with {disk.name} and LINUX.CFG")
 

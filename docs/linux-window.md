@@ -6,13 +6,16 @@ CranOS manages the windows. Minimizing a window keeps the app running. Closing o
 
 ## Installed Linux applications
 
-The [image builder](../scripts/linux_app/build.py) copies the local Google Chrome installation into a private ext4 image. The optional Kiwix server serves a ZIM archive over guest loopback. The optional XCalc package exercises the same interface with another X11 client. The builder leaves the host browser profile and display alone. Keep the resulting image private.
+The CranOS [App Installer](#installing-a-package-inside-cranos) is the primary way to create Linux container images: it downloads packages from Arch mirrors into an isolated sysroot and needs no installed Arch host system.
 
-An x86-64 Arch Linux machine needs Chrome under `/opt/google/chrome`, GCC, e2fsprogs, iproute2, Xvfb, xkbcomp, libXtst, libXdamage, GTK 3 and DejaVu fonts. The example also needs kiwix-serve, xcalc and the X11 misc and 75dpi fonts. A regular user can run the builder. The output directory must be new.
+For test images and offline workflows, [mirror_sysroot.py](../scripts/linux_app/mirror_sysroot.py) stages official Arch packages directly from mirrors (verifying package SHA-256 hashes and optional GnuPG signatures) into an isolated sysroot that both [arch_pkg.py](../scripts/linux_app/arch_pkg.py) (`--mirror` / `--sysroot`) and [build.py](../scripts/linux_app/build.py) (`--mirror` / `--sysroot`) consume without reading host Arch packages. Host-filesystem copying (`--from-host-for-tests`) remains in `build.py` and `arch_pkg.py` for tests only.
+
+The [image builder](../scripts/linux_app/build.py) can also assemble test bundles (for example with optional Kiwix ZIM serving or XCalc) from a staged `--sysroot` / `--mirror` or, for test hosts, an installed x86-64 Arch system (`--from-host-for-tests`). The builder leaves the host browser profile and display alone. Keep the resulting image private.
 
 ```sh
 mkdir -p dist/linux
 python3 scripts/linux_app/build.py --out dist/linux/apps \
+  --from-host-for-tests \
   --zim /path/to/archlinux_en_all_maxi_2026-10.zim --article Steam --calculator
 ```
 
@@ -27,10 +30,11 @@ The first field selects `vol0:/cranos/<image>.img`. The second field selects `/m
 
 ## Packaging any Arch or AUR application
 
-Use [arch_pkg.py](../scripts/linux_app/arch_pkg.py) on an x86-64 Arch Linux machine to package any installed Arch or AUR GUI application into its own standalone `<image>.img` and merge its entry into `LINUX.CFG`.
+Use the in-CranOS [App Installer](#installing-a-package-inside-cranos) to build and update application images directly from Arch mirrors. Outside CranOS, [arch_pkg.py](../scripts/linux_app/arch_pkg.py) uses the same isolated sysroot pipeline via `--mirror` (staging packages through [mirror_sysroot.py](../scripts/linux_app/mirror_sysroot.py) with zero host Arch dependency) or `--sysroot <dir>`; host-filesystem copying (`--from-host-for-tests`) is for tests only.
 
 ```sh
 python3 scripts/linux_app/arch_pkg.py \
+  --mirror 'https://geo.mirror.pkgbuild.com/$repo/os/$arch' \
   --pkg galculator \
   --out dist/linux/galculator \
   --merge-catalog dist/linux/existing/LINUX.CFG

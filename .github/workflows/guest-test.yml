@@ -125,7 +125,7 @@ jobs:
           persist-credentials: false
       - name: Build the image
         run: |
-          python3 -B scripts/linux_app/arch_pkg.py --out out --image desktop --label Demo \
+          python3 -B scripts/linux_app/arch_pkg.py --from-host-for-tests --out out --image desktop --label Demo \
             --pkg gtk3-demos --pkg gtk4-demos --pkg keepassxc --pkg firefox --pkg chromium --pkg dbus --pkg dconf \
             --pkg adwaita-icon-theme --pkg gsettings-desktop-schemas --pkg libxkbcommon --pkg wayland \
             --member gtk3=gtk3-demo --member gtk4=gtk4-demo --member qt=keepassxc --member firefox=firefox \

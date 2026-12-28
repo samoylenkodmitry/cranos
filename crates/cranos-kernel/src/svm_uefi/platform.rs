@@ -391,11 +391,48 @@ pub(super) unsafe fn fetch_uefi_insn(
     } else {
         cs_base.wrapping_add(rip)
     };
+    let flash_len = (flash_frames.len() as u64) * PAGE_2M;
     let mut buf = [0u8; 15];
-    for (i, slot) in buf.iter_mut().enumerate() {
-        let gpa =
-            unsafe { translate_any_mode(mem, cr0, cr3, cr4, efer, linear.wrapping_add(i as u64))? };
-        *slot = unsafe { read_phys_u8(mem, flash_gpa, flash_frames, gpa)? };
+    let mut copied = 0usize;
+    while copied < 15 {
+        let va = linear.wrapping_add(copied as u64);
+        let Some(gpa) = (unsafe { translate_any_mode(mem, cr0, cr3, cr4, efer, va) }) else {
+            if copied > 0 {
+                break;
+            }
+            return None;
+        };
+        let page_rem = (4096 - (va & 0xFFF) as usize).min(15 - copied);
+        if gpa >= flash_gpa && gpa < flash_gpa + flash_len {
+            let mut flash_pos = 0usize;
+            while flash_pos < page_rem {
+                let cur_gpa = gpa + flash_pos as u64;
+                if cur_gpa >= flash_gpa + flash_len {
+                    if copied + flash_pos > 0 {
+                        return Some(buf);
+                    }
+                    return None;
+                }
+                let off = (cur_gpa - flash_gpa) as usize;
+                let frame_rem =
+                    (PAGE_2M as usize - (off & (PAGE_2M as usize - 1))).min(page_rem - flash_pos);
+                let hpa = flash_frames[off >> 21] + ((off as u64) & (PAGE_2M - 1));
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        hpa as *const u8,
+                        buf[copied + flash_pos..].as_mut_ptr(),
+                        frame_rem,
+                    );
+                }
+                flash_pos += frame_rem;
+            }
+        } else if !unsafe { mem.read_bytes(gpa, &mut buf[copied..copied + page_rem]) } {
+            if copied > 0 {
+                break;
+            }
+            return None;
+        }
+        copied += page_rem;
     }
     Some(buf)
 }

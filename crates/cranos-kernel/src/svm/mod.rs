@@ -30,7 +30,8 @@ pub(crate) use hw::{
     AP_GPU_BLK_CHANNEL, ControlPagesLease, GPU_SERVICE_LINUX_CMDLINE, HostXsaveCaps, LAST_WINDOW_H,
     LAST_WINDOW_PRESENTS, LAST_WINDOW_W, SvmProbePages, Uart16550, XsaveState, execute_vmrun_regs,
     get_or_alloc_pages, handle_guest_xsetbv, probe_host_xsave_avx, rd_u16, rd_u32, rd_u64, rdmsr,
-    read_seg, require_svm_caps, run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, wrmsr,
+    read_seg, read_vmcb_decode_assist_insn, require_svm_caps, run_vmrun_with_state, wr_u8, wr_u32,
+    wr_u64, write_seg, wrmsr,
 };
 pub use hw::{
     DisposableGuestRam, GuestRegs, VmExecOutput, gpu_service_ap_needs_bsp_tick,

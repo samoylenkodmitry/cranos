@@ -29,7 +29,8 @@ pub use types::{
 };
 pub(crate) use uart::Uart16550;
 pub(crate) use vmcb_io::{
-    rd_u8, rd_u16, rd_u32, rd_u64, rdmsr, read_seg, wr_u8, wr_u16, wr_u32, wr_u64, write_seg, wrmsr,
+    rd_u8, rd_u16, rd_u32, rd_u64, rdmsr, read_seg, read_vmcb_decode_assist_insn, wr_u8, wr_u16,
+    wr_u32, wr_u64, write_seg, wrmsr,
 };
 pub(crate) use xsave_vmrun::{
     HostXsaveCaps, XsaveState, execute_vmrun_regs, handle_guest_xsetbv, probe_host_xsave_avx,

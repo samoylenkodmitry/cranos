@@ -1,5 +1,44 @@
 use core::arch::asm;
 use core::ptr::write_volatile;
+use core::sync::atomic::{AtomicU8, Ordering};
+
+const VMCB_GUEST_INSN_LEN: usize = 0x0D0;
+const VMCB_GUEST_INSN_BYTES: usize = 0x0D1;
+
+static DECODE_ASSISTS_STATE: AtomicU8 = AtomicU8::new(0);
+
+#[inline]
+fn host_has_decode_assists() -> bool {
+    match DECODE_ASSISTS_STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let ok = (core::arch::x86_64::__cpuid(0x8000_000A).edx & (1 << 7)) != 0;
+            DECODE_ASSISTS_STATE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+            ok
+        }
+    }
+}
+
+#[inline]
+pub(crate) unsafe fn read_vmcb_decode_assist_insn(vmcb: u64) -> Option<([u8; 15], usize)> {
+    if !host_has_decode_assists() {
+        return None;
+    }
+    let len = unsafe { rd_u8(vmcb, VMCB_GUEST_INSN_LEN) } as usize;
+    if len == 0 || len > 15 {
+        return None;
+    }
+    let mut buf = [0u8; 15];
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            (vmcb as usize + VMCB_GUEST_INSN_BYTES) as *const u8,
+            buf.as_mut_ptr(),
+            len,
+        );
+    }
+    Some((buf, len))
+}
 
 #[inline]
 pub(crate) unsafe fn rdmsr(msr: u32) -> u64 {

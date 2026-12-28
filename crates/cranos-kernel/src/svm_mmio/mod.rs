@@ -24,8 +24,8 @@ pub use addr::{VIRTIO_BLK_MMIO_BASE, VIRTIO_MMIO_BASE, is_disk};
 pub use blk::BlkBacking;
 pub use bus::MmioBus;
 pub use emulate::{
-    MmioOp, emulate_npf_access, emulate_npf_with_ram, packet_page, translate_gva, user_read_gpa,
-    user_write_gpa,
+    MmioOp, NpfInsnSite, emulate_npf_access, emulate_npf_with_ram, packet_page, translate_gva,
+    user_read_gpa, user_write_gpa,
 };
 pub use image::{GuestDiskFile, ImageReplacement, ImageSource};
 

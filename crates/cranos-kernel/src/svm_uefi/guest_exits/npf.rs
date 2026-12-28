@@ -21,7 +21,7 @@ use crate::npt::NptTable;
 use crate::svm::{
     EFER_LMA, SAVE_CR0, SAVE_CR3, SAVE_CR4, SAVE_CS, SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_GS,
     SAVE_RAX, SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SS, VMCB_CLEAN_NP, VMCB_TLB_CONTROL, rd_u16,
-    rd_u64, wr_u8, wr_u64,
+    rd_u64, read_vmcb_decode_assist_insn, wr_u8, wr_u64,
 };
 
 impl Guest<'_> {
@@ -112,19 +112,22 @@ impl Guest<'_> {
         let long_mode = (efer & EFER_LMA) != 0 && (cs_attrib & (1 << 9)) != 0;
         let cs_default_32 = (cs_attrib & (1 << 10)) != 0;
 
-        let Some(code) = (unsafe {
-            fetch_uefi_insn(
-                guest_mem,
-                flash_gpa,
-                flash_frames,
-                cr0,
-                cr3,
-                cr4,
-                efer,
-                cs_base,
-                rip,
-            )
-        }) else {
+        let Some(code) = (unsafe { read_vmcb_decode_assist_insn(vmcb) })
+            .map(|(buf, _)| buf)
+            .or_else(|| unsafe {
+                fetch_uefi_insn(
+                    guest_mem,
+                    flash_gpa,
+                    flash_frames,
+                    cr0,
+                    cr3,
+                    cr4,
+                    efer,
+                    cs_base,
+                    rip,
+                )
+            })
+        else {
             write_uefi_npf_fetch_err_into(last_error, rip, cs_base, gpa, exit_info1);
             b.shutdown_reason = String::from("npf_fetch_error");
             return Ok(Some(Slice::Ended));

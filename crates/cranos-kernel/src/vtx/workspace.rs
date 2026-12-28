@@ -25,11 +25,11 @@ use crate::{cpu, mem};
 use cranos_runtime::vtx_mmio::{apply_mmio_load, decode_mmio_insn};
 
 use super::ept::{EptTable, VmArenaGuard};
-use super::vcpu::{VtxVcpu, filter_linux_cpuid, read_vtx_boot_file};
+use super::vcpu::{VtxGuestXstateRunner, VtxVcpu, filter_linux_cpuid_xstate, read_vtx_boot_file};
 use super::vmx_ops::{
     DEFAULT_VTX_LINUX_CMDLINE, EMBEDDED_LINUX_KERNEL, GuestSyscallMsrGuard, IrqDisableGuard,
     ShadowMsrMap, VTX_HLT_TIMER_WAIT_CAP_NS, VTX_LINUX_MAX_BZIMAGE_BYTES,
-    VTX_LINUX_MAX_INITRD_BYTES, VtxGuestRegs, probe, vmread, vmwrite, vtx_enter_guest,
+    VTX_LINUX_MAX_INITRD_BYTES, probe, vmread, vmwrite,
 };
 
 const VTX_WS_BLK_RO_GPA: u64 = 0xD000_1000;
@@ -43,51 +43,6 @@ const VTX_WS_VIRTIO_WINDOW_END: u64 = 0xD000_8000;
 const VTX_WS_MAX_WALL_NS: u64 = 60_000_000_000;
 const HC_SHUTDOWN: u64 = 0xC4A0_0003;
 const HC_CLOCK: u64 = 0xC4A0_0005;
-
-#[repr(C, align(16))]
-struct GuestFxState([u8; 512]);
-
-impl GuestFxState {
-    fn reset_default() -> Self {
-        let mut s = Self([0u8; 512]);
-        s.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes()); // x87 FCW
-        s.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // SSE MXCSR
-        s
-    }
-}
-
-// Preserves x87/MMX/SSE/XMM0..15/MXCSR across VM-entry and VM-exit so host kernel SSE2 code
-// never corrupts guest userspace vector registers (e.g. ld-linux/glibc SSE2 memset/memcpy).
-#[inline(never)]
-unsafe fn vtx_enter_guest_with_fx(
-    regs: *mut VtxGuestRegs,
-    launched: u64,
-    host_fx: *mut GuestFxState,
-    guest_fx: *mut GuestFxState,
-) -> u64 {
-    let status: u64;
-    unsafe {
-        core::arch::asm!(
-            "fxsave64 [rdx]",
-            "fxrstor64 [rcx]",
-            "push rdx",
-            "push rcx",
-            "call {enter}",
-            "pop rcx",
-            "pop rdx",
-            "fxsave64 [rcx]",
-            "fxrstor64 [rdx]",
-            enter = sym vtx_enter_guest,
-            inout("rdi") regs => _,
-            inout("rsi") launched => _,
-            inout("rdx") host_fx => _,
-            inout("rcx") guest_fx => _,
-            lateout("rax") status,
-            clobber_abi("sysv64"),
-        );
-    }
-    status
-}
 
 enum RoDiskBacking {
     Empty {
@@ -256,8 +211,7 @@ fn run_vtx_workspace_loop(
     let mut error: Option<String> = None;
     let mut last_exit_reason: Option<u16> = None;
     let mut shadow_msrs = ShadowMsrMap::new();
-    let mut host_fx = GuestFxState::reset_default();
-    let mut guest_fx = GuestFxState::reset_default();
+    let mut xstate = VtxGuestXstateRunner::new();
 
     while exits < max_exits {
         let now = cpu::now_nanos();
@@ -285,20 +239,13 @@ fn run_vtx_workspace_loop(
         let elapsed = now.saturating_sub(last_ns);
         last_ns = now;
         bus.poll_interrupts(elapsed, &mut vcpu.irq_injector);
-        if let Err(err) = vcpu.prepare_irq_injection() {
+        if let Err(err) = xstate.prepare_entry_events(vcpu) {
             error = Some(err);
             break;
         }
 
         syscall_msrs.load_guest();
-        let status = unsafe {
-            vtx_enter_guest_with_fx(
-                &mut vcpu.regs as *mut VtxGuestRegs,
-                u64::from(vcpu.launched),
-                &mut host_fx as *mut GuestFxState,
-                &mut guest_fx as *mut GuestFxState,
-            )
-        };
+        let status = xstate.enter_guest(vcpu);
         syscall_msrs.save_guest_and_restore_host();
         if status != 0 {
             let vm_err = if status == 2 {
@@ -358,12 +305,20 @@ fn run_vtx_workspace_loop(
                 continue;
             }
             VmxExitReason::Cpuid => {
-                let (eax, ebx, ecx, edx) =
-                    filter_linux_cpuid(vcpu.regs.rax as u32, vcpu.regs.rcx as u32);
+                let (eax, ebx, ecx, edx) = filter_linux_cpuid_xstate(
+                    vcpu.regs.rax as u32,
+                    vcpu.regs.rcx as u32,
+                    xstate.cpuid_policy(),
+                );
                 vcpu.regs.rax = eax;
                 vcpu.regs.rbx = ebx;
                 vcpu.regs.rcx = ecx;
                 vcpu.regs.rdx = edx;
+            }
+            VmxExitReason::Xsetbv => {
+                if !xstate.handle_xsetbv(&vcpu.regs) {
+                    continue;
+                }
             }
             VmxExitReason::IoInstruction => {
                 let Some(io) = IoExitInfo::from_qualification(qual) else {

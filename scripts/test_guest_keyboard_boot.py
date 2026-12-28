@@ -173,7 +173,7 @@ def main():
         tmp = Path(directory)
         server, client, bridge = build_compositor(tmp), build_client(tmp), tmp / "x11"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "linux_app/x11.c",
-                        "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
+                        "-o", bridge, "-lX11", "-lXtst", "-lXdamage", "-lXext"], check=True)
         start, cfg = tmp / "letters.sh", tmp / "LINUX.CFG"
         start.write_text(START.replace("{arguments}", "typing"))
         cfg.write_text("desktop letters Letters\n")

@@ -72,7 +72,7 @@ def build_pkgbuilder_image(
         # inside CranOS without needing gcc/wayland-protocols inside the guest.
         subprocess.run([
             "cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed",
-            HERE / "x11.c", "-o", prebuilt / "x11", "-lX11", "-lXtst", "-lXdamage",
+            HERE / "x11.c", "-o", prebuilt / "x11", "-lX11", "-lXtst", "-lXdamage", "-lXext",
         ], check=True)
         subprocess.run([
             "cc", "-O2", "-Wall", "-Wextra", "-Werror",

@@ -331,7 +331,7 @@ class Image:
         if bridge is None:
             bridge = build / "bridge"
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "x11.c",
-                            "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
+                            "-o", bridge, "-lX11", "-lXtst", "-lXdamage", "-lXext"], check=True)
         self.binary(bridge, "x11")
         if b"cran-x11-randr-v1" in Path(bridge).read_bytes():
             self.write("etc/cran-x11-randr-v1", "1\n")

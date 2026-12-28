@@ -663,7 +663,7 @@ class X11BridgeSignalTests(unittest.TestCase):
             td = Path(directory)
             source = td / "x11.c"
             source.write_text((HERE / "x11.c").read_text(encoding="utf-8").replace("/tmp/", f"{td}/"), encoding="utf-8")
-            built = subprocess.run(["cc", f"-I{HERE}", source, "-lX11", "-lXtst", "-lXdamage", "-o", td / "x11"],
+            built = subprocess.run(["cc", f"-I{HERE}", source, "-lX11", "-lXtst", "-lXdamage", "-lXext", "-o", td / "x11"],
                                    capture_output=True, text=True)
             if built.returncode:
                 self.skipTest("needs the X11 libraries of Linux")

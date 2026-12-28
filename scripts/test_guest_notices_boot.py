@@ -103,7 +103,7 @@ def images(tmp, bundle, *, own_service):
     flags = ["cc", "-O2", "-Wall", "-Wextra", "-Werror"]
     bus_flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "dbus-1"], text=True).split()
     bridge, talk, helper = tmp / "x11", tmp / "talk", build_notify(tmp)
-    subprocess.run([*flags, "-Wl,--as-needed", GUEST / "x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
+    subprocess.run([*flags, "-Wl,--as-needed", GUEST / "x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage", "-lXext"],
                    check=True)
     subprocess.run([*flags, "-x", "c", "-", "-o", talk, *bus_flags], input=TALK, text=True, check=True)
     daemon = Path("/usr/bin/dbus-daemon")

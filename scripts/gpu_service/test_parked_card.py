@@ -151,10 +151,18 @@ class Program:
             assert shared[128] & 2 == 0 and time.monotonic() < end, "the ring does not go on"
             time.sleep(0.001)
 
+    def new_instance(self):
+        application = info(0, text("probe") + u32(0) + u64(0) + u32(0, 1 << 22 | 1 << 12))
+        return create(0, b"", info(1, u32(0) + application + u32(0) + u64(0) + u32(0) + u64(0)), INSTANCE)
+
+    def new_device(self):
+        queues = u32(2) + u64(0) + u32(0, 0, 1) + u64(1) + struct.pack("<f", 1)
+        return create(11, u64(GPU), info(3, u32(0, 1) + u64(1) + queues + u32(0) + u64(0)
+                                         + u32(1) + u64(1) + text("VK_KHR_multiview") + u64(0)), DEVICE)
+
     def start(self, size):
         """Open the card and take card memory and memory that the program can read."""
-        application = info(0, text("probe") + u32(0) + u64(0) + u32(0, 1 << 22 | 1 << 12))
-        self.submit(create(0, b"", info(1, u32(0) + application + u32(0) + u64(0) + u32(0) + u64(0)), INSTANCE),
+        self.submit(self.new_instance(),
                     u32(2, 0) + u64(INSTANCE, 1) + u32(1) + u64(1, GPU))
         self.submit(u32(178, 0) + u64(1) + u32(SHARED) + u64(REPLY, SHARED_SIZE - REPLY),
                     u32(8, 1) + u64(GPU, 1, 32, 16))
@@ -165,9 +173,7 @@ class Program:
                  for i in range(struct.unpack_from("<I", reply, 12)[0])]
         card = next(i for i, flags in enumerate(kinds) if flags & DEVICE_LOCAL)
         host = next(i for i, flags in enumerate(kinds) if flags & HOST_VISIBLE and flags & HOST_COHERENT)
-        queues = u32(2) + u64(0) + u32(0, 0, 1) + u64(1) + struct.pack("<f", 1)
-        self.submit(create(11, u64(GPU), info(3, u32(0, 1) + u64(1) + queues + u32(0) + u64(0)
-                                             + u32(1) + u64(1) + text("VK_KHR_multiview") + u64(0)), DEVICE),
+        self.submit(self.new_device(),
                     # The first ring index belongs to the processor. The queue has the second.
                     u32(155, 0) + u64(DEVICE) + info(1000145003, u32(0, 0, 0), u32(1000384005) + u64(0) + u32(1))
                     + u64(1, QUEUE),

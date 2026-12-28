@@ -510,6 +510,22 @@ next start does not prepare it.
 each process, the end of the unused ones and the end of a process before its
 turn with any Vulkan driver.
 
+### The end of a device
+
+The driver takes 26 to 30 ms to end a device, and 22 to 34 ms to end the last
+instance of a process. The driver of the guest waits for both when a program
+ends its instance. The large program checks the card in two short processes
+at its start, so it waits twice.
+
+A fifth [patch](../scripts/gpu_service/virgl-end-thread.patch) gives this
+work to a thread of the renderer. The thread ends the device first and the
+instance after it, and the program goes on at once. The next instance or
+device of the same context waits for the thread, because it can need the
+memory. A short check with a ready device takes 15 to 16 ms in place of 41 to
+44 ms, measured under Linux on an RTX 2070.
+[This test](../scripts/gpu_service/test_end_thread.py) puts a slow driver
+before the real one and checks the time and the order of the calls.
+
 ### Compiled shaders
 
 The driver compiles the shaders of a program at its start. It can keep the

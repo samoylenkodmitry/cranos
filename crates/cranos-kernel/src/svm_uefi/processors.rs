@@ -48,6 +48,7 @@ use crate::svm::SAVE_RIP;
 use crate::svm::SAVE_RSP;
 use crate::svm::SAVE_SS;
 use crate::svm::SAVE_TR;
+use crate::svm::VMCB_CLEAN_ALL;
 use crate::svm::VMCB_EVENTINJ;
 use crate::svm::VMCB_EXITCODE;
 use crate::svm::VMCB_EXITINFO2;
@@ -166,6 +167,7 @@ pub(super) struct Processor {
     pub(super) guest_xs: XsaveState,
     pub(super) regs: GuestRegs,
     pub(super) vmcb: u64,
+    pub(super) vmcb_clean: u32,
     pub(super) mtrrs: ShadowMtrrs,
     pub(super) xcr0: u64,
     pub(super) tsc_aux: u64,
@@ -191,6 +193,7 @@ impl Processor {
             guest_xs: XsaveState::reset_default(),
             regs: GuestRegs::default(),
             vmcb,
+            vmcb_clean: 0,
             mtrrs: ShadowMtrrs::new(),
             xcr0: 1,
             tsc_aux: 0,
@@ -215,6 +218,7 @@ impl Processor {
                 wr_u32(self.vmcb, VMCB_GUEST_ASID, core.asid);
                 wr_u8(self.vmcb, VMCB_TLB_CONTROL, 1);
             }
+            self.vmcb_clean = 0;
             self.place = place;
         }
     }
@@ -249,6 +253,7 @@ impl Processor {
             wr_u64(vmcb, SAVE_RSP, 0);
             wr_u64(vmcb, SAVE_RAX, 0);
         }
+        self.vmcb_clean = 0;
     }
 
     pub(super) unsafe fn start_at(&mut self, page: u8, base_int_ctl: u32) {
@@ -257,6 +262,7 @@ impl Processor {
             wr_u32(self.vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
             wr_u32(self.vmcb, VMCB_INT_CTL, base_int_ctl);
         }
+        self.vmcb_clean = 0;
     }
 }
 
@@ -597,6 +603,9 @@ impl<'a> PooledRun<'a> {
                     p.xcr0,
                 );
                 wr_u8(p.vmcb, VMCB_TLB_CONTROL, 0);
+                if core.worker.is_some() {
+                    p.vmcb_clean = VMCB_CLEAN_ALL;
+                }
                 (p, entered)
             };
             self.all.left(id);

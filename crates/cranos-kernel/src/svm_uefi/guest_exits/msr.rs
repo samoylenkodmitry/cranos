@@ -18,8 +18,9 @@ use super::super::processors::*;
 use crate::cpu;
 use crate::kprintln;
 use crate::svm::{
-    EFER_LMA, EFER_SVME, SAVE_CR0, SAVE_EFER, SAVE_RAX, SAVE_RIP, VMCB_INT_CTL, VMCB_TSC_OFFSET,
-    rd_u32, rd_u64, wr_u32, wr_u64,
+    EFER_LMA, EFER_SVME, SAVE_CR0, SAVE_EFER, SAVE_RAX, SAVE_RIP, VMCB_CLEAN_CRX,
+    VMCB_CLEAN_INTERCEPTS, VMCB_CLEAN_TPR_IRQ, VMCB_INT_CTL, VMCB_TSC_OFFSET, rd_u32, rd_u64,
+    wr_u32, wr_u64,
 };
 
 impl Guest<'_> {
@@ -37,8 +38,6 @@ impl Guest<'_> {
         let exits = self.exits;
         let is_write = (exit_info1 & 1) != 0;
         let msr = p.regs.rcx as u32;
-        let now_msr = cpu::now_nanos();
-        let now_tsc = unsafe { _rdtsc() };
         let Boot {
             ref mut npt,
             ref guest_mem,
@@ -52,17 +51,21 @@ impl Guest<'_> {
             let eax = unsafe { rd_u64(vmcb, SAVE_RAX) } & 0xFFFF_FFFF;
             let val = eax | ((p.regs.rdx & 0xFFFF_FFFF) << 32);
             match msr {
-                0x0010 => unsafe {
-                    // Virtualize guest IA32_TSC writes via VMCB_TSC_OFFSET so host physical
-                    // TSC stays monotonic and cpu::now_nanos() is never corrupted.
-                    let shown = crate::guest_clock::guest_tsc(vmcb, now_tsc);
-                    let offset = rd_u64(vmcb, VMCB_TSC_OFFSET);
-                    wr_u64(
-                        vmcb,
-                        VMCB_TSC_OFFSET,
-                        offset.wrapping_add(val.wrapping_sub(shown)),
-                    );
-                },
+                0x0010 => {
+                    let now_tsc = unsafe { _rdtsc() };
+                    unsafe {
+                        // Virtualize guest IA32_TSC writes via VMCB_TSC_OFFSET so host physical
+                        // TSC stays monotonic and cpu::now_nanos() is never corrupted.
+                        let shown = crate::guest_clock::guest_tsc(vmcb, now_tsc);
+                        let offset = rd_u64(vmcb, VMCB_TSC_OFFSET);
+                        wr_u64(
+                            vmcb,
+                            VMCB_TSC_OFFSET,
+                            offset.wrapping_add(val.wrapping_sub(shown)),
+                        );
+                    }
+                    p.vmcb_clean &= !VMCB_CLEAN_INTERCEPTS;
+                }
                 0xC000_0103 => {
                     p.tsc_aux = val & 0xFFFF_FFFF;
                 }
@@ -72,6 +75,7 @@ impl Guest<'_> {
                     apics[me].lapic.set_x2apic((val & APIC_BASE_EXTD) != 0);
                 }
                 X2APIC_MSR_BASE..=X2APIC_MSR_END => {
+                    let now_tsc = unsafe { _rdtsc() };
                     if msr == 0x80B
                         && let Some(vec) = apics[me].lapic.highest_isr()
                         && let Some(deliv) = exec.ioapic.eoi(vec)
@@ -93,9 +97,11 @@ impl Guest<'_> {
                                 (cur & !0xFF) | (((val as u32) >> 4) & 0xF),
                             );
                         }
+                        p.vmcb_clean &= !VMCB_CLEAN_TPR_IRQ;
                     }
                 }
                 HV_X64_MSR_EOI => {
+                    let now_tsc = unsafe { _rdtsc() };
                     if let Some(vec) = apics[me].lapic.highest_isr()
                         && let Some(deliv) = exec.ioapic.eoi(vec)
                     {
@@ -107,6 +113,7 @@ impl Guest<'_> {
                     let _ = apics[me].lapic.write32(0xB0, 0, now_tsc);
                 }
                 HV_X64_MSR_TPR => {
+                    let now_tsc = unsafe { _rdtsc() };
                     let _ = apics[me].lapic.write32(0x80, val as u32, now_tsc);
                     unsafe {
                         let cur = rd_u32(vmcb, VMCB_INT_CTL);
@@ -116,8 +123,10 @@ impl Guest<'_> {
                             (cur & !0xFF) | (((val as u32) >> 4) & 0xF),
                         );
                     }
+                    p.vmcb_clean &= !VMCB_CLEAN_TPR_IRQ;
                 }
                 HV_X64_MSR_ICR => {
+                    let now_tsc = unsafe { _rdtsc() };
                     let lapic = &mut apics[me].lapic;
                     let act = lapic
                         .x2apic_write_msr(X2APIC_MSR_ICR, val, now_tsc)
@@ -169,15 +178,18 @@ impl Guest<'_> {
                 }
                 0x0048 => p.spec_ctrl = val & 0x7,
                 0x0049 => {}
-                0xC000_0080 => unsafe {
-                    let cur_cr0 = rd_u64(vmcb, SAVE_CR0);
-                    let lma = if (cur_cr0 & 0x8000_0000) != 0 && (val & (1 << 8)) != 0 {
-                        EFER_LMA
-                    } else {
-                        0
-                    };
-                    wr_u64(vmcb, SAVE_EFER, val | EFER_SVME | lma);
-                },
+                0xC000_0080 => {
+                    unsafe {
+                        let cur_cr0 = rd_u64(vmcb, SAVE_CR0);
+                        let lma = if (cur_cr0 & 0x8000_0000) != 0 && (val & (1 << 8)) != 0 {
+                            EFER_LMA
+                        } else {
+                            0
+                        };
+                        wr_u64(vmcb, SAVE_EFER, val | EFER_SVME | lma);
+                    }
+                    p.vmcb_clean &= !VMCB_CLEAN_CRX;
+                }
                 _ => {
                     if !exec.hyperv.write_msr(msr, val) && !p.mtrrs.write(msr, val) {
                         push_capped_trace_with(&mut self.trace_log, 32, |line| {
@@ -188,10 +200,11 @@ impl Guest<'_> {
             }
         } else {
             let val = match msr {
-                0x0010 => now_tsc.wrapping_add(unsafe { rd_u64(vmcb, VMCB_TSC_OFFSET) }),
+                0x0010 => unsafe { _rdtsc().wrapping_add(rd_u64(vmcb, VMCB_TSC_OFFSET)) },
                 0xC000_0103 => p.tsc_aux,
                 0x1B => apics[me].base,
                 X2APIC_MSR_BASE..=X2APIC_MSR_END => {
+                    let now_tsc = unsafe { _rdtsc() };
                     if msr == 0x808 {
                         let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
                         let _ = apics[me].lapic.write32(0x80, v_tpr << 4, now_tsc);
@@ -203,11 +216,13 @@ impl Guest<'_> {
                 }
                 HV_X64_MSR_EOI => 0,
                 HV_X64_MSR_TPR => {
+                    let now_tsc = unsafe { _rdtsc() };
                     let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
                     let _ = apics[me].lapic.write32(0x80, v_tpr << 4, now_tsc);
                     u64::from(apics[me].lapic.read32(0x80, now_tsc, &apics[me].irr))
                 }
                 HV_X64_MSR_ICR => {
+                    let now_tsc = unsafe { _rdtsc() };
                     let lo = u64::from(apics[me].lapic.read32(0x300, now_tsc, &apics[me].irr));
                     let hi = u64::from(apics[me].lapic.read32(0x310, now_tsc, &apics[me].irr));
                     lo | (hi << 32)
@@ -221,7 +236,7 @@ impl Guest<'_> {
                 HV_X64_MSR_VP_ASSIST_PAGE if me != 0 => p.assist_page,
                 _ => match exec
                     .hyperv
-                    .read_msr(msr, me as u32, now_msr)
+                    .read_msr(msr, me as u32, cpu::now_nanos())
                     .or_else(|| p.mtrrs.read(msr))
                 {
                     Some(v) => v,

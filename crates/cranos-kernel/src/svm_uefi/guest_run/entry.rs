@@ -10,9 +10,9 @@ use crate::cpu;
 use crate::kprintln;
 use crate::live_window;
 use crate::svm::{
-    EFER_SVME, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_RFLAGS, VMCB_CLEAN, VMCB_EVENTINJ, VMCB_INT_CTL,
-    VMCB_INT_SHADOW, VMCB_INTERCEPT_MISC1, VMCB_TLB_CONTROL, rd_u32, rd_u64, rdmsr, wr_u8, wr_u32,
-    wr_u64, wrmsr,
+    EFER_SVME, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_RFLAGS, VMCB_CLEAN, VMCB_CLEAN_INTERCEPTS,
+    VMCB_CLEAN_NP, VMCB_CLEAN_TPR_IRQ, VMCB_EVENTINJ, VMCB_INT_CTL, VMCB_INT_SHADOW,
+    VMCB_INTERCEPT_MISC1, VMCB_TLB_CONTROL, rd_u32, rd_u64, rdmsr, wr_u8, wr_u32, wr_u64, wrmsr,
 };
 use crate::svm_smp::Turn;
 
@@ -49,7 +49,9 @@ impl Guest<'_> {
             }
         }
         let exits = self.exits;
-        p.wakes = UEFI_WAKES[me].load(Ordering::Acquire);
+        let new_wakes = UEFI_WAKES[me].load(Ordering::Acquire);
+        let wake_changed = new_wakes != p.wakes;
+        p.wakes = new_wakes;
         if UEFI_STOP_REQ.load(Ordering::Acquire) {
             b.shutdown_reason = String::from("stopped by user");
             return Ok(Some(Slice::Ended));
@@ -78,7 +80,8 @@ impl Guest<'_> {
             p.hlt.on_yield();
             return Ok(Some(Slice::Preempted));
         }
-        if UEFI_GRACEFUL_SHUTDOWN_REQ.swap(false, Ordering::AcqRel)
+        if UEFI_GRACEFUL_SHUTDOWN_REQ.load(Ordering::Acquire)
+            && UEFI_GRACEFUL_SHUTDOWN_REQ.swap(false, Ordering::AcqRel)
             && b.exec.acpi_pm.press_power_button()
             && let Some(deliv) = b.exec.ioapic.pulse_irq(9)
         {
@@ -97,31 +100,44 @@ impl Guest<'_> {
                 copy.learn(b.npt.changed_pages());
             }
         }
-        // Advance the VM-private Windows multi-window agent (TCP framing, DesktopReady gating,
-        // queued launches, and Wire ABI v2 window events).
-        self.agent_host
-            .poll(self.win_binding, &mut b.exec.eth_bridge, now_ns);
-        if !self.has_memory && (self.agent_host.is_ready() || self.frames_presented > 0) {
-            crate::guest_room::started(self.session_id);
-            self.has_memory = true;
-        }
-        if let Some(slice) = self.poll_preparation(b, p, me, now_ns) {
-            return Ok(Some(slice));
-        }
-        for rel_key in self.agent_host.take_desktop_key_releases() {
-            b.exec.legacy.ps2.push_evdev_key(rel_key, false);
-            if let Some(gsi) = b.exec.legacy.ps2.take_pending_irq()
-                && let Some(deliv) = b.exec.ioapic.pulse_irq(gsi)
-            {
-                b.apics.from_ioapic(deliv);
+        let poll_periph = p.slice_exits == 0
+            || p.hlt.is_halted()
+            || wake_changed
+            || b.periph_dirty
+            || cfg.role == Role::Preparation
+            || b.exec.eth_bridge.has_local_rx()
+            || b.exec.e1000.irq_due_ns().is_some_and(|due| now_ns >= due)
+            || now_ns.saturating_sub(b.last_periph_poll_ns) >= PERIPH_POLL_INTERVAL_NS;
+        if poll_periph {
+            b.periph_dirty = false;
+            b.last_periph_poll_ns = now_ns;
+            // Advance the VM-private Windows multi-window agent (TCP framing, DesktopReady gating,
+            // queued launches, and Wire ABI v2 window events).
+            self.agent_host
+                .poll(self.win_binding, &mut b.exec.eth_bridge, now_ns);
+            if !self.has_memory && (self.agent_host.is_ready() || self.frames_presented > 0) {
+                crate::guest_room::started(self.session_id);
+                self.has_memory = true;
             }
+            if let Some(slice) = self.poll_preparation(b, p, me, now_ns) {
+                return Ok(Some(slice));
+            }
+            for rel_key in self.agent_host.take_desktop_key_releases() {
+                b.exec.legacy.ps2.push_evdev_key(rel_key, false);
+                if let Some(gsi) = b.exec.legacy.ps2.take_pending_irq()
+                    && let Some(deliv) = b.exec.ioapic.pulse_irq(gsi)
+                {
+                    b.apics.from_ioapic(deliv);
+                }
+            }
+            self.poll_window_and_present(b, now_ns);
+            self.poll_network(b, p, now_ns);
         }
-        self.poll_window_and_present(b, now_ns);
-        self.poll_network(b, p, now_ns);
 
         // Advance Virtual LAPIC + HPET timers, sync guest CR8 (V_TPR), and check pending interrupts.
         let now_tsc = unsafe { _rdtsc() };
-        let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
+        let cur_int_ctl = unsafe { rd_u32(vmcb, VMCB_INT_CTL) };
+        let v_tpr = cur_int_ctl & 0xF;
         let _ = b.apics[me].lapic.write32(0x80, v_tpr << 4, now_tsc);
         if let Some(vec) = b.apics[me].lapic.poll_timer(now_tsc) {
             b.apics.raise(me, vec);
@@ -217,27 +233,24 @@ impl Guest<'_> {
                     }
                 }
                 p.long_rest = None;
-                if let Some(vec) = inject_vector {
-                    unsafe {
-                        wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | u64::from(vec));
-                        wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-                        wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl | v_tpr);
-                    }
+                let (want_misc1, want_int_ctl) = if let Some(vec) = inject_vector {
+                    unsafe { wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | u64::from(vec)) };
+                    (BASE_MISC1_INTERCEPTS, base_int_ctl | v_tpr)
                 } else if let Some((vec, ignore_tpr)) = arm_vintr {
                     let ign = if ignore_tpr { 1 << 20 } else { 0 };
                     let arm = base_int_ctl | (1 << 8) | (u32::from(vec >> 4) << 16) | ign | v_tpr;
-                    unsafe {
-                        wr_u32(
-                            vmcb,
-                            VMCB_INTERCEPT_MISC1,
-                            BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR,
-                        );
-                        wr_u32(vmcb, VMCB_INT_CTL, arm);
-                    }
+                    (BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR, arm)
                 } else {
-                    unsafe {
-                        wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-                        wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl | v_tpr);
+                    (BASE_MISC1_INTERCEPTS, base_int_ctl | v_tpr)
+                };
+                unsafe {
+                    if rd_u32(vmcb, VMCB_INTERCEPT_MISC1) != want_misc1 {
+                        wr_u32(vmcb, VMCB_INTERCEPT_MISC1, want_misc1);
+                        p.vmcb_clean &= !VMCB_CLEAN_INTERCEPTS;
+                    }
+                    if cur_int_ctl != want_int_ctl {
+                        wr_u32(vmcb, VMCB_INT_CTL, want_int_ctl);
+                        p.vmcb_clean &= !VMCB_CLEAN_TPR_IRQ;
                     }
                 }
             }
@@ -253,11 +266,11 @@ impl Guest<'_> {
                 }
                 wrmsr(MSR_VM_HSAVE_PA, core.hsave_pa);
             }
-            wr_u32(vmcb, VMCB_CLEAN, 0);
             // A piece of memory moved from the copy to this container. The old place must not stay in use.
             if b.npt.cow_fault_count() != p.flushed_moves {
                 p.flushed_moves = b.npt.cow_fault_count();
                 wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                p.vmcb_clean &= !VMCB_CLEAN_NP;
             }
             if exits == 0 {
                 UEFI_STATUS.lock().start_us =
@@ -268,7 +281,17 @@ impl Guest<'_> {
             // Another processor waits from here to the end of the run, so nothing between them takes the lock.
             if all.enters(p, core) {
                 wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                p.vmcb_clean &= !VMCB_CLEAN_NP;
             }
+            wr_u32(
+                vmcb,
+                VMCB_CLEAN,
+                if core.worker.is_some() && self.vmcb_clean_supported {
+                    p.vmcb_clean
+                } else {
+                    0
+                },
+            );
         }
         Ok(None)
     }

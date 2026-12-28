@@ -321,6 +321,8 @@ impl Guest<'_> {
             fb_buf: BochsFbBuffer::new(),
             last_fb_present_ns: 0,
             draws: false,
+            last_periph_poll_ns: 0,
+            periph_dirty: true,
             last_net_rx_poll_ns: 0,
             logged_vbe: false,
             logged_nvme: false,

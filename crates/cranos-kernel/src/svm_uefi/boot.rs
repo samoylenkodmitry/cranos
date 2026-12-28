@@ -234,6 +234,7 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
     let control = ControlPagesLease::acquire()?;
     let pages = control.pages;
     let host_xsave = probe_host_xsave_avx();
+    let vmcb_clean_supported = (core::arch::x86_64::__cpuid(0x8000_000A).edx & (1 << 5)) != 0;
     let use_v_intr_masking = crate::smp::lapic_timer_ready();
     let base_int_ctl = if use_v_intr_masking {
         V_INTR_MASKING
@@ -323,6 +324,7 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
         acpi_cfg,
         pages,
         base_int_ctl,
+        vmcb_clean_supported,
         host_xsave,
         host_ucode_rev,
         tsc_hz,

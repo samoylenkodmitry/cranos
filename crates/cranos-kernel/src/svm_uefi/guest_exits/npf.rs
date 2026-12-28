@@ -20,8 +20,8 @@ use crate::mem;
 use crate::npt::NptTable;
 use crate::svm::{
     EFER_LMA, SAVE_CR0, SAVE_CR3, SAVE_CR4, SAVE_CS, SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_GS,
-    SAVE_RAX, SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SS, VMCB_TLB_CONTROL, rd_u16, rd_u64, wr_u8,
-    wr_u64,
+    SAVE_RAX, SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SS, VMCB_CLEAN_NP, VMCB_TLB_CONTROL, rd_u16,
+    rd_u64, wr_u8, wr_u64,
 };
 
 impl Guest<'_> {
@@ -56,6 +56,7 @@ impl Guest<'_> {
             ref mut apics,
             ref flash_frames,
             ref fb_frames,
+            ref mut periph_dirty,
             ..
         } = *b;
         let exec = &mut **exec;
@@ -81,6 +82,7 @@ impl Guest<'_> {
             unsafe {
                 wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
             }
+            p.vmcb_clean &= !VMCB_CLEAN_NP;
             return Ok(None);
         }
         if (exit_info1 & (1 << 4)) != 0 {
@@ -91,6 +93,7 @@ impl Guest<'_> {
             return Ok(Some(Slice::Ended));
         }
 
+        *periph_dirty = true;
         device_places[self.device_uses % device_places.len()] = gpa;
         self.device_uses += 1;
         // Emulate MMIO trap across 16-bit Real, 32-bit PEI, and 64-bit DXE/Windows!
@@ -157,6 +160,7 @@ impl Guest<'_> {
         let (decoded_len, ram_tlb_flush) = {
             let mut dispatch_ctx = MmioDispatchCtx {
                 vmcb,
+                vmcb_clean: &mut p.vmcb_clean,
                 me,
                 vm_id,
                 exits,
@@ -198,6 +202,7 @@ impl Guest<'_> {
             unsafe {
                 wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
             }
+            p.vmcb_clean &= !VMCB_CLEAN_NP;
         }
 
         if pci_bar_changed {
@@ -221,6 +226,7 @@ impl Guest<'_> {
                 unsafe {
                     wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
                 }
+                p.vmcb_clean &= !VMCB_CLEAN_NP;
             }
         }
 

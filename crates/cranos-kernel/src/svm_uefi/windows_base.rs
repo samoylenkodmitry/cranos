@@ -13,8 +13,22 @@
 //! The quiet copy also goes to the disk, see [`super::stored::disk`]. After the next power-on CranOS reads it
 //! from there, and no Windows starts.
 
-use super::*;
+use super::api::*;
+use super::processors;
+use super::stored;
+use crate::cpu;
+use crate::kprintln;
 use crate::store_key::{self, Kind};
+use crate::sync::SpinMutex;
+use crate::vm_snapshot_store::system::Missing;
+use alloc::string::String;
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::Ordering;
+use core::task::Context;
+use core::task::Poll;
+use core::task::Waker;
 use cranos_runtime::kernel_cfg_winbase_hotpath::{
     format_too_few_cores_reason, format_windows_ended_before_ready,
 };

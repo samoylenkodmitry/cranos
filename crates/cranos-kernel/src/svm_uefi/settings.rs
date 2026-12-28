@@ -13,8 +13,14 @@ use cranos_runtime::windows_container::{
     SOFTWARE, SYSTEM, agent_disk, give_letter, partitions, set_clock, set_programs,
 };
 
-use super::*;
+use super::disks::*;
+use crate::kprintln;
 use crate::ntfs::{Disk, Places, places, windows_disk};
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use cranos_runtime::virtual_nvme::CowBudget;
+use cranos_runtime::virtual_nvme::NVME_SECTOR_BYTES;
 
 static AGENT: &[u8] = include_bytes!(env!("CRANOS_WINDOWS_AGENT_FILE"));
 

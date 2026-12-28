@@ -183,6 +183,26 @@ def check(tool, root):
     service.kill()
     service.wait()
     check_dconf(tool, root)
+    # Wine prefix sync via `--sync-wine` updates Dark/Light + LogPixels cleanly and preserves user edits.
+    wine_pfx = root / "wine-pfx"
+    wine_pfx.mkdir()
+    (wine_pfx / "user.reg").write_text(
+        "WINE REGISTRY Version 2\n\n[Control Panel\\\\Desktop] 1735123456\n\"FontSmoothing\"=\"2\"\n",
+        encoding="utf-8",
+    )
+    scale_file = root / "scale"
+    scale_file.write_text("1.75\n", encoding="utf-8")
+    look.write_text("1")
+    wine_env = os.environ | {"WINEPREFIX": str(wine_pfx), "CRANOS_TEST_SCALE": str(scale_file)}
+    assert subprocess.run([tool, "--sync-wine"], env=wine_env).returncode == 0
+    reg = (wine_pfx / "user.reg").read_text(encoding="utf-8")
+    assert '"AppsUseLightTheme"=dword:00000000' in reg and '"SystemUsesLightTheme"=dword:00000000' in reg, reg
+    assert '"LogPixels"=dword:000000a8' in reg and '"FontSmoothing"="2"' in reg, reg
+    look.write_text("2")
+    scale_file.write_text("1.0\n", encoding="utf-8")
+    assert subprocess.run([tool, "--sync-wine"], env=wine_env).returncode == 0
+    reg = (wine_pfx / "user.reg").read_text(encoding="utf-8")
+    assert '"AppsUseLightTheme"=dword:00000001' in reg and '"LogPixels"=dword:00000060' in reg, reg
     print("PASS a program learns the look of the desktop and each change", flush=True)
 
     service = subprocess.Popen([tool, "--backend"])

@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "idle_wait.h"
+#include "wine_registry_sync.h"
 
 #define X11_XSETTINGS_LOOK_UNKNOWN 0U
 #define X11_XSETTINGS_LOOK_DARK    1U
@@ -71,6 +72,8 @@ struct x11_xsettings {
     uint32_t dpi_serial;
     unsigned last_look;
     unsigned last_scale_120;
+    unsigned last_wine_look;
+    unsigned last_wine_scale_120;
     struct x11_xsettings_values current;
     char look_path[PATH_MAX];
     int use_test_look;
@@ -978,6 +981,12 @@ static inline int x11_xsettings_sync(struct x11_xsettings *xs, unsigned host_loo
 
     if (look == X11_XSETTINGS_LOOK_UNKNOWN && scale_120 == X11_XSETTINGS_SCALE_UNKNOWN)
         return 0;
+
+    if (prefer_host || look != xs->last_wine_look || scale_120 != xs->last_wine_scale_120) {
+        (void)wine_registry_sync_env(look, scale_120);
+        xs->last_wine_look = look;
+        xs->last_wine_scale_120 = scale_120;
+    }
 
     struct x11_user_theme_choice user;
     char cfg[PATH_MAX];

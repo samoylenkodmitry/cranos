@@ -477,6 +477,9 @@ else
     bridge=$!
     printf '%s\n' "$bridge" >/tmp/cranos-x11.pid
 fi
+if [[ -n ${WINEPREFIX:-} && -x /mnt/cranos_look ]]; then
+    /mnt/cranos_look --sync-wine || true
+fi
 set -m
 /usr/bin/bash "$1" > /tmp/output 2>&1 </dev/null &
 start_client "$1"

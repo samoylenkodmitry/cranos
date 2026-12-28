@@ -252,7 +252,7 @@ Two invariants protect a copy-on-write fork. An AMD nested page fault during eve
 
 CranOS executes bare-metal Type-1 VMs natively on both major x86_64 virtualization extensions:
 
-| Feature | AMD SVM + NPT (`svm.rs`, `svm_smp.rs`, `npt.rs`) | Intel VT-x + EPT (`vtx.rs`, `vtx_ept.rs`, `vtx_*.rs`) |
+| Feature | AMD SVM + NPT (`svm/`, `svm_smp/`, `npt.rs`) | Intel VT-x + EPT (`vtx/`, `vtx_ept.rs`, `vtx_*.rs`) |
 | :--- | :--- | :--- |
 | CPU Virtualization | `VMRUN`, `VMCB` state/MSR/IO bitmaps, `VMCB_EXITINTINFO` re-injection | Fault-safe `VMXON`/`VMCS` (`IA32_VMX_TRUE_*`), per-AP `VPID` isolation, preemption timer |
 | Paging & CoW | 4-level Nested Page Tables, 2 MiB leaves, `8–28 us` CoW fork | 4-level `EptTable`, 2 MiB hugepages (`137.1x` setup speedup, lazy 2M->4K CoW split), `103 us` fork |

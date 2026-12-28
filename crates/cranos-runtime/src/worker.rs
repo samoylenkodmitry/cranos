@@ -32,6 +32,8 @@ pub const WORKER_IMAGE_END: u64 = BASE + (512 << 20);
 pub const WORKER_IMAGE_LIMIT: usize = 448 << 20;
 pub const WORKER_STACK_LEN: usize = 8 << 20;
 pub const WORKER_STACK_MAX_LEN: usize = 64 << 20;
+/// Compact stack size (16 KiB) for isolated Ring-3 core system services (`http`, `xapian`, `qwen`).
+pub const COMPACT_SERVICE_STACK_LEN: usize = 4 * WORKER_PAGE;
 pub const WORKER_STACK_TOP: u64 = BASE + (512 << 20) + (8 << 20) + (WORKER_STACK_MAX_LEN as u64);
 pub const WORKER_STACK_BASE: u64 = WORKER_STACK_TOP - WORKER_STACK_LEN as u64;
 pub const WORKER_MMAP_BASE: u64 = BASE + (640 << 20);
@@ -278,6 +280,21 @@ pub fn worker_image_min_bytes_with_stack(image: &elf::Image, stack_len: usize) -
     {
         return None;
     }
+    image_min_bytes_inner(image, stack_len)
+}
+
+/// Computes the exact checked minimum physical bytes required to load a compact Ring-3 core
+/// service ELF with stack size in `COMPACT_SERVICE_STACK_LEN..=WORKER_STACK_MAX_LEN`.
+pub fn compact_service_image_min_bytes(image: &elf::Image, stack_len: usize) -> Option<usize> {
+    if !(COMPACT_SERVICE_STACK_LEN..=WORKER_STACK_MAX_LEN).contains(&stack_len)
+        || !stack_len.is_multiple_of(WORKER_PAGE)
+    {
+        return None;
+    }
+    image_min_bytes_inner(image, stack_len)
+}
+
+fn image_min_bytes_inner(image: &elf::Image, stack_len: usize) -> Option<usize> {
     let stack_base = WORKER_STACK_TOP.checked_sub(stack_len as u64)?;
     let mut pds = RangeCounter::<32>::new();
     let mut pts = RangeCounter::<32>::new();

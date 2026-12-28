@@ -4263,6 +4263,8 @@ async fn run_build(
         .unwrap_or(Cow::Borrowed(crate::build_service::DEFAULT_LINUX_INITRD));
     let blk = extract_json_str_cow(json_payload, "blk")
         .or(Some(Cow::Borrowed(crate::build_service::DEFAULT_LINUX_BLK)));
+    let cache_blk = extract_json_str_cow(json_payload, "cache_blk");
+    let toolchain_blk = extract_json_str_cow(json_payload, "toolchain_blk");
     let mem_mib = extract_json_usize(json_payload, "mem_mib")
         .unwrap_or(crate::build_service::DEFAULT_LINUX_MEM_MIB);
     let disk_mib = extract_json_usize(json_payload, "disk_mib")
@@ -4321,6 +4323,8 @@ async fn run_build(
             kernel: &kernel,
             initrd: &initrd,
             blk: blk.as_deref(),
+            cache_blk: cache_blk.as_deref(),
+            toolchain_blk: toolchain_blk.as_deref(),
             mem_mib,
             disk_mib,
             max_exits,

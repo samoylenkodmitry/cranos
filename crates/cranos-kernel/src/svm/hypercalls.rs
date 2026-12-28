@@ -114,6 +114,7 @@ pub(crate) const SAVE_SFMASK: usize = SAVE + 0x218;
 pub(crate) const SAVE_KERNEL_GS_BASE: usize = SAVE + 0x220;
 pub(crate) const SAVE_CR2: usize = SAVE + 0x240;
 pub(crate) const SAVE_G_PAT: usize = SAVE + 0x268;
+pub(crate) const SAVE_SPEC_CTRL: usize = SAVE + 0x2E0;
 
 pub(crate) const VMEXIT_INTR: u64 = 0x60;
 pub(crate) const VMEXIT_NMI: u64 = 0x61;

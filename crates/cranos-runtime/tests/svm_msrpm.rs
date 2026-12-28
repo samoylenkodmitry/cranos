@@ -1,4 +1,4 @@
-use cranos_runtime::svm_msrpm::{MSRPM_BYTES, init_guest_msrpm, is_intercepted};
+use cranos_runtime::svm_msrpm::{MSRPM_BYTES, allow_spec_ctrl, init_guest_msrpm, is_intercepted};
 use cranos_runtime::svm_xstate::{
     GUEST_XCR0_SUPPORTED, XSAVE_SIZE_AVX, XSAVE_SIZE_SSE, YMM_HI_OFFSET, YMM_HI_SIZE,
     cpuid_xsave_leaf, filter_cpuid_ext8_ebx, filter_cpuid_leaf1_ecx, filter_cpuid_leaf7_ebx,
@@ -37,6 +37,8 @@ fn guest_msrpm_passes_through_only_hardware_isolated_msrs() {
     // Privileged / virtualized host MSRs must remain fully intercepted.
     for msr in [
         0x0000_001B, // IA32_APIC_BASE
+        0x0000_0048, // IA32_SPEC_CTRL (intercepted unless V_SPEC_CTRL is explicitly enabled)
+        0x0000_0049, // IA32_PRED_CMD
         0x0000_06E0, // IA32_TSC_DEADLINE
         0xC000_0080, // EFER
         0xC000_0103, // TSC_AUX
@@ -51,6 +53,11 @@ fn guest_msrpm_passes_through_only_hardware_isolated_msrs() {
             "expected MSR {msr:#x} to remain intercepted"
         );
     }
+
+    // Enabling AMD V_SPEC_CTRL clears only IA32_SPEC_CTRL (0x48), leaving 0x49 intercepted.
+    allow_spec_ctrl(&mut msrpm);
+    assert_eq!(is_intercepted(&msrpm, 0x0000_0048), (false, false));
+    assert_eq!(is_intercepted(&msrpm, 0x0000_0049), (true, true));
 }
 
 #[test]

@@ -237,6 +237,7 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
     let svm_feat_edx = core::arch::x86_64::__cpuid(0x8000_000A).edx;
     let vmcb_clean_supported = (svm_feat_edx & (1 << 5)) != 0;
     let flush_tlb_ctrl = if (svm_feat_edx & (1 << 6)) != 0 { 3 } else { 1 };
+    let v_spec_ctrl = (svm_feat_edx & (1 << 20)) != 0;
     let use_v_intr_masking = crate::smp::lapic_timer_ready();
     let base_int_ctl = if use_v_intr_masking {
         V_INTR_MASKING
@@ -328,6 +329,7 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
         base_int_ctl,
         vmcb_clean_supported,
         flush_tlb_ctrl,
+        v_spec_ctrl,
         host_xsave,
         host_ucode_rev,
         tsc_hz,

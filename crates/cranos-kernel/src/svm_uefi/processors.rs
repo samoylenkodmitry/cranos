@@ -46,6 +46,7 @@ use crate::svm::SAVE_RAX;
 use crate::svm::SAVE_RFLAGS;
 use crate::svm::SAVE_RIP;
 use crate::svm::SAVE_RSP;
+use crate::svm::SAVE_SPEC_CTRL;
 use crate::svm::SAVE_SS;
 use crate::svm::SAVE_TR;
 use crate::svm::VMCB_CLEAN;
@@ -270,7 +271,9 @@ impl Processor {
             wr_u64(vmcb, SAVE_RIP, rip);
             wr_u64(vmcb, SAVE_RSP, 0);
             wr_u64(vmcb, SAVE_RAX, 0);
+            wr_u64(vmcb, SAVE_SPEC_CTRL, 0);
         }
+        self.spec_ctrl = 0;
         self.vmcb_clean = 0;
     }
 

@@ -15,11 +15,11 @@ use cranos_runtime::kernel_wregs_gsp_nvbg_vrb_hotpath::{
     decode_ax200_csr_int, decode_ax200_fh_rscsr_len, decode_ax200_rx_mpdu_status,
     decode_tristate_flag, encode_tristate_flag, fill_synthetic_nvenc_frame_bgrx8,
     format_esp_path_stack, nvme_admin_get_log_cdw10, nvme_io_is_slow, project_hw_watchdog_status,
-    should_rearm_watchdog_after_s3, summarize_bgra_frame, summarize_encode_durations_ns,
-    validate_nvme_admin_log_len, validate_nvme_page_transfer, write_ax200_csr_int_json_into,
-    write_esp_path_into, write_gsp_autostart_status_json_into, write_hw_watchdog_status_json_into,
-    write_smp_selftest_json_into, write_tls_check_json_into, write_vr_bench_err_into,
-    write_wgpu_demo_probe_json_into,
+    project_hw_watchdog_status_with_kind, should_rearm_watchdog_after_s3, summarize_bgra_frame,
+    summarize_encode_durations_ns, validate_nvme_admin_log_len, validate_nvme_page_transfer,
+    write_ax200_csr_int_json_into, write_esp_path_into, write_gsp_autostart_status_json_into,
+    write_hw_watchdog_status_json_into, write_smp_selftest_json_into, write_tls_check_json_into,
+    write_vr_bench_err_into, write_wgpu_demo_probe_json_into,
 };
 
 struct CountingAlloc;
@@ -705,6 +705,29 @@ fn memory_check_wifi_gsp_nvme_watchdog_bit_exact() {
     assert_eq!(without_dev.active_timeout_secs, 60);
     write_hw_watchdog_status_json_into(&mut out, &without_dev);
     assert_eq!(out, legacy_hw_watchdog_status_json(&without_dev));
+
+    let wdat_mmio = project_hw_watchdog_status_with_kind(
+        Some("acpi-wdat"),
+        &HwWatchdogStateSnapshot {
+            bdf: None,
+            armed: true,
+            fired_prev: true,
+            hw_timeout_secs: 120,
+            active_timeout_secs: 120,
+            explicit_timeout_secs: 0,
+            trial_timeout_secs: 120,
+            pets: 7,
+        },
+    );
+    assert_eq!(wdat_mmio.kind, "acpi-wdat");
+    assert_eq!(wdat_mmio.bdf, None);
+    assert!(wdat_mmio.armed);
+    assert!(wdat_mmio.fired_prev);
+    assert_eq!(wdat_mmio.hw_timeout_secs, 120);
+    assert_eq!(wdat_mmio.pets, 7);
+    write_hw_watchdog_status_json_into(&mut out, &wdat_mmio);
+    assert_eq!(out, legacy_hw_watchdog_status_json(&wdat_mmio));
+    assert!(out.contains("\"kind\":\"acpi-wdat\",\"bdf\":null,\"armed\":true,\"fired_prev\":true"));
 
     assert!(should_rearm_watchdog_after_s3(true, false, 60));
     assert!(should_rearm_watchdog_after_s3(false, true, 1));

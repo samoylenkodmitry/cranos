@@ -416,6 +416,15 @@ pub struct BootGuardHardwareView<'a> {
     pub active_slot: &'a str,
 }
 
+impl BootGuardHardwareView<'_> {
+    /// Returns `true` when either a PCI-backed (`watchdog_bdf`) or platform ACPI/MMIO
+    /// (`watchdog_kind` other than `""` / `"none"`) hardware watchdog is present.
+    #[inline]
+    pub const fn watchdog_present(&self) -> bool {
+        self.watchdog_bdf.is_some() || !matches!(self.watchdog_kind.as_bytes(), b"" | b"none")
+    }
+}
+
 fn append_boot_guard_selftest_report(out: &mut String, report: &BootGuardSelftestReport) {
     let _ = write!(
         out,
@@ -473,7 +482,7 @@ pub fn write_boot_driver_guard_status_json_into(
     let _ = write!(
         out,
         "\",\"watchdog_present\":{},\"watchdog_armed\":{},\"watchdog_bdf\":",
-        hw.watchdog_bdf.is_some(),
+        hw.watchdog_present(),
         hw.watchdog_armed,
     );
     match hw.watchdog_bdf {
@@ -572,7 +581,7 @@ pub fn write_boot_driver_guard_selftest_json_into(
         report.passed,
         hw.iommu_hw_present,
         hw.iommu_pci_isolatable,
-        hw.watchdog_bdf.is_some(),
+        hw.watchdog_present(),
         hw.watchdog_armed,
     );
     append_boot_guard_selftest_report(out, report);

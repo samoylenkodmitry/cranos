@@ -1,0 +1,592 @@
+A large program opens the card several times at its start, and each context has its own process, instance and device.
+This change keeps more processes ready: VIRGL_RENDER_SPARES of them without a program, and as many as the last start
+needed with a program. The driver makes one device after the other, so the processes work in the order of the
+contexts, and a request goes first. The processes that the program did not use end after its start.
+Apply this after virgl-ready-device.patch.
+Copyright 2021 Google LLC
+SPDX-License-Identifier: MIT
+
+--- a/server/render_client.c
++++ b/server/render_client.c
+@@ -5,11 +5,13 @@
+ 
+ #include "render_client.h"
+ 
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "render_context.h"
+ #include "render_server.h"
+ #include "render_worker.h"
++#include "vkr_ahead.h"
+ #include "vkr_library.h"
+ 
+ /* There is a render_context_record for each worker.
+@@ -31,13 +33,19 @@ struct render_context_record {
+  * not support a fork after that.  A spare is a worker that does this setup
+  * before the client asks for a context.
+  *
+- * VIRGL_RENDER_SPARES gives the number of spares at the start of the client.
+- * After the last of them one spare waits.  It starts its setup after a delay,
+- * because two setups at once take longer: the last context makes its device in
+- * this time.
++ * A program can open several contexts at its start.  VIRGL_RENDER_SPARES gives the
++ * number of spares for a client that has no program yet.  A client with a program
++ * gets as many as the last start needed.  After the last of them one spare waits.
++ * It starts its setup after a delay, because two setups at once take longer: the
++ * last context makes its device in this time.
++ *
++ * The start of the program ends when no context came for some time.  Then one
++ * spare stays, and the others end.
+  */
+-#define RENDER_CLIENT_MAX_SPARES 4
++#define RENDER_CLIENT_MAX_SPARES VKR_AHEAD_MAX_CONTEXTS
++#define RENDER_CLIENT_MIN_SPARES 2
+ #define RENDER_CLIENT_SPARE_DELAY_MS 250
++#define RENDER_CLIENT_START_MS 5000
+ 
+ struct render_client_spare {
+    struct render_worker *worker;
+@@ -46,6 +54,23 @@ struct render_client_spare {
+    struct list_head head;
+ };
+ 
++static int64_t
++render_client_now_ms(void)
++{
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   return now.tv_sec * 1000ll + now.tv_nsec / 1000000;
++}
++
++/* The number of a context of the start.  A later context depends on what a person
++ * does, so the next start does not prepare it.
++ */
++static uint32_t
++render_client_number(const struct render_client *client, uint32_t number)
++{
++   return client->started ? VKR_AHEAD_MAX_CONTEXTS : number;
++}
++
+ static struct render_context_record *
+ render_client_find_record(struct render_client *client, uint32_t ctx_id)
+ {
+@@ -204,17 +229,36 @@ render_client_start_spares(struct render_client *client, int count, int delay_ms
+       if (!spare)
+          return;
+ 
++      /* A spare waits for the one before it, see render_context_wait_turn. */
++      int turn_fds[2];
++      if (!render_socket_pair(turn_fds)) {
++         free(spare);
++         return;
++      }
++
+       struct render_context_args ctx_args = {
+          .valid = true,
+          .spare = true,
+          .spare_delay_ms = delay_ms,
+-         .number = client->spare_count++,
++         .number = render_client_number(client, client->spare_count++),
++         .turn_fd = client->turn_fd,
++         .done_fd = turn_fds[1],
+       };
+       spare->worker = render_client_start_worker(client, &ctx_args, &spare->remote_fd);
+-      if (!spare->worker || client->server->state == RENDER_SERVER_STATE_SUBPROCESS) {
++      if (client->server->state == RENDER_SERVER_STATE_SUBPROCESS) {
++         close(turn_fds[0]);
+          free(spare);
+          return;
+       }
++      close(turn_fds[1]);
++      if (!spare->worker) {
++         close(turn_fds[0]);
++         free(spare);
++         return;
++      }
++      if (client->turn_fd >= 0)
++         close(client->turn_fd);
++      client->turn_fd = turn_fds[0];
+       list_addtail(&spare->head, &client->spares);
+    }
+ #else
+@@ -261,7 +305,8 @@ render_client_create_context(struct render_client *client,
+ 
+    struct render_context_args ctx_args;
+    init_context_args(&ctx_args, client->init_flags, req, -1);
+-   ctx_args.number = client->context_count++;
++   ctx_args.number = render_client_number(client, client->context_count++);
++   client->context_ms = render_client_now_ms();
+ 
+    rec->worker = render_client_take_spare(client, &ctx_args, out_remote_fd);
+    if (!rec->worker)
+@@ -334,8 +379,12 @@ render_client_dispatch_init(struct render_client *client,
+ {
+    client->init_flags = req->init.flags;
+    vkr_library_preload_icd();
+-   if (list_is_empty(&client->spares))
+-      render_client_start_spares(client, client->first_spares, 0);
++   if (list_is_empty(&client->spares)) {
++      int count = client->first_spares;
++      if (!getenv("VIRGL_RENDER_FILES_FD"))
++         count = MIN2(count, MAX2(vkr_ahead_count(), RENDER_CLIENT_MIN_SPARES));
++      render_client_start_spares(client, count, 0);
++   }
+    return true;
+ }
+ 
+@@ -392,6 +441,30 @@ render_client_dispatch(struct render_client *client)
+    return true;
+ }
+ 
++int
++render_client_timeout(const struct render_client *client)
++{
++   if (!client->context_ms || client->started)
++      return -1;
++
++   const int64_t left =
++      client->context_ms + RENDER_CLIENT_START_MS - render_client_now_ms();
++   return left > 0 ? left : 0;
++}
++
++void
++render_client_end_start(struct render_client *client)
++{
++   client->started = true;
++
++   bool is_first = true;
++   list_for_each_entry_safe (struct render_client_spare, spare, &client->spares, head) {
++      if (!is_first)
++         render_client_remove_spare(client, spare);
++      is_first = false;
++   }
++}
++
+ void
+ render_client_destroy(struct render_client *client)
+ {
+@@ -405,6 +478,8 @@ render_client_destroy(struct render_client *client)
+       render_client_clear_records(client);
+    }
+ 
++   if (client->turn_fd >= 0 && srv->state != RENDER_SERVER_STATE_SUBPROCESS)
++      close(client->turn_fd);
+    render_socket_fini(&client->socket);
+    free(client);
+ }
+@@ -422,6 +497,7 @@ render_client_create(struct render_server *srv, int client_fd)
+ 
+    list_inithead(&client->context_records);
+    list_inithead(&client->spares);
++   client->turn_fd = -1;
+ 
+    const char *spares = getenv("VIRGL_RENDER_SPARES");
+    client->first_spares = spares ? CLAMP(atoi(spares), 0, RENDER_CLIENT_MAX_SPARES) : 0;
+--- a/server/render_client.h
++++ b/server/render_client.h
+@@ -22,6 +22,12 @@ struct render_client {
+ 
+    uint32_t context_count;
+    uint32_t spare_count;
++   /* reports the end of the work of the last spare, or -1 */
++   int turn_fd;
++
++   /* the time of the last context, or 0 */
++   int64_t context_ms;
++   bool started;
+ };
+ 
+ struct render_client *
+@@ -33,4 +39,12 @@ render_client_destroy(struct render_client *client);
+ bool
+ render_client_dispatch(struct render_client *client);
+ 
++/* The time until render_client_end_start, or -1. */
++int
++render_client_timeout(const struct render_client *client);
++
++/* The program has started.  The spares that it did not use end, except one. */
++void
++render_client_end_start(struct render_client *client);
++
+ #endif /* RENDER_CLIENT_H */
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -5,8 +5,11 @@
+ 
+ #include "render_context.h"
+ 
++#include <errno.h>
+ #include <poll.h>
+ #include <sys/mman.h>
++#include <sys/socket.h>
++#include <unistd.h>
+ 
+ #include "util/u_thread.h"
+ #include "virgl_util.h"
+@@ -376,6 +379,46 @@ render_context_wait_files(int ctx_fd)
+    return fds[1].revents && !(fds[0].revents & POLLHUP);
+ }
+ 
++/* A driver sets up one process after the other.  So the spares do their work in the
++ * order of the contexts.  A spare gets one byte when the one before it has its first
++ * instance, and the end of the file when it also has its device.  Without the files
++ * of the program no spare can make a device, and the byte is enough.  A request ends
++ * the wait.
++ */
++static void
++render_context_wait_turn(const struct render_context_args *spare, int files_fd)
++{
++   if (spare->turn_fd < 0)
++      return;
++
++   struct pollfd fds[3] = {
++      { .fd = spare->ctx_fd, .events = POLLIN },
++      { .fd = spare->turn_fd, .events = POLLIN },
++      { .fd = files_fd },
++   };
++   bool has_instance = false;
++   while (true) {
++      if (poll(fds, ARRAY_SIZE(fds), -1) < 0) {
++         if (errno == EINTR)
++            continue;
++         return;
++      }
++      if (fds[0].revents)
++         return;
++      /* The files are complete. */
++      if (fds[2].revents)
++         fds[2].fd = -1;
++      if (fds[1].revents) {
++         char byte;
++         if (recv(spare->turn_fd, &byte, sizeof(byte), 0) <= 0)
++            return;
++         has_instance = true;
++      }
++      if (has_instance && fds[2].fd >= 0)
++         return;
++   }
++}
++
+ /* The setup of the driver runs in a thread.  The client waits for the first
+  * answer of its context and must not wait for the driver too.
+  *
+@@ -385,12 +428,21 @@ static bool
+ render_context_wait_args(const struct render_context_args *spare,
+                          struct render_context_args *args)
+ {
++   const char *files_fd = getenv("VIRGL_RENDER_FILES_FD");
++   render_context_wait_turn(spare, files_fd ? atoi(files_fd) : -1);
++
+    struct pollfd fd = { .fd = spare->ctx_fd, .events = POLLIN };
+    (void)poll(&fd, 1, spare->spare_delay_ms);
+ 
+-   vkr_library_warm_up();
+-   if (render_context_wait_files(spare->ctx_fd))
+-      vkr_ahead_start(spare->number);
++   vkr_library_warm_up(dup(spare->done_fd));
++   if (render_context_wait_files(spare->ctx_fd)) {
++      render_context_wait_turn(spare, -1);
++      vkr_ahead_start(spare->number, spare->done_fd);
++   } else {
++      close(spare->done_fd);
++   }
++   if (spare->turn_fd >= 0)
++      close(spare->turn_fd);
+ 
+    struct render_socket socket;
+    render_socket_init(&socket, spare->ctx_fd);
+--- a/server/render_context.h
++++ b/server/render_context.h
+@@ -47,8 +47,16 @@ struct render_context_args {
+    bool spare;
+    int spare_delay_ms;
+ 
+-   /* counts the contexts of the client from zero */
++   /* Counts the contexts of the client from zero.  VKR_AHEAD_MAX_CONTEXTS stands for
++    * a context after the start of the program.
++    */
+    uint32_t number;
++
++   /* turn_fd reports the end of the work of the spare before this one, or it is -1.
++    * done_fd reports the end of the work of this one.  See render_context_wait_turn.
++    */
++   int turn_fd;
++   int done_fd;
+ };
+ 
+ bool
+--- a/server/render_server.c
++++ b/server/render_server.c
+@@ -41,14 +41,16 @@ render_server_init_poll_fds(struct render_server *srv,
+ }
+ 
+ static bool
+-render_server_poll(UNUSED struct render_server *srv,
++render_server_poll(struct render_server *srv,
+                    struct pollfd *poll_fds,
+                    int poll_fd_count)
+ {
+    int ret;
+    do {
+-      ret = poll(poll_fds, poll_fd_count, -1);
+-   } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
++      ret = poll(poll_fds, poll_fd_count, render_client_timeout(srv->client));
++      if (!ret)
++         render_client_end_start(srv->client);
++   } while (!ret || (ret < 0 && (errno == EINTR || errno == EAGAIN)));
+ 
+    if (ret <= 0) {
+       render_log("failed to poll in the main loop");
+--- a/src/venus/vkr_ahead.c
++++ b/src/venus/vkr_ahead.c
+@@ -4,6 +4,7 @@
+ 
+ #include "vkr_ahead.h"
+ 
++#include <errno.h>
+ #include <fcntl.h>
+ #include <pthread.h>
+ #include <stdlib.h>
+@@ -23,6 +24,8 @@
+ 
+ #define VKR_AHEAD_MAGIC 0x31444156u /* VAD1 */
+ #define VKR_AHEAD_MAX_SIZE (64u << 10)
++/* A device that nobody took ends after this time. */
++#define VKR_AHEAD_KEEP_S 10
+ 
+ struct vkr_ahead_record {
+    uint32_t magic;
+@@ -46,6 +49,7 @@ static struct {
+    pthread_t thread;
+    bool running;
+    uint32_t number;
++   int done_fd;
+ 
+    enum vkr_ahead_state state;
+    bool instance_taken;
+@@ -81,23 +85,33 @@ vkr_ahead_now_ms(void)
+ }
+ 
+ static bool
+-vkr_ahead_path(char *path, size_t size, const char *suffix)
++vkr_ahead_path(char *path, size_t size, uint32_t number, const char *suffix)
+ {
+    const char *on = getenv("VIRGL_RENDER_AHEAD");
+    const char *folder = getenv("XDG_CACHE_HOME");
+-   if (!on || strcmp(on, "1") || !folder || ahead.number >= VKR_AHEAD_MAX_CONTEXTS)
++   if (!on || strcmp(on, "1") || !folder || number >= VKR_AHEAD_MAX_CONTEXTS)
+       return false;
+ 
+-   const int len =
+-      snprintf(path, size, "%s/virgl-device-%u%s", folder, ahead.number, suffix);
++   const int len = snprintf(path, size, "%s/virgl-device-%u%s", folder, number, suffix);
+    return len > 0 && (size_t)len < size;
+ }
+ 
++int
++vkr_ahead_count(void)
++{
++   for (int count = VKR_AHEAD_MAX_CONTEXTS; count; count--) {
++      char path[512];
++      if (vkr_ahead_path(path, sizeof(path), count - 1, "") && !access(path, F_OK))
++         return count;
++   }
++   return 0;
++}
++
+ static struct vkr_ahead_record *
+ vkr_ahead_load(void)
+ {
+    char path[512];
+-   if (!vkr_ahead_path(path, sizeof(path), ""))
++   if (!vkr_ahead_path(path, sizeof(path), ahead.number, ""))
+       return NULL;
+ 
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+@@ -246,6 +260,7 @@ vkr_ahead_thread(UNUSED void *data)
+    ahead.record = vkr_ahead_load();
+    if (!ahead.record || !vkr_library_load(&lib)) {
+       vkr_ahead_set_state(VKR_AHEAD_READY);
++      close(ahead.done_fd);
+       return NULL;
+    }
+ 
+@@ -261,14 +276,21 @@ vkr_ahead_thread(UNUSED void *data)
+                                      ahead.physical_device);
+    if (device)
+       u_thread_setname("virgl-ready");
++   close(ahead.done_fd);
++
++   struct timespec end;
++   clock_gettime(CLOCK_MONOTONIC, &end);
++   end.tv_sec += VKR_AHEAD_KEEP_S;
+ 
+    pthread_mutex_lock(&ahead.mutex);
+    ahead.device = device;
+    ahead.device_ms = vkr_ahead_now_ms();
+    ahead.state = VKR_AHEAD_READY;
+    pthread_cond_broadcast(&ahead.cond);
+-   while (device && !ahead.device_taken && !ahead.dropped && !ahead.leaves)
+-      pthread_cond_wait(&ahead.cond, &ahead.mutex);
++   while (device && !ahead.device_taken && !ahead.dropped && !ahead.leaves) {
++      if (pthread_cond_timedwait(&ahead.cond, &ahead.mutex, &end) == ETIMEDOUT)
++         ahead.dropped = true;
++   }
+    const bool ends = device && !ahead.device_taken && !ahead.leaves;
+    pthread_mutex_unlock(&ahead.mutex);
+ 
+@@ -290,13 +312,23 @@ vkr_ahead_set_number(uint32_t number)
+ }
+ 
+ void
+-vkr_ahead_start(uint32_t number)
++vkr_ahead_start(uint32_t number, int done_fd)
+ {
+    ahead.number = number;
++   ahead.done_fd = done_fd;
++
++   pthread_condattr_t attr;
++   pthread_condattr_init(&attr);
++   pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++   pthread_cond_init(&ahead.cond, &attr);
++   pthread_condattr_destroy(&attr);
++
+    ahead.state = VKR_AHEAD_MAKES_INSTANCE;
+    ahead.running = !pthread_create(&ahead.thread, NULL, vkr_ahead_thread, NULL);
+-   if (!ahead.running)
++   if (!ahead.running) {
+       ahead.state = VKR_AHEAD_NONE;
++      close(done_fd);
++   }
+ }
+ 
+ bool
+@@ -390,8 +422,9 @@ vkr_ahead_keep(uint32_t physical_device_index,
+ 
+    const size_t total = sizeof(struct vkr_ahead_record) + ahead.instance_size + size;
+    char path[512], other[512];
+-   if (total > VKR_AHEAD_MAX_SIZE || !vkr_ahead_path(path, sizeof(path), "") ||
+-       !vkr_ahead_path(other, sizeof(other), ".new"))
++   if (total > VKR_AHEAD_MAX_SIZE ||
++       !vkr_ahead_path(path, sizeof(path), ahead.number, "") ||
++       !vkr_ahead_path(other, sizeof(other), ahead.number, ".new"))
+       return;
+ 
+    struct vkr_ahead_record *record = malloc(total);
+--- a/src/venus/vkr_ahead.h
++++ b/src/venus/vkr_ahead.h
+@@ -18,15 +18,21 @@
+ /* Some contexts of a client are always the same, for example the one of its
+  * window server.  number counts the contexts of the client from zero.
+  */
+-#define VKR_AHEAD_MAX_CONTEXTS 4
++#define VKR_AHEAD_MAX_CONTEXTS 8
++
++/* How many contexts the last start had, up to the last one with a device. */
++int
++vkr_ahead_count(void);
+ 
+ /* Tells which context this process has. */
+ void
+ vkr_ahead_set_number(uint32_t number);
+ 
+-/* Starts a thread that makes the objects.  Call this when the files are complete. */
++/* Starts a thread that makes the objects.  Call this when the files are complete.  The
++ * thread closes done_fd after its work.
++ */
+ void
+-vkr_ahead_start(uint32_t number);
++vkr_ahead_start(uint32_t number, int done_fd);
+ 
+ /* The program asks for an instance.  info has the encoded VkInstanceCreateInfo. */
+ bool
+--- a/src/venus/vkr_library.c
++++ b/src/venus/vkr_library.c
+@@ -9,6 +9,8 @@
+ #include <dlfcn.h>
+ #include <pthread.h>
+ #include <stdlib.h>
++#include <sys/socket.h>
++#include <unistd.h>
+ 
+ void
+ vkr_library_preload_icd(void)
+@@ -39,14 +41,15 @@ static struct {
+    pthread_mutex_t mutex;
+    pthread_t thread;
+    bool running;
++   int done_fd;
+ } warm_up = { .mutex = PTHREAD_MUTEX_INITIALIZER };
+ 
+-static void *
+-vkr_library_warm_up_thread(UNUSED void *data)
++static void
++vkr_library_make_first_instance(void)
+ {
+    static struct vulkan_library lib;
+    if (!vkr_library_load(&lib))
+-      return NULL;
++      return;
+ 
+    PFN_vkCreateInstance create_instance =
+       (PFN_vkCreateInstance)lib.GetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
+@@ -60,7 +63,7 @@ vkr_library_warm_up_thread(UNUSED void *data)
+    };
+    VkInstance instance;
+    if (!create_instance || create_instance(&create_info, NULL, &instance) != VK_SUCCESS)
+-      return NULL;
++      return;
+ 
+    PFN_vkEnumeratePhysicalDevices enumerate_devices =
+       (PFN_vkEnumeratePhysicalDevices)lib.GetInstanceProcAddr(
+@@ -68,16 +71,28 @@ vkr_library_warm_up_thread(UNUSED void *data)
+    uint32_t count = 0;
+    if (enumerate_devices)
+       enumerate_devices(instance, &count, NULL);
++}
++
++static void *
++vkr_library_warm_up_thread(UNUSED void *data)
++{
++   vkr_library_make_first_instance();
++   if (warm_up.done_fd >= 0) {
++      (void)send(warm_up.done_fd, "", 1, MSG_NOSIGNAL);
++      close(warm_up.done_fd);
++   }
+    return NULL;
+ }
+ 
+ void
+-vkr_library_warm_up(void)
++vkr_library_warm_up(int done_fd)
+ {
+    pthread_mutex_lock(&warm_up.mutex);
+-   if (!warm_up.running)
+-      warm_up.running =
+-         !pthread_create(&warm_up.thread, NULL, vkr_library_warm_up_thread, NULL);
++   warm_up.done_fd = done_fd;
++   warm_up.running =
++      !pthread_create(&warm_up.thread, NULL, vkr_library_warm_up_thread, NULL);
++   if (!warm_up.running && done_fd >= 0)
++      close(done_fd);
+    pthread_mutex_unlock(&warm_up.mutex);
+ }
+ 
+--- a/src/venus/vkr_library.h
++++ b/src/venus/vkr_library.h
+@@ -21,10 +21,11 @@ vkr_library_preload_icd(void);
+ /* Starts a thread that makes an instance and keeps it until the end of the
+  * process.  The driver does its long setup for the first instance of a process
+  * only.  Call this in the process that uses the driver: some drivers do not
+- * work after a fork.
++ * work after a fork.  The thread sends one byte to done_fd after its work and
++ * closes it.
+  */
+ void
+-vkr_library_warm_up(void);
++vkr_library_warm_up(int done_fd);
+ 
+ /* Waits for the end of this thread.  Call this before another instance and
+  * before the end of the process.  It returns at once when no thread runs.

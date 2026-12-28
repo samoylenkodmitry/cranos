@@ -389,11 +389,12 @@ A second [patch](../scripts/gpu_service/virgl-ready-instance.patch) lets
 the render server start processes before the request for a context. Each
 one makes an instance in a thread, keeps it and waits. A new context takes
 such a process and answers at once. Only its own first instance waits for
-the thread. The service asks for two at the start of a program: one for the
-window server and one for the program. After that one process waits. It
-starts 250 ms after the last context, because two setups at once take
-longer. A context without a ready process starts one as before. A waiting
-process holds 22 MiB of the service memory and ends with its program.
+the thread. A small program needs two: one for its window server and one for
+itself. A large program needs [more](#several-contexts-at-one-start). After
+them one process waits. It starts 250 ms after the last context, because two
+setups at once take longer. A context without a ready process starts one as
+before. A waiting process holds 22 MiB of the service memory and ends with
+its program.
 
 The first device of a process takes longer, see [below](#a-ready-device).
 [This test](../scripts/gpu_service/test_ready_instance.py) checks the
@@ -401,10 +402,10 @@ order and the end of the processes with any Vulkan driver.
 
 ### A ready worker
 
-A worker that starts with its program makes its two processes too late. The
+A worker that starts with its program makes its processes too late. The
 first context comes about 70 ms after the click, and the instance needs more
 time. So the service keeps one worker without a program. Its renderer and its
-two processes are ready before the click. The next program takes this
+six processes are ready before the click. The next program takes this
 worker, also when it is the first start of a container.
 
 Measured under Linux on an RTX 2070, the time from the request for a worker
@@ -423,7 +424,7 @@ The first ready worker starts together with the service. This also brings
 the files of the driver from the disk to the memory. The next one starts
 three seconds after the last start or end of a program, because two setups
 at once take longer. A program that comes earlier starts its own worker as
-before. The waiting worker holds 40 MiB of the service memory and 1 MiB of
+before. The waiting worker holds 125 MiB of the service memory and 3 MiB of
 the card memory. It uses no processor time. It ends when the service gives
 the card back. A ready worker without its render server gives no answer to a
 program, and the service starts a new worker for it.
@@ -468,6 +469,43 @@ The log of the service names the time that the driver needed and how long
 the device waited.
 [This test](../scripts/gpu_service/test_ready_device.py) checks the use, a
 change of the parameters and damaged files with any Vulkan driver.
+
+### Several contexts at one start
+
+A large program opens the card in several processes. One test program opens
+it six times at one start: its window server, two short checks and three
+connections of its graphics process. Each context makes its own instance and
+its own device. With two ready processes the other contexts wait.
+
+A fourth [patch](../scripts/gpu_service/virgl-ready-contexts.patch) prepares
+up to eight contexts of a start. A ready worker has six processes, because
+it does not know its program yet. A worker that starts with its program has
+as many as the last start of the container needed, at least two and at most
+six.
+
+The driver makes one device after the other. One device takes 85 to 95 ms,
+and four at once take 330 to 370 ms each. So the processes work in the order
+of the contexts: each one waits until the process before it is ready. A
+request ends this wait, so the program goes first.
+
+Measured under Linux on an RTX 2070 with two processors, the sum of the waits
+for six instances and six devices in the later starts:
+
+| | Two ready processes | Six in order |
+| --- | --- | --- |
+| Ready worker | 766 to 846 ms | 14 to 19 ms |
+| The worker starts with the program | 956 to 1,118 ms | 537 to 649 ms |
+
+The first start of a container has no parameters. It waits 583 to 615 ms
+with a ready worker in place of 1,050 to 1,100 ms.
+
+The start of a program ends when no context came for five seconds. Then the
+unused processes end, except one. A device that nobody took ends after ten
+seconds. A context after the start depends on what a person does, so the
+next start does not prepare it.
+[This test](../scripts/gpu_service/test_ready_contexts.py) checks the use of
+each process, the end of the unused ones and the end of a process before its
+turn with any Vulkan driver.
 
 ### Compiled shaders
 

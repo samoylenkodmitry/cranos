@@ -699,9 +699,10 @@ static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint
     if (client_gen && shaders && shaders->container == g_given.container) write_shaders(shaders, &g_given);
     drop_shaders(&g_given);
 
-    // The window server of a guest makes a context, and its program makes another one. The renderer
-    // prepares a process with an instance of the driver for each, see virgl-ready-instance.patch.
-    setenv("VIRGL_RENDER_SPARES", "2", 0);
+    // The window server of a guest makes a context. A small program makes another one, and a large program makes
+    // several in several processes. The renderer prepares a process with an instance of the driver for each, see
+    // virgl-ready-instance.patch and virgl-ready-contexts.patch.
+    setenv("VIRGL_RENDER_SPARES", "6", 0);
     // Each process also makes the device of the last start of this container, see virgl-ready-device.patch. A
     // worker without a program closes this pipe after it has the files of its container.
     int files[2] = {-1, -1};

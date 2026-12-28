@@ -380,14 +380,15 @@ class TestCommands(ToolsTest):
             self.assertIn(f"umount: {directory}: Invalid argument", run.stderr)
 
 
-# The first program of a guest makes these folders and links (cranos_builder_init.c). The third argument holds
-# more commands of the test, and the others are the program with its environment.
+# The first program of a guest makes these folders and links. The third argument has the size of /tmp, and the
+# others are the program with its environment. The folders come from the source of the first program.
+FOLDERS = re.findall(r'^    sc2\(SYS_mkdir, \(long\)"/([^"]+)"', (HERE.parent / "cranos_builder_init.c").read_text(), re.M)
 GUEST = r"""
 set -e
 mount --make-rprivate /
 mount -t tmpfs root "$1"
 cd "$1"
-mkdir dev proc tmp mnt
+mkdir FOLDERS
 mount -t proc proc proc
 mount -t tmpfs -o "$3" tmp tmp
 : >dev/null
@@ -406,7 +407,7 @@ program=$4
 shift 4
 exec env -i PATH=/mnt/rust/bin:/usr/bin:/bin LD_LIBRARY_PATH=/mnt/rust/lib:/mnt/usr/lib "$@" \
     "$chroot" . /usr/bin/bash /mnt/launch.sh "$program"
-"""
+""".replace("FOLDERS", " ".join(FOLDERS))
 # The start of a guest ends with one of these programs. This one tells what it finds.
 READY = r"""#!/usr/bin/bash
 rm -f /tmp/none

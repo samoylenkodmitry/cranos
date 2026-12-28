@@ -58,7 +58,7 @@ ROOM_MEMORY_MIB = 3840
 AT_REST_MIB = 180
 # CranOS starts a program only when it has memory for the open ones too, so both programs start before they take their
 # 800 MiB. The second one comes last and finds too little.
-FULL_MEMORY_MIB, HOLDS_AFTER = 3072, 20
+FULL_MEMORY_MIB, SECOND_ROOM_MIB, HOLDS_AFTER = 3200, 1536, 20
 # A program leaves 64 MiB to the devices of the guests and to the services.
 LEFT_MIB = 66
 # CranOS sends some requests by itself at the start.
@@ -432,6 +432,8 @@ def full(args, tmp, service, ejects=False):
 
         wait("the file", lambda: vfs(client, "stat", "/vol0/homes/times/ready")["ok"], 60)
         wait("the cache of the service", lambda: memory(desktop)[0] < AT_REST_MIB, 60)
+        # Linux gives the pages of the file back in some seconds. The second program starts only with this room.
+        wait("room for the second program", lambda: memory(desktop)[1] >= SECOND_ROOM_MIB, 60)
         before = answer(desktop, longest)["generation"]
         holder = start_entry(desktop, 1)
         wait("the picture of the second program", lambda: drawn(desktop) > 1, 20)

@@ -1,31 +1,49 @@
 use cranos_runtime::vram_layout::{
-    ACTIVE_COMPOSITOR_DEADLINE_US, CacheLimit, DEFAULT_PT_VRAM_BYTES, GPU_STATE_RESET_CHUNK_BYTES,
-    GpuStateResetPhase, GpuStateResetState, IDLE_COMPOSITOR_DEADLINE_US, PartClass,
-    ResumableBatchPhase, ResumableBatchState, SHARED_CACHE_HEADROOM_MIB,
+    ACTIVE_COMPOSITOR_DEADLINE_US, COLD_HYBRID_FIRST_CHUNK_MAX_TOKENS, CacheLimit,
+    DEFAULT_PT_VRAM_BYTES, FencePollDecision, GPU_STATE_RESET_CHUNK_BYTES, GpuStateResetPhase,
+    GpuStateResetState, GraphBuildPhase, IDLE_COMPOSITOR_DEADLINE_US, PartClass,
+    ResumableBatchPhase, ResumableBatchState, ResumableGraphBuildState, SHARED_CACHE_HEADROOM_MIB,
     SHARED_LLM_FALLBACK_TOTAL_MIB, SlabRange, TextureFootprint, UiVramPool, VRAM_PAGE_ALIGN,
     VRAM_REGION_ALIGN, VramAllocError, VramLayout, VramLayoutError, VramLayoutRequest,
-    align_up_checked, divide_parts, plan_prefill_chunk_tokens, resolve_slab_slot_va,
+    align_up_checked, decide_fence_poll, divide_parts, plan_first_prompt_chunk,
+    plan_prefill_chunk_tokens, remaining_step_budget_ns, resolve_slab_slot_va,
     responsive_ui_vram_budget, shared_cache_limit_mib, shared_llm_budget_mib,
 };
 
 fn memory(counts: &[usize], classes: &[PartClass]) -> u64 {
-    counts.iter().zip(classes).map(|(&n, class)| n as u64 * class.part_bytes as u64).sum()
+    counts
+        .iter()
+        .zip(classes)
+        .map(|(&n, class)| n as u64 * class.part_bytes as u64)
+        .sum()
 }
 
 #[test]
 fn a_smaller_budget_leaves_fewer_parts_in_each_class() {
     // 40 layers with 256 experts each, two sizes of an expert.
     let classes = [
-        PartClass { parts: 34 * 256, part_bytes: 1_100_000 },
-        PartClass { parts: 6 * 256, part_bytes: 1_400_000 },
+        PartClass {
+            parts: 34 * 256,
+            part_bytes: 1_100_000,
+        },
+        PartClass {
+            parts: 6 * 256,
+            part_bytes: 1_400_000,
+        },
     ];
     let mut before = vec![usize::MAX; 2];
     for mib in [5_873u64, 4_849, 3_825, 1_777] {
         let budget = mib << 20;
         let counts = divide_parts(budget, &classes);
-        assert!(counts.iter().zip(&before).all(|(now, before)| now < before), "{mib} MiB: {counts:?}");
+        assert!(
+            counts.iter().zip(&before).all(|(now, before)| now < before),
+            "{mib} MiB: {counts:?}"
+        );
         let used = memory(&counts, &classes);
-        assert!(used <= budget && budget - used < 1_100_000, "{mib} MiB: {used}");
+        assert!(
+            used <= budget && budget - used < 1_100_000,
+            "{mib} MiB: {used}"
+        );
         // Both classes hold the same share of their experts.
         let share = |i: usize| counts[i] as f64 / classes[i].parts as f64;
         assert!((share(0) - share(1)).abs() < 0.01, "{mib} MiB: {counts:?}");
@@ -35,7 +53,16 @@ fn a_smaller_budget_leaves_fewer_parts_in_each_class() {
 
 #[test]
 fn a_budget_never_gives_more_parts_than_there_are() {
-    let classes = [PartClass { parts: 3, part_bytes: 100 }, PartClass { parts: 5, part_bytes: 10 }];
+    let classes = [
+        PartClass {
+            parts: 3,
+            part_bytes: 100,
+        },
+        PartClass {
+            parts: 5,
+            part_bytes: 10,
+        },
+    ];
     assert_eq!(divide_parts(u64::MAX, &classes), [3, 5]);
     assert_eq!(divide_parts(350, &classes), [3, 5]);
     assert_eq!(divide_parts(9, &classes), [0, 0]);
@@ -65,13 +92,20 @@ fn layout_supports_1080p_1440p_and_4k_with_strict_non_overlap_and_alignment() {
         })
         .unwrap_or_else(|e| panic!("{name} layout failed: {e:?}"));
 
-        assert_eq!(layout.gop_end % VRAM_REGION_ALIGN, 0, "{name} gop_end alignment");
+        assert_eq!(
+            layout.gop_end % VRAM_REGION_ALIGN,
+            0,
+            "{name} gop_end alignment"
+        );
         assert_eq!(layout.gop_scratch_base, layout.gop_end);
         assert_eq!(layout.gop_scratch_end % VRAM_REGION_ALIGN, 0);
         assert_eq!(layout.ui_pool_base, layout.gop_scratch_end);
         assert_eq!(layout.ui_pool_end % VRAM_REGION_ALIGN, 0);
         assert_eq!(layout.pt_vram_base, layout.ui_pool_end);
-        assert_eq!(layout.pt_vram_limit, layout.pt_vram_base + DEFAULT_PT_VRAM_BYTES);
+        assert_eq!(
+            layout.pt_vram_limit,
+            layout.pt_vram_base + DEFAULT_PT_VRAM_BYTES
+        );
         assert_eq!(layout.vram_alloc_base, layout.pt_vram_limit);
         assert!(layout.vram_alloc_base < layout.vram_alloc_limit);
         assert!(layout.gop_end >= layout.fb_bytes);
@@ -82,7 +116,10 @@ fn layout_supports_1080p_1440p_and_4k_with_strict_non_overlap_and_alignment() {
         assert!(layout.covers_fixed_ui_range(layout.gop_scratch_base, layout.gop_scratch_bytes()));
         assert!(layout.covers_fixed_ui_range(layout.ui_pool_base, layout.ui_pool_bytes()));
         assert!(!layout.covers_fixed_ui_range(layout.pt_vram_base, VRAM_PAGE_ALIGN));
-        assert!(!layout.covers_fixed_ui_range(layout.pt_vram_base - VRAM_PAGE_ALIGN, VRAM_PAGE_ALIGN * 2));
+        assert!(
+            !layout
+                .covers_fixed_ui_range(layout.pt_vram_base - VRAM_PAGE_ALIGN, VRAM_PAGE_ALIGN * 2)
+        );
     }
 }
 
@@ -329,19 +366,37 @@ fn shared_llm_budget_expands_solo_and_scales_down_for_venus_clients() {
     assert_eq!(shared_llm_budget_mib(8192, 2), 5120);
     assert_eq!(shared_llm_budget_mib(8192, 5), 5120);
     // Fallback total when BAR0 size is unavailable matches 8 GiB policy.
-    assert_eq!(shared_llm_budget_mib(0, 0), shared_llm_budget_mib(SHARED_LLM_FALLBACK_TOTAL_MIB, 0));
+    assert_eq!(
+        shared_llm_budget_mib(0, 0),
+        shared_llm_budget_mib(SHARED_LLM_FALLBACK_TOTAL_MIB, 0)
+    );
     // Smaller 4 GiB card clamps cleanly and never underflows.
     assert_eq!(shared_llm_budget_mib(4096, 0), 2816);
     assert_eq!(shared_llm_budget_mib(4096, 2), 1024);
     assert_eq!(shared_llm_budget_mib(512, 2), 512);
 
     // Cache limit subtracts fixed base VRAM + headroom and respects a stricter manual cap.
-    assert_eq!(shared_cache_limit_mib(8192, 0, 3050, SHARED_CACHE_HEADROOM_MIB, None), 3606);
-    assert_eq!(shared_cache_limit_mib(8192, 1, 3050, SHARED_CACHE_HEADROOM_MIB, None), 2326);
-    assert_eq!(shared_cache_limit_mib(8192, 2, 3050, SHARED_CACHE_HEADROOM_MIB, None), 1814);
-    assert_eq!(shared_cache_limit_mib(8192, 0, 3050, SHARED_CACHE_HEADROOM_MIB, Some(1024)), 1024);
+    assert_eq!(
+        shared_cache_limit_mib(8192, 0, 3050, SHARED_CACHE_HEADROOM_MIB, None),
+        3606
+    );
+    assert_eq!(
+        shared_cache_limit_mib(8192, 1, 3050, SHARED_CACHE_HEADROOM_MIB, None),
+        2326
+    );
+    assert_eq!(
+        shared_cache_limit_mib(8192, 2, 3050, SHARED_CACHE_HEADROOM_MIB, None),
+        1814
+    );
+    assert_eq!(
+        shared_cache_limit_mib(8192, 0, 3050, SHARED_CACHE_HEADROOM_MIB, Some(1024)),
+        1024
+    );
     // Tight VRAM yields 0 MiB (explicit MaxMib(0) eviction, never sentinel "unlimited").
-    assert_eq!(shared_cache_limit_mib(4096, 2, 2000, SHARED_CACHE_HEADROOM_MIB, None), 0);
+    assert_eq!(
+        shared_cache_limit_mib(4096, 2, 2000, SHARED_CACHE_HEADROOM_MIB, None),
+        0
+    );
     assert_eq!(CacheLimit::from_config_mib(0), CacheLimit::All);
     assert_eq!(CacheLimit::from_config_mib(512), CacheLimit::MaxMib(512));
 }
@@ -352,15 +407,29 @@ fn resolve_slab_slot_va_handles_partial_slab_growth_without_oob() {
     // after apps closed. A naive `slot / 200` would address slot 150 past the end of Slab 0!
     let stride = 1_100_000usize;
     let slabs = [
-        SlabRange { va: 0x26_0000_0000, slot_start: 0, slot_count: 150 },
-        SlabRange { va: 0x26_2000_0000, slot_start: 150, slot_count: 200 },
+        SlabRange {
+            va: 0x26_0000_0000,
+            slot_start: 0,
+            slot_count: 150,
+        },
+        SlabRange {
+            va: 0x26_2000_0000,
+            slot_start: 150,
+            slot_count: 200,
+        },
     ];
-    assert_eq!(resolve_slab_slot_va(&slabs, stride, 0), Some(0x26_0000_0000));
+    assert_eq!(
+        resolve_slab_slot_va(&slabs, stride, 0),
+        Some(0x26_0000_0000)
+    );
     assert_eq!(
         resolve_slab_slot_va(&slabs, stride, 149),
         Some(0x26_0000_0000 + 149 * stride as u64)
     );
-    assert_eq!(resolve_slab_slot_va(&slabs, stride, 150), Some(0x26_2000_0000));
+    assert_eq!(
+        resolve_slab_slot_va(&slabs, stride, 150),
+        Some(0x26_2000_0000)
+    );
     assert_eq!(
         resolve_slab_slot_va(&slabs, stride, 349),
         Some(0x26_2000_0000 + 199 * stride as u64)
@@ -441,7 +510,10 @@ fn responsive_ui_vram_budget_scales_with_resolution_displays_and_gpu_size() {
         // Oversized model weights must saturate KV remainder to 0 without starving UI reserve.
         assert_eq!(b.remaining_kv_budget_bytes(b.total_vram_bytes, 64 * MIB), 0);
         let half = b.model_budget_bytes / 2;
-        assert_eq!(b.remaining_kv_budget_bytes(half, 0), b.model_budget_bytes - half);
+        assert_eq!(
+            b.remaining_kv_budget_bytes(half, 0),
+            b.model_budget_bytes - half
+        );
     }
 }
 
@@ -522,7 +594,10 @@ fn resumable_batch_state_bounds_cold_layer_ticks_and_protects_partial_commit_abo
                 ResumableBatchPhase::PrepareGraph => unreachable!(),
                 ResumableBatchPhase::Layers { .. } => {
                     let win = cold.next_layer_window(8_000_000, 8);
-                    assert_eq!(win, 1, "slow 4 ms layers must keep window=1 under 8 ms budget");
+                    assert_eq!(
+                        win, 1,
+                        "slow 4 ms layers must keep window=1 under 8 ms budget"
+                    );
                     let dur = win as u64 * 4_000_000;
                     tick_ns += dur;
                     cold.record_layers_done(win, dur);
@@ -632,8 +707,14 @@ fn chunked_gpu_state_reset_bounds_core0_ticks_across_primary_and_drafter_slabs()
 
     assert_eq!(primary_zeroed, primary);
     assert_eq!(drafter_zeroed, drafter);
-    assert!(ticks >= 5, "74 MiB reset at 2 ms/4 MiB must span >= 5 ticks, got {ticks}");
-    assert!(max_tick_ns <= 8_000_000, "no reset tick may exceed 8 ms, got {max_tick_ns}");
+    assert!(
+        ticks >= 5,
+        "74 MiB reset at 2 ms/4 MiB must span >= 5 ticks, got {ticks}"
+    );
+    assert!(
+        max_tick_ns <= 8_000_000,
+        "no reset tick may exceed 8 ms, got {max_tick_ns}"
+    );
     assert!(reset.yields() >= 4);
 
     // Model without drafter (`drafter_bytes == 0`) skips ZeroDrafter directly to Done.
@@ -651,4 +732,138 @@ fn chunked_gpu_state_reset_bounds_core0_ticks_across_primary_and_drafter_slabs()
     let mut empty = GpuStateResetState::new(0, 0, 0);
     empty.finish_flush();
     assert!(empty.is_done());
+}
+
+#[test]
+fn cold_hybrid_first_prompt_chunk_clamps_until_live_timing_recorded() {
+    // Cold unmeasured hybrid MoE model MUST clamp to <= 2 tokens even before any compositor
+    // activity has been recorded, avoiding an 8-token cold-expert miss stall on Turn 1.
+    let cold_idle = plan_first_prompt_chunk(8_000, 0.0, 8, false, true);
+    assert_eq!(cold_idle.chunk_tokens, COLD_HYBRID_FIRST_CHUNK_MAX_TOKENS);
+    assert!(cold_idle.yield_after_chunk);
+
+    let cold_active = plan_first_prompt_chunk(8_000, 0.0, 8, true, true);
+    assert_eq!(cold_active.chunk_tokens, COLD_HYBRID_FIRST_CHUNK_MAX_TOKENS);
+    assert!(cold_active.yield_after_chunk);
+
+    // A 1-token prompt tail stays 1 token.
+    let cold_single = plan_first_prompt_chunk(8_000, 0.0, 1, true, true);
+    assert_eq!(cold_single.chunk_tokens, 1);
+
+    // Dense non-hybrid GPU model keeps full batching when compositor is idle.
+    let dense_idle = plan_first_prompt_chunk(8_000, 0.0, 8, false, false);
+    assert_eq!(dense_idle.chunk_tokens, 8);
+    assert!(!dense_idle.clamped_for_compositor);
+
+    // Once real per-token timing is measured on hybrid MoE, chunks scale from live latency.
+    let warm_fast = plan_first_prompt_chunk(8_000, 1.0, 8, true, true);
+    assert_eq!(warm_fast.chunk_tokens, 8);
+    let warm_slow = plan_first_prompt_chunk(8_000, 4.0, 8, true, true);
+    assert_eq!(warm_slow.chunk_tokens, 2);
+}
+
+#[test]
+fn resumable_graph_build_slices_layers_and_dma_within_frame_budget() {
+    let mut gb = ResumableGraphBuildState::new(40);
+    assert_eq!(
+        gb.phase(),
+        GraphBuildPhase::Layers {
+            next_layer: 0,
+            total_layers: 40,
+        }
+    );
+    assert!(!gb.is_done());
+    // Cold unmeasured build starts conservatively at <= 4 layers per slice.
+    assert_eq!(gb.next_layer_chunk(8_000_000, 8), 4);
+    assert_eq!(gb.next_layer_chunk(u64::MAX, 8), 8);
+    assert_eq!(gb.next_layer_chunk(u64::MAX, 48), 40);
+
+    let mut ticks = 0u32;
+    let mut max_tick_ns = 0u64;
+    while !gb.is_done() {
+        ticks += 1;
+        let mut tick_ns = 0u64;
+        loop {
+            match gb.phase() {
+                GraphBuildPhase::Layers {
+                    next_layer,
+                    total_layers,
+                } => {
+                    let rem = remaining_step_budget_ns(tick_ns, 8_000_000);
+                    let chunk = gb.next_layer_chunk(rem, 8);
+                    let take = chunk.min(total_layers - next_layer);
+                    assert!(take > 0);
+                    let slice_ns = (take as u64) * 1_500_000; // 1.5 ms/layer
+                    tick_ns += slice_ns;
+                    gb.record_layers_done(take, slice_ns);
+                    if gb.should_yield(tick_ns, 8_000_000) {
+                        break;
+                    }
+                }
+                GraphBuildPhase::Tail => {
+                    tick_ns += 1_000_000;
+                    gb.finish_tail_submit_dma();
+                    if gb.should_yield(tick_ns, 8_000_000) {
+                        break;
+                    }
+                }
+                GraphBuildPhase::DmaWait => {
+                    tick_ns += 500_000;
+                    gb.finish_dma();
+                    break;
+                }
+                GraphBuildPhase::Done => break,
+            }
+        }
+        max_tick_ns = max_tick_ns.max(tick_ns);
+    }
+
+    assert!(gb.is_done());
+    assert!(
+        ticks >= 8,
+        "40-layer 60 ms build must span >= 8 ticks, got {ticks}"
+    );
+    assert!(
+        max_tick_ns <= 8_000_000,
+        "no graph-build tick may exceed 8 ms, got {max_tick_ns}"
+    );
+    assert!(gb.yields() >= 7);
+
+    // Zero-layer graph transitions straight to Tail -> DmaWait -> Done.
+    let mut empty = ResumableGraphBuildState::new(0);
+    assert_eq!(empty.phase(), GraphBuildPhase::Tail);
+    empty.finish_tail_submit_dma();
+    assert_eq!(empty.phase(), GraphBuildPhase::DmaWait);
+    empty.finish_dma();
+    assert!(empty.is_done());
+}
+
+#[test]
+fn fence_poll_decision_and_remaining_budget_bound_pass_work() {
+    assert_eq!(
+        decide_fence_poll(0, 8_000_000),
+        FencePollDecision::ContinueSpin
+    );
+    assert_eq!(
+        decide_fence_poll(7_999_999, 8_000_000),
+        FencePollDecision::ContinueSpin
+    );
+    assert_eq!(
+        decide_fence_poll(8_000_000, 8_000_000),
+        FencePollDecision::YieldPending
+    );
+    assert_eq!(
+        decide_fence_poll(12_000_000, 8_000_000),
+        FencePollDecision::YieldPending
+    );
+    assert_eq!(
+        decide_fence_poll(500_000_000, u64::MAX),
+        FencePollDecision::ContinueSpin
+    );
+
+    assert_eq!(remaining_step_budget_ns(0, 8_000_000), 8_000_000);
+    assert_eq!(remaining_step_budget_ns(3_000_000, 8_000_000), 5_000_000);
+    assert_eq!(remaining_step_budget_ns(8_000_000, 8_000_000), 0);
+    assert_eq!(remaining_step_budget_ns(99_000_000, 8_000_000), 0);
+    assert_eq!(remaining_step_budget_ns(99_000_000, u64::MAX), u64::MAX);
 }

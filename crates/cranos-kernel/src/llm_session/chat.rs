@@ -117,7 +117,7 @@ impl LlmSession {
 
         let mut state_cleared = false;
         if req.clear {
-            self.state_mut().reset();
+            self.reset_cpu_state_if_needed();
             if self.inference.gpu_attached() {
                 crate::nvgpu_llm::request_reset_state();
             }
@@ -174,7 +174,7 @@ impl LlmSession {
             }
             KvPrefixPlan::ResetAndKeep { keep_tokens } => {
                 if !state_cleared {
-                    self.state_mut().reset();
+                    self.reset_cpu_state_if_needed();
                     if self.inference.gpu_attached() {
                         crate::nvgpu_llm::request_reset_state();
                     }
@@ -313,7 +313,7 @@ impl LlmSession {
         }
 
         if !reused_kv {
-            self.state_mut().reset();
+            self.reset_cpu_state_if_needed();
             if self.inference.gpu_attached() {
                 crate::nvgpu_llm::request_reset_state();
             }

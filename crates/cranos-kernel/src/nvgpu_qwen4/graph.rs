@@ -1,16 +1,22 @@
+use crate::cpu;
 use crate::nvgpu_card::GpuSysBuf;
 use crate::nvgpu_exec::ComputeState;
 use crate::{nvgpu_qwen4_b_kernels as qkb, nvgpu_qwen4_v2_kernels as qk2};
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     Qwen4GraphSlotKey, select_qwen4_graph_slot,
 };
+use cranos_runtime::vram_layout::{
+    FencePollDecision, GraphBuildPhase, ResumableGraphBuildState, decide_fence_poll,
+    remaining_step_budget_ns,
+};
 
 use super::config::HeadMode;
 use super::kernels::{DenseMat, GRAPH_CACHE_SLOTS, HC_COUNT, SLOT_STRIDE, push_mm_dense_qmd};
 use super::state::{HcGpu, LayerHandoff, MixerGpu, NvGpuQwen4, QsaPatch};
-use super::vram::{ChainBuilder, wr32, wr64, wrf32};
+use super::vram::{ChainBuilder, ChainCheckpoint, wr32, wr64, wrf32};
 
 pub(super) struct CachedGraph {
     pub(super) vram_va: u64,
@@ -38,15 +44,49 @@ fn read_ts_ns(ts_sys: &GpuSysBuf, idx: usize) -> u64 {
     ts_sys.read_u64(idx * 16 + 8).unwrap_or(0)
 }
 
+pub(super) struct GraphBuildJob {
+    pub(super) slot: usize,
+    b_tok: usize,
+    commit: bool,
+    head: HeadMode,
+    qmd_prof: bool,
+    tick: u64,
+    state: ResumableGraphBuildState,
+    cb_cp: Option<ChainCheckpoint>,
+    seg_first_add: usize,
+    seg_first_skip: usize,
+    last_combine_slot: usize,
+    prev_fused_add: Option<usize>,
+    ple_hpos_off: Option<usize>,
+    handoffs: Vec<LayerHandoff>,
+    qsa_patches: Vec<QsaPatch>,
+    moe_names: Vec<&'static str>,
+    tail_first_add: usize,
+    tail_first_skip: usize,
+    tail_last_slot: usize,
+    dma_wait: Option<(u32, u64)>,
+}
+
+impl GraphBuildJob {
+    pub(super) fn draining_copy_fence(&self) -> Option<(u32, u64, &'static str)> {
+        self.dma_wait
+            .map(|(copy_sem, deadline)| (copy_sem, deadline, "q4_graph_dma"))
+    }
+}
+
+pub(super) enum GraphSelectOutcome {
+    Ready(usize),
+    Building(Box<GraphBuildJob>),
+}
+
 impl NvGpuQwen4 {
-    pub(super) fn select_graph(
+    pub(super) fn begin_select_graph(
         &mut self,
-        st: &mut ComputeState,
         b_tok: usize,
         commit: bool,
         head: HeadMode,
         qmd_prof: bool,
-    ) -> Result<usize, String> {
+    ) -> GraphSelectOutcome {
         self.graph_lru_tick += 1;
         let tick = self.graph_lru_tick;
         let mut keys = [Qwen4GraphSlotKey {
@@ -69,12 +109,199 @@ impl NvGpuQwen4 {
         match select_qwen4_graph_slot(&keys[..count], b_tok, commit, head as u8, qmd_prof) {
             Ok(idx) => {
                 self.graphs[idx].last_use = tick;
-                Ok(idx)
+                GraphSelectOutcome::Ready(idx)
             }
-            Err(victim) => {
-                self.rebuild_graph_slot(st, victim, b_tok, commit, head, qmd_prof)?;
-                self.graphs[victim].last_use = tick;
-                Ok(victim)
+            Err(victim) => GraphSelectOutcome::Building(Box::new(
+                self.begin_rebuild_graph_slot(victim, b_tok, commit, head, qmd_prof, tick),
+            )),
+        }
+    }
+
+    pub(super) fn cancel_graph_build(
+        &mut self,
+        mut job: GraphBuildJob,
+    ) -> Option<(u32, u64, &'static str)> {
+        let fence = job.draining_copy_fence();
+        if let Some(cg) = self.graphs.get_mut(job.slot) {
+            cg.btok = 0;
+            cg.handoffs = job.handoffs;
+            cg.qsa_patches = job.qsa_patches;
+            cg.moe_names = job.moe_names;
+            if let Some(cp) = job.cb_cp.take() {
+                cg.prof_names = cp.names;
+            }
+        }
+        fence
+    }
+
+    #[expect(dead_code)]
+    pub(super) fn select_graph(
+        &mut self,
+        st: &mut ComputeState,
+        b_tok: usize,
+        commit: bool,
+        head: HeadMode,
+        qmd_prof: bool,
+    ) -> Result<usize, String> {
+        match self.begin_select_graph(b_tok, commit, head, qmd_prof) {
+            GraphSelectOutcome::Ready(idx) => Ok(idx),
+            GraphSelectOutcome::Building(mut job) => {
+                let t0 = cpu::now_nanos();
+                loop {
+                    if let Some(slot) = self.step_graph_build(st, &mut job, t0, u64::MAX)? {
+                        return Ok(slot);
+                    }
+                }
+            }
+        }
+    }
+
+    fn begin_rebuild_graph_slot(
+        &mut self,
+        slot: usize,
+        b_tok: usize,
+        commit: bool,
+        head: HeadMode,
+        qmd_prof: bool,
+        tick: u64,
+    ) -> GraphBuildJob {
+        let bt = b_tok as u32;
+        let dim = self.embed_dim as u32;
+        let gv = self.graphs[slot].vram_va;
+        let gsys = self.graphs[slot].sys.clone();
+        let ts_va = if qmd_prof { self.ts_sys.gpu_va() } else { 0 };
+        let prof_names_buf = core::mem::take(&mut self.graphs[slot].prof_names);
+        let mut cb =
+            ChainBuilder::with_prof_reusing(gv, &gsys, self.graph_cap, ts_va, 0, prof_names_buf);
+        let init_slot = {
+            let mut p = [0u8; 24];
+            wr64(&mut p, 0, self.a.emb_sys_va);
+            wr64(&mut p, 8, self.a.res_hc);
+            wr32(&mut p, 16, dim);
+            wr32(&mut p, 20, bt);
+            cb.push(
+                &qkb::K_Q4_INIT_HC_B,
+                self.q4k.init_hc_b,
+                (bt * dim).div_ceil(128),
+                128,
+                &p,
+            )
+        };
+        let mut handoffs = core::mem::take(&mut self.graphs[slot].handoffs);
+        handoffs.clear();
+        let mut qsa_patches = core::mem::take(&mut self.graphs[slot].qsa_patches);
+        qsa_patches.clear();
+        let mut moe_names = core::mem::take(&mut self.graphs[slot].moe_names);
+        moe_names.clear();
+        if qmd_prof {
+            moe_names.resize(self.n_layers * 4, "");
+        }
+        // Mark victim slot invalid until the incremental build + DMA finishes.
+        self.graphs[slot].btok = 0;
+        GraphBuildJob {
+            slot,
+            b_tok,
+            commit,
+            head,
+            qmd_prof,
+            tick,
+            state: ResumableGraphBuildState::new(self.lgpus.len()),
+            cb_cp: Some(cb.into_checkpoint()),
+            seg_first_add: init_slot,
+            seg_first_skip: init_slot,
+            last_combine_slot: 0,
+            prev_fused_add: None,
+            ple_hpos_off: None,
+            handoffs,
+            qsa_patches,
+            moe_names,
+            tail_first_add: 0,
+            tail_first_skip: 0,
+            tail_last_slot: 0,
+            dma_wait: None,
+        }
+    }
+
+    pub(super) fn step_graph_build(
+        &mut self,
+        st: &mut ComputeState,
+        job: &mut GraphBuildJob,
+        tick_t0: u64,
+        budget_ns: u64,
+    ) -> Result<Option<usize>, String> {
+        loop {
+            match job.state.phase() {
+                GraphBuildPhase::Layers {
+                    next_layer,
+                    total_layers,
+                } => {
+                    let rem = remaining_step_budget_ns(
+                        cpu::now_nanos().saturating_sub(tick_t0),
+                        budget_ns,
+                    );
+                    let max_chunk = if budget_ns == u64::MAX { 48 } else { 8 };
+                    let chunk = job.state.next_layer_chunk(rem, max_chunk);
+                    let hi = (next_layer + chunk).min(total_layers);
+                    let t_chunk = cpu::now_nanos();
+                    let _ = self.emit_graph_slice(job, next_layer, hi, false)?;
+                    job.state.record_layers_done(
+                        hi - next_layer,
+                        cpu::now_nanos().saturating_sub(t_chunk),
+                    );
+                    if job
+                        .state
+                        .should_yield(cpu::now_nanos().saturating_sub(tick_t0), budget_ns)
+                    {
+                        return Ok(None);
+                    }
+                }
+                GraphBuildPhase::Tail => {
+                    let gbytes = self.emit_graph_slice(job, 0, 0, true)?;
+                    let gv = self.graphs[job.slot].vram_va;
+                    let gsys = &self.graphs[job.slot].sys;
+                    let msys = &self.graphs[job.slot].moe_sys;
+                    gsys.flush(0, gbytes);
+                    msys.flush(0, self.n_layers * 4 * SLOT_STRIDE);
+                    let copy_sem = st.dma_copy_batch_async(&[(gv, gsys.gpu_va(), gbytes)])?;
+                    job.dma_wait = Some((copy_sem, cpu::now_nanos().saturating_add(4_000_000_000)));
+                    job.state.finish_tail_submit_dma();
+                }
+                GraphBuildPhase::DmaWait => {
+                    if let Some((copy_sem, deadline)) = job.dma_wait {
+                        if !st.poll_copy_sem_with_deadline(copy_sem, deadline, "q4_graph_dma")? {
+                            if decide_fence_poll(
+                                cpu::now_nanos().saturating_sub(tick_t0),
+                                budget_ns,
+                            ) == FencePollDecision::YieldPending
+                            {
+                                return Ok(None);
+                            }
+                            core::hint::spin_loop();
+                            continue;
+                        }
+                        job.dma_wait = None;
+                    }
+                    let cg = &mut self.graphs[job.slot];
+                    cg.btok = job.b_tok;
+                    cg.commit = job.commit;
+                    cg.head = job.head;
+                    cg.qmd_prof = job.qmd_prof;
+                    cg.last_use = job.tick;
+                    cg.handoffs = core::mem::take(&mut job.handoffs);
+                    cg.tail_first_add = job.tail_first_add;
+                    cg.tail_first_skip = job.tail_first_skip;
+                    cg.tail_last_slot = job.tail_last_slot;
+                    cg.ple_hpos_off = job.ple_hpos_off;
+                    cg.qsa_patches = core::mem::take(&mut job.qsa_patches);
+                    cg.qsa_sparse_armed = false;
+                    cg.qsa_sk_armed = false;
+                    cg.prof_names = job.cb_cp.take().map_or_else(Vec::new, |cp| cp.names);
+                    cg.moe_names = core::mem::take(&mut job.moe_names);
+                    self.prof.rebuilds += 1;
+                    job.state.finish_dma();
+                    return Ok(Some(job.slot));
+                }
+                GraphBuildPhase::Done => return Ok(Some(job.slot)),
             }
         }
     }
@@ -142,15 +369,18 @@ impl NvGpuQwen4 {
         self.qmd_prof_tokens += b_tok as u64;
     }
 
-    pub(super) fn rebuild_graph_slot(
-        &mut self,
-        st: &mut ComputeState,
-        slot: usize,
-        b_tok: usize,
-        commit: bool,
-        head: HeadMode,
-        qmd_prof: bool,
-    ) -> Result<(), String> {
+    fn emit_graph_slice(
+        &self,
+        job: &mut GraphBuildJob,
+        layer_lo: usize,
+        layer_hi: usize,
+        emit_tail: bool,
+    ) -> Result<usize, String> {
+        let slot = job.slot;
+        let b_tok = job.b_tok;
+        let commit = job.commit;
+        let head = job.head;
+        let qmd_prof = job.qmd_prof;
         let bt = b_tok as u32;
         let cm_u: u32 = if commit { bt } else { 0 };
         let dim = self.embed_dim as u32;
@@ -168,13 +398,15 @@ impl NvGpuQwen4 {
         let sem_va = self.sem_va;
         let dense_q4 = self.dense_q4;
         let gv = self.graphs[slot].vram_va;
-        let gsys = self.graphs[slot].sys.clone();
-        let msys = self.graphs[slot].moe_sys.clone();
+        let gsys = &self.graphs[slot].sys;
+        let msys = &self.graphs[slot].moe_sys;
         let ts_va = if qmd_prof { self.ts_sys.gpu_va() } else { 0 };
 
-        let prof_names_buf = core::mem::take(&mut self.graphs[slot].prof_names);
-        let mut cb =
-            ChainBuilder::with_prof_reusing(gv, &gsys, self.graph_cap, ts_va, 0, prof_names_buf);
+        let cp = job
+            .cb_cp
+            .take()
+            .expect("q4 graph build chain checkpoint missing");
+        let mut cb = ChainBuilder::from_checkpoint(gv, gsys, self.graph_cap, ts_va, 0, cp);
 
         let push_quant = |cb: &mut ChainBuilder<'_>, src: u64, dsum: u64, nblk: u32| -> usize {
             let mut p = [0u8; 36];
@@ -375,37 +607,17 @@ impl NvGpuQwen4 {
                 )
             };
 
-        let init_slot = {
-            let mut p = [0u8; 24];
-            wr64(&mut p, 0, a.emb_sys_va);
-            wr64(&mut p, 8, a.res_hc);
-            wr32(&mut p, 16, dim);
-            wr32(&mut p, 20, bt);
-            cb.push(
-                &qkb::K_Q4_INIT_HC_B,
-                q4k.init_hc_b,
-                (bt * dim).div_ceil(128),
-                128,
-                &p,
-            )
-        };
-        let mut seg_first_add = init_slot;
-        let mut seg_first_skip = init_slot;
+        let seg_first_add = &mut job.seg_first_add;
+        let seg_first_skip = &mut job.seg_first_skip;
+        let handoffs = &mut job.handoffs;
+        let qsa_patches = &mut job.qsa_patches;
+        let moe_names = &mut job.moe_names;
+        let ple_hpos_off = &mut job.ple_hpos_off;
+        let last_combine_slot = &mut job.last_combine_slot;
+        let prev_fused_add = &mut job.prev_fused_add;
 
-        let mut handoffs = core::mem::take(&mut self.graphs[slot].handoffs);
-        handoffs.clear();
-        let mut qsa_patches = core::mem::take(&mut self.graphs[slot].qsa_patches);
-        qsa_patches.clear();
-        let mut moe_names = core::mem::take(&mut self.graphs[slot].moe_names);
-        moe_names.clear();
-        if qmd_prof {
-            moe_names.resize(self.n_layers * 4, "");
-        }
-        let mut ple_hpos_off = None;
-        let mut last_combine_slot = 0usize;
-        let mut prev_fused_add: Option<usize> = None;
-
-        for (il, lg) in self.lgpus.iter().enumerate() {
+        for il in layer_lo..layer_hi {
+            let lg = &self.lgpus[il];
             if let Some(ple) = &lg.ple {
                 push_quant(
                     &mut cb,
@@ -435,7 +647,7 @@ impl NvGpuQwen4 {
                 wr32(&mut pp, 84, cm_u);
                 wrf32(&mut pp, 88, eps);
                 let ps = cb.push(&qkb::K_Q4_PLE_GATE_CONV_ADD_B, q4k.ple_conv_b, 4, 256, &pp);
-                ple_hpos_off = Some(cb.param_off(ps, 72));
+                *ple_hpos_off = Some(cb.param_off(ps, 72));
             }
 
             // Attention / DeltaNet HC mix (+ zero-copy DFlash2 attn_mix.cur tap capture!)
@@ -909,8 +1121,8 @@ impl NvGpuQwen4 {
                 g_cta,
                 u_cta,
                 d_cta,
-                pre_first_add: seg_first_add,
-                pre_first_skip: seg_first_skip,
+                pre_first_add: *seg_first_add,
+                pre_first_skip: *seg_first_skip,
                 pre_last,
                 shexp_first,
                 shexp_last_nocache: shexp_last,
@@ -928,7 +1140,7 @@ impl NvGpuQwen4 {
                 _ => None,
             };
             if let Some((w_norm, need_dsum, tok0)) = next_fuse {
-                seg_first_add = push_combine_nq(
+                *seg_first_add = push_combine_nq(
                     &mut cb,
                     a.block_out,
                     a.moe_out_sys_va,
@@ -938,7 +1150,7 @@ impl NvGpuQwen4 {
                     need_dsum,
                     tok0,
                 );
-                last_combine_slot = push_combine_nq(
+                *last_combine_slot = push_combine_nq(
                     &mut cb,
                     a.block_out,
                     0,
@@ -948,30 +1160,37 @@ impl NvGpuQwen4 {
                     need_dsum,
                     tok0,
                 );
-                seg_first_skip = last_combine_slot;
-                prev_fused_add = Some(seg_first_add);
+                *seg_first_skip = *last_combine_slot;
+                *prev_fused_add = Some(*seg_first_add);
             } else {
                 let mut ad = [0u8; 20];
                 wr64(&mut ad, 0, a.block_out);
                 wr64(&mut ad, 8, a.moe_out_sys_va);
                 wr32(&mut ad, 16, bt * dim);
-                seg_first_add = cb.push(
+                *seg_first_add = cb.push(
                     &qk2::K_Q4_F32_ADD_B,
                     q4k.f32_add_b,
                     (bt * dim).div_ceil(128),
                     128,
                     &ad,
                 );
-                last_combine_slot = push_combine(&mut cb, a.block_out, a.shexp_out, a.shexp_scalar);
-                seg_first_skip = last_combine_slot;
+                *last_combine_slot =
+                    push_combine(&mut cb, a.block_out, a.shexp_out, a.shexp_scalar);
+                *seg_first_skip = *last_combine_slot;
             }
         }
 
+        if !emit_tail {
+            cb.check_err()?;
+            job.cb_cp = Some(cb.into_checkpoint());
+            return Ok(0);
+        }
+
         // Tail: optional output_hc + 248,320-row lm_head + batched argmax.
-        let tail_first_add = seg_first_add;
-        let tail_first_skip = seg_first_skip;
+        let tail_first_add = *seg_first_add;
+        let tail_first_skip = *seg_first_skip;
         let tail_last_slot = match head {
-            HeadMode::None => last_combine_slot,
+            HeadMode::None => *last_combine_slot,
             HeadMode::Last | HeadMode::All => {
                 let (b_head, res_off) = if head == HeadMode::Last {
                     (1u32, ((b_tok - 1) * self.hc_dim * 4) as u64)
@@ -1069,26 +1288,10 @@ impl NvGpuQwen4 {
         })?;
 
         let gbytes = cb.count * SLOT_STRIDE;
-        gsys.flush(0, gbytes);
-        msys.flush(0, self.n_layers * 4 * SLOT_STRIDE);
-        st.dma_copy_sync(gv, gsys.gpu_va(), gbytes)?;
-
-        let cg = &mut self.graphs[slot];
-        cg.btok = b_tok;
-        cg.commit = commit;
-        cg.head = head;
-        cg.qmd_prof = qmd_prof;
-        cg.handoffs = handoffs;
-        cg.tail_first_add = tail_first_add;
-        cg.tail_first_skip = tail_first_skip;
-        cg.tail_last_slot = tail_last_slot;
-        cg.ple_hpos_off = ple_hpos_off;
-        cg.qsa_patches = qsa_patches;
-        cg.qsa_sparse_armed = false;
-        cg.qsa_sk_armed = false;
-        cg.prof_names = cb.names;
-        cg.moe_names = moe_names;
-        self.prof.rebuilds += 1;
-        Ok(())
+        job.tail_first_add = tail_first_add;
+        job.tail_first_skip = tail_first_skip;
+        job.tail_last_slot = tail_last_slot;
+        job.cb_cp = Some(cb.into_checkpoint());
+        Ok(gbytes)
     }
 }

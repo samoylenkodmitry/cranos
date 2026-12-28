@@ -16,6 +16,7 @@ use cranos_runtime::kernel_fs_xhci_wgpu_dflash_pass2_hotpath::{
     DFLASH_MAX_LAYERS, DFLASH_TARGET_TAPS, DflashOffsetList, DflashPatchBatch,
     dflash2_pick_drafter_index, dflash2_validate_target_layers,
 };
+use cranos_runtime::vram_layout::{FencePollDecision, decide_fence_poll};
 
 use crate::cpu;
 use crate::ext4;
@@ -782,6 +783,65 @@ pub(crate) struct NvGpuDFlash2 {
     pub(crate) draft_calls: u64,
 }
 
+pub(crate) struct DFlash2InjectJob {
+    iv: u64,
+    sem_abs_off: usize,
+    target: u32,
+    pos0: usize,
+    n_tok: usize,
+    t0: u64,
+    stage: DFlash2FenceStage,
+}
+
+pub(crate) struct DFlash2DraftJob {
+    dv: u64,
+    sem_abs_off: usize,
+    target: u32,
+    anchor_tok: u32,
+    n_draft: usize,
+    p_min: f32,
+    t0: u64,
+    stage: DFlash2FenceStage,
+}
+
+#[derive(Clone, Copy)]
+enum DFlash2FenceStage {
+    WaitDma { copy_sem: u32, deadline: u64 },
+    WaitCompute { deadline: u64 },
+    Done,
+}
+
+pub(crate) type DrainingFence = (u32, u64, &'static str);
+pub(crate) type DrainingFences = (Option<DrainingFence>, Option<DrainingFence>);
+
+impl DFlash2InjectJob {
+    pub(crate) fn draining_fences(&self) -> DrainingFences {
+        match self.stage {
+            DFlash2FenceStage::WaitDma { copy_sem, deadline } => {
+                (None, Some((copy_sem, deadline, "df2_inject_dma")))
+            }
+            DFlash2FenceStage::WaitCompute { deadline } => {
+                (Some((self.target, deadline, "df2_inject")), None)
+            }
+            DFlash2FenceStage::Done => (None, None),
+        }
+    }
+}
+
+impl DFlash2DraftJob {
+    pub(crate) fn draining_fences(&self) -> DrainingFences {
+        match self.stage {
+            DFlash2FenceStage::WaitDma { copy_sem, deadline } => {
+                (None, Some((copy_sem, deadline, "df2_draft_dma")))
+            }
+            DFlash2FenceStage::WaitCompute { deadline } => {
+                (Some((self.target, deadline, "df2_draft")), None)
+            }
+            DFlash2FenceStage::Done => (None, None),
+        }
+    }
+}
+
 impl NvGpuDFlash2 {
     pub(crate) fn kv_slab_range(&self) -> (u64, usize) {
         (self.kv_slab_va, self.kv_slab_bytes)
@@ -889,15 +949,15 @@ impl NvGpuDFlash2 {
         );
     }
 
-    pub(crate) fn inject(
+    pub(crate) fn begin_inject(
         &mut self,
         st: &mut ComputeState,
         tap_va: u64,
         pos0: usize,
         n_tok: usize,
-    ) -> Result<(), String> {
+    ) -> Result<Option<DFlash2InjectJob>, String> {
         if n_tok == 0 || n_tok > MAX_BLOCK {
-            return Ok(());
+            return Ok(None);
         }
         let t0 = cpu::now_nanos();
         if pos0 != self.kv_next_pos {
@@ -906,11 +966,11 @@ impl NvGpuDFlash2 {
         let bt = n_tok as u32;
         let dim = self.embed_dim as u32;
         let enc = self.enc_dim as u32;
-        let (sva, target) = st.next_compute_sem();
+        let (sva, target) = st.peek_next_compute_sem();
         let slot_idx = n_tok - 1;
         let inj_off = slot_idx * self.inj_cap * SLOT_STRIDE;
         let iv = self.graph_vram_va + inj_off as u64;
-        if !self.inj_cache[slot_idx].built {
+        let (sem_abs_off, copy_sem) = if !self.inj_cache[slot_idx].built {
             let inj_sys = self.graph_sys.slice(inj_off, self.inj_cap * SLOT_STRIDE);
             let mut pos_abs_offs = DflashOffsetList::new();
             let mut cb = ChainBuilder::new(iv, &inj_sys, self.inj_cap);
@@ -962,12 +1022,14 @@ impl NvGpuDFlash2 {
             })?;
             let gbytes = cb.count * SLOT_STRIDE;
             inj_sys.flush(0, gbytes);
-            st.dma_copy_sync(iv, inj_sys.gpu_va(), gbytes)?;
+            let copy_sem = st.dma_copy_batch_async(&[(iv, inj_sys.gpu_va(), gbytes)])?;
+            let sem_abs_off = inj_off + last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
             let ent = &mut self.inj_cache[slot_idx];
-            ent.sem_abs_off = inj_off + last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
+            ent.sem_abs_off = sem_abs_off;
             ent.tap_abs_off = tap_abs_off;
             ent.pos_abs_offs = pos_abs_offs;
             ent.built = true;
+            (sem_abs_off, copy_sem)
         } else {
             let ent = &self.inj_cache[slot_idx];
             let gsys = &self.graph_sys;
@@ -996,18 +1058,103 @@ impl NvGpuDFlash2 {
                 gsys.flush(0, 4);
             }
             let _ = pc.push(gv + ent.sem_abs_off as u64, sv + ent.sem_abs_off as u64, 4);
-            st.dma_copy_batch_sync(pc.as_slice())?;
-        }
-        st.submit_qmd_chain_sync(iv, target, 4000, "df2_inject")?;
+            let copy_sem = st.dma_copy_batch_async(pc.as_slice())?;
+            (ent.sem_abs_off, copy_sem)
+        };
+        let deadline = cpu::now_nanos().saturating_add(4_000_000_000);
+        Ok(Some(DFlash2InjectJob {
+            iv,
+            sem_abs_off,
+            target,
+            pos0,
+            n_tok,
+            t0,
+            stage: DFlash2FenceStage::WaitDma { copy_sem, deadline },
+        }))
+    }
 
-        self.kv_len = (self.kv_len + n_tok).min(self.win_cap);
-        self.kv_next_pos = pos0 + n_tok;
-        self.inject_ns += cpu::now_nanos().saturating_sub(t0);
+    pub(crate) fn step_inject(
+        &mut self,
+        st: &mut ComputeState,
+        job: &mut DFlash2InjectJob,
+        tick_t0: u64,
+        budget_ns: u64,
+    ) -> Result<bool, String> {
+        loop {
+            match job.stage {
+                DFlash2FenceStage::WaitDma { copy_sem, deadline } => {
+                    if !st.poll_copy_sem_with_deadline(copy_sem, deadline, "df2_inject_dma")? {
+                        if decide_fence_poll(cpu::now_nanos().saturating_sub(tick_t0), budget_ns)
+                            == FencePollDecision::YieldPending
+                        {
+                            return Ok(false);
+                        }
+                        core::hint::spin_loop();
+                        continue;
+                    }
+                    let (_, expected) = st.peek_next_compute_sem();
+                    if expected != job.target {
+                        let off = job.sem_abs_off;
+                        self.graph_sys.write_u32(off, expected)?;
+                        self.graph_sys.flush(off, 4);
+                        let copy_sem = st.dma_copy_batch_async(&[(
+                            self.graph_vram_va + off as u64,
+                            self.graph_sys.gpu_va() + off as u64,
+                            4,
+                        )])?;
+                        job.target = expected;
+                        job.stage = DFlash2FenceStage::WaitDma {
+                            copy_sem,
+                            deadline: cpu::now_nanos().saturating_add(4_000_000_000),
+                        };
+                        continue;
+                    }
+                    let (_, committed) = st.next_compute_sem();
+                    debug_assert_eq!(committed, job.target);
+                    st.submit_qmd_chain_checked(job.iv, job.target, "df2_inject")?;
+                    job.stage = DFlash2FenceStage::WaitCompute {
+                        deadline: cpu::now_nanos().saturating_add(4_000_000_000),
+                    };
+                }
+                DFlash2FenceStage::WaitCompute { deadline } => {
+                    if !st.poll_compute_sem(job.target, deadline, "df2_inject")? {
+                        if decide_fence_poll(cpu::now_nanos().saturating_sub(tick_t0), budget_ns)
+                            == FencePollDecision::YieldPending
+                        {
+                            return Ok(false);
+                        }
+                        core::hint::spin_loop();
+                        continue;
+                    }
+                    self.kv_len = (self.kv_len + job.n_tok).min(self.win_cap);
+                    self.kv_next_pos = job.pos0 + job.n_tok;
+                    self.inject_ns += cpu::now_nanos().saturating_sub(job.t0);
+                    job.stage = DFlash2FenceStage::Done;
+                    return Ok(true);
+                }
+                DFlash2FenceStage::Done => return Ok(true),
+            }
+        }
+    }
+
+    #[expect(dead_code)]
+    pub(crate) fn inject(
+        &mut self,
+        st: &mut ComputeState,
+        tap_va: u64,
+        pos0: usize,
+        n_tok: usize,
+    ) -> Result<(), String> {
+        let Some(mut job) = self.begin_inject(st, tap_va, pos0, n_tok)? else {
+            return Ok(());
+        };
+        let t0 = cpu::now_nanos();
+        while !self.step_inject(st, &mut job, t0, u64::MAX)? {}
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draft(
+    pub(crate) fn begin_draft(
         &mut self,
         st: &mut ComputeState,
         target: &Qwen4ExpModel<'_>,
@@ -1015,12 +1162,10 @@ impl NvGpuDFlash2 {
         pos0: usize,
         n_draft: usize,
         p_min: f32,
-        out_tokens: &mut Vec<u32>,
-    ) -> Result<(), String> {
-        out_tokens.clear();
+    ) -> Result<Option<DFlash2DraftJob>, String> {
         let n_draft = n_draft.min(self.max_draft);
         if n_draft == 0 || pos0 != self.kv_next_pos {
-            return Ok(());
+            return Ok(None);
         }
         let t0 = cpu::now_nanos();
         let bs = n_draft + 1;
@@ -1041,12 +1186,12 @@ impl NvGpuDFlash2 {
         let win_len = self.kv_len.min(self.win_cap);
         let win_start = (self.kv_next_pos.saturating_sub(win_len)) % self.win_cap;
 
-        let (sva, sem_t) = st.next_compute_sem();
+        let (sva, sem_t) = st.peek_next_compute_sem();
         let slot_idx = n_draft - 1;
         let dft_base = MAX_BLOCK * self.inj_cap + slot_idx * self.dft_cap;
         let dft_off = dft_base * SLOT_STRIDE;
         let dv = self.graph_vram_va + dft_off as u64;
-        if !self.dft_cache[slot_idx].built {
+        let (sem_abs_off, copy_sem) = if !self.dft_cache[slot_idx].built {
             let dft_sys = self.graph_sys.slice(dft_off, self.dft_cap * SLOT_STRIDE);
             let mut pos_abs_offs = DflashOffsetList::new();
             let mut win_abs_offs = DflashOffsetList::new();
@@ -1229,15 +1374,17 @@ impl NvGpuDFlash2 {
             })?;
             let gbytes = cb.count * SLOT_STRIDE;
             dft_sys.flush(0, gbytes);
-            st.dma_copy_batch_sync(&[
+            let copy_sem = st.dma_copy_batch_async(&[
                 (self.hid_a, self.emb_sys.gpu_va(), emb_bytes),
                 (dv, dft_sys.gpu_va(), gbytes),
             ])?;
+            let sem_abs_off = dft_off + last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
             let ent = &mut self.dft_cache[slot_idx];
-            ent.sem_abs_off = dft_off + last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
+            ent.sem_abs_off = sem_abs_off;
             ent.pos_abs_offs = pos_abs_offs;
             ent.win_abs_offs = win_abs_offs;
             ent.built = true;
+            (sem_abs_off, copy_sem)
         } else {
             let ent = &self.dft_cache[slot_idx];
             let gsys = &self.graph_sys;
@@ -1272,31 +1419,127 @@ impl NvGpuDFlash2 {
                 gsys.flush(0, 4);
             }
             let _ = pc.push(gv + ent.sem_abs_off as u64, sv + ent.sem_abs_off as u64, 4);
-            st.dma_copy_batch_sync(pc.as_slice())?;
-        }
-        st.submit_qmd_chain_sync(dv, sem_t, 4000, "df2_draft")?;
-
-        let nc = n_draft * self.top_k;
-        let ng = n_draft * self.rank;
-        let ids_bytes = unsafe {
-            core::slice::from_raw_parts_mut(self.cand_ids_host.as_mut_ptr() as *mut u8, nc * 4)
+            let copy_sem = st.dma_copy_batch_async(pc.as_slice())?;
+            (ent.sem_abs_off, copy_sem)
         };
-        self.cand_ids_sys.read_bytes(0, ids_bytes)?;
-        self.cand_vals_sys
-            .read_f32_slice(0, &mut self.cand_vals_host[..nc])?;
-        self.gates_sys
-            .read_f32_slice(0, &mut self.gates_host[..ng])?;
-        self.model.select_greedy_draft(
+        let deadline = cpu::now_nanos().saturating_add(4_000_000_000);
+        Ok(Some(DFlash2DraftJob {
+            dv,
+            sem_abs_off,
+            target: sem_t,
             anchor_tok,
             n_draft,
-            &self.cand_ids_host[..nc],
-            &self.cand_vals_host[..nc],
-            &self.gates_host[..ng],
             p_min,
-            out_tokens,
-        );
-        self.draft_ns += cpu::now_nanos().saturating_sub(t0);
-        self.draft_calls += 1;
+            t0,
+            stage: DFlash2FenceStage::WaitDma { copy_sem, deadline },
+        }))
+    }
+
+    pub(crate) fn step_draft(
+        &mut self,
+        st: &mut ComputeState,
+        job: &mut DFlash2DraftJob,
+        tick_t0: u64,
+        budget_ns: u64,
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<bool, String> {
+        loop {
+            match job.stage {
+                DFlash2FenceStage::WaitDma { copy_sem, deadline } => {
+                    if !st.poll_copy_sem_with_deadline(copy_sem, deadline, "df2_draft_dma")? {
+                        if decide_fence_poll(cpu::now_nanos().saturating_sub(tick_t0), budget_ns)
+                            == FencePollDecision::YieldPending
+                        {
+                            return Ok(false);
+                        }
+                        core::hint::spin_loop();
+                        continue;
+                    }
+                    let (_, expected) = st.peek_next_compute_sem();
+                    if expected != job.target {
+                        let off = job.sem_abs_off;
+                        self.graph_sys.write_u32(off, expected)?;
+                        self.graph_sys.flush(off, 4);
+                        let copy_sem = st.dma_copy_batch_async(&[(
+                            self.graph_vram_va + off as u64,
+                            self.graph_sys.gpu_va() + off as u64,
+                            4,
+                        )])?;
+                        job.target = expected;
+                        job.stage = DFlash2FenceStage::WaitDma {
+                            copy_sem,
+                            deadline: cpu::now_nanos().saturating_add(4_000_000_000),
+                        };
+                        continue;
+                    }
+                    let (_, committed) = st.next_compute_sem();
+                    debug_assert_eq!(committed, job.target);
+                    st.submit_qmd_chain_checked(job.dv, job.target, "df2_draft")?;
+                    job.stage = DFlash2FenceStage::WaitCompute {
+                        deadline: cpu::now_nanos().saturating_add(4_000_000_000),
+                    };
+                }
+                DFlash2FenceStage::WaitCompute { deadline } => {
+                    if !st.poll_compute_sem(job.target, deadline, "df2_draft")? {
+                        if decide_fence_poll(cpu::now_nanos().saturating_sub(tick_t0), budget_ns)
+                            == FencePollDecision::YieldPending
+                        {
+                            return Ok(false);
+                        }
+                        core::hint::spin_loop();
+                        continue;
+                    }
+                    out_tokens.clear();
+                    let nc = job.n_draft * self.top_k;
+                    let ng = job.n_draft * self.rank;
+                    let ids_bytes = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            self.cand_ids_host.as_mut_ptr() as *mut u8,
+                            nc * 4,
+                        )
+                    };
+                    self.cand_ids_sys.read_bytes(0, ids_bytes)?;
+                    self.cand_vals_sys
+                        .read_f32_slice(0, &mut self.cand_vals_host[..nc])?;
+                    self.gates_sys
+                        .read_f32_slice(0, &mut self.gates_host[..ng])?;
+                    self.model.select_greedy_draft(
+                        job.anchor_tok,
+                        job.n_draft,
+                        &self.cand_ids_host[..nc],
+                        &self.cand_vals_host[..nc],
+                        &self.gates_host[..ng],
+                        job.p_min,
+                        out_tokens,
+                    );
+                    self.draft_ns += cpu::now_nanos().saturating_sub(job.t0);
+                    self.draft_calls += 1;
+                    job.stage = DFlash2FenceStage::Done;
+                    return Ok(true);
+                }
+                DFlash2FenceStage::Done => return Ok(true),
+            }
+        }
+    }
+
+    #[expect(dead_code)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft(
+        &mut self,
+        st: &mut ComputeState,
+        target: &Qwen4ExpModel<'_>,
+        anchor_tok: u32,
+        pos0: usize,
+        n_draft: usize,
+        p_min: f32,
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        out_tokens.clear();
+        let Some(mut job) = self.begin_draft(st, target, anchor_tok, pos0, n_draft, p_min)? else {
+            return Ok(());
+        };
+        let t0 = cpu::now_nanos();
+        while !self.step_draft(st, &mut job, t0, u64::MAX, out_tokens)? {}
         Ok(())
     }
 }

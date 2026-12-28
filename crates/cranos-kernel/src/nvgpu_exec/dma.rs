@@ -105,15 +105,6 @@ impl ComputeState {
         Ok(target)
     }
 
-    /// Submits a batch of small `(dst_va, src_va, len)` copies with one trailing semaphore wait.
-    pub fn dma_copy_batch_sync(&mut self, copies: &[(u64, u64, usize)]) -> Result<(), String> {
-        if copies.is_empty() {
-            return Ok(());
-        }
-        let target = self.dma_copy_batch_async(copies)?;
-        self.wait_copy_sem(target, 4000, "dma_batch")
-    }
-
     /// Non-blocking check whether all submitted Copy Engine transfers have finished.
     #[inline]
     pub fn is_copy_idle(&mut self) -> bool {
@@ -486,6 +477,30 @@ impl ComputeState {
                 cur.wrapping_sub(target) < 0x8000_0000
             }
             ComputeBackend::Shared(s) => s.poll_copy_sem(target),
+        }
+    }
+
+    /// Non-blocking single poll of an async copy-engine semaphore against `deadline`.
+    pub fn poll_copy_sem_with_deadline(
+        &mut self,
+        target: u32,
+        deadline: u64,
+        label: &str,
+    ) -> Result<bool, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                fence(Ordering::Acquire);
+                let cur = unsafe { read_volatile(n.copy_ch.sem_sys_pa as *const u32) };
+                if cur.wrapping_sub(target) < 0x8000_0000 {
+                    return Ok(true);
+                }
+                if crate::cpu::now_nanos() < deadline {
+                    return Ok(false);
+                }
+                n.copy_ch.wait_sem(n.bar0, target, 0, label)?;
+                Ok(true)
+            }
+            ComputeBackend::Shared(s) => s.poll_copy_sem_with_deadline(target, deadline, label),
         }
     }
 

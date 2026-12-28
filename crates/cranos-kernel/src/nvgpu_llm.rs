@@ -642,7 +642,7 @@ impl DenseUploadJob {
                             pool_bytes_per_group: 0,
                             layer_align_overhead_bytes: (self.n_layers as u64) * 2 * 256,
                             requested_max_seq: c.max_seq_len,
-                            min_seq: c.max_seq_len.min(256).max(1),
+                            min_seq: c.max_seq_len.clamp(1, 256),
                             align_tokens: if c.max_seq_len >= 64 { 64 } else { 1 },
                         });
                         let kv_plan = match kv_plan {
@@ -1429,7 +1429,7 @@ pub fn begin_token(token: u32, pos: usize, output: Output) -> Result<(), String>
 
     let t0 = cpu::now_nanos();
     nvgpu_exec::with_compute(|st| {
-        let (sem_va, target) = st.next_model_sem();
+        let (sem_va, target) = st.peek_next_model_sem();
         let down_off = llm.last_layer_down_slot * SLOT_STRIDE;
         let argmax_off = llm.argmax_slot * SLOT_STRIDE;
         let out_norm_va = llm.graph_vram_va + (llm.output_norm_slot * SLOT_STRIDE) as u64;
@@ -1484,13 +1484,31 @@ pub fn begin_token(token: u32, pos: usize, output: Output) -> Result<(), String>
                 llm.graph_sys.flush((src_va - sys_base) as usize, len);
             }
         }
-        st.dma_copy_batch_sync(&llm.patch_copies)?;
+        let copy_sem = st.dma_copy_batch_async(&llm.patch_copies)?;
         llm.tail_with_logits = patch_plan.next_tail_with_logits;
         llm.down_release_armed = patch_plan.next_down_release_armed;
-        llm.forward
-            .submit(target, t0, cpu::now_nanos(), output, |deadline| {
-                st.submit_model_chain(llm.graph_vram_va, target, deadline, "llm_token")
-            })
+        // Brief 250 us fast-path spin launches compute in the same desktop pass when the copy
+        // engine is warm; if the card is waking or busy with Venus frames, yield immediately.
+        let now_after_dma = cpu::now_nanos();
+        let dma_deadline = now_after_dma.saturating_add(4_000_000_000);
+        let fast_spin_until = now_after_dma.saturating_add(250_000);
+        loop {
+            if st.poll_copy_sem_with_deadline(copy_sem, dma_deadline, "llm_patch_dma")? {
+                let (_, committed) = st.next_model_sem();
+                debug_assert_eq!(committed, target);
+                return llm
+                    .forward
+                    .submit(committed, t0, cpu::now_nanos(), output, |deadline| {
+                        st.submit_model_chain(llm.graph_vram_va, committed, deadline, "llm_token")
+                    });
+            }
+            if cpu::now_nanos() >= fast_spin_until {
+                llm.forward
+                    .submit_dma(copy_sem, target, t0, now_after_dma, output);
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
     })
 }
 
@@ -1510,7 +1528,20 @@ pub fn poll_token(logits: &mut [f32]) -> Result<Poll<Option<u32>>, String> {
     let llm = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_LLM)).as_deref_mut() }
         .filter(|llm| llm.forward.pending())
         .ok_or_else(|| String::from("no dense GPU token in flight"))?;
-    let done = llm.forward.poll(
+    let done = llm.forward.poll_with_dma(
+        cpu::now_nanos(),
+        |copy_sem, deadline| {
+            nvgpu_exec::with_compute(|st| {
+                st.poll_copy_sem_with_deadline(copy_sem, deadline, "llm_patch_dma")
+            })
+        },
+        |target, deadline| {
+            nvgpu_exec::with_compute(|st| {
+                let (_, committed) = st.next_model_sem();
+                debug_assert_eq!(committed, target);
+                st.submit_model_chain(llm.graph_vram_va, committed, deadline, "llm_token")
+            })
+        },
         |target, deadline| {
             nvgpu_exec::with_compute(|st| st.poll_model_sem(target, deadline, "llm_token"))
         },

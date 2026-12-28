@@ -59,6 +59,9 @@ pub const IDLE_COMPOSITOR_DEADLINE_US: u64 = 32_000;
 /// Conservative cold-start per-token estimate used before the first measured GPU chunk arrives
 /// (`4,000 us` = 4 ms/token -> 2 tokens inside an 8 ms active-compositor deadline).
 pub const DEFAULT_COLD_TOKEN_US: u64 = 4_000;
+/// Maximum tokens dispatched on the very first unmeasured hybrid MoE prefill chunk before live
+/// per-token timing is measured, preventing cold-cache CPU MoE stalls on Core 0.
+pub const COLD_HYBRID_FIRST_CHUNK_MAX_TOKENS: usize = 2;
 
 /// Explicit expert-cache VRAM limit (`MaxMib(0)` evicts all slots rather than meaning unlimited).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1002,6 +1005,215 @@ pub fn plan_prefill_chunk_tokens(
         estimated_chunk_us: (fit as u64).saturating_mul(token_us),
         clamped_for_compositor: fit < max_batch_tokens,
         yield_after_chunk: true,
+    }
+}
+
+/// Plans bounded prefill chunk size while conservatively capping the very first unmeasured chunk
+/// of a hybrid GPU+CPU MoE model (`<= COLD_HYBRID_FIRST_CHUNK_MAX_TOKENS`) so cold expert cache
+/// misses cannot spike Core 0 `/desktop/pause` before the first live timing sample is recorded.
+pub fn plan_first_prompt_chunk(
+    frame_deadline_us: u64,
+    measured_ms_per_token: f32,
+    max_batch_tokens: usize,
+    compositor_active: bool,
+    is_hybrid_moe: bool,
+) -> InferenceChunkBudget {
+    let mut plan = plan_prefill_chunk_tokens(
+        frame_deadline_us,
+        measured_ms_per_token,
+        max_batch_tokens,
+        compositor_active,
+    );
+    let cold_unmeasured = !(measured_ms_per_token.is_finite() && measured_ms_per_token > 0.0);
+    if is_hybrid_moe && cold_unmeasured && plan.chunk_tokens > COLD_HYBRID_FIRST_CHUNK_MAX_TOKENS {
+        let capped = COLD_HYBRID_FIRST_CHUNK_MAX_TOKENS.min(max_batch_tokens);
+        plan.chunk_tokens = capped;
+        plan.estimated_chunk_us = (capped as u64).saturating_mul(DEFAULT_COLD_TOKEN_US);
+        plan.clamped_for_compositor = capped < max_batch_tokens;
+        plan.yield_after_chunk = true;
+    }
+    plan
+}
+
+/// Decision for a cooperative GPU fence poll inside a Core 0 desktop pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FencePollDecision {
+    /// Remaining pass budget allows continuing to poll the fence inline (zero-yield steady state).
+    ContinueSpin,
+    /// Pass budget is exhausted; yield back to Core 0 immediately while the GPU executes async.
+    YieldPending,
+}
+
+/// Decides whether to continue polling an in-flight GPU fence inline within the current desktop
+/// pass or yield immediately back to Core 0 so UI rendering, input, audio, and Venus stay smooth.
+#[inline]
+pub const fn decide_fence_poll(tick_elapsed_ns: u64, step_budget_ns: u64) -> FencePollDecision {
+    if step_budget_ns == u64::MAX || tick_elapsed_ns < step_budget_ns {
+        FencePollDecision::ContinueSpin
+    } else {
+        FencePollDecision::YieldPending
+    }
+}
+
+/// Computes the remaining Core 0 step budget in nanoseconds after `tick_elapsed_ns`.
+#[inline]
+pub const fn remaining_step_budget_ns(tick_elapsed_ns: u64, step_budget_ns: u64) -> u64 {
+    if step_budget_ns == u64::MAX {
+        u64::MAX
+    } else {
+        step_budget_ns.saturating_sub(tick_elapsed_ns)
+    }
+}
+
+/// Phase of an incrementally built GPU QMD pipeline that yields Core 0 between layer slices
+/// and during asynchronous sysmem-to-VRAM DMA upload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphBuildPhase {
+    /// Emitting per-layer QMD segments `[next_layer..total_layers)`.
+    Layers {
+        /// Index of the next layer to emit into the QMD graph.
+        next_layer: usize,
+        /// Total number of transformer layers in the model.
+        total_layers: usize,
+    },
+    /// Emitting the output-head tail and launching the asynchronous VRAM DMA copy.
+    Tail,
+    /// Waiting cooperatively for the asynchronous sysmem-to-VRAM QMD DMA transfer to finish.
+    DmaWait,
+    /// QMD graph is built and resident in VRAM.
+    Done,
+}
+
+/// Pure, host-testable coordinator for frame-budgeted incremental GPU QMD graph builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumableGraphBuildState {
+    phase: GraphBuildPhase,
+    total_layers: usize,
+    last_layer_ns: u64,
+    yields: u32,
+}
+
+impl ResumableGraphBuildState {
+    /// Creates a new incremental graph build coordinator covering `total_layers` layers.
+    pub const fn new(total_layers: usize) -> Self {
+        let phase = if total_layers == 0 {
+            GraphBuildPhase::Tail
+        } else {
+            GraphBuildPhase::Layers {
+                next_layer: 0,
+                total_layers,
+            }
+        };
+        Self {
+            phase,
+            total_layers,
+            last_layer_ns: 0,
+            yields: 0,
+        }
+    }
+
+    /// Returns the current graph-build phase.
+    pub const fn phase(&self) -> GraphBuildPhase {
+        self.phase
+    }
+
+    /// Returns `true` once the graph is built and uploaded to VRAM.
+    pub const fn is_done(&self) -> bool {
+        matches!(self.phase, GraphBuildPhase::Done)
+    }
+
+    /// Returns how many times this graph build yielded back to Core 0 before completing.
+    pub const fn yields(&self) -> u32 {
+        self.yields
+    }
+
+    /// Chooses how many consecutive layers (`1..=remaining`) to emit within
+    /// `remaining_budget_ns`, starting conservatively at `<= 4` layers on cold start.
+    pub fn next_layer_chunk(&self, remaining_budget_ns: u64, max_chunk: usize) -> usize {
+        let GraphBuildPhase::Layers {
+            next_layer,
+            total_layers,
+        } = self.phase
+        else {
+            return 0;
+        };
+        let rem = total_layers.saturating_sub(next_layer);
+        if rem == 0 {
+            return 0;
+        }
+        let cap = max_chunk.max(1).min(rem);
+        if remaining_budget_ns == u64::MAX {
+            return cap;
+        }
+        if remaining_budget_ns == 0 {
+            return 1;
+        }
+        if self.last_layer_ns == 0 {
+            return cap.min(4);
+        }
+        (remaining_budget_ns / self.last_layer_ns.max(1)).clamp(1, cap as u64) as usize
+    }
+
+    /// Records completion of `count` emitted layers taking `chunk_elapsed_ns` total nanoseconds.
+    pub fn record_layers_done(&mut self, count: usize, chunk_elapsed_ns: u64) {
+        if let GraphBuildPhase::Layers {
+            next_layer,
+            total_layers,
+        } = self.phase
+        {
+            let advanced = count.min(total_layers.saturating_sub(next_layer));
+            if advanced > 0 {
+                let per_layer = (chunk_elapsed_ns / advanced as u64).max(1);
+                self.last_layer_ns = if self.last_layer_ns == 0 {
+                    per_layer
+                } else {
+                    (self
+                        .last_layer_ns
+                        .saturating_mul(3)
+                        .saturating_add(per_layer))
+                        / 4
+                };
+                let next = next_layer + advanced;
+                self.phase = if next >= total_layers {
+                    GraphBuildPhase::Tail
+                } else {
+                    GraphBuildPhase::Layers {
+                        next_layer: next,
+                        total_layers,
+                    }
+                };
+            }
+        }
+    }
+
+    /// Transitions from `Tail` to `DmaWait` after launching async sysmem-to-VRAM DMA.
+    pub fn finish_tail_submit_dma(&mut self) {
+        if matches!(self.phase, GraphBuildPhase::Tail) {
+            self.phase = GraphBuildPhase::DmaWait;
+        }
+    }
+
+    /// Transitions from `DmaWait` (or `Tail` when zero bytes) to `Done`.
+    pub fn finish_dma(&mut self) {
+        self.phase = GraphBuildPhase::Done;
+    }
+
+    /// Returns `true` when `tick_elapsed_ns` has reached `step_budget_ns` (or another layer would
+    /// exceed `step_budget_ns`) while still in progress, incrementing [`Self::yields`].
+    pub fn should_yield(&mut self, tick_elapsed_ns: u64, step_budget_ns: u64) -> bool {
+        if !self.is_done() && step_budget_ns != u64::MAX {
+            let projected = match self.phase {
+                GraphBuildPhase::Layers { .. } | GraphBuildPhase::Tail => {
+                    tick_elapsed_ns.saturating_add(self.last_layer_ns)
+                }
+                _ => tick_elapsed_ns,
+            };
+            if tick_elapsed_ns >= step_budget_ns || projected > step_budget_ns {
+                self.yields = self.yields.saturating_add(1);
+                return true;
+            }
+        }
+        false
     }
 }
 

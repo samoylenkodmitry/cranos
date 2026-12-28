@@ -1,6 +1,7 @@
 use cranos_runtime::expert_cache::{
-    CacheBucketState, CacheLookup, CacheSlotEntry, ExpertCacheDirectory, ExpertSlabBackend,
-    INVALID_CACHE_SLOT, MAX_CACHE_EXPERTS, MAX_CACHE_LAYERS, SHARED_CACHE_SLAB_BYTES,
+    CacheBucketState, CacheLookup, CacheSlotEntry, ExpertCacheDirectory, ExpertResizeAction,
+    ExpertSlabBackend, INVALID_CACHE_SLOT, MAX_CACHE_EXPERTS, MAX_CACHE_LAYERS,
+    SHARED_CACHE_SLAB_BYTES,
 };
 use cranos_runtime::model_arena_reclaim::{
     CARD_VA_BASE, CARD_WINDOW_VA_BASE, SharedVaKind, SharedVaPartitionTracker,
@@ -300,4 +301,175 @@ fn multi_bucket_shrink_regrowth_and_failures_preserve_all_slot_invariants() {
     assert_eq!(held_slots, slots1);
     assert_eq!(alloc.live_slabs.len(), slabs_before_fail);
     dir.verify_invariants().expect("after failed drain shrink");
+}
+
+fn drive_stepped_resize(
+    dir: &mut ExpertCacheDirectory,
+    alloc: &mut MockSlabAlloc,
+    limit: CacheLimit,
+) -> ((usize, u64), usize) {
+    let mut plan = dir.begin_resize(limit);
+    let mut rpcs = 0usize;
+    loop {
+        match dir.next_resize_action(&mut plan) {
+            ExpertResizeAction::DrainGpu => {
+                rpcs += 1;
+                let ok = !alloc.fail_drain;
+                dir.finish_resize_drain(&mut plan, ok);
+            }
+            ExpertResizeAction::GiveSlab { bucket, card_id } => {
+                rpcs += 1;
+                let ok = alloc.give(card_id);
+                dir.finish_resize_give(&mut plan, bucket, ok);
+            }
+            ExpertResizeAction::AllocSlab {
+                bucket,
+                slab_bytes,
+                chunk_slots,
+            } => {
+                rpcs += 1;
+                let res = alloc.alloc(slab_bytes);
+                dir.finish_resize_alloc(&mut plan, bucket, chunk_slots, res);
+            }
+            ExpertResizeAction::Done => {
+                assert!(plan.is_done());
+                return (dir.active_totals(), rpcs);
+            }
+        }
+    }
+}
+
+#[test]
+fn stepped_resize_matches_sync_reclaim_across_shrink_regrow_and_failures() {
+    let specs = vec![
+        (1_133_568usize, (4..36).collect::<Vec<_>>()),
+        (1_867_776usize, vec![0, 1, 2, 3, 36, 37, 38, 39]),
+    ];
+    let total_vram_mib = 8192;
+    let base_vram_mib = 3059;
+
+    let mut alloc_sync = MockSlabAlloc::new();
+    let mut dir_sync =
+        build_prewarmed_directory(&mut alloc_sync, &specs, total_vram_mib, base_vram_mib, 0);
+    let mut alloc_step = MockSlabAlloc::new();
+    let mut dir_step =
+        build_prewarmed_directory(&mut alloc_step, &specs, total_vram_mib, base_vram_mib, 0);
+
+    let limits = [
+        CacheLimit::MaxMib(shared_cache_limit_mib(
+            total_vram_mib,
+            1,
+            base_vram_mib,
+            SHARED_CACHE_HEADROOM_MIB,
+            None,
+        )),
+        CacheLimit::MaxMib(shared_cache_limit_mib(
+            total_vram_mib,
+            2,
+            base_vram_mib,
+            SHARED_CACHE_HEADROOM_MIB,
+            None,
+        )),
+        CacheLimit::MaxMib(0),
+        CacheLimit::MaxMib(shared_cache_limit_mib(
+            total_vram_mib,
+            1,
+            base_vram_mib,
+            SHARED_CACHE_HEADROOM_MIB,
+            None,
+        )),
+        CacheLimit::All,
+    ];
+
+    for &lim in &limits {
+        let sync_res = dir_sync.set_limit_reclaim(lim, &mut alloc_sync);
+        let (step_res, rpcs) = drive_stepped_resize(&mut dir_step, &mut alloc_step, lim);
+        assert!(rpcs >= 1, "expected >= 1 non-blocking step for {lim:?}");
+        assert_eq!(
+            step_res, sync_res,
+            "stepped resize must match sync for {lim:?}"
+        );
+        assert_eq!(alloc_step.live_slabs.len(), alloc_sync.live_slabs.len());
+        dir_step.verify_invariants().expect("stepped invariants");
+        for b in 0..dir_step.buckets.len() {
+            assert_eq!(dir_step.buckets[b].in_use, dir_sync.buckets[b].in_use);
+            assert_eq!(
+                dir_step.buckets[b].slabs.len(),
+                dir_sync.buckets[b].slabs.len()
+            );
+        }
+        for il in 0..40 {
+            assert_eq!(dir_step.slot_of[il], dir_sync.slot_of[il]);
+        }
+    }
+
+    // Failure recovery 1: drain fails on shrink -> slabs stay pinned, invariants hold.
+    let cap1 = CacheLimit::MaxMib(shared_cache_limit_mib(
+        total_vram_mib,
+        1,
+        base_vram_mib,
+        SHARED_CACHE_HEADROOM_MIB,
+        None,
+    ));
+    let slabs_before = alloc_step.live_slabs.len();
+    alloc_step.fail_drain = true;
+    let (_, _) = drive_stepped_resize(&mut dir_step, &mut alloc_step, cap1);
+    alloc_step.fail_drain = false;
+    assert_eq!(alloc_step.live_slabs.len(), slabs_before);
+    dir_step
+        .verify_invariants()
+        .expect("after stepped drain failure");
+
+    // Failure recovery 2: mid-shrink give_slab fails -> stop cleanly, no slab leaked.
+    let mut plan = dir_step.begin_resize(CacheLimit::MaxMib(0));
+    let mut failed_give = false;
+    loop {
+        match dir_step.next_resize_action(&mut plan) {
+            ExpertResizeAction::DrainGpu => {
+                dir_step.finish_resize_drain(&mut plan, true);
+            }
+            ExpertResizeAction::GiveSlab { bucket, card_id } => {
+                if !failed_give {
+                    failed_give = true;
+                    dir_step.finish_resize_give(&mut plan, bucket, false);
+                } else {
+                    let ok = alloc_step.give(card_id);
+                    dir_step.finish_resize_give(&mut plan, bucket, ok);
+                }
+            }
+            ExpertResizeAction::AllocSlab { .. } => unreachable!(),
+            ExpertResizeAction::Done => break,
+        }
+    }
+    assert!(failed_give);
+    assert!(!alloc_step.live_slabs.is_empty());
+    dir_step
+        .verify_invariants()
+        .expect("after stepped give failure");
+
+    // Failure recovery 3: alloc failure during grow stops cleanly with valid partial capacity.
+    let mut plan_grow = dir_step.begin_resize(CacheLimit::All);
+    let mut alloc_attempts = 0usize;
+    loop {
+        match dir_step.next_resize_action(&mut plan_grow) {
+            ExpertResizeAction::AllocSlab {
+                bucket,
+                slab_bytes,
+                chunk_slots,
+            } => {
+                alloc_attempts += 1;
+                if alloc_attempts == 1 {
+                    let res = alloc_step.alloc(slab_bytes);
+                    dir_step.finish_resize_alloc(&mut plan_grow, bucket, chunk_slots, res);
+                } else {
+                    dir_step.finish_resize_alloc(&mut plan_grow, bucket, chunk_slots, None);
+                }
+            }
+            ExpertResizeAction::DrainGpu | ExpertResizeAction::GiveSlab { .. } => unreachable!(),
+            ExpertResizeAction::Done => break,
+        }
+    }
+    dir_step
+        .verify_invariants()
+        .expect("after stepped alloc failure");
 }

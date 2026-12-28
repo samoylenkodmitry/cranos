@@ -121,9 +121,22 @@ pub(super) enum InflightGpuKind {
         tool_ready: bool,
         greedy_only: bool,
     },
+    DraftTokens {
+        anchor_tok: u32,
+    },
     DecodeSpecVerify {
         base_pos: usize,
         greedy_only: bool,
+    },
+    CommitSpec {
+        base_pos: usize,
+        draft_len: usize,
+        accepted: usize,
+        final_next: u32,
+        hit_stop: bool,
+        hit_tool: bool,
+        greedy_only: bool,
+        greedy_out: [u32; 8],
     },
 }
 
@@ -274,6 +287,7 @@ pub(super) enum BgGpuReupload {
 pub struct LlmSession {
     pub(super) model: Box<Model<'static>>,
     pub(super) state: Option<Box<InferenceState>>,
+    pub(super) cpu_state_dirty: bool,
     pub(super) cpu_team: Option<LlmCpuTeam>,
     pub(super) inflight_kind: Option<InflightCpuKind>,
     pub(super) inflight_gpu: Option<InflightGpuKind>,

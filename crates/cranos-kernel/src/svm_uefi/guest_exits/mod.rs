@@ -6,7 +6,6 @@ mod msr;
 mod npf;
 
 use alloc::string::String;
-use core::arch::asm;
 
 use cranos_runtime::kernel_svm_smp_uefi_hotpath::{
     push_capped_trace_with, write_vmmcall_trace_into,
@@ -70,17 +69,8 @@ impl Guest<'_> {
 
         match exit_code {
             VMEXIT_INTR | VMEXIT_NMI => {
-                // Open a brief host interrupt window so physical LAPIC timer / IPI / NIC IRQs are
-                // serviced and EOI'd instead of re-triggering VMEXIT_INTR forever.
-                let host_if: u64;
-                unsafe {
-                    asm!("pushfq; pop {}", out(reg) host_if, options(nomem));
-                    if (host_if & 0x200) == 0 {
-                        asm!("sti; nop; nop; cli", options(nomem, nostack));
-                    } else {
-                        asm!("nop; nop", options(nomem, nostack));
-                    }
-                }
+                // Physical host interrupts were already serviced outside `PooledRun::run`
+                // immediately after `all.left(id)` so host IRQ handlers never hold the guest lock.
             }
             VMEXIT_PAUSE => {}
             VMEXIT_VINTR => {

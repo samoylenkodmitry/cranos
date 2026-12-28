@@ -946,6 +946,7 @@ pub(super) struct Guest<'a> {
     pub(super) pages: &'static SvmProbePages,
     pub(super) base_int_ctl: u32,
     pub(super) vmcb_clean_supported: bool,
+    pub(super) flush_tlb_ctrl: u8,
     pub(super) host_xsave: Option<HostXsaveCaps>,
     pub(super) host_ucode_rev: u64,
     pub(super) tsc_hz: u64,

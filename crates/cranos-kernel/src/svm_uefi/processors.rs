@@ -57,6 +57,8 @@ use crate::svm::VMCB_INT_CTL;
 use crate::svm::VMCB_INT_SHADOW;
 use crate::svm::VMCB_INTERCEPT_MISC1;
 use crate::svm::VMCB_TLB_CONTROL;
+use crate::svm::VMEXIT_INTR;
+use crate::svm::VMEXIT_NMI;
 use crate::svm::XsaveState;
 use crate::svm::rd_u64;
 use crate::svm::run_vmrun_with_state;
@@ -211,12 +213,17 @@ impl Processor {
         }
     }
 
-    unsafe fn come_to(&mut self, core: &mut Turn) {
+    unsafe fn come_to(&mut self, core: &mut Turn, flush_tlb_ctrl: u8) {
         let place = Some((core.apic_id, core.asid));
-        if core::mem::take(&mut core.flush) || self.place != place {
+        let full_flush = core::mem::take(&mut core.flush);
+        if full_flush || self.place != place {
             unsafe {
                 wr_u32(self.vmcb, VMCB_GUEST_ASID, core.asid);
-                wr_u8(self.vmcb, VMCB_TLB_CONTROL, 1);
+                wr_u8(
+                    self.vmcb,
+                    VMCB_TLB_CONTROL,
+                    if full_flush { 1 } else { flush_tlb_ctrl },
+                );
             }
             self.vmcb_clean = 0;
             self.place = place;
@@ -451,7 +458,7 @@ impl Run<'_> {
         if self.guest.disk.wants_blocks() {
             return Ok(Some(Slice::Preempted));
         }
-        unsafe { p.come_to(core) };
+        unsafe { p.come_to(core, self.guest.flush_tlb_ctrl) };
         self.guest.before(boot, all, p, core)
     }
 }
@@ -609,15 +616,24 @@ impl<'a> PooledRun<'a> {
                 (p, entered)
             };
             self.all.left(id);
-            if !self.start.is_over() {
-                // SAFETY: the memory of the processor stays until the end of the guest.
-                let (left, code, address) = unsafe {
-                    (
-                        _rdtsc(),
-                        rd_u64(p.vmcb, VMCB_EXITCODE),
-                        rd_u64(p.vmcb, VMCB_EXITINFO2),
-                    )
-                };
+            // SAFETY: the memory of the processor stays until the end of the guest.
+            let code = unsafe { rd_u64(p.vmcb, VMCB_EXITCODE) };
+            let left = (!self.start.is_over()).then(|| unsafe { _rdtsc() });
+            if matches!(code, VMEXIT_INTR | VMEXIT_NMI) {
+                // Open the host interrupt window OUTSIDE `self.run` so physical LAPIC timer,
+                // IPI, and device IRQ handlers run lock-free without stalling sibling vCPUs.
+                let host_if: u64;
+                unsafe {
+                    core::arch::asm!("pushfq; pop {}", out(reg) host_if, options(nomem));
+                    if (host_if & 0x200) == 0 {
+                        core::arch::asm!("sti; nop; nop; cli", options(nomem, nostack));
+                    } else {
+                        core::arch::asm!("nop; nop", options(nomem, nostack));
+                    }
+                }
+            }
+            if let Some(left) = left {
+                let address = unsafe { rd_u64(p.vmcb, VMCB_EXITINFO2) };
                 self.start
                     .part(Part::Inside, || self.ns(left.saturating_sub(entered)));
                 stopped = Some((Stop::of(code, address, p.regs.rcx as u32), left));

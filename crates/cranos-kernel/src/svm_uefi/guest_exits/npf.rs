@@ -63,11 +63,13 @@ impl Guest<'_> {
 
         let gpa = exit_info2;
         let frame = || mem::alloc_sparse_guest_frame(vm_id);
+        let is_cow = (exit_info1 & 3) == 3 && npt.is_cow_gpa(gpa);
+        let is_demand = !is_cow && (exit_info1 & 1) == 0;
         // Bit 0: the page is there. Bit 1: a write. The walk through the page tables of the
         // guest also writes, and then `gpa` is the place of the table.
-        let handled = if (exit_info1 & 3) == 3 && npt.is_cow_gpa(gpa) {
+        let handled = if is_cow {
             npt.fault_cow_write_with(gpa, frame, || {})
-        } else if (exit_info1 & 1) == 0 {
+        } else if is_demand {
             npt.fault_demand_ram_with(gpa, frame)
         } else {
             // Another processor can have made the page private since the fault.
@@ -79,10 +81,13 @@ impl Guest<'_> {
             return Ok(Some(Slice::Ended));
         }
         if handled == Ok(true) {
-            unsafe {
-                wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+            if !is_demand {
+                unsafe {
+                    wr_u8(vmcb, VMCB_TLB_CONTROL, self.flush_tlb_ctrl);
+                }
+                p.vmcb_clean &= !VMCB_CLEAN_NP;
+                p.flushed_moves = npt.cow_fault_count();
             }
-            p.vmcb_clean &= !VMCB_CLEAN_NP;
             return Ok(None);
         }
         if (exit_info1 & (1 << 4)) != 0 {
@@ -200,7 +205,7 @@ impl Guest<'_> {
         array_to_regs(&gprs, &mut rax, &mut rsp, &mut p.regs);
         if ram_tlb_flush {
             unsafe {
-                wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                wr_u8(vmcb, VMCB_TLB_CONTROL, self.flush_tlb_ctrl);
             }
             p.vmcb_clean &= !VMCB_CLEAN_NP;
         }
@@ -224,7 +229,7 @@ impl Guest<'_> {
                 );
                 b.bochs_fb_gpa = new_fb;
                 unsafe {
-                    wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                    wr_u8(vmcb, VMCB_TLB_CONTROL, self.flush_tlb_ctrl);
                 }
                 p.vmcb_clean &= !VMCB_CLEAN_NP;
             }

@@ -25,10 +25,11 @@ pub const fn slot_chunk_index(slot: usize) -> Option<(usize, usize)> {
     }
 }
 const PAGE: usize = 2 << 20;
-/// Initial guest RAM mapped & zeroed upfront for non-IOMMU demand-paged VMs (128 MiB).
-/// Covers Linux bzImage, initramfs, boot params, MP table, early page tables, and early slab
-/// in ~4 ms instead of scrubbing multiple GiB upfront.
-pub const DEMAND_INIT_MAPPED_BYTES: usize = 128 << 20;
+/// Memory that a demand-paged guest gets before its start. CranOS writes the start tables, the list of processors and
+/// the settings of Linux there. The kernel and the first files get their own blocks. Each other block comes with its
+/// first use, because a block that the guest never uses would stay with it for good: Linux reports no free memory
+/// below 16 MiB.
+pub const DEMAND_INIT_MAPPED_BYTES: usize = PAGE;
 
 /// Maximum contiguous low guest RAM below the `0xD000_0000` virtual MMIO / ECAM window (3 GiB).
 pub const LOW_RAM_MAX_BYTES: u64 = 3072 << 20;

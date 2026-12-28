@@ -10,6 +10,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::guest_kernel;
+use cranos_runtime::guest_memory::DEMAND_INIT_MAPPED_BYTES;
 use cranos_runtime::kernel_tail_apps_pol_hotpath::{
     compute_linux_base_identity_async, populate_linux_base_cookie, validate_linux_base_checkpoint,
 };
@@ -111,10 +112,13 @@ pub(super) async fn identity(initrd: &Arc<Vec<u8>>) -> SnapshotImage {
     {
         return hit.image;
     }
+    // A stored Linux with another start memory holds blocks that it never used.
+    let start_memory = alloc::format!("start_memory={DEMAND_INIT_MAPPED_BYTES}");
     let kernel = [
         OWN_KERNEL_ID,
         PROGRAM_LINUX_CMDLINE,
         PROGRAM_LINUX_CMDLINE_ONE_CPU,
+        start_memory.as_str(),
     ]
     .join("\n");
     let image =

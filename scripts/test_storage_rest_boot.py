@@ -7,8 +7,8 @@ rest    Nobody asks the service for 20 s. The test prints how often its guest st
 time    A program makes folders in its home, first after a rest and then in a row. The test prints the time of
         one request in microseconds.
 cache   A program writes and reads a file of 256 MiB in its home, so the service keeps it in memory. The service has to
-        give the memory back while the program goes on. The test prints the longest request in this time and the
-        time of a read before and after it.
+        give the memory back while the program goes on. It then holds less than 128 MiB. The test prints the longest
+        request in this time and the time of a read before and after it.
 crash   The guest of the service ends during a rest. CranOS starts it again, and the next request works.
 end     The service ends at the first request after a rest. The request fails at once.
 
@@ -41,6 +41,7 @@ from test_uefi_vm_boot import build_ext4_with_files
 QUIET = 1
 CRASH_AFTER = 8
 BIG_MIB = 256
+AT_REST_MIB = 128  # the service had 82 MiB here on 2026-12-28
 # CranOS sends some requests by itself at the start.
 REQUESTS = 15
 TIMES = r"""
@@ -256,6 +257,7 @@ def cache(args, tmp, service):
         most = memory.index(max(memory))
         assert memory[most] > BIG_MIB, "the service kept no files, so the test shows nothing"
         assert min(memory[most:]) < memory[most] - BIG_MIB * 3 // 4, "the service gave no memory back"
+        assert min(memory) < AT_REST_MIB, "the service holds blocks that it never used"
         assert measured["work"] < 500_000, measured
 
 

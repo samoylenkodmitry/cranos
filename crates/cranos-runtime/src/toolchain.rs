@@ -11,6 +11,8 @@ pub const PAGE: usize = 4096;
 pub const CHUNK: usize = 128 * 1024;
 pub const TARGET: &str = "x86_64-unknown-cranos";
 const SPEC: &[u8] = include_bytes!("../../../x86_64-unknown-cranos.json");
+const KERNEL_SPEC: &[u8] = include_bytes!("../../../x86_64-cranos.json");
+const KERNEL_LINKER_SCRIPT: &[u8] = include_bytes!("../../cranos-kernel/linker.ld");
 const MAGIC: &[u8; 8] = b"CRANBLD1";
 const INDEX_LIMIT: usize = 128 * 1024;
 type Result<T> = core::result::Result<T, &'static str>;
@@ -186,6 +188,19 @@ impl Catalog {
                 return Err("linker script mismatch");
             }
         }
+        // Optional native kernel linker script and bare-metal target specification (for LLD + LLVM).
+        if let Some(kernel_ld) = catalog.find("link/kernel.ld")
+            && (kernel_ld.hash != Id::from(Sha256::digest(KERNEL_LINKER_SCRIPT))
+                || kernel_ld.size != KERNEL_LINKER_SCRIPT.len())
+        {
+            return Err("kernel linker script mismatch");
+        }
+        if let Some(kernel_spec) = catalog.find("x86_64-cranos.json")
+            && (kernel_spec.hash != Id::from(Sha256::digest(KERNEL_SPEC))
+                || kernel_spec.size != KERNEL_SPEC.len())
+        {
+            return Err("kernel target specification mismatch");
+        }
         // Only the v1 layout is extractable. Each Rust archive has a
         // separate metadata file from the same cargo build.
         let mut libs_buf = [0u8; 64];
@@ -214,7 +229,15 @@ impl Catalog {
             let path = entry.path.as_str();
             if matches!(
                 path,
-                "link/app.ld" | "link/sandbox.ld" | "bin/ld" | "bin/rustc"
+                "link/app.ld"
+                    | "link/sandbox.ld"
+                    | "link/kernel.ld"
+                    | "x86_64-cranos.json"
+                    | "bin/ld"
+                    | "bin/lld"
+                    | "bin/rustc"
+                    | "bin/rustc-llvm"
+                    | "bin/nak-compile"
             ) || path == spec_name
                 || path
                     .strip_prefix("link/")
@@ -260,6 +283,22 @@ impl Catalog {
             return Err("missing or ambiguous sysroot library");
         }
         Ok(catalog)
+    }
+
+    /// Reports which dual-backend (`Cranelift` / `LLVM`), dual-linker (`cranos-ld` / `lld`),
+    /// kernel-target, and Ring-3 NAK shader tools are verified inside this `CRANBLD1` volume.
+    pub fn backend_capabilities(
+        &self,
+    ) -> crate::native_llvm_shader_provenance::ToolchainBackendCapabilities {
+        crate::native_llvm_shader_provenance::ToolchainBackendCapabilities {
+            cranelift_present: self.find("bin/rustc").is_some(),
+            llvm_present: self.find("bin/rustc-llvm").is_some(),
+            cranos_ld_present: self.find("bin/ld").is_some(),
+            lld_present: self.find("bin/lld").is_some(),
+            kernel_linker_script_present: self.find("link/kernel.ld").is_some(),
+            kernel_target_spec_present: self.find("x86_64-cranos.json").is_some(),
+            nak_compiler_present: self.find("bin/nak-compile").is_some(),
+        }
     }
 
     /// Consume the workspace so a failure or cancellation drops all partial

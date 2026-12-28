@@ -209,6 +209,7 @@ impl Service {
             can_replace: AtomicBool::new(false),
             syncs_volumes: AtomicBool::new(false),
             opens_volumes: AtomicBool::new(false),
+            gives_cache: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             eject_received: AtomicBool::new(false),
             slow: AtomicBool::new(false),
@@ -231,6 +232,7 @@ impl Service {
             user_eject: SpinMutex::new(None),
             last_eject: SpinMutex::new(None),
             ram: AtomicU64::new(0),
+            cache: SpinMutex::new(CacheRequests::new()),
         }
     }
 

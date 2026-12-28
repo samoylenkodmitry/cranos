@@ -70,6 +70,7 @@
 #define OP_REPLACE      20U
 #define OP_SYNC_VOLUME  21U
 #define OP_OPEN_VOLUME  22U
+#define OP_GIVE_CACHE   23U
 #define OP_SYNC_UNMOUNT 250U
 
 #define FLAG_IS_DIR     (1U << 0)
@@ -94,6 +95,7 @@
 #define FILE_CLAIM_FEATURE "file-claim-v1"
 #define REPLACE_FEATURE "replace-v1"
 #define VOLUME_SYNC_FEATURE "volume-sync-v1"
+#define GIVE_CACHE_FEATURE "give-cache-v1"
 #define OPEN_VOLUME_FEATURE "open-volume-v1"
 
 /* OP_REPLACE: the old content gets the name of the new file. */
@@ -147,6 +149,21 @@ struct volume_sync {
     int done;
 };
 static struct volume_sync g_syncs[MAX_PARTS];
+
+/* The looks at the file cache, see `give_cache_back`. */
+static sem_t g_look, g_hurry;
+static int g_looks, g_hurries;
+
+/* The first request after a look starts the next one. So a service without requests makes no wakes. */
+static void plan_look(void) {
+    if (!__atomic_exchange_n(&g_looks, 1, __ATOMIC_ACQ_REL)) sem_post(&g_look);
+}
+
+/* CranOS needs the memory now. The look has its own thread, so the next requests do not wait for it. */
+static void hurry_look(void) {
+    if (!__atomic_exchange_n(&g_hurries, 1, __ATOMIC_ACQ_REL)) sem_post(&g_hurry);
+    plan_look();
+}
 
 #ifndef vmcall2
 static inline uint64_t vmcall2(uint64_t nr, uint64_t rbx, uint64_t rcx) {
@@ -666,11 +683,11 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
     /* The kernel reads what this service can do: requests of guests stay in their folder, a new entry
      * gets the owner of its folder, a change of a home folder removes its marks, a sum proves a mark after
      * another system used the volume, a file of the desktop keeps its blocks, a new file can replace a
-     * document in one step, a volume gets its changes to the disk at the end of a program and a volume can
-     * open after the start. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+     * document in one step, a volume gets its changes to the disk at the end of a program, a volume can
+     * open after the start and the file cache gives its memory back at once. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
                                    FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, HOME_SUM_FEATURE, FILE_CLAIM_FEATURE,
-                                   REPLACE_FEATURE, VOLUME_SYNC_FEATURE, OPEN_VOLUME_FEATURE);
+                                   REPLACE_FEATURE, VOLUME_SYNC_FEATURE, OPEN_VOLUME_FEATURE, GIVE_CACHE_FEATURE);
 
     DIR *d = opendir(SERIALS);
     if (!d) return;
@@ -842,7 +859,7 @@ static int only_reads(uint16_t op) {
     switch (op) {
     case OP_STAT: case OP_READDIR: case OP_READ: case OP_READLINK: case OP_STATFS: case OP_FSYNC:
     case OP_HOME_MARK: case OP_CLAIM_FILE: case OP_SYNC_UNMOUNT: case OP_SYNC_VOLUME:
-    case OP_OPEN_VOLUME:
+    case OP_OPEN_VOLUME: case OP_GIVE_CACHE:
         return 1;
     default:
         return 0;
@@ -1260,6 +1277,10 @@ static int handle_rpc(uint8_t *buf) {
         write_reply_hdr(buf, op, part < 0 ? errno_to_status(-part) : 0, 0, 0, 0, (uint32_t)rw, 0);
         return 0;
     }
+    case OP_GIVE_CACHE:
+        hurry_look();
+        write_reply_hdr(buf, op, 0, 0, 0, 0, 0, 0);
+        return 0;
     case OP_SYNC_UNMOUNT: {
         int error = sync_and_unmount_all((char *)pay, 1024);
         uint32_t names = error ? (uint32_t)strlen((char *)pay) : 0;
@@ -1376,22 +1397,28 @@ static void write_setting(const char *path, const char *value) {
     close(fd);
 }
 
-/* The first request after a look starts the next one. So a service without requests makes no wakes. */
-static sem_t g_look;
-static int g_looks;
-
-static void plan_look(void) {
-    if (!__atomic_exchange_n(&g_looks, 1, __ATOMIC_ACQ_REL)) sem_post(&g_look);
+/* Waits for the time of the look. Returns 1 when CranOS needs the memory before it. */
+static int wait_for_look(void) {
+    while (sem_wait(&g_look) != 0) {}
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += CACHE_REST_S;
+    int hurries;
+    do hurries = sem_clockwait(&g_hurry, CLOCK_MONOTONIC, &end) == 0;
+    while (!hurries && errno == EINTR);
+    __atomic_store_n(&g_looks, 0, __ATOMIC_RELEASE);
+    if (hurries) __atomic_store_n(&g_hurries, 0, __ATOMIC_RELEASE);
+    return hurries;
 }
 
 static void *give_cache_back(void *arg) {
     (void)arg;
     for (;;) {
-        while (sem_wait(&g_look) != 0) {}
-        sleep(CACHE_REST_S);
-        __atomic_store_n(&g_looks, 0, __ATOMIC_RELEASE);
+        int hurries = wait_for_look();
         unsigned long waiting, before = cached_mib(&waiting);
         if (before <= CACHE_KEEPS_MIB) continue;
+        /* Linux gives no page back that waits for a disk. */
+        if (hurries && waiting > 0) sync();
         /* Linux keeps the data that waits for a disk. It is on the disk at the next look. */
         if (waiting > 0) plan_look();
         uint64_t began = now_ns();
@@ -1493,7 +1520,8 @@ int main(void) {
 
     open_bell("/dev/hvc0");
     pthread_t cache;
-    if (sem_init(&g_look, 0, 0) != 0 || pthread_create(&cache, NULL, give_cache_back, NULL) != 0)
+    if (sem_init(&g_look, 0, 0) != 0 || sem_init(&g_hurry, 0, 0) != 0 ||
+        pthread_create(&cache, NULL, give_cache_back, NULL) != 0)
         fprintf(stderr, "[storage-svc] the file cache keeps its memory\n");
 #ifdef STORAGE_TEST_CRASH_ASLEEP
     signal(SIGALRM, crash_now);

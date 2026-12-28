@@ -1,4 +1,5 @@
 use crate::mem;
+use crate::storage_bridge;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::{save, wipe};
 use alloc::string::String;
@@ -7,6 +8,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use cranos_runtime::kept_memory::Rules;
 use cranos_runtime::linux_app::Entry;
+use cranos_runtime::storage_cache::START_WAITS_NS;
 use cranos_runtime::storage_vfs_hotpath::matches_cache_name;
 use cranos_runtime::vm_snapshot::{MemoryNeed, memory_of_closed_programs};
 
@@ -94,9 +96,15 @@ fn follow_catalog() {
 pub fn step() -> bool {
     follow_catalog();
     crate::gpu_bridge::parking::step();
-    // A running guest takes memory when it uses it. It would end without a free block.
-    if !SNAPSHOTS.lock().is_empty() && mem::free_guest_ram_bytes() < RESERVE {
-        let _ = take_memory(None);
+    // A running guest takes memory when it uses it. It would stand still without a free block.
+    if mem::free_guest_ram_bytes() < RESERVE {
+        storage_bridge::ask_for_cache();
+        if !SNAPSHOTS.lock().is_empty() {
+            // A program without its place on a disk stays while the memory of the file cache can come.
+            let _ = take_memory(storage_bridge::cache_comes_ns());
+        }
+    } else {
+        storage_bridge::ask_when_short();
     }
     save::step()
 }
@@ -126,9 +134,18 @@ pub async fn make_room(own: &[&str], need: usize) {
             }
         }
     }
-    let limit = crate::cpu::now_nanos() + SAVE_WAIT_NS;
+    let began = crate::cpu::now_nanos();
+    let limit = began + SAVE_WAIT_NS;
+    let cache_comes = || {
+        crate::cpu::now_nanos() < began + START_WAITS_NS
+            && storage_bridge::cache_comes_ns().is_some()
+    };
+    if mem::free_guest_ram_bytes() < need {
+        storage_bridge::ask_for_cache();
+    }
     while mem::free_guest_ram_bytes() < need
-        && take_memory(Some(limit.saturating_sub(crate::cpu::now_nanos())))
+        && (take_memory(Some(limit.saturating_sub(crate::cpu::now_nanos())))
+            || cache_comes())
     {
         cranos_runtime::checkpoint().await;
     }

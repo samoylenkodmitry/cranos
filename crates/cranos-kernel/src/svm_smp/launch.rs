@@ -81,6 +81,7 @@ fn step_linux_memory_wait(
     }
     if memory_question.is_none()
         && mem_wait.asks(now_ns)
+        && crate::storage_bridge::cache_comes_ns().is_none()
         && let Some(binding) = shared.surface
     {
         let label = crate::live_window::guest_label(binding);

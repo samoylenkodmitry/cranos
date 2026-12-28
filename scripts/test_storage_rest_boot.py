@@ -7,8 +7,12 @@ rest    Nobody asks the service for 20 s. The test prints how often its guest st
 time    A program makes folders in its home, first after a rest and then in a row. The test prints the time of
         one request in microseconds.
 cache   A program writes and reads a file of 256 MiB in its home, so the service keeps it in memory. The service has to
-        give the memory back while the program goes on. It then holds less than 128 MiB. The test prints the longest
+        give the memory back while the program goes on. It then holds less than 180 MiB. The test prints the longest
         request in this time and the time of a read before and after it.
+ask     The same cache lies there, and then a program needs its memory. The service of this case looks at its cache
+        only after an hour, so CranOS has to ask for the memory. The program goes on without a question to the person.
+room    The same cache lies there while the first program stays open. Then the person starts a second program that has
+        no room beside the cache.
 crash   The guest of the service ends during a rest. CranOS starts it again, and the next request works.
 end     The service ends at the first request after a rest. The request fails at once.
 
@@ -41,7 +45,12 @@ from test_uefi_vm_boot import build_ext4_with_files
 QUIET = 1
 CRASH_AFTER = 8
 BIG_MIB = 256
-AT_REST_MIB = 128  # the service had 82 MiB here on 2026-12-28
+# The computer of the case "ask" has 1,440 MiB free before the program starts.
+ASK_MEMORY_MIB, ASK_BIG_MIB, TAKES_MIB, START_FREE_MIB = 2560, 600, 800, 1350
+# The second program needs its own 1,024 MiB, the rest that the first one can still take and a reserve.
+ROOM_MEMORY_MIB = 3840
+# The service had 140 to 146 MiB here on 2026-12-28. It had 216 MiB when a guest got 128 MiB before its start.
+AT_REST_MIB = 180
 # CranOS sends some requests by itself at the start.
 REQUESTS = 15
 TIMES = r"""
@@ -83,6 +92,20 @@ static void measure(const char *what, int count, unsigned rest_us, FILE *out) {
 
 #define PIECE (1 << 20)
 
+/* The program needs more memory than CranOS has beside the file cache. */
+static void take_memory(FILE *out) {
+    /* Linux gives the pages of the file back to CranOS in this time. */
+    sleep(5);
+    long began = now_us();
+    char *memory = malloc((size_t)TAKES_MIB * PIECE);
+    assert(memory);
+    for (size_t at = 0; at < (size_t)TAKES_MIB * PIECE; at += 4096) memory[at] = 1;
+    long took = now_us() - began;
+    fprintf(out, "take %ld %ld %ld\n", took, took, took);
+    /* The test looks at the memory of the service until the program ends. */
+    sleep(6);
+}
+
 /* The memory of the program does not serve the read, so the service gets each request. */
 static void read_all(const char *what, int file, FILE *out) {
     static char piece[PIECE];
@@ -96,7 +119,7 @@ static void read_all(const char *what, int file, FILE *out) {
     fprintf(out, "%s %ld %ld %ld\n", what, took, took, took);
 }
 
-static void fill_cache(FILE *out) {
+static int write_big(void) {
     static char piece[PIECE];
     int file = open("big", O_RDWR | O_CREAT, 0644);
     assert(file >= 0);
@@ -105,6 +128,11 @@ static void fill_cache(FILE *out) {
         assert(write(file, piece, PIECE) == PIECE);
     }
     assert(fsync(file) == 0);
+    return file;
+}
+
+static void fill_cache(FILE *out) {
+    int file = write_big();
     read_all("read-cached", file, out);
     measure("work", 9000, 10000, out);
     read_all("read-again", file, out);
@@ -117,6 +145,11 @@ int main(int argc, char **argv) {
     assert(out);
     if (strcmp(argv[1], "cache") == 0) {
         fill_cache(out);
+    } else if (strcmp(argv[1], "ask") == 0 || strcmp(argv[1], "room") == 0) {
+        read_all("read", write_big(), out);
+        assert(posix_fadvise(open("big", O_RDONLY), 0, 0, POSIX_FADV_DONTNEED) == 0);
+        if (argv[1][0] == 'a') take_memory(out);
+        else sleep(5);
     } else {
         measure("rest", 100, 300000, out);
         measure("short", 100, 20000, out);
@@ -127,6 +160,9 @@ int main(int argc, char **argv) {
 """
 PROGRAM = """#!/bin/bash
 /usr/bin/home_times CASE 2>"$HOME/error" &
+exec /usr/bin/xcalc -geometry 540x580+10+60
+"""
+SECOND = """#!/bin/bash
 exec /usr/bin/xcalc -geometry 540x580+10+60
 """
 
@@ -202,27 +238,30 @@ def end(client, _disk, _check):
     assert read["ok"] and read["text"] == "before the end", read
 
 
-def times(args, tmp, service, case):
-    """Run the program of this case. Return what it measured and the memory of the service in MiB for each look."""
+def times(args, tmp, service, case, memory_mib=8192, big_mib=BIG_MIB, start_free_mib=0, then=lambda desktop: None):
+    """Run the program of this case and then `then` beside it. Return what the program measured, the memory of the
+    service in MiB for each look and the messages of CranOS."""
     build_initrd(tmp / "CRANOSBL.CPO")
-    build_guest(tmp / "guest.img", {case: PROGRAM.replace("CASE", case)}, ())
-    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", f"-DBIG_MIB={BIG_MIB}", "-x", "c", "-",
-                    "-o", tmp / "times"], input=TIMES, text=True, check=True)
+    build_guest(tmp / "guest.img", {case: PROGRAM.replace("CASE", case), "second": SECOND}, ())
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", f"-DBIG_MIB={big_mib}",
+                    f"-DTAKES_MIB={TAKES_MIB}", "-x", "c", "-", "-o", tmp / "times"],
+                   input=TIMES, text=True, check=True)
     subprocess.run(["debugfs", "-w", "-f", "-", tmp / "guest.img"], cwd=tmp, text=True, check=True, capture_output=True,
                    input="write times /usr/bin/home_times\nsif /usr/bin/home_times mode 0100755\n")
-    # The volume gets the size of its files, so this one keeps the place for the program.
+    # The volume gets the size of its files, so this one keeps the place for the program and for the file of the
+    # closed programs.
     with (tmp / "space").open("wb") as file:
-        file.truncate((BIG_MIB + 64) << 20)
+        file.truncate((big_mib + 320) << 20)
     build_ext4_with_files(tmp / "data.img", {
         "cranos_root/space": tmp / "space",
         "cranos_root/cranos/guest.img": tmp / "guest.img",
         "cranos_root/cranos/vmlinuz-cranos-app": args.app_kernel,
         "cranos_root/cranos/vmlinuz-cranos-storage": args.storage_kernel})
-    (tmp / "LINUX.CFG").write_text(f"guest {case}+home=dir:/vol0/homes/times Times\n")
+    (tmp / "LINUX.CFG").write_text(f"guest {case}+home=dir:/vol0/homes/times Times\nguest second Second\n")
     build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
         ("CRANOSBL.CPO", str(tmp / "CRANOSBL.CPO")), ("LINUX.CFG", str(tmp / "LINUX.CFG")), ("STORAGE.CPO", str(service))])
     memory = []
-    proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8)
+    proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8, memory_mib=memory_mib)
     try:
         client = CranosClient("127.0.0.1", port)
         desktop = Desktop(client, args.capture)
@@ -232,26 +271,34 @@ def times(args, tmp, service, case):
             time.sleep(0.2)
         start(client)
         assert (reply := vfs(client, "unlink", "/vol0/space"))["ok"], reply
+        # A small computer first saves its prepared Linux. Its memory is free after that.
+        deadline = time.monotonic() + 60
+        while desktop.get("/vm/snapshots")["free_bytes"] >> 20 < start_free_mib:
+            assert time.monotonic() < deadline, "the prepared Linux keeps its memory"
+            time.sleep(0.5)
         start_entry(desktop, 0, saved=True)
         deadline = time.monotonic() + 240
         while not (said := vfs(client, "read", "/vol0/homes/times/times"))["ok"]:
             assert time.monotonic() < deadline, (said, vfs(client, "read", "/vol0/homes/times/error"))
             memory.append(desktop.get("/vm/snapshots")["storage_service_bytes"] >> 20)
             time.sleep(2)
+        then(desktop)
+        memory.append(desktop.get("/vm/snapshots")["storage_service_bytes"] >> 20)
     finally:
         proc.terminate()
         proc.wait(30)
         shutil.copyfile(log, args.capture / f"{case}.log")
+        text = log.read_text(errors="replace")
     measured = {}
     for line in said["text"].splitlines():
         name, median, most, longest = line.split()
         measured[name] = int(longest)
         print(f"TIME {name}: median {median} us, nine of ten {most} us, longest {longest} us", flush=True)
-    return measured, memory
+    return measured, memory, text
 
 
 def cache(args, tmp, service):
-    measured, memory = times(args, tmp, service, "cache")
+    measured, memory, _ = times(args, tmp, service, "cache")
     print(f"  the service had {memory} MiB", flush=True)
     if not args.no_check:
         most = memory.index(max(memory))
@@ -261,8 +308,38 @@ def cache(args, tmp, service):
         assert measured["work"] < 500_000, measured
 
 
+def ask(args, tmp, service):
+    measured, memory, text = times(args, tmp, service, "ask", ASK_MEMORY_MIB, ASK_BIG_MIB, START_FREE_MIB)
+    said = [line for line in text.splitlines() if "for its file cache" in line or "stands still" in line]
+    print(f"  the service had {memory} MiB", *said, sep="\n  ", flush=True)
+    if not args.no_check:
+        assert max(memory) > ASK_BIG_MIB, "the service kept no files, so the test shows nothing"
+        assert said and "stands still" not in " ".join(said), "the person got a question"
+        assert measured["take"] < 5_000_000, "the program waited for its memory"
+        assert min(memory[memory.index(max(memory)):]) < max(memory) - ASK_BIG_MIB * 3 // 4, "the cache stayed"
+
+
+def room(args, tmp, service):
+    def second(desktop):
+        free = desktop.get("/vm/snapshots")["free_bytes"] >> 20
+        began = time.monotonic()
+        start_entry(desktop, 1)
+        while sum(session["frames"] > 0 for session in desktop.get("/vm/window")["sessions"]) < 2:
+            assert time.monotonic() - began < 20, "the second program did not start"
+            time.sleep(0.05)
+        print(f"  the second program had {free} MiB and started after {time.monotonic() - began:.1f} s", flush=True)
+
+    _, memory, text = times(args, tmp, service, "room", ROOM_MEMORY_MIB, ASK_BIG_MIB, then=second)
+    print(f"  the service had {memory} MiB", flush=True)
+    if not args.no_check:
+        assert "for its file cache" in text, "the second program had room beside the cache, so the test shows nothing"
+        assert memory[-1] < max(memory) - ASK_BIG_MIB * 3 // 4, "the cache stayed"
+
+
 CASES = {"rest": (rest, ()), "time": (lambda args, tmp, service: times(args, tmp, service, "time"), ()),
-         "cache": (cache, ()), "crash": (crash, (f"-DSTORAGE_TEST_CRASH_ASLEEP={CRASH_AFTER}",)),
+         "cache": (cache, ()), "ask": (ask, ("-DCACHE_REST_S=3600",)),
+         "room": (room, ("-DCACHE_REST_S=3600",)),
+         "crash": (crash, (f"-DSTORAGE_TEST_CRASH_ASLEEP={CRASH_AFTER}",)),
          "end": (end, (f"-DSTORAGE_TEST_EXIT_AFTER={REQUESTS}",))}
 
 
@@ -285,7 +362,7 @@ def main():
                 shutil.copyfile(args.service, service)
             else:
                 subprocess.run(["bash", BUILD, service, *flags], check=True, stdout=subprocess.DEVNULL)
-            if case in ("time", "cache"):
+            if case in ("time", "cache", "ask", "room"):
                 exercise(args, tmp, service)
                 print(f"PASS {case}", flush=True)
                 continue

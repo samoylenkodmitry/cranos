@@ -20,6 +20,9 @@ MAX_MACRO_WORKER_BYTES = 16 << 20
 LIVE_MACRO_WORKERS_LIMIT = 32 << 20
 SCOPED_MACRO_WORKERS_LIMIT = 24
 SCOPED_MACRO_WORKERS_TOTAL = 64 << 20
+MAX_BUILD_SCRIPT_BYTES = 16 << 20
+SCOPED_BUILD_SCRIPTS_LIMIT = 32
+SCOPED_BUILD_SCRIPTS_TOTAL = 64 << 20
 SCOPED_UNIT_SETTINGS = 192
 SCOPED_UNIT_GENERATED = 64
 IDENT = re.compile(r"[a-zA-Z_][a-zA-Z_0-9]{0,63}")
@@ -207,12 +210,17 @@ def _is_linkable_lib_target(target):
 
 
 def project(root, dest, snapshot, toolchain, graph, metadata, *, scoped=False,
-            proc_macros=None, unit_settings=None, unit_generated=None):
+            proc_macros=None, unit_settings=None, unit_generated=None, build_scripts=None):
     """Normalize paths and edge indices. Never forward Cargo command lines to a worker."""
     limit = 256 if scoped else 32
-    has_extras = proc_macros is not None or unit_settings is not None or unit_generated is not None
+    has_extras = (
+        proc_macros is not None
+        or unit_settings is not None
+        or unit_generated is not None
+        or build_scripts is not None
+    )
     if has_extras and not scoped:
-        raise ValueError("proc-macros, build settings, and generated inputs require scoped v5 plans")
+        raise ValueError("proc-macros, build settings, generated inputs, and build scripts require scoped v5 plans")
     if graph["version"] != 1 or len(graph["roots"]) != 1:
         raise ValueError(f"expected one root and up to {limit} units")
     if not has_extras and not 1 <= len(graph["units"]) <= limit:
@@ -226,6 +234,7 @@ def project(root, dest, snapshot, toolchain, graph, metadata, *, scoped=False,
     built = {}
     unit_pub_workers = {}
     staged_workers = {}  # dest_rel -> (src_path, size)
+    staged_scripts = {}  # dest_rel -> (src_path, size)
     staged_generated = {}  # dest_rel -> (src_path, sha256_hex)
     spec = root / "cranos" / TARGET
 
@@ -293,7 +302,7 @@ def project(root, dest, snapshot, toolchain, graph, metadata, *, scoped=False,
             if dep_unit["mode"] == "run-custom-build":
                 if not has_extras:
                     raise ValueError(f"unsupported host step or crate type: {dep_unit['target']['name']} {dep_unit['target']['kind']}")
-                if unit_settings is None and unit_generated is None:
+                if unit_settings is None and unit_generated is None and build_scripts is None:
                     raise ValueError(f"unverified build script for {unit['pkg_id']}")
                 has_build_script_dep = True
                 continue
@@ -358,11 +367,48 @@ def project(root, dest, snapshot, toolchain, graph, metadata, *, scoped=False,
 
         pkg_id = unit["pkg_id"]
         if has_build_script_dep:
-            if unit_settings is not None and pkg_id not in unit_settings and (
-                unit_generated is None or pkg_id not in unit_generated
-            ):
+            has_setting = unit_settings is not None and pkg_id in unit_settings
+            has_gen = unit_generated is not None and pkg_id in unit_generated
+            has_bs = build_scripts is not None and pkg_id in build_scripts
+            if not (has_setting or has_gen or has_bs):
                 raise ValueError(f"missing verified build-script entry for {pkg_id}")
         unit_sel = [f.relative_to(root).as_posix() for f in files]
+        if build_scripts is not None and pkg_id in build_scripts:
+            bs = build_scripts[pkg_id]
+            digest_suffix = f" {check_pin(bs['stdout_sha256'])}" if bs.get("stdout_sha256") else ""
+            if "elf" in bs and "src" in bs:
+                raise ValueError(f"ambiguous build-script spec for {pkg_id}")
+            if "elf" in bs:
+                bs_src = Path(bs["elf"]).resolve()
+                if bs_src.is_symlink() or not bs_src.is_file():
+                    raise ValueError(f"missing build script elf: {bs_src}")
+                bs_size = bs_src.stat().st_size
+                if bs_size == 0 or bs_size > MAX_BUILD_SCRIPT_BYTES:
+                    raise ValueError(f"invalid build script elf size: {bs_src}")
+                bs_name = bs.get("name") or bs_src.name
+                if not re.fullmatch(r"[a-zA-Z0-9._-]{1,100}\.elf", bs_name):
+                    raise ValueError(f"invalid build script name: {bs_name!r}")
+                bs_rel = f"scripts/{bs_name}"
+                prev = staged_scripts.get(bs_rel)
+                if prev is not None and prev[0] != bs_src:
+                    raise ValueError(f"conflicting build script path: {bs_rel}")
+                staged_scripts[bs_rel] = (bs_src, bs_size)
+                lines.append(f"build-script:elf {bs_rel}{digest_suffix}")
+            elif "src" in bs:
+                bs_ed = bs.get("edition", target["edition"])
+                if bs_ed not in ("2015", "2018", "2021", "2024"):
+                    raise ValueError(f"invalid build script edition: {bs_ed!r}")
+                bs_path = Path(bs["src"]).resolve()
+                bs_rel = bs_path.relative_to(root).as_posix()
+                if (not bs_path.is_relative_to(manifest.parent) or not bs_path.is_file()
+                        or not bs_rel.endswith(".rs") or any(c.isspace() for c in bs_rel)):
+                    raise ValueError(f"invalid build script source: {bs_rel!r}")
+                selected.add(bs_path)
+                if bs_rel not in unit_sel:
+                    unit_sel.append(bs_rel)
+                lines.append(f"build-script:src {bs_ed} {bs_rel}{digest_suffix}")
+            else:
+                raise ValueError(f"invalid build script spec for {pkg_id}")
         if unit_settings is not None and pkg_id in unit_settings:
             records = unit_settings[pkg_id]
             if len(records) > SCOPED_UNIT_SETTINGS:
@@ -398,6 +444,10 @@ def project(root, dest, snapshot, toolchain, graph, metadata, *, scoped=False,
         raise ValueError("too many distinct frozen macro workers")
     if sum(sz for _, sz in staged_workers.values()) > SCOPED_MACRO_WORKERS_TOTAL:
         raise ValueError("combined frozen macro workers exceed volume limit")
+    if len(staged_scripts) > SCOPED_BUILD_SCRIPTS_LIMIT:
+        raise ValueError("too many distinct frozen build scripts")
+    if sum(sz for _, sz in staged_scripts.values()) > SCOPED_BUILD_SCRIPTS_TOTAL:
+        raise ValueError("combined frozen build scripts exceed volume limit")
     plan = ("\n".join(lines) + "\n").encode()
     if len(plan) > (256 << 10 if scoped else 32768) or (not scoped and len(selected) > 960):
         raise ValueError("native plan too large")
@@ -423,6 +473,11 @@ def project(root, dest, snapshot, toolchain, graph, metadata, *, scoped=False,
         out.chmod(0o644)
     for worker_rel, (src_path, _) in sorted(staged_workers.items()):
         out = dest / worker_rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_path, out)
+        out.chmod(0o755)
+    for script_rel, (src_path, _) in sorted(staged_scripts.items()):
+        out = dest / script_rel
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src_path, out)
         out.chmod(0o755)

@@ -13,6 +13,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
+use sha2::{Digest, Sha256};
 
 const MAX_UNITS: usize = 32;
 const MAX_BYTES: usize = 16 << 20;
@@ -41,8 +42,50 @@ const MAX_MACROS_PER_UNIT: usize = 8;
 const MAX_TOTAL_MACROS: usize = 32;
 pub const MAX_MACRO_REQUEST_BYTES: usize = 512 * 1024;
 pub const MAX_MACRO_REPLY_BYTES: usize = 4000 * 1024;
+/// Maximum byte size of one isolated Ring-3 build-script ELF stored in a `v5` volume.
+pub const MAX_BUILD_SCRIPT_BYTES: usize = 16 << 20;
+/// Maximum number of distinct isolated build-script ELFs stored in a `v5` volume.
+pub const SCOPED_BUILD_SCRIPTS: usize = 32;
+/// Maximum combined byte size of isolated build-script ELFs stored in a `v5` volume.
+pub const SCOPED_BUILD_SCRIPTS_TOTAL: usize = 64 << 20;
+/// Maximum stdout bytes accepted from one isolated Ring-3 build script.
+pub const MAX_BUILD_SCRIPT_STDOUT: usize = 32 * 1024;
+/// Maximum combined bytes harvested from one build script's `/out` directory.
+pub const MAX_BUILD_SCRIPT_OUT_BYTES: usize = 16 << 20;
 const PLAN: &str = "plan";
 const LOCK: &str = "cranos/Cargo.lock";
+
+/// Isolated Ring-3 build-script source or pre-built ELF attached to a `v5` compilation unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildScriptKind {
+    /// Pre-verified Ring-3 build-script ELF stored under `scripts/*.elf` in the `CRANSRC1` volume.
+    Elf(String),
+    /// Rust source (`build.rs`) inside the unit's scoped inputs to be compiled and run natively.
+    Source { edition: String, path: String },
+}
+
+/// Verified build-script execution specification attached to a `v5` compilation unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildScriptSpec {
+    pub kind: BuildScriptKind,
+    pub expected_stdout_sha256: Option<Id>,
+}
+
+/// Validated `rustc` flags and environment variables emitted by an isolated Ring-3 build script.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BuildScriptDelta {
+    pub flags: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub directives_applied: usize,
+}
+
+/// Metadata for one read-only file harvested from an isolated build script's `/out` directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HarvestedOutput {
+    pub path: String,
+    pub sha256: Id,
+    pub bytes: usize,
+}
 
 /// Verified closure metrics for a frozen build graph across all units and macro stages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +102,8 @@ pub struct ClosureReport {
     pub peak_live_macro_workers: usize,
     pub peak_live_macro_bytes: usize,
     pub live_macro_budget_bytes: usize,
+    pub build_scripts: usize,
+    pub build_script_elf_bytes: usize,
 }
 
 /// Summary of intermediate archive, live macro-worker, and link-prune accounting across stages.
@@ -427,6 +472,8 @@ impl Volume {
         let mut source_bytes = 0usize;
         let mut macro_workers = 0usize;
         let mut macro_bytes = 0usize;
+        let mut build_scripts = 0usize;
+        let mut build_script_bytes = 0usize;
         let mut lists = 0;
         for (n, file) in index.files().iter().enumerate() {
             if n > 0 && n % super::BATCH_FILES == 0 {
@@ -465,6 +512,23 @@ impl Volume {
                     .ok_or("invalid frozen macro worker")?;
                 if macro_bytes > macro_bytes_limit {
                     return Err("invalid frozen macro worker");
+                }
+            } else if scoped
+                && is_safe_scoped_path(&file.path, "scripts/", ".elf")
+                && file.executable()
+            {
+                build_scripts += 1;
+                if build_scripts > SCOPED_BUILD_SCRIPTS
+                    || file.size == 0
+                    || file.size > MAX_BUILD_SCRIPT_BYTES
+                {
+                    return Err("invalid frozen build script");
+                }
+                build_script_bytes = build_script_bytes
+                    .checked_add(file.size)
+                    .ok_or("invalid frozen build script")?;
+                if build_script_bytes > SCOPED_BUILD_SCRIPTS_TOTAL {
+                    return Err("invalid frozen build script");
                 }
             } else {
                 return Err("unexpected frozen source path");
@@ -506,6 +570,92 @@ impl Volume {
 
     pub fn is_scoped(&self) -> bool {
         self.lists != 0
+    }
+
+    /// Returns the verified read-only source index for this frozen volume.
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    /// Loads and SHA-256-verifies one isolated Ring-3 build-script executable (`scripts/*.elf`).
+    pub async fn load_build_script(
+        &self,
+        disk: &mut (impl Source + Send),
+        path: &str,
+    ) -> Result<Vec<u8>> {
+        if !is_safe_scoped_path(path, "scripts/", ".elf") {
+            return Err("invalid frozen build script");
+        }
+        let file = self
+            .index
+            .find(path)
+            .filter(|f| f.executable())
+            .ok_or("missing frozen build script")?;
+        let mut store = Payloads {
+            disk,
+            offsets: &self.offsets,
+        };
+        file.load(&mut store, MAX_BUILD_SCRIPT_BYTES).await
+    }
+
+    /// Loads and SHA-256-verifies one isolated Ring-3 proc-macro worker (`macros/*.elf`).
+    pub async fn load_macro_worker(
+        &self,
+        disk: &mut (impl Source + Send),
+        path: &str,
+    ) -> Result<Vec<u8>> {
+        if !is_safe_scoped_path(path, "macros/", ".elf") {
+            return Err("invalid frozen macro worker");
+        }
+        let file = self
+            .index
+            .find(path)
+            .filter(|f| f.executable())
+            .ok_or("missing frozen macro worker")?;
+        let mut store = Payloads {
+            disk,
+            offsets: &self.offsets,
+        };
+        file.load(&mut store, MAX_MACRO_WORKER_BYTES).await
+    }
+
+    /// Builds an isolated read-only workspace containing only unit `i`'s pinned `inputs/i`
+    /// package files for executing its sandboxed Ring-3 build script (no sibling crates,
+    /// no macro workers, no compiler sysroot, and no ambient files).
+    pub async fn grant_build_script_workspace(
+        &self,
+        disk: &mut (impl Source + Send),
+        plan: &Plan,
+        i: usize,
+    ) -> Result<Workspace> {
+        if !self.is_scoped() {
+            return Err("sandboxed build scripts require scoped v5 volume");
+        }
+        let mut scratch = FrozenScratch::new();
+        let mut store = Payloads {
+            disk,
+            offsets: &self.offsets,
+        };
+        let mut ws = Workspace::default();
+        ws.raise_limits(
+            MAX_UNIT_INPUT_FILES + SCOPED_UNIT_GENERATED + 64,
+            SCOPED_UNIT_BYTES + MAX_BUILD_SCRIPT_OUT_BYTES,
+        );
+        let max_files = ws.remaining_files().min(MAX_UNIT_INPUT_FILES);
+        let _ = self
+            .parse_unit_input_list_into(&mut store, plan, i, max_files, &mut scratch)
+            .await?;
+        let mut ws = self
+            .index
+            .grant_indices_with_scratch(
+                &mut store,
+                ws,
+                &scratch.path_indices,
+                &mut scratch.grant_scratch,
+            )
+            .await?;
+        let _ = ws.mkdir("out");
+        Ok(ws)
     }
 
     pub async fn load(
@@ -688,6 +838,19 @@ impl Volume {
         if scratch.path_indices.binary_search(&unit_entry_idx).is_err() {
             return Err("missing frozen unit entry");
         }
+        if let Some(BuildScriptSpec {
+            kind: BuildScriptKind::Source { path: bs_path, .. },
+            ..
+        }) = &unit.build_script
+        {
+            let bs_idx = self
+                .index
+                .find_index(bs_path.as_str())
+                .ok_or("missing frozen build script source")?;
+            if scratch.path_indices.binary_search(&bs_idx).is_err() {
+                return Err("missing frozen build script source in unit selection");
+            }
+        }
         self.collect_unit_generated_indices_into(unit, true, &mut scratch.gen_indices)?;
         for &gen_idx in &scratch.gen_indices {
             if scratch.path_indices.binary_search(&gen_idx).is_err() {
@@ -714,6 +877,7 @@ impl Volume {
         let mut total_source_bytes = 0usize;
         let mut distinct_macro_workers = 0usize;
         let mut total_macro_worker_bytes = 0usize;
+        let mut build_script_elf_bytes = 0usize;
         for file in self.index.files() {
             let p = file.path();
             if source_path(p) {
@@ -722,8 +886,17 @@ impl Volume {
             } else if p.starts_with("macros/") {
                 distinct_macro_workers += 1;
                 total_macro_worker_bytes += file.size();
+            } else if p.starts_with("scripts/") {
+                build_script_elf_bytes += file.size();
+                // Verify on-disk SHA-256 payload of every build-script ELF up front.
+                let _ = file.load(&mut store, MAX_BUILD_SCRIPT_BYTES).await?;
             }
         }
+        let build_scripts = plan
+            .units
+            .iter()
+            .filter(|u| u.build_script.is_some())
+            .count();
 
         scratch.reset_seen_gen(self.index.files().len());
         let mut max_unit_files = 0usize;
@@ -794,6 +967,8 @@ impl Volume {
             peak_live_macro_workers,
             peak_live_macro_bytes,
             live_macro_budget_bytes,
+            build_scripts,
+            build_script_elf_bytes,
         })
     }
 
@@ -976,6 +1151,7 @@ struct Unit {
     macros: Vec<MacroExpansion>,
     proc_macros: Vec<(ProcMacroVis, String, String)>,
     generated: Vec<(String, Id)>,
+    build_script: Option<BuildScriptSpec>,
     pub_worker_bits: u64,
     all_worker_bits: u64,
 }
@@ -1328,6 +1504,9 @@ impl Plan {
         let mut ref_workers_inline = [""; 64];
         let mut ref_workers_len = 0usize;
         let mut ref_workers_spill: Vec<&str> = Vec::new();
+        let mut ref_scripts_inline = [""; SCOPED_BUILD_SCRIPTS];
+        let mut ref_scripts_len = 0usize;
+        let mut ref_scripts_spill: Vec<&str> = Vec::new();
         let mut aliases = [""; SCOPED_UNIT_ARGS];
         let mut total_macros = 0usize;
         for row in rows {
@@ -1434,6 +1613,73 @@ impl Plan {
                     return Err("generated input integrity mismatch");
                 }
                 unit.generated.push((gen_path.into(), expected_id));
+                continue;
+            }
+            if version == "v5"
+                && let Some(rest) = row.strip_prefix("build-script:")
+            {
+                let unit = units.last_mut().ok_or("build script before first unit")?;
+                if unit.build_script.is_some() {
+                    return Err("duplicate frozen build script");
+                }
+                if let Some(elf_rest) = rest.strip_prefix("elf ") {
+                    let (script_path, expected_sha) = if let Some((p, hex)) = split2_space(elf_rest)
+                    {
+                        if hex.bytes().any(|b| b.is_ascii_uppercase()) {
+                            return Err("invalid frozen build script digest");
+                        }
+                        (p, Some(digest(hex)?))
+                    } else if !elf_rest.contains(' ') {
+                        (elf_rest, None)
+                    } else {
+                        return Err("invalid frozen build script directive");
+                    };
+                    if !is_safe_scoped_path(script_path, "scripts/", ".elf")
+                        || index.find(script_path).is_none_or(|f| !f.executable())
+                    {
+                        return Err("invalid frozen build script");
+                    }
+                    push_unique_str(
+                        &mut ref_scripts_inline,
+                        &mut ref_scripts_len,
+                        &mut ref_scripts_spill,
+                        script_path,
+                    );
+                    unit.build_script = Some(BuildScriptSpec {
+                        kind: BuildScriptKind::Elf(script_path.into()),
+                        expected_stdout_sha256: expected_sha,
+                    });
+                } else if let Some(src_rest) = rest.strip_prefix("src ") {
+                    let mut sp = src_rest.split(' ');
+                    let edition = sp.next().unwrap_or_default();
+                    let src_path = sp.next().unwrap_or_default();
+                    let expected_sha = match (sp.next(), sp.next()) {
+                        (None, _) => None,
+                        (Some(hex), None) => {
+                            if hex.bytes().any(|b| b.is_ascii_uppercase()) {
+                                return Err("invalid frozen build script digest");
+                            }
+                            Some(digest(hex)?)
+                        }
+                        (Some(_), Some(_)) => return Err("invalid frozen build script directive"),
+                    };
+                    if !matches!(edition, "2015" | "2018" | "2021" | "2024")
+                        || !src_path.ends_with(".rs")
+                        || !source_path(src_path)
+                        || index.find(src_path).is_none_or(File::executable)
+                    {
+                        return Err("invalid frozen build script source");
+                    }
+                    unit.build_script = Some(BuildScriptSpec {
+                        kind: BuildScriptKind::Source {
+                            edition: edition.into(),
+                            path: src_path.into(),
+                        },
+                        expected_stdout_sha256: expected_sha,
+                    });
+                } else {
+                    return Err("invalid frozen build script directive");
+                }
                 continue;
             }
             if matches!(version, "v4" | "v5")
@@ -1548,6 +1794,7 @@ impl Plan {
                 macros: Vec::new(),
                 proc_macros: Vec::new(),
                 generated: Vec::new(),
+                build_script: None,
                 pub_worker_bits: 0,
                 all_worker_bits: 0,
             });
@@ -1572,6 +1819,18 @@ impl Plan {
             };
             if !referenced {
                 return Err("unreferenced frozen macro worker");
+            }
+        }
+        // Every build script ELF in the volume must be reachable from the plan.
+        for file in index.dir_files("scripts/") {
+            let p = file.path();
+            let referenced = if ref_scripts_spill.is_empty() {
+                ref_scripts_inline[..ref_scripts_len].contains(&p)
+            } else {
+                ref_scripts_spill.contains(&p)
+            };
+            if !referenced {
+                return Err("unreferenced frozen build script");
             }
         }
         if units.is_empty() {
@@ -1961,6 +2220,7 @@ impl Plan {
                 macros: Vec::new(),
                 proc_macros: Vec::new(),
                 generated: Vec::new(),
+                build_script: None,
                 pub_worker_bits: 0,
                 all_worker_bits: 0,
             }],
@@ -1969,6 +2229,158 @@ impl Plan {
             builtins_unit_idx: None,
             has_self_hosted_runtime: false,
         }
+    }
+
+    /// Returns the sandboxed build-script specification for unit `i`, if any.
+    pub fn unit_build_script(&self, i: usize) -> Option<&BuildScriptSpec> {
+        self.units.get(i).and_then(|u| u.build_script.as_ref())
+    }
+
+    /// Returns the virtual `CARGO_MANIFEST_DIR` path (with leading `/`) for unit `i`.
+    pub fn unit_manifest_dir(&self, i: usize) -> Option<&str> {
+        self.units.get(i).map(|u| u.manifest_dir.as_str())
+    }
+
+    /// Returns the virtual `OUT_DIR` path (with leading `/`) for unit `i`, deriving
+    /// `<manifest_dir>/out` when the unit declares a sandboxed build script.
+    pub fn unit_out_dir_path(&self, i: usize) -> Option<String> {
+        let unit = self.units.get(i)?;
+        if let Some(dir) = &unit.out_dir {
+            return Some(dir.clone());
+        }
+        let rel = unit.manifest_dir.trim_start_matches('/');
+        if rel.is_empty() {
+            return Some(String::from("/out"));
+        }
+        Some(push_prefixed_slash(rel, "/out"))
+    }
+
+    /// Constructs the strictly scoped deterministic environment for running unit `i`'s
+    /// sandboxed Ring-3 build script (no ambient host environment variables).
+    pub fn build_script_env(&self, i: usize, out_dir_virt: &str) -> Result<Vec<(String, String)>> {
+        let unit = self.units.get(i).ok_or("unknown frozen unit")?;
+        if !out_dir_virt.starts_with('/') || out_dir_virt.contains("..") {
+            return Err("invalid build script OUT_DIR");
+        }
+        let mut env = Vec::with_capacity(10 + unit.features.len());
+        env.push((String::from("OUT_DIR"), String::from(out_dir_virt)));
+        env.push((
+            String::from("CARGO_MANIFEST_DIR"),
+            unit.manifest_dir.clone(),
+        ));
+        env.push((String::from("CARGO_PKG_NAME"), unit.name.clone()));
+        env.push((
+            String::from("CARGO_CFG_TARGET_ARCH"),
+            String::from("x86_64"),
+        ));
+        env.push((
+            String::from("CARGO_CFG_TARGET_OS"),
+            String::from(match self.target_spec {
+                TargetSpec::Hosted => "zkvm",
+                TargetSpec::CompilerHost => "cranos",
+            }),
+        ));
+        env.push((
+            String::from("CARGO_CFG_TARGET_POINTER_WIDTH"),
+            String::from("64"),
+        ));
+        env.push((
+            String::from("CARGO_CFG_TARGET_ENDIAN"),
+            String::from("little"),
+        ));
+        env.push((String::from("CARGO_CFG_TARGET_ENV"), String::new()));
+        env.push((String::from("OPT_LEVEL"), String::from("2")));
+        env.push((String::from("PROFILE"), String::from("release")));
+        for feat in &unit.features {
+            let mut key = String::with_capacity(14 + feat.len());
+            key.push_str("CARGO_FEATURE_");
+            for b in feat.bytes() {
+                if b == b'-' || b == b'.' || b == b'+' {
+                    key.push('_');
+                } else {
+                    key.push(b.to_ascii_uppercase() as char);
+                }
+            }
+            env.push((key, String::from("1")));
+        }
+        Ok(env)
+    }
+
+    /// Constructs the native `rustc` invocation for compiling unit `i`'s `build-script:src`
+    /// into a standalone Ring-3 staticlib (`tmp/libbuild_script.a`) linked with `cranos_hosted`.
+    pub fn build_script_compile_invocation(&self, i: usize) -> Result<Invocation> {
+        let unit = self.units.get(i).ok_or("unknown frozen unit")?;
+        let Some(BuildScriptSpec {
+            kind: BuildScriptKind::Source { edition, path },
+            ..
+        }) = &unit.build_script
+        else {
+            return Err("unit has no source build script");
+        };
+        let mut args = Vec::with_capacity(14);
+        args.push(String::from("/bin/rustc"));
+        let mut ed = String::with_capacity(10 + edition.len());
+        ed.push_str("--edition=");
+        ed.push_str(edition);
+        args.push(ed);
+        args.push(String::from("--crate-type=staticlib"));
+        args.push(String::from("--crate-name=build_script_build"));
+        args.push(String::from("--target=/x86_64-unknown-cranos.json"));
+        args.push(String::from("-Zunstable-options"));
+        args.push(String::from("-Cpanic=abort"));
+        args.push(String::from("-Copt-level=2"));
+        args.push(String::from("--sysroot=/"));
+        args.push(String::from("-Lall=/lib/rustlib/x86_64-unknown-cranos/lib"));
+        args.push(String::from("--extern=cranos_hosted"));
+        args.push(String::from("-o"));
+        args.push(String::from("/tmp/libbuild_script.a"));
+        args.push(push_prefixed_slash(path, ""));
+        let env = vec![
+            (
+                String::from("CARGO_MANIFEST_DIR"),
+                unit.manifest_dir.clone(),
+            ),
+            (String::from("CARGO_PKG_NAME"), unit.name.clone()),
+            (String::from("RUSTC_BOOTSTRAP"), String::from("1")),
+        ];
+        Ok(Invocation {
+            args,
+            env,
+            output: String::from("tmp/libbuild_script.a"),
+        })
+    }
+
+    /// Applies validated directives and `OUT_DIR` from a sandboxed Ring-3 build script to one
+    /// unit's compiler invocation without mutating any other unit.
+    pub fn apply_build_script_delta_to_invocation(
+        inv: &mut Invocation,
+        delta: &BuildScriptDelta,
+        out_dir_virt: Option<&str>,
+    ) -> Result<()> {
+        if let Some(dir) = out_dir_virt
+            && !inv.env.iter().any(|(k, _)| k == "OUT_DIR")
+        {
+            inv.env.push((String::from("OUT_DIR"), String::from(dir)));
+        }
+        for (k, v) in &delta.env {
+            if inv.env.iter().any(|(ek, _)| ek == k) {
+                return Err("duplicate frozen environment key from build script");
+            }
+            inv.env.push((k.clone(), v.clone()));
+        }
+        // Insert validated cfg/check-cfg flags directly before `-o` so canonical ordering holds.
+        let insert_pos = inv
+            .args
+            .iter()
+            .position(|a| a == "-o")
+            .unwrap_or(inv.args.len());
+        for (offset, flag) in delta.flags.iter().enumerate() {
+            if inv.args.iter().any(|existing| existing == flag) {
+                return Err("duplicate frozen cfg from build script");
+            }
+            inv.args.insert(insert_pos + offset, flag.clone());
+        }
+        Ok(())
     }
 
     pub fn invocations(&self, layout: NativeLayout) -> impl ExactSizeIterator<Item = Invocation> {
@@ -2302,6 +2714,160 @@ impl Plan {
         self.invocation_into(i, layout, &mut inv);
         inv
     }
+}
+
+/// Validates and parses stdout emitted by an isolated Ring-3 build script into typed
+/// compiler settings (`rustc-cfg`, `rustc-check-cfg`, `rustc-env`).
+///
+/// Rejects raw compiler/linker flags, forbidden cfg names (`feature`, `test`,
+/// `debug_assertions`, `proc_macro`), `RUSTC_BOOTSTRAP`, missing or escaped
+/// `cargo:rerun-if-changed` paths, non-ASCII bytes, missing trailing newlines,
+/// oversized output (`> 32 KiB`), and SHA-256 pin mismatches.
+pub fn parse_build_script_stdout(
+    stdout: &[u8],
+    expected_sha256: Option<Id>,
+    unit_manifest_dir: &str,
+    index: &Index,
+    scoped: bool,
+) -> Result<BuildScriptDelta> {
+    if stdout.len() > MAX_BUILD_SCRIPT_STDOUT {
+        return Err("build script stdout exceeds limit");
+    }
+    if let Some(expected) = expected_sha256 {
+        let actual: Id = Sha256::digest(stdout).into();
+        if actual != expected {
+            return Err("build script stdout digest mismatch");
+        }
+    }
+    if stdout.is_empty() {
+        return Ok(BuildScriptDelta::default());
+    }
+    if !stdout.ends_with(b"\n") {
+        return Err("incomplete build script line");
+    }
+    if !stdout.is_ascii() {
+        return Err("non-ASCII build script output");
+    }
+    let text = core::str::from_utf8(stdout).map_err(|_| "invalid build script UTF-8")?;
+    let max_settings = if scoped {
+        SCOPED_UNIT_SETTINGS
+    } else {
+        MAX_UNIT_SETTINGS
+    };
+    let manifest_rel = unit_manifest_dir.trim_start_matches('/');
+    let mut settings = Settings::default();
+    let mut directives_applied = 0usize;
+    for raw_line in text[..text.len() - 1].split('\n') {
+        let field = if let Some(rest) = raw_line.strip_prefix("cargo::") {
+            rest
+        } else if let Some(rest) = raw_line.strip_prefix("cargo:") {
+            rest
+        } else {
+            return Err("unsupported build script output");
+        };
+        if let Some(tracked) = field.strip_prefix("rerun-if-changed=") {
+            if tracked.is_empty()
+                || tracked.len() > 128
+                || !is_valid_rel_path(tracked)
+                || !tracked
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+            {
+                return Err("invalid tracked build script path");
+            }
+            let exists = if manifest_rel.is_empty() {
+                index.find(tracked).is_some()
+                    || (scoped && !index.dir_files_joined(tracked, "/").is_empty())
+            } else {
+                let mut full = String::with_capacity(manifest_rel.len() + 1 + tracked.len());
+                full.push_str(manifest_rel);
+                full.push('/');
+                full.push_str(tracked);
+                index.find(&full).is_some()
+                    || (scoped && !index.dir_files_joined(&full, "/").is_empty())
+            };
+            if !exists {
+                return Err("missing tracked file in frozen package");
+            }
+            directives_applied += 1;
+            continue;
+        }
+        if let Some(env_name) = field.strip_prefix("rerun-if-env-changed=") {
+            if env_name.is_empty()
+                || env_name.len() > 128
+                || !(env_name.as_bytes()[0].is_ascii_alphabetic() || env_name.as_bytes()[0] == b'_')
+                || !env_name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err("invalid tracked env var");
+            }
+            directives_applied += 1;
+            continue;
+        }
+        settings.record(field, max_settings)?;
+        directives_applied += 1;
+    }
+    Ok(BuildScriptDelta {
+        flags: settings.flags,
+        env: settings.env,
+        directives_applied,
+    })
+}
+
+/// Harvests regular generated files written under `out/` inside a completed build-script
+/// workspace, computing their SHA-256 digests and optionally mounting them as scoped
+/// read-only inputs under `dest_out_dir_rel` inside the compiler workspace.
+pub fn harvest_build_script_outputs(
+    script_ws: &Workspace,
+    dest_out_dir_rel: &str,
+    mut dest_ws: Option<&mut Workspace>,
+) -> Result<Vec<HarvestedOutput>> {
+    let dest_rel = dest_out_dir_rel
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    if !dest_rel.is_empty() && !is_valid_rel_path(dest_rel) {
+        return Err("invalid destination OUT_DIR");
+    }
+    let mut harvested = Vec::new();
+    let mut total_bytes = 0usize;
+    for (path, data) in script_ws.iter() {
+        let Some(sub) = path.strip_prefix("out/") else {
+            continue;
+        };
+        if sub.is_empty() || !is_valid_rel_path(sub) {
+            return Err("invalid build script output path");
+        }
+        if harvested.len() >= SCOPED_UNIT_GENERATED {
+            return Err("too many build script generated files");
+        }
+        total_bytes = total_bytes
+            .checked_add(data.len())
+            .ok_or("build script generated files exceed limit")?;
+        if total_bytes > MAX_BUILD_SCRIPT_OUT_BYTES {
+            return Err("build script generated files exceed limit");
+        }
+        let target_path = if dest_rel.is_empty() {
+            String::from(path)
+        } else {
+            let mut full = String::with_capacity(dest_rel.len() + 1 + sub.len());
+            full.push_str(dest_rel);
+            full.push('/');
+            full.push_str(sub);
+            full
+        };
+        let digest_bytes: Id = Sha256::digest(data).into();
+        if let Some(ws) = dest_ws.as_deref_mut() {
+            ws.insert_scoped_input(&target_path, data.to_vec())
+                .map_err(|_| "failed to mount harvested build script output")?;
+        }
+        harvested.push(HarvestedOutput {
+            path: target_path,
+            sha256: digest_bytes,
+            bytes: data.len(),
+        });
+    }
+    Ok(harvested)
 }
 
 /// Reusable `String` pool for zero-allocation [`Plan::invocation_into_with_scratch`] sweeps across

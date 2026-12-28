@@ -39,7 +39,8 @@ use cranos_runtime::builder::{
 };
 use cranos_runtime::guest::Window;
 use cranos_runtime::source_store::frozen::{
-    Plan, StageBudgetTracker, TargetSpec, decode_macro_reply,
+    BuildScriptKind, Plan, StageBudgetTracker, TargetSpec, decode_macro_reply,
+    harvest_build_script_outputs, parse_build_script_stdout,
 };
 
 use crate::mem;
@@ -540,7 +541,197 @@ async fn run_native_workspace(
     let rustc_memory_limit = res_plan.rustc_memory_limit;
     let rustc_stack_len = res_plan.rustc_stack_len;
     let rustc_time_budget_ns = res_plan.rustc_time_budget_ns;
-    for (i, step) in plan.invocations(spec.layout).enumerate() {
+    for (i, mut step) in plan.invocations(spec.layout).enumerate() {
+        let mut pending_script_ws: Option<(Workspace, String)> = None;
+        if let Some(bs_spec) = plan.unit_build_script(i).cloned() {
+            let source = inputs
+                .as_mut()
+                .ok_or_else(|| String::from("sandboxed build script requires scoped v5 source"))?;
+            let script_elf: Vec<u8> = match &bs_spec.kind {
+                BuildScriptKind::Elf(script_path) => {
+                    source.load_build_script(script_path).await.map_err(|err| {
+                        format_native_unit_step_err(
+                            "build script load for unit ",
+                            i,
+                            " failed: ",
+                            err,
+                        )
+                    })?
+                }
+                BuildScriptKind::Source { .. } => {
+                    let bs_inv = plan.build_script_compile_invocation(i).map_err(|err| {
+                        format_native_unit_step_err(
+                            "build script compile plan for unit ",
+                            i,
+                            " failed: ",
+                            err,
+                        )
+                    })?;
+                    let bs_src_ws = source
+                        .grant_build_script_workspace(&plan, i)
+                        .await
+                        .map_err(|err| {
+                            format_native_unit_step_err(
+                                "build script source grant for unit ",
+                                i,
+                                " failed: ",
+                                err,
+                            )
+                        })?;
+                    let (bs_ws, bs_sysroot) = toolchain::load_native_sysroot(
+                        pin,
+                        &commit,
+                        bs_src_ws,
+                        toolchain::SysrootGrant::Full,
+                    )
+                    .await
+                    .map_err(|e| join2("build script sysroot load failed: ", e))?;
+                    let bs_cc_cfg = WorkerConfig {
+                        args: bs_inv.args,
+                        env: bs_inv.env,
+                        stdin: Vec::new(),
+                        memory_limit: rustc_memory_limit,
+                        stack_len: rustc_stack_len,
+                        time_budget_ns: rustc_time_budget_ns,
+                        depth: 0,
+                    };
+                    let bs_cc_proc = HeadlessProcess::load(&rustc_elf, bs_cc_cfg)?;
+                    let (bs_cc_out, bs_ws) = worker::run_loaded_worker(bs_cc_proc, bs_ws).await?;
+                    if bs_cc_out.fault_vector.is_some() || bs_cc_out.exit_code != 0 {
+                        return Err(join2(
+                            "native build.rs compilation failed: ",
+                            String::from_utf8_lossy(&bs_cc_out.stderr).trim(),
+                        ));
+                    }
+                    let mut bs_ws = bs_ws
+                        .seal_output(&bs_inv.output)
+                        .map_err(|_| String::from("native build.rs did not produce staticlib"))?;
+                    let (bs_ws_loaded, bs_ld_elf, _) = toolchain::load_native_step(
+                        pin,
+                        &commit,
+                        "bin/ld",
+                        bs_ws,
+                        toolchain::SysrootGrant::ExecutableOnly,
+                    )
+                    .await
+                    .map_err(|e| join2("build script linker load failed: ", e))?;
+                    bs_ws = bs_ws_loaded;
+                    let _ = bs_ws.prune_for_link(&[
+                        &bs_inv.output,
+                        &bs_sysroot.core_rlib,
+                        &bs_sysroot.builtins_rlib,
+                    ]);
+                    let bs_ld_cfg = WorkerConfig {
+                        args: alloc::vec![
+                            String::from("cranos-ld"),
+                            String::from("--layout"),
+                            String::from("standalone"),
+                            String::from("--entry"),
+                            String::from("_start"),
+                            String::from("-o"),
+                            String::from("out/build_script.elf"),
+                            bs_inv.output,
+                            bs_sysroot.core_rlib,
+                            bs_sysroot.builtins_rlib,
+                        ],
+                        env: Vec::new(),
+                        stdin: Vec::new(),
+                        memory_limit: res_plan.ld_memory_limit,
+                        stack_len: cranos_runtime::worker::WORKER_STACK_LEN,
+                        time_budget_ns: res_plan.ld_time_budget_ns,
+                        depth: 0,
+                    };
+                    let bs_ld_proc = HeadlessProcess::load(&bs_ld_elf, bs_ld_cfg)?;
+                    drop(bs_ld_elf);
+                    let (bs_ld_out, bs_ws) = worker::run_loaded_worker(bs_ld_proc, bs_ws).await?;
+                    if bs_ld_out.fault_vector.is_some() || bs_ld_out.exit_code != 0 {
+                        return Err(join2(
+                            "native build.rs link failed: ",
+                            String::from_utf8_lossy(&bs_ld_out.stderr).trim(),
+                        ));
+                    }
+                    bs_ws
+                        .get("out/build_script.elf")
+                        .map(|b| b.to_vec())
+                        .ok_or_else(|| String::from("native build.rs link produced no ELF"))?
+                }
+            };
+            let script_ws = source
+                .grant_build_script_workspace(&plan, i)
+                .await
+                .map_err(|err| {
+                    format_native_unit_step_err(
+                        "build script workspace for unit ",
+                        i,
+                        " failed: ",
+                        err,
+                    )
+                })?;
+            let script_env = plan.build_script_env(i, "/out").map_err(|err| {
+                format_native_unit_step_err("build script env for unit ", i, " failed: ", err)
+            })?;
+            let script_cfg = WorkerConfig {
+                args: alloc::vec![String::from("build-script-build")],
+                env: script_env,
+                stdin: Vec::new(),
+                memory_limit: 64 << 20,
+                stack_len: cranos_runtime::worker::WORKER_STACK_LEN,
+                time_budget_ns: 30_000_000_000,
+                depth: 0,
+            };
+            let script_proc = HeadlessProcess::load(&script_elf, script_cfg)?;
+            drop(script_elf);
+            let (script_out, script_ws_after) =
+                worker::run_loaded_worker(script_proc, script_ws).await?;
+            if script_out.fault_vector.is_some() || script_out.exit_code != 0 {
+                return Err(format_native_unit_step_err(
+                    "sandboxed build script for unit ",
+                    i,
+                    " failed: ",
+                    if script_out.fault_vector.is_some() {
+                        "hardware fault"
+                    } else {
+                        "non-zero exit status"
+                    },
+                ));
+            }
+            let manifest_dir = plan.unit_manifest_dir(i).unwrap_or("/");
+            let delta = parse_build_script_stdout(
+                &script_out.stdout,
+                bs_spec.expected_stdout_sha256,
+                manifest_dir,
+                source.index(),
+                true,
+            )
+            .map_err(|err| {
+                format_native_unit_step_err(
+                    "sandboxed build script stdout for unit ",
+                    i,
+                    " rejected: ",
+                    err,
+                )
+            })?;
+            let out_dir_virt = plan
+                .unit_out_dir_path(i)
+                .unwrap_or_else(|| String::from("/out"));
+            let has_out_files = script_ws_after.iter().any(|(p, _)| p.starts_with("out/"));
+            Plan::apply_build_script_delta_to_invocation(
+                &mut step,
+                &delta,
+                has_out_files.then_some(out_dir_virt.as_str()),
+            )
+            .map_err(|err| {
+                format_native_unit_step_err(
+                    "sandboxed build script settings for unit ",
+                    i,
+                    " rejected: ",
+                    err,
+                )
+            })?;
+            if has_out_files {
+                pending_script_ws = Some((script_ws_after, out_dir_virt));
+            }
+        }
         let output = step.output;
         let mut env = step.env;
         env.push((String::from("RUSTC_BOOTSTRAP"), String::from("1")));
@@ -556,6 +747,21 @@ async fn run_native_workspace(
         if let Some(source) = &mut inputs {
             ws = source.grant(&plan, i, ws).await.map_err(|err| {
                 format_native_unit_step_err("native source grant for unit ", i, " failed: ", err)
+            })?;
+        }
+        if let Some((script_ws_after, out_dir_virt)) = pending_script_ws {
+            let _ = harvest_build_script_outputs(
+                &script_ws_after,
+                out_dir_virt.trim_start_matches('/'),
+                Some(&mut ws),
+            )
+            .map_err(|err| {
+                format_native_unit_step_err(
+                    "sandboxed build script output harvest for unit ",
+                    i,
+                    " failed: ",
+                    err,
+                )
             })?;
         }
         budget.begin_stage(&ws).map_err(|err| {
@@ -1130,4 +1336,206 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
         },
     );
     Ok(out)
+}
+
+pub fn run_stage3_frozen_verify_json(body: &str) -> Result<String, String> {
+    let val: serde_json::Value = serde_json::from_str(body)
+        .map_err(|_| String::from("invalid stage3 verify JSON payload"))?;
+    let pin_str = val
+        .get("pin")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| String::from("missing frozen volume pin"))?;
+    let compiler_str = val
+        .get("compiler_pin")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| String::from("missing compiler_pin"))?;
+    let pin = cranos_runtime::toolchain::digest(pin_str).map_err(String::from)?;
+    let compiler_pin = cranos_runtime::toolchain::digest(compiler_str).map_err(String::from)?;
+    let macro_request = val
+        .get("macro_request")
+        .and_then(serde_json::Value::as_str)
+        .map(String::from);
+    let target_macro = val
+        .get("macro_worker")
+        .and_then(serde_json::Value::as_str)
+        .map(String::from);
+
+    fn poll_nvme<T>() -> Result<(), T> {
+        crate::nvme::background::poll();
+        core::hint::spin_loop();
+        Ok(())
+    }
+    let (loaded, mut inputs) =
+        cranos_runtime::drive(toolchain::open_frozen_volume(pin, compiler_pin), poll_nvme)
+            .map_err(String::from)?;
+    let closure = cranos_runtime::drive(inputs.verify_closure(&loaded.plan), poll_nvme)
+        .map_err(String::from)?;
+
+    let mut build_scripts_executed = 0usize;
+    let mut build_script_directives = 0usize;
+    let mut build_script_generated_files = 0usize;
+    let mut build_script_generated_bytes = 0usize;
+    let mut last_generated_sha = String::new();
+
+    for i in 0..loaded.plan.unit_count() {
+        let Some(bs_spec) = loaded.plan.unit_build_script(i).cloned() else {
+            continue;
+        };
+        let BuildScriptKind::Elf(script_path) = &bs_spec.kind else {
+            continue;
+        };
+        let script_elf = cranos_runtime::drive(inputs.load_build_script(script_path), poll_nvme)
+            .map_err(String::from)?;
+        let script_ws = cranos_runtime::drive(
+            inputs.grant_build_script_workspace(&loaded.plan, i),
+            poll_nvme,
+        )
+        .map_err(String::from)?;
+        let script_env = loaded
+            .plan
+            .build_script_env(i, "/out")
+            .map_err(String::from)?;
+        let script_cfg = WorkerConfig {
+            args: alloc::vec![String::from("build-script-build")],
+            env: script_env,
+            stdin: Vec::new(),
+            memory_limit: 64 << 20,
+            stack_len: cranos_runtime::worker::WORKER_STACK_LEN,
+            time_budget_ns: 30_000_000_000,
+            depth: 0,
+        };
+        let script_proc = HeadlessProcess::load(&script_elf, script_cfg)?;
+        drop(script_elf);
+        let (script_out, script_ws_after) =
+            cranos_runtime::drive(worker::run_loaded_worker(script_proc, script_ws), poll_nvme)?;
+        if script_out.fault_vector.is_some() || script_out.exit_code != 0 {
+            return Err(join2(
+                "sandboxed build script failed: ",
+                String::from_utf8_lossy(&script_out.stderr).trim(),
+            ));
+        }
+        let manifest_dir = loaded.plan.unit_manifest_dir(i).unwrap_or("/");
+        let delta = parse_build_script_stdout(
+            &script_out.stdout,
+            bs_spec.expected_stdout_sha256,
+            manifest_dir,
+            inputs.index(),
+            true,
+        )
+        .map_err(String::from)?;
+        let out_dir_virt = loaded
+            .plan
+            .unit_out_dir_path(i)
+            .unwrap_or_else(|| String::from("/out"));
+        let harvested = harvest_build_script_outputs(
+            &script_ws_after,
+            out_dir_virt.trim_start_matches('/'),
+            None,
+        )
+        .map_err(String::from)?;
+        drop(script_ws_after);
+        if process::allocated() != 0 {
+            return Err(String::from("build script leaked worker memory"));
+        }
+        build_scripts_executed += 1;
+        build_script_directives += delta.directives_applied;
+        for h in &harvested {
+            build_script_generated_files += 1;
+            build_script_generated_bytes += h.bytes;
+            last_generated_sha.clear();
+            for b in h.sha256 {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                last_generated_sha.push(HEX[(b >> 4) as usize] as char);
+                last_generated_sha.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+
+    let mut macro_workers_executed = 0usize;
+    let mut macro_reply_preview = String::new();
+    for worker_path in loaded.plan.referenced_macro_workers() {
+        let worker_elf = cranos_runtime::drive(inputs.load_macro_worker(worker_path), poll_nvme)
+            .map_err(String::from)?;
+        let use_custom = macro_request.is_some()
+            && target_macro
+                .as_deref()
+                .is_none_or(|wanted| wanted == worker_path);
+        let req_str = if use_custom {
+            macro_request.as_deref().unwrap_or("")
+        } else {
+            "CRNMAC1\n__stage3_probe__\n0\n"
+        };
+        let mut macro_ws = Workspace::default();
+        macro_ws
+            .insert_input("request", req_str.as_bytes().to_vec())
+            .map_err(|_| String::from("macro probe workspace setup failed"))?;
+        let macro_cfg = WorkerConfig {
+            args: alloc::vec![String::from("macro")],
+            env: Vec::new(),
+            stdin: Vec::new(),
+            memory_limit: 64 << 20,
+            stack_len: cranos_runtime::worker::WORKER_STACK_LEN,
+            time_budget_ns: 15_000_000_000,
+            depth: 0,
+        };
+        let macro_proc = HeadlessProcess::load(&worker_elf, macro_cfg)?;
+        drop(worker_elf);
+        let (outcome, _ws_after) =
+            cranos_runtime::drive(worker::run_loaded_worker(macro_proc, macro_ws), poll_nvme)?;
+        if outcome.fault_vector.is_some() {
+            return Err(join2("isolated proc-macro worker faulted: ", worker_path));
+        }
+        if use_custom {
+            if outcome.exit_code != 0 {
+                return Err(join2(
+                    "isolated proc-macro worker rejected request: ",
+                    String::from_utf8_lossy(&outcome.stderr).trim(),
+                ));
+            }
+            let body = decode_macro_reply(&outcome.stdout).map_err(String::from)?;
+            if macro_reply_preview.is_empty() {
+                macro_reply_preview.push_str(body);
+            }
+        } else if outcome.exit_code != 2 || outcome.stderr.as_slice() != b"unknown macro" {
+            return Err(join2(
+                "isolated proc-macro worker protocol check failed: ",
+                worker_path,
+            ));
+        }
+        if process::allocated() != 0 {
+            return Err(String::from("proc-macro worker leaked worker memory"));
+        }
+        macro_workers_executed += 1;
+    }
+
+    let worker_allocated_after = process::allocated();
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+    let payload = serde_json::json!({
+        "ok": true,
+        "linux_guest_launches": 0u64,
+        "units": closure.units,
+        "total_source_files": closure.total_source_files,
+        "total_source_bytes": closure.total_source_bytes,
+        "max_unit_files": closure.max_unit_files,
+        "max_unit_source_bytes": closure.max_unit_source_bytes,
+        "generated_files": closure.generated_files,
+        "generated_bytes": closure.generated_bytes,
+        "build_scripts": closure.build_scripts,
+        "build_script_elf_bytes": closure.build_script_elf_bytes,
+        "build_scripts_executed": build_scripts_executed,
+        "build_script_directives": build_script_directives,
+        "build_script_generated_files": build_script_generated_files,
+        "build_script_generated_bytes": build_script_generated_bytes,
+        "last_generated_sha256": last_generated_sha,
+        "distinct_macro_workers": closure.distinct_macro_workers,
+        "total_macro_worker_bytes": closure.total_macro_worker_bytes,
+        "peak_live_macro_workers": closure.peak_live_macro_workers,
+        "peak_live_macro_bytes": closure.peak_live_macro_bytes,
+        "live_macro_budget_bytes": closure.live_macro_budget_bytes,
+        "macro_workers_executed": macro_workers_executed,
+        "macro_reply": macro_reply_preview,
+        "worker_allocated_after": worker_allocated_after,
+        "arena_bytes_after": arena_bytes_after,
+    });
+    Ok(payload.to_string())
 }

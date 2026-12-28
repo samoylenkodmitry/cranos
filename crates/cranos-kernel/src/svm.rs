@@ -1239,31 +1239,44 @@ struct DisplayBar1OuterGuard {
 }
 
 impl DisplayBar1OuterGuard {
-    fn acquire_if_overlapping(func0: cranos_runtime::iommu_domain::PciFuncInfo) -> Option<Self> {
-        let console = crate::fb::console_geometry()?;
-        let (bar1_base, max_bar1_size) =
-            crate::pci_passthrough::read_func0_bar1_base_and_max_size(func0)?;
+    fn acquire_if_overlapping(
+        func0: cranos_runtime::iommu_domain::PciFuncInfo,
+        gpu_service_ctrl: bool,
+    ) -> Result<Option<Self>, String> {
+        let Some(console) = crate::fb::console_geometry() else {
+            return Ok(None);
+        };
+        let Some((bar1_base, max_bar1_size)) =
+            crate::pci_passthrough::read_func0_bar1_base_and_max_size(func0)
+        else {
+            return Ok(None);
+        };
         if cranos_runtime::bar1_console::classify_bar1_console_overlap(
             console,
             bar1_base,
             max_bar1_size,
         ) == cranos_runtime::bar1_console::Bar1ConsoleOverlap::Disjoint
         {
-            return None;
+            return Ok(None);
         }
-        let generation = crate::fb::begin_service_bar1_probe();
-        let saved_bar1_block = if generation.is_some() {
-            crate::pci_passthrough::snapshot_host_bar1_block(func0)
-        } else {
-            None
+        let Some(generation) = crate::fb::begin_service_bar1_probe() else {
+            return Err(String::from(
+                "display BAR1 unavailable (previous teardown still suspended)",
+            ));
         };
-        Some(Self {
-            generation,
+        if gpu_service_ctrl && !crate::gpu_bridge::record_active_service_bar1_generation(generation)
+        {
+            crate::fb::cancel_disjoint_bar1_probe(generation);
+            return Err(String::from("GPU-service cancelled before BAR1 attach"));
+        }
+        let saved_bar1_block = crate::pci_passthrough::snapshot_host_bar1_block(func0);
+        Ok(Some(Self {
+            generation: Some(generation),
             func0,
             expected_bar1_base: bar1_base,
             saved_bar1_block,
             finished: false,
-        })
+        }))
     }
 
     fn release_disjoint(mut self) {
@@ -4345,8 +4358,10 @@ async unsafe fn run_guest_sliced_ex(
             .or_else(|| funcs.first().copied()),
         _ => None,
     };
-    let mut display_outer_guard =
-        bare_metal_func0.and_then(DisplayBar1OuterGuard::acquire_if_overlapping);
+    let mut display_outer_guard = match bare_metal_func0 {
+        Some(func0) => DisplayBar1OuterGuard::acquire_if_overlapping(func0, gpu_service_ctrl)?,
+        None => None,
+    };
     let iommu_guard = match gpu_iommu {
         Some(info) => {
             let (phys_base, lease) = ram
@@ -6075,7 +6090,14 @@ pub async fn run_installed_with_handoff_mode(
     let wants_card = target.render == Some(cranos_runtime::render::Backend::Venus);
     let container = (target.keep_memory && !ephemeral).then_some(app_key.as_str());
     let new_card = || {
-        crate::gpu_bridge::acquire_venus_client(id, container, 1280, 720, target.nvenc, target.vrbus)
+        crate::gpu_bridge::acquire_venus_client(
+            id,
+            container,
+            1280,
+            720,
+            target.nvenc,
+            target.vrbus,
+        )
     };
     // The program can have its own card from the last time. A Temporary start leaves it to the saved one.
     let mut venus_lease =
@@ -6648,7 +6670,10 @@ async fn await_gsp_init_idle() {
 
 /// Cooperatively boots the single on-demand Linux GPU-service micro-VM owning the physical RTX
 /// slot via AMD-Vi + PCIe passthrough + `0xD000_5000` (`virtio-console`, IRQ 3).
-pub async fn run_gpu_service_vm() -> Result<(), String> {
+pub async fn run_gpu_service_vm(instance_id: u64) -> Result<(), String> {
+    if crate::gpu_bridge::is_service_stopping_for(instance_id) {
+        return Ok(());
+    }
     if !crate::smp::lapic_timer_ready() {
         return Err(String::from(
             "GPU-service micro-VM requires host LAPIC preemption timer",
@@ -6829,6 +6854,9 @@ pub async fn run_gpu_service_vm() -> Result<(), String> {
     } else {
         (crate::svm_mmio::BlkBacking::File(blk_ro_file), None, None)
     };
+    if crate::gpu_bridge::is_service_stopping_for(instance_id) {
+        return Ok(());
+    }
     crate::gpu_bridge::reset_service_serial();
     let res = unsafe {
         run_guest_sliced(

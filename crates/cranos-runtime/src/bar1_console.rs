@@ -571,6 +571,11 @@ impl Bar1ConsoleLifecycle {
         )
     }
 
+    /// Returns `true` when BAR1 is suspended for GPU-service teardown or failed FLR recovery.
+    pub const fn is_teardown_suspended(&self) -> bool {
+        matches!(self.state, Bar1AccessState::TeardownSuspended { .. })
+    }
+
     /// Returns the verified BAR1 VRAM byte shift (`0` when `HostOwned`, suspended, or `Direct`).
     pub const fn vram_shift_bytes(&self) -> u64 {
         match self.state {
@@ -738,4 +743,1117 @@ fn align_up_64k(value: u64) -> Option<u64> {
     }
     let mask = CONSOLE_RESERVE_ALIGN - 1;
     value.checked_add(mask).map(|v| v & !mask)
+}
+
+/// Reason an acquire request for the shared GPU service was rejected fail-closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuServiceAcquireReject {
+    /// Physical GPU is currently held exclusively by a `render=direct` application.
+    DirectGpuExclusive,
+    /// IOMMU domain is quarantined until reboot.
+    IommuQuarantined,
+    /// Display BAR1 remained `TeardownSuspended` after prior teardown finished (FLR/aperture fault).
+    Bar1TeardownStranded,
+}
+
+/// Atomic decision returned by [`GpuServiceBar1Coordinator::acquire_venus`] and
+/// [`GpuServiceBar1Coordinator::acquire_host_vr`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuServiceAcquireOutcome {
+    /// Caller must yield cooperatively while stopping/draining/slot-teardown finishes.
+    Wait,
+    /// Caller reserved a reference on a brand-new service instance that it must spawn.
+    SpawnNew(u64),
+    /// Caller reserved a reference on an already-running, non-stopping service instance.
+    Reuse(u64),
+    /// Acquire rejected fail-closed.
+    Reject(GpuServiceAcquireReject),
+}
+
+/// Reason a compute-worker `card_enter` was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardEnterReject {
+    /// No healthy ready non-stopping service is available.
+    Lost,
+    /// Compute-worker link is already open on this service instance.
+    Busy,
+}
+
+/// Reason an explicit `stop_idle` request was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopIdleReject {
+    /// Active non-parked clients are still attached.
+    ActiveClients,
+    /// Parked programs still hold cards and `force` was `false`.
+    ParkedCards,
+    /// Display-owning service would blank the physical panel on FLR and `force` was `false`.
+    DisplayOwned,
+}
+
+/// Outcome of an atomic client/host-VR/card/parked release or explicit stop transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuServiceReleaseOutcome {
+    /// `true` if this release matched the active instance and decremented a reference.
+    pub matched_instance: bool,
+    /// `true` if host-NVENC teardown frames must be woken on the service TX queue.
+    pub wake_host_nvenc: bool,
+    /// `true` if this call transitioned the active service into `stopping` (and atomically
+    /// suspended any active BAR1 generation to `TeardownSuspended`).
+    pub started_stopping: bool,
+    /// BAR1 generation that was atomically transitioned to `TeardownSuspended`, if any.
+    pub suspended_bar1_gen: Option<u64>,
+    /// `true` if the service reset back to `Idle` (`refcount == 0 && !vm_alive`).
+    pub reset_to_idle: bool,
+}
+
+/// Outcome of attempting to start a BAR1 probe for a spawning GPU-service VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar1ProbeStart {
+    /// Service instance was already cancelled/stopping before touching BAR1 or IOMMU.
+    CancelledBeforeProbe,
+    /// Passed-through GPU BAR1 is disjoint from the UEFI GOP console; `HostOwned` stays live.
+    Disjoint,
+    /// BAR1 transitioned atomically to `ProbingSuspended { generation }`.
+    Probing { generation: u64 },
+    /// Display BAR1 is not `HostOwned` (e.g. still `TeardownSuspended`); fail closed.
+    Unavailable,
+}
+
+/// Live reference and lifecycle snapshot of the active GPU-service instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceInstanceState {
+    pub instance_id: u64,
+    pub vm_alive: bool,
+    pub stopping: bool,
+    pub failed: bool,
+    pub service_ready: bool,
+    pub venus_refs: usize,
+    pub host_vr_refs: usize,
+    pub parked_refs: usize,
+    pub card_ref_held: bool,
+    pub host_nvenc_draining_live: bool,
+    pub bar1_generation: Option<u64>,
+}
+
+impl ServiceInstanceState {
+    /// Total active references across Venus apps, host CranVR, parked cards, and compute worker.
+    pub const fn total_refs(&self) -> usize {
+        self.venus_refs + self.host_vr_refs + self.parked_refs + (self.card_ref_held as usize)
+    }
+
+    const fn new(instance_id: u64, venus_refs: usize, host_vr_refs: usize) -> Self {
+        Self {
+            instance_id,
+            vm_alive: true,
+            stopping: false,
+            failed: false,
+            service_ready: false,
+            venus_refs,
+            host_vr_refs,
+            parked_refs: 0,
+            card_ref_held: false,
+            host_nvenc_draining_live: false,
+            bar1_generation: None,
+        }
+    }
+}
+
+/// Pure-safe joint state machine coupling `gpu_bridge` service instance lifecycle and refcounts
+/// to [`Bar1ConsoleLifecycle`] so release/teardown/re-attach transitions execute atomically
+/// without stranding the physical display in `TeardownSuspended`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuServiceBar1Coordinator {
+    bar1: Bar1ConsoleLifecycle,
+    next_instance_id: u64,
+    next_bar1_gen: u64,
+    service: Option<ServiceInstanceState>,
+    vm_slot_busy: bool,
+    bar1_flr_failed: bool,
+}
+
+impl Default for GpuServiceBar1Coordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GpuServiceBar1Coordinator {
+    /// Creates an idle coordinator with host-owned linear BAR1.
+    pub const fn new() -> Self {
+        Self {
+            bar1: Bar1ConsoleLifecycle::new(),
+            next_instance_id: 0,
+            next_bar1_gen: 0,
+            service: None,
+            vm_slot_busy: false,
+            bar1_flr_failed: false,
+        }
+    }
+
+    /// Returns the underlying BAR1 console lifecycle state machine.
+    pub const fn bar1(&self) -> &Bar1ConsoleLifecycle {
+        &self.bar1
+    }
+
+    /// Returns the active service instance snapshot, if not `Idle`.
+    pub const fn service(&self) -> Option<&ServiceInstanceState> {
+        self.service.as_ref()
+    }
+
+    /// Returns `true` while the VM task slot is executing or finishing FLR teardown.
+    pub const fn vm_slot_busy(&self) -> bool {
+        self.vm_slot_busy
+    }
+
+    fn alloc_instance_id(&mut self) -> u64 {
+        let id = self.next_instance_id.wrapping_add(1).max(1);
+        self.next_instance_id = id;
+        id
+    }
+
+    fn alloc_bar1_gen(&mut self) -> u64 {
+        let g = self.next_bar1_gen.wrapping_add(1).max(1);
+        self.next_bar1_gen = g;
+        g
+    }
+
+    fn can_spawn_fresh(&self, quarantined: bool) -> Result<bool, GpuServiceAcquireReject> {
+        if quarantined {
+            return Err(GpuServiceAcquireReject::IommuQuarantined);
+        }
+        if self.vm_slot_busy {
+            return Ok(false);
+        }
+        if self.bar1.is_teardown_suspended() || self.bar1_flr_failed {
+            return Err(GpuServiceAcquireReject::Bar1TeardownStranded);
+        }
+        Ok(true)
+    }
+
+    fn begin_stop_locked(&mut self) -> (bool, Option<u64>) {
+        let Some(svc) = self.service.as_mut() else {
+            return (false, None);
+        };
+        if svc.stopping {
+            return (false, None);
+        }
+        svc.stopping = true;
+        let suspended_gen = if svc.vm_alive {
+            let gen_opt = svc
+                .bar1_generation
+                .or_else(|| self.bar1.active_generation());
+            if let Some(generation) = gen_opt {
+                if self.bar1.begin_teardown_for(generation) {
+                    Some(generation)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (true, suspended_gen)
+    }
+
+    fn finish_zero_ref_locked(&mut self) -> (bool, Option<u64>, bool) {
+        let (should_stop, should_reset) = match self.service.as_ref() {
+            Some(svc) => {
+                let keep_resident =
+                    svc.vm_alive && !svc.failed && self.bar1.service_owns_physical_display();
+                let stop = svc.total_refs() == 0 && !keep_resident;
+                let reset = svc.total_refs() == 0 && !svc.vm_alive;
+                (stop, reset)
+            }
+            None => (false, false),
+        };
+        let (started_stopping, suspended_bar1_gen) = if should_stop {
+            self.begin_stop_locked()
+        } else {
+            (false, None)
+        };
+        if should_reset {
+            self.service = None;
+        }
+        (started_stopping, suspended_bar1_gen, should_reset)
+    }
+
+    /// Reserves a Venus app client reference or spawns a new service instance atomically.
+    pub fn acquire_venus(
+        &mut self,
+        direct_gpu_active: bool,
+        quarantined: bool,
+    ) -> GpuServiceAcquireOutcome {
+        if direct_gpu_active {
+            return GpuServiceAcquireOutcome::Reject(GpuServiceAcquireReject::DirectGpuExclusive);
+        }
+        let reuse = match self.service.as_mut() {
+            Some(svc) if svc.stopping && svc.vm_alive => return GpuServiceAcquireOutcome::Wait,
+            Some(svc) if svc.vm_alive => {
+                if self.bar1.is_teardown_suspended() {
+                    return GpuServiceAcquireOutcome::Wait;
+                }
+                svc.venus_refs += 1;
+                Some(svc.instance_id)
+            }
+            _ => None,
+        };
+        if let Some(id) = reuse {
+            return GpuServiceAcquireOutcome::Reuse(id);
+        }
+        match self.can_spawn_fresh(quarantined) {
+            Ok(false) => GpuServiceAcquireOutcome::Wait,
+            Err(reject) => GpuServiceAcquireOutcome::Reject(reject),
+            Ok(true) => {
+                let id = self.alloc_instance_id();
+                self.service = Some(ServiceInstanceState::new(id, 1, 0));
+                self.vm_slot_busy = true;
+                GpuServiceAcquireOutcome::SpawnNew(id)
+            }
+        }
+    }
+
+    /// Reserves a host CranVR NVENC reference or spawns a new service instance atomically.
+    pub fn acquire_host_vr(
+        &mut self,
+        direct_gpu_active: bool,
+        quarantined: bool,
+    ) -> GpuServiceAcquireOutcome {
+        if direct_gpu_active {
+            return GpuServiceAcquireOutcome::Reject(GpuServiceAcquireReject::DirectGpuExclusive);
+        }
+        let reuse = match self.service.as_mut() {
+            Some(svc)
+                if (svc.stopping && svc.vm_alive)
+                    || (svc.vm_alive && svc.host_nvenc_draining_live) =>
+            {
+                return GpuServiceAcquireOutcome::Wait;
+            }
+            Some(svc) if svc.vm_alive => {
+                if self.bar1.is_teardown_suspended() {
+                    return GpuServiceAcquireOutcome::Wait;
+                }
+                svc.host_vr_refs += 1;
+                Some(svc.instance_id)
+            }
+            _ => None,
+        };
+        if let Some(id) = reuse {
+            return GpuServiceAcquireOutcome::Reuse(id);
+        }
+        match self.can_spawn_fresh(quarantined) {
+            Ok(false) => GpuServiceAcquireOutcome::Wait,
+            Err(reject) => GpuServiceAcquireOutcome::Reject(reject),
+            Ok(true) => {
+                let id = self.alloc_instance_id();
+                self.service = Some(ServiceInstanceState::new(id, 0, 1));
+                self.vm_slot_busy = true;
+                GpuServiceAcquireOutcome::SpawnNew(id)
+            }
+        }
+    }
+
+    /// Pre-warms a zero-ref service only when completely idle, unquarantined, and `HostOwned`.
+    pub fn prewarm_if_idle(&mut self, direct_gpu_active: bool, quarantined: bool) -> Option<u64> {
+        if direct_gpu_active || self.service.is_some() {
+            return None;
+        }
+        if !matches!(self.can_spawn_fresh(quarantined), Ok(true)) {
+            return None;
+        }
+        let id = self.alloc_instance_id();
+        self.service = Some(ServiceInstanceState::new(id, 0, 0));
+        self.vm_slot_busy = true;
+        Some(id)
+    }
+
+    /// Acquires the compute-worker card reference on an active, ready, non-stopping service.
+    pub fn card_enter(&mut self) -> Result<u64, CardEnterReject> {
+        let Some(svc) = self.service.as_mut() else {
+            return Err(CardEnterReject::Lost);
+        };
+        if !svc.vm_alive || svc.stopping || !svc.service_ready || self.bar1.is_teardown_suspended()
+        {
+            return Err(CardEnterReject::Lost);
+        }
+        if svc.card_ref_held {
+            return Err(CardEnterReject::Busy);
+        }
+        svc.card_ref_held = true;
+        Ok(svc.instance_id)
+    }
+
+    /// Releases one Venus app reference for `instance_id` atomically; ignores stale instances.
+    pub fn release_venus(&mut self, instance_id: u64) -> GpuServiceReleaseOutcome {
+        let Some(svc) = self.service.as_mut() else {
+            return GpuServiceReleaseOutcome {
+                matched_instance: false,
+                wake_host_nvenc: false,
+                started_stopping: false,
+                suspended_bar1_gen: None,
+                reset_to_idle: false,
+            };
+        };
+        if svc.instance_id != instance_id || svc.venus_refs == 0 {
+            return GpuServiceReleaseOutcome {
+                matched_instance: false,
+                wake_host_nvenc: false,
+                started_stopping: false,
+                suspended_bar1_gen: None,
+                reset_to_idle: false,
+            };
+        }
+        svc.venus_refs -= 1;
+        let (started_stopping, suspended_bar1_gen, reset_to_idle) = self.finish_zero_ref_locked();
+        GpuServiceReleaseOutcome {
+            matched_instance: true,
+            wake_host_nvenc: false,
+            started_stopping,
+            suspended_bar1_gen,
+            reset_to_idle,
+        }
+    }
+
+    /// Atomically decrements `host_vr_refs`, initiates host-NVENC teardown if `host_nvenc_live`,
+    /// and transitions to `stopping` + `TeardownSuspended` in one indivisible step (eliminating
+    /// the split-lock race between `host_vr_refs` and `refcount`).
+    pub fn release_host_vr(
+        &mut self,
+        instance_id: u64,
+        host_nvenc_live: bool,
+    ) -> GpuServiceReleaseOutcome {
+        let Some(svc) = self.service.as_mut() else {
+            return GpuServiceReleaseOutcome {
+                matched_instance: false,
+                wake_host_nvenc: false,
+                started_stopping: false,
+                suspended_bar1_gen: None,
+                reset_to_idle: false,
+            };
+        };
+        if svc.instance_id != instance_id || svc.host_vr_refs == 0 {
+            return GpuServiceReleaseOutcome {
+                matched_instance: false,
+                wake_host_nvenc: false,
+                started_stopping: false,
+                suspended_bar1_gen: None,
+                reset_to_idle: false,
+            };
+        }
+        svc.host_vr_refs -= 1;
+        let mut wake_host_nvenc = false;
+        if svc.host_vr_refs == 0 && svc.vm_alive && host_nvenc_live {
+            svc.host_nvenc_draining_live = true;
+            wake_host_nvenc = true;
+        }
+        let (started_stopping, suspended_bar1_gen, reset_to_idle) = self.finish_zero_ref_locked();
+        GpuServiceReleaseOutcome {
+            matched_instance: true,
+            wake_host_nvenc,
+            started_stopping,
+            suspended_bar1_gen,
+            reset_to_idle,
+        }
+    }
+
+    /// Marks host-NVENC teardown complete for `instance_id`.
+    pub fn on_host_nvenc_drained(&mut self, instance_id: u64) {
+        if let Some(svc) = self.service.as_mut()
+            && svc.instance_id == instance_id
+        {
+            svc.host_nvenc_draining_live = false;
+        }
+    }
+
+    /// Atomically releases the compute-worker card reference for `instance_id`.
+    pub fn card_leave(&mut self, instance_id: u64) -> GpuServiceReleaseOutcome {
+        let Some(svc) = self.service.as_mut() else {
+            return GpuServiceReleaseOutcome {
+                matched_instance: false,
+                wake_host_nvenc: false,
+                started_stopping: false,
+                suspended_bar1_gen: None,
+                reset_to_idle: false,
+            };
+        };
+        if svc.instance_id != instance_id || !svc.card_ref_held {
+            return GpuServiceReleaseOutcome {
+                matched_instance: false,
+                wake_host_nvenc: false,
+                started_stopping: false,
+                suspended_bar1_gen: None,
+                reset_to_idle: false,
+            };
+        }
+        svc.card_ref_held = false;
+        let (started_stopping, suspended_bar1_gen, reset_to_idle) = self.finish_zero_ref_locked();
+        GpuServiceReleaseOutcome {
+            matched_instance: true,
+            wake_host_nvenc: false,
+            started_stopping,
+            suspended_bar1_gen,
+            reset_to_idle,
+        }
+    }
+
+    /// Moves one live Venus app reference into parked-card retention without changing `total_refs`.
+    pub fn park_venus(&mut self, instance_id: u64) -> bool {
+        let Some(svc) = self.service.as_mut() else {
+            return false;
+        };
+        if svc.instance_id != instance_id || !svc.vm_alive || svc.stopping || svc.venus_refs == 0 {
+            return false;
+        }
+        svc.venus_refs -= 1;
+        svc.parked_refs += 1;
+        true
+    }
+
+    /// Re-attaches one parked card to a waking Venus app without changing `total_refs`.
+    pub fn unpark_venus(&mut self, instance_id: u64) -> bool {
+        let Some(svc) = self.service.as_mut() else {
+            return false;
+        };
+        if svc.instance_id != instance_id || !svc.vm_alive || svc.stopping || svc.parked_refs == 0 {
+            return false;
+        }
+        svc.parked_refs -= 1;
+        svc.venus_refs += 1;
+        true
+    }
+
+    /// Atomically ends one parked card and releases its reference.
+    pub fn end_parked(&mut self, instance_id: u64) -> GpuServiceReleaseOutcome {
+        let Some(svc) = self.service.as_mut() else {
+            return GpuServiceReleaseOutcome {
+                matched_instance: false,
+                wake_host_nvenc: false,
+                started_stopping: false,
+                suspended_bar1_gen: None,
+                reset_to_idle: false,
+            };
+        };
+        if svc.instance_id != instance_id || svc.parked_refs == 0 {
+            return GpuServiceReleaseOutcome {
+                matched_instance: false,
+                wake_host_nvenc: false,
+                started_stopping: false,
+                suspended_bar1_gen: None,
+                reset_to_idle: false,
+            };
+        }
+        svc.parked_refs -= 1;
+        let (started_stopping, suspended_bar1_gen, reset_to_idle) = self.finish_zero_ref_locked();
+        GpuServiceReleaseOutcome {
+            matched_instance: true,
+            wake_host_nvenc: false,
+            started_stopping,
+            suspended_bar1_gen,
+            reset_to_idle,
+        }
+    }
+
+    /// Explicitly stops an idle GPU-service instance, atomically suspending BAR1 for teardown.
+    pub fn stop_idle(&mut self, force: bool) -> Result<GpuServiceReleaseOutcome, StopIdleReject> {
+        let Some(svc) = self.service.as_ref() else {
+            return Ok(GpuServiceReleaseOutcome {
+                matched_instance: false,
+                wake_host_nvenc: false,
+                started_stopping: false,
+                suspended_bar1_gen: None,
+                reset_to_idle: false,
+            });
+        };
+        if svc.total_refs() > svc.parked_refs {
+            return Err(StopIdleReject::ActiveClients);
+        }
+        if !force && svc.parked_refs > 0 {
+            return Err(StopIdleReject::ParkedCards);
+        }
+        if !force && svc.vm_alive && !svc.failed && self.bar1.service_owns_physical_display() {
+            return Err(StopIdleReject::DisplayOwned);
+        }
+        let reset = !svc.vm_alive;
+        let (started_stopping, suspended_bar1_gen) = self.begin_stop_locked();
+        if reset {
+            self.service = None;
+        }
+        Ok(GpuServiceReleaseOutcome {
+            matched_instance: true,
+            wake_host_nvenc: false,
+            started_stopping,
+            suspended_bar1_gen,
+            reset_to_idle: reset,
+        })
+    }
+
+    /// Starts BAR1 probing for spawning instance `instance_id`, rejecting early-cancelled starts
+    /// before touching BAR1 or IOMMU and rejecting non-`HostOwned` display BAR1 states.
+    pub fn begin_bar1_probe(
+        &mut self,
+        instance_id: u64,
+        overlapping_display: bool,
+    ) -> Bar1ProbeStart {
+        let Some(svc) = self.service.as_ref() else {
+            return Bar1ProbeStart::CancelledBeforeProbe;
+        };
+        if svc.instance_id != instance_id || !svc.vm_alive || svc.stopping {
+            return Bar1ProbeStart::CancelledBeforeProbe;
+        }
+        if !overlapping_display {
+            return Bar1ProbeStart::Disjoint;
+        }
+        let generation = self.alloc_bar1_gen();
+        if !self.bar1.begin_probe(generation) {
+            return Bar1ProbeStart::Unavailable;
+        }
+        if let Some(svc) = self.service.as_mut() {
+            svc.bar1_generation = Some(generation);
+        }
+        Bar1ProbeStart::Probing { generation }
+    }
+
+    /// Completes `OP_HELLO` and attempts BAR1 console verification if `instance_id` is still live
+    /// and non-stopping.
+    pub fn on_hello_and_verify_bar1(
+        &mut self,
+        instance_id: u64,
+        advertised_lfb_base: Option<u64>,
+        raw_bar1: Option<(Range<u64>, u64)>,
+        console_phys_base: u64,
+        reserved_bytes: u64,
+        check: SnapshotCheck,
+    ) -> Option<ConsoleBar1Mapping> {
+        let (gen_opt, should_verify) = match self.service.as_mut() {
+            Some(svc) if svc.instance_id == instance_id && svc.vm_alive => {
+                svc.service_ready = true;
+                (svc.bar1_generation, !svc.stopping)
+            }
+            _ => return None,
+        };
+        if !should_verify {
+            return None;
+        }
+        let generation = gen_opt?;
+        self.bar1.verify_service(
+            generation,
+            advertised_lfb_base,
+            raw_bar1,
+            console_phys_base,
+            reserved_bytes,
+            check,
+        )
+    }
+
+    /// Handles guest PCI BAR1/MEM_SPACE changes for `instance_id`.
+    pub fn on_bar1_changed(
+        &mut self,
+        instance_id: u64,
+        raw_bar1: Option<(Range<u64>, u64)>,
+    ) -> bool {
+        let matches_active = self
+            .service
+            .as_ref()
+            .is_some_and(|svc| svc.instance_id == instance_id && svc.vm_alive && !svc.stopping);
+        if !matches_active {
+            return false;
+        }
+        self.bar1.on_service_bar1_change(raw_bar1)
+    }
+
+    /// Models `DisplayBar1InnerGuard::drop()` before PCIe FLR for `instance_id`.
+    pub fn on_inner_guard_drop(&mut self, instance_id: u64) {
+        let gen_opt = self
+            .service
+            .as_ref()
+            .filter(|svc| svc.instance_id == instance_id)
+            .and_then(|svc| svc.bar1_generation);
+        if let Some(generation) = gen_opt {
+            let _ = self.bar1.begin_teardown_for(generation);
+        }
+    }
+
+    /// Models `DisplayBar1OuterGuard::finish()` post-FLR BAR1 restoration for `instance_id`.
+    pub fn on_outer_guard_restore(
+        &mut self,
+        instance_id: u64,
+        flr_ok: bool,
+        quarantined: bool,
+        aperture_ok: bool,
+    ) -> bool {
+        let has_probe = self
+            .service
+            .as_ref()
+            .filter(|svc| svc.instance_id == instance_id)
+            .and_then(|svc| svc.bar1_generation)
+            .is_some();
+        if !has_probe && self.bar1.active_generation().is_none() {
+            return true;
+        }
+        let restored = self.bar1.restore_host(flr_ok, quarantined, aperture_ok);
+        self.bar1_flr_failed = !restored;
+        restored
+    }
+
+    /// Models `tools.rs` `notify_service_vm_exited_for(instance_id)` + `SlotBusyGuard::drop()`.
+    pub fn on_vm_exited(&mut self, instance_id: u64, failed: bool) -> bool {
+        let matched = match self.service.as_mut() {
+            Some(svc) if svc.instance_id == instance_id => {
+                if svc.vm_alive
+                    && let Some(generation) = svc.bar1_generation
+                {
+                    let _ = self.bar1.begin_teardown_for(generation);
+                }
+                svc.vm_alive = false;
+                svc.stopping = true;
+                svc.service_ready = false;
+                svc.host_nvenc_draining_live = false;
+                if failed {
+                    svc.failed = true;
+                }
+                svc.card_ref_held = false;
+                svc.parked_refs = 0;
+                let reset = svc.total_refs() == 0;
+                if reset {
+                    self.service = None;
+                }
+                true
+            }
+            _ => false,
+        };
+        if matched || self.service.is_none() {
+            self.vm_slot_busy = false;
+        }
+        matched
+    }
+
+    /// Verifies all joint GPU-service + BAR1 safety invariants.
+    pub fn assert_invariants(&self) -> Result<(), &'static str> {
+        // 1. Live non-stopping service must NEVER have BAR1 stranded in TeardownSuspended.
+        if let Some(svc) = self.service.as_ref()
+            && svc.vm_alive
+            && !svc.stopping
+            && self.bar1.is_teardown_suspended()
+        {
+            return Err("live non-stopping GPU service stranded BAR1 in TeardownSuspended");
+        }
+        // 2. Completely idle system (slot idle, no failed FLR) must be HostOwned with BAR1 live.
+        if self.service.is_none() && !self.vm_slot_busy && !self.bar1_flr_failed {
+            if !matches!(self.bar1.state(), Bar1AccessState::HostOwned) {
+                return Err("idle GPU service left BAR1 out of HostOwned");
+            }
+            if !self.bar1.host_bar1_allowed() {
+                return Err("idle GPU service left host BAR1 writes disabled");
+            }
+        }
+        // 3. Verified BAR1 must belong to the active live non-stopping service's exact generation.
+        if let Bar1AccessState::ServiceVerified { generation, .. } = self.bar1.state() {
+            let Some(svc) = self.service.as_ref() else {
+                return Err("ServiceVerified BAR1 with Idle service");
+            };
+            if !svc.vm_alive || svc.stopping || svc.bar1_generation != Some(generation) {
+                return Err("ServiceVerified BAR1 generation mismatched active service");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Summary report returned by [`run_bar1_teardown_race_selftest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bar1RaceSelftestReport {
+    pub ok: bool,
+    pub directed_cases_passed: u32,
+    pub interleaving_steps: u32,
+    pub spawn_cycles: u32,
+    pub stale_releases_ignored: u32,
+    pub wait_yields_enforced: u32,
+    pub stranded_teardown_count: u32,
+}
+
+/// Runs deterministic zero-allocation verification of all `gpu_bridge` BAR1 `TeardownSuspended`
+/// re-attach races (directed regressions + 1,024-step multi-actor interleaving stress).
+pub fn run_bar1_teardown_race_selftest() -> Bar1RaceSelftestReport {
+    let console = ConsoleGeometry {
+        phys_base: 0xE000_0000,
+        width: 1920,
+        height: 1080,
+        stride_pixels: 1920,
+        is_bgrx: true,
+    };
+    let reserved = match console.reserved_bytes() {
+        Some(r) => r,
+        None => {
+            return Bar1RaceSelftestReport {
+                ok: false,
+                directed_cases_passed: 0,
+                interleaving_steps: 0,
+                spawn_cycles: 0,
+                stale_releases_ignored: 0,
+                wait_yields_enforced: 0,
+                stranded_teardown_count: 1,
+            };
+        }
+    };
+    let raw_bar1 = Some((0xE000_0000..(0xE000_0000 + (256u64 << 20)), 0xE000_0000));
+    let coords = match console.sample_coords() {
+        Some(c) => c,
+        None => {
+            return Bar1RaceSelftestReport {
+                ok: false,
+                directed_cases_passed: 0,
+                interleaving_steps: 0,
+                spawn_cycles: 0,
+                stale_releases_ignored: 0,
+                wait_yields_enforced: 0,
+                stranded_teardown_count: 1,
+            };
+        }
+    };
+    let mut pixels = [0u32; PANEL_SAMPLE_COUNT];
+    let mut pre_m64 = [None; PANEL_SAMPLE_COUNT];
+    let mut pre_p64 = [None; PANEL_SAMPLE_COUNT];
+    let mut i = 0usize;
+    while i < PANEL_SAMPLE_COUNT {
+        pixels[i] = 0x0010_2030 + (i as u32) * 0x0001_0203;
+        if i >= 2 {
+            pre_m64[i] = Some(0x0040_5060 + (i as u32) * 0x0001_0203);
+        }
+        if i + 2 < PANEL_SAMPLE_COUNT {
+            pre_p64[i] = Some(0x0070_8090 + (i as u32) * 0x0001_0203);
+        }
+        i += 1;
+    }
+    let snap = PanelSnapshot {
+        coords,
+        pixels,
+        pre_minus_64k: pre_m64,
+        pre_plus_64k: pre_p64,
+    };
+    let check_ok = snap.evaluate(&pixels, &pre_m64);
+
+    let mut report = Bar1RaceSelftestReport {
+        ok: true,
+        directed_cases_passed: 0,
+        interleaving_steps: 0,
+        spawn_cycles: 0,
+        stale_releases_ignored: 0,
+        wait_yields_enforced: 0,
+        stranded_teardown_count: 0,
+    };
+
+    // Case 1: App closes on display-owning GPU-service while CranVR re-attaches -> stays resident
+    // with BAR1 live (`writes_allowed == true`), never stranded in `TeardownSuspended`.
+    {
+        let mut c = GpuServiceBar1Coordinator::new();
+        let GpuServiceAcquireOutcome::SpawnNew(g1) = c.acquire_venus(false, false) else {
+            report.ok = false;
+            return report;
+        };
+        report.spawn_cycles += 1;
+        if !matches!(c.begin_bar1_probe(g1, true), Bar1ProbeStart::Probing { .. }) {
+            report.ok = false;
+            return report;
+        }
+        if c.on_hello_and_verify_bar1(
+            g1,
+            Some(0xE000_0000),
+            raw_bar1.clone(),
+            console.phys_base,
+            reserved,
+            check_ok,
+        )
+        .is_none()
+        {
+            report.ok = false;
+            return report;
+        }
+        let rel = c.release_venus(g1);
+        if !rel.matched_instance || rel.started_stopping || !c.bar1().host_bar1_allowed() {
+            report.ok = false;
+            return report;
+        }
+        if c.acquire_host_vr(false, false) != GpuServiceAcquireOutcome::Reuse(g1)
+            || !c.bar1().host_bar1_allowed()
+            || c.assert_invariants().is_err()
+        {
+            report.ok = false;
+            return report;
+        }
+        report.directed_cases_passed += 1;
+    }
+
+    // Case 2: Forced stop_idle + concurrent CranVR & Venus re-attach MUST wait until FLR restores
+    // `HostOwned` and slot clears, then spawn Gen 2 with live verified BAR1 (never `generation=None`).
+    {
+        let mut c = GpuServiceBar1Coordinator::new();
+        let GpuServiceAcquireOutcome::SpawnNew(g1) = c.acquire_venus(false, false) else {
+            report.ok = false;
+            return report;
+        };
+        report.spawn_cycles += 1;
+        let _ = c.begin_bar1_probe(g1, true);
+        let _ = c.on_hello_and_verify_bar1(
+            g1,
+            Some(0xE000_0000),
+            raw_bar1.clone(),
+            console.phys_base,
+            reserved,
+            check_ok,
+        );
+        let _ = c.release_venus(g1);
+        let Ok(stop) = c.stop_idle(true) else {
+            report.ok = false;
+            return report;
+        };
+        if !stop.started_stopping || !c.bar1().is_teardown_suspended() {
+            report.ok = false;
+            return report;
+        }
+        // Both CranVR and Venus must wait while TeardownSuspended / stopping.
+        if c.acquire_host_vr(false, false) != GpuServiceAcquireOutcome::Wait
+            || c.acquire_venus(false, false) != GpuServiceAcquireOutcome::Wait
+        {
+            report.ok = false;
+            return report;
+        }
+        report.wait_yields_enforced += 2;
+        c.on_inner_guard_drop(g1);
+        if !c.on_outer_guard_restore(g1, true, false, true) || !c.on_vm_exited(g1, false) {
+            report.ok = false;
+            return report;
+        }
+        let GpuServiceAcquireOutcome::SpawnNew(g2) = c.acquire_host_vr(false, false) else {
+            report.ok = false;
+            return report;
+        };
+        report.spawn_cycles += 1;
+        if !matches!(c.begin_bar1_probe(g2, true), Bar1ProbeStart::Probing { .. })
+            || c.on_hello_and_verify_bar1(
+                g2,
+                Some(0xE000_0000),
+                raw_bar1.clone(),
+                console.phys_base,
+                reserved,
+                check_ok,
+            )
+            .is_none()
+            || !c.bar1().host_bar1_allowed()
+            || c.assert_invariants().is_err()
+        {
+            report.ok = false;
+            return report;
+        }
+        // Delayed stale release from g1 must be ignored and leave g2 + BAR1 untouched!
+        let stale = c.release_venus(g1);
+        if stale.matched_instance || !c.bar1().host_bar1_allowed() || c.assert_invariants().is_err()
+        {
+            report.ok = false;
+            return report;
+        }
+        report.stale_releases_ignored += 1;
+        report.directed_cases_passed += 1;
+    }
+
+    // Case 3: Early cancellation before BAR1 probe never touches BAR1 or FLR.
+    {
+        let mut c = GpuServiceBar1Coordinator::new();
+        let GpuServiceAcquireOutcome::SpawnNew(g1) = c.acquire_venus(false, false) else {
+            report.ok = false;
+            return report;
+        };
+        report.spawn_cycles += 1;
+        let rel = c.release_venus(g1);
+        if !rel.started_stopping
+            || c.begin_bar1_probe(g1, true) != Bar1ProbeStart::CancelledBeforeProbe
+            || !matches!(c.bar1().state(), Bar1AccessState::HostOwned)
+            || !c.bar1().host_bar1_allowed()
+        {
+            report.ok = false;
+            return report;
+        }
+        let _ = c.on_vm_exited(g1, false);
+        if c.assert_invariants().is_err() {
+            report.ok = false;
+            return report;
+        }
+        report.directed_cases_passed += 1;
+    }
+
+    // Case 4: 1,024-step deterministic multi-actor interleaving stress (2 Venus apps, host CranVR,
+    // compute worker card, stop_idle, VM probe/verify/teardown/FLR, and stale release injection).
+    let mut c = GpuServiceBar1Coordinator::new();
+    let mut app_a: Option<u64> = None;
+    let mut app_b: Option<u64> = None;
+    let mut vr: Option<u64> = None;
+    let mut card: Option<u64> = None;
+    let mut stale_gen: Option<u64> = None;
+    let mut spawned_vm: Option<u64> = None;
+    let mut probed = false;
+    let mut rng = 0xC4A0_BA21_9E37_79B9u64;
+
+    for _ in 0..1_024u32 {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let op = ((rng >> 32) as usize) % 12;
+        match op {
+            0 => {
+                if app_a.is_none() {
+                    match c.acquire_venus(false, false) {
+                        GpuServiceAcquireOutcome::SpawnNew(id) => {
+                            app_a = Some(id);
+                            spawned_vm = Some(id);
+                            probed = false;
+                            report.spawn_cycles += 1;
+                        }
+                        GpuServiceAcquireOutcome::Reuse(id) => app_a = Some(id),
+                        GpuServiceAcquireOutcome::Wait => report.wait_yields_enforced += 1,
+                        GpuServiceAcquireOutcome::Reject(_) => {}
+                    }
+                } else if let Some(id) = app_a.take() {
+                    stale_gen = Some(id);
+                    let _ = c.release_venus(id);
+                }
+            }
+            1 => {
+                if app_b.is_none() {
+                    match c.acquire_venus(false, false) {
+                        GpuServiceAcquireOutcome::SpawnNew(id) => {
+                            app_b = Some(id);
+                            spawned_vm = Some(id);
+                            probed = false;
+                            report.spawn_cycles += 1;
+                        }
+                        GpuServiceAcquireOutcome::Reuse(id) => app_b = Some(id),
+                        GpuServiceAcquireOutcome::Wait => report.wait_yields_enforced += 1,
+                        GpuServiceAcquireOutcome::Reject(_) => {}
+                    }
+                } else if let Some(id) = app_b.take() {
+                    let _ = c.release_venus(id);
+                }
+            }
+            2 => {
+                if vr.is_none() {
+                    match c.acquire_host_vr(false, false) {
+                        GpuServiceAcquireOutcome::SpawnNew(id) => {
+                            vr = Some(id);
+                            spawned_vm = Some(id);
+                            probed = false;
+                            report.spawn_cycles += 1;
+                        }
+                        GpuServiceAcquireOutcome::Reuse(id) => vr = Some(id),
+                        GpuServiceAcquireOutcome::Wait => report.wait_yields_enforced += 1,
+                        GpuServiceAcquireOutcome::Reject(_) => {}
+                    }
+                } else if let Some(id) = vr.take() {
+                    let live = (rng & 1) != 0;
+                    let _ = c.release_host_vr(id, live);
+                }
+            }
+            3 => {
+                if let Some(id) = spawned_vm {
+                    c.on_host_nvenc_drained(id);
+                }
+            }
+            4 => {
+                if card.is_none() {
+                    if let Ok(id) = c.card_enter() {
+                        card = Some(id);
+                    }
+                } else if let Some(id) = card.take() {
+                    let _ = c.card_leave(id);
+                }
+            }
+            5 => {
+                let _ = c.stop_idle((rng & 2) != 0);
+            }
+            6 => {
+                if let Some(id) = spawned_vm
+                    && !probed
+                {
+                    match c.begin_bar1_probe(id, true) {
+                        Bar1ProbeStart::Probing { .. } => probed = true,
+                        Bar1ProbeStart::CancelledBeforeProbe => {
+                            let _ = c.on_vm_exited(id, false);
+                            spawned_vm = None;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            7 => {
+                if let Some(id) = spawned_vm
+                    && probed
+                {
+                    let _ = c.on_hello_and_verify_bar1(
+                        id,
+                        Some(0xE000_0000),
+                        raw_bar1.clone(),
+                        console.phys_base,
+                        reserved,
+                        check_ok,
+                    );
+                }
+            }
+            8 => {
+                if let Some(id) = spawned_vm
+                    && c.service()
+                        .is_some_and(|s| s.instance_id == id && s.stopping)
+                {
+                    c.on_inner_guard_drop(id);
+                    let _ = c.on_outer_guard_restore(id, true, false, true);
+                    let _ = c.on_vm_exited(id, false);
+                    spawned_vm = None;
+                    probed = false;
+                    if card == Some(id) {
+                        card = None;
+                    }
+                }
+            }
+            9 => {
+                // Inject delayed stale release/exit from a previous generation.
+                if let Some(old_id) = stale_gen {
+                    let r1 = c.release_venus(old_id);
+                    let r2 = c.release_host_vr(old_id, true);
+                    let r3 = c.card_leave(old_id);
+                    if !r1.matched_instance && !r2.matched_instance && !r3.matched_instance {
+                        report.stale_releases_ignored += 1;
+                    }
+                }
+            }
+            10 => {
+                if let Some(id) = spawned_vm
+                    && probed
+                    && (rng & 4) != 0
+                {
+                    let _ = c.on_bar1_changed(id, raw_bar1.clone());
+                }
+            }
+            _ => {
+                // Simulate spontaneous VM crash + clean FLR teardown.
+                if let Some(id) = spawned_vm
+                    && (rng & 7) == 0
+                {
+                    c.on_inner_guard_drop(id);
+                    let _ = c.on_outer_guard_restore(id, true, false, true);
+                    let _ = c.on_vm_exited(id, true);
+                    spawned_vm = None;
+                    probed = false;
+                    if card == Some(id) {
+                        card = None;
+                    }
+                }
+            }
+        }
+        report.interleaving_steps += 1;
+        if c.assert_invariants().is_err() {
+            report.ok = false;
+            report.stranded_teardown_count += 1;
+            break;
+        }
+    }
+
+    report
 }

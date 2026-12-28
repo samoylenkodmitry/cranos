@@ -6,7 +6,7 @@
 use super::{
     AcquireGuard, ActiveService, ServiceState, VENUS_SHM_BYTES, VENUS_SHM_GUEST_BASE,
     VenusClientLease, VenusGuestInfo, close_client_actions, lock_state, lock_state_ro,
-    notify_service_tx_ready, pop_guest_completion_into, release_client_ref,
+    notify_service_tx_ready, pop_guest_completion_into, release_ref_locked,
 };
 use crate::npt::NptTable;
 use alloc::string::String;
@@ -100,8 +100,12 @@ pub struct TakenCard {
 
 /// Takes the card for the guest of this copy. The token does not work again.
 pub fn take(guest: Binding, token: &CardToken) -> Result<TakenCard, String> {
-    let grant = match &mut *lock_state() {
-        ServiceState::Active(svc) if svc.service_vm_alive && !svc.stopping => {
+    let (instance_id, grant) = match &mut *lock_state() {
+        ServiceState::Active(svc)
+            if svc.service_vm_alive
+                && !svc.stopping
+                && !crate::fb::is_bar1_teardown_suspended() =>
+        {
             let bridge = svc
                 .bridge
                 .as_mut()
@@ -110,7 +114,7 @@ pub fn take(guest: Binding, token: &CardToken) -> Result<TakenCard, String> {
             HAS_PARKED.store(bridge.parked_count() > 0, Ordering::Release);
             svc.client_bindings.retain(|&(binding, _)| binding != guest);
             svc.client_bindings.push((guest, grant));
-            grant
+            (svc.instance_id, grant)
         }
         _ => return Err(String::from("the graphics service has ended")),
     };
@@ -118,6 +122,7 @@ pub fn take(guest: Binding, token: &CardToken) -> Result<TakenCard, String> {
     Ok(TakenCard {
         guard: AcquireGuard {
             active: true,
+            instance_id,
             grant: Some(grant),
         },
         grant,
@@ -150,9 +155,11 @@ impl TakenCard {
                 }
             }
         }
+        let instance_id = self.guard.instance_id;
         self.guard.disarm();
         Ok(VenusClientLease {
             grant: self.grant,
+            instance_id,
             shm,
             nvenc: false,
             vrbus: false,
@@ -221,14 +228,27 @@ pub fn waits_for(program: &str) -> bool {
 
 /// Ends the worker of a closed program. Its token dies.
 pub fn end(program: &str) {
-    let ended = match &mut *lock_state() {
-        ServiceState::Active(svc) => end_in(svc, program),
-        ServiceState::Idle => false,
+    let ended = {
+        let mut guard = lock_state();
+        match &mut *guard {
+            ServiceState::Active(svc) => {
+                if end_in(svc, program) {
+                    let (_, should_reset) = release_ref_locked(svc);
+                    if should_reset {
+                        super::reset_drm_scanout_state();
+                        *guard = ServiceState::Idle;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            ServiceState::Idle => false,
+        }
     };
     if ended {
         crate::kprintln!("[kept-card] ended '{program}'");
         notify_service_tx_ready();
-        release_client_ref();
     }
 }
 

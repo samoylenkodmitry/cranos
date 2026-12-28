@@ -182,6 +182,7 @@ pub(super) struct Processor {
     pub(super) spec_ctrl: u64,
     pub(super) hlt: VcpuHltController,
     pub(super) assist_page: u64,
+    pub(super) lazy_eoi_active: bool,
     pub(super) flushed_moves: u64,
     known_change: u64,
     pub(super) slice_exits: u32,
@@ -209,6 +210,7 @@ impl Processor {
             spec_ctrl: 0,
             hlt: VcpuHltController::new(),
             assist_page: 0,
+            lazy_eoi_active: false,
             flushed_moves: 0,
             known_change: 0,
             slice_exits: 0,
@@ -245,6 +247,7 @@ impl Processor {
             ..Default::default()
         };
         self.hlt = VcpuHltController::new();
+        self.lazy_eoi_active = false;
         unsafe {
             wr_u64(vmcb, VMCB_EVENTINJ, 0);
             wr_u64(vmcb, VMCB_INT_SHADOW, 0);

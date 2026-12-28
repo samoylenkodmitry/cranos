@@ -21,6 +21,7 @@ use cranos_runtime::win_platform::{HPET_MMIO_BASE, HPET_MMIO_SIZE};
 use super::super::api::*;
 use super::super::device_events::*;
 use super::super::disks::*;
+use super::super::guest_run::lazy_eoi::{assist_msr_for, sync_lazy_eoi_fields};
 use crate::npt::NptTable;
 use crate::svm::{VMCB_CLEAN_TPR_IRQ, VMCB_INT_CTL, rd_u32, wr_u32};
 
@@ -28,6 +29,8 @@ pub(super) struct MmioDispatchCtx<'a> {
     pub(super) vmcb: u64,
     pub(super) vmcb_clean: &'a mut u32,
     pub(super) me: usize,
+    pub(super) assist_page: u64,
+    pub(super) lazy_eoi_active: &'a mut bool,
     pub(super) vm_id: SparseVmId,
     pub(super) exits: u64,
     pub(super) mmio_now: u64,
@@ -58,7 +61,7 @@ pub(super) fn dispatch_mmio_op(
     match op {
         UefiMmioOp::Read64(addr) => handle_read64(addr, ctx),
         UefiMmioOp::Write64(addr, val64) => handle_write64(addr, val64, npt, ctx),
-        UefiMmioOp::Read(addr, width) => handle_read(addr, width, ctx),
+        UefiMmioOp::Read(addr, width) => handle_read(addr, width, npt, ctx),
         UefiMmioOp::Write(addr, width, val) => handle_write(addr, width, val, npt, ctx),
     }
 }
@@ -245,7 +248,12 @@ fn handle_write64(
     }
 }
 
-fn handle_read(addr: u64, width: AccessWidth, ctx: &mut MmioDispatchCtx<'_>) -> Option<u64> {
+fn handle_read(
+    addr: u64,
+    width: AccessWidth,
+    npt: &mut NptTable,
+    ctx: &mut MmioDispatchCtx<'_>,
+) -> Option<u64> {
     let w_bytes = match width {
         AccessWidth::Byte => 1,
         AccessWidth::Word => 2,
@@ -301,6 +309,18 @@ fn handle_read(addr: u64, width: AccessWidth, ctx: &mut MmioDispatchCtx<'_>) -> 
         }
     } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
         let off = (addr - LAPIC_BASE) as u32;
+        if *ctx.lazy_eoi_active {
+            let msr = assist_msr_for(ctx.exec.hyperv.vp_assist_page_msr, ctx.me, ctx.assist_page);
+            sync_lazy_eoi_fields(
+                npt,
+                ctx.guest_mem,
+                ctx.vm_id,
+                msr,
+                &mut ctx.apics[ctx.me].lapic,
+                ctx.lazy_eoi_active,
+                true,
+            );
+        }
         if off == 0x80 {
             let v_tpr = unsafe { rd_u32(ctx.vmcb, VMCB_INT_CTL) } & 0xF;
             let _ = ctx.apics[ctx.me]
@@ -491,6 +511,18 @@ fn handle_write(
         Some(0)
     } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
         let off = (addr - LAPIC_BASE) as u32;
+        if *ctx.lazy_eoi_active {
+            let msr = assist_msr_for(ctx.exec.hyperv.vp_assist_page_msr, ctx.me, ctx.assist_page);
+            sync_lazy_eoi_fields(
+                npt,
+                ctx.guest_mem,
+                ctx.vm_id,
+                msr,
+                &mut ctx.apics[ctx.me].lapic,
+                ctx.lazy_eoi_active,
+                true,
+            );
+        }
         if off == 0xB0
             && let Some(vec) = ctx.apics[ctx.me].lapic.highest_isr()
             && let Some(deliv) = ctx.exec.ioapic.eoi(vec)

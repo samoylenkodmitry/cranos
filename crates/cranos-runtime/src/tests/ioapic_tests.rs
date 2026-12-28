@@ -24,6 +24,7 @@ fn ioapic_routes_edge_and_level_irqs_and_handles_eoi_retrigger() {
             level_triggered: false,
         }
     );
+    assert!(!ioapic.needs_eoi(0x32));
 
     // Program GSI 16 -> vector 0x40, level-triggered, unmasked.
     ioapic.write32(0x00, REG_REDTBL_BASE + 32);
@@ -32,12 +33,16 @@ fn ioapic_routes_edge_and_level_irqs_and_handles_eoi_retrigger() {
     ioapic.write32(0x10, 0);
     let d1 = ioapic.set_irq(16, true).unwrap();
     assert_eq!(d1.vector, 0x40);
+    assert!(ioapic.needs_eoi(0x40));
+    assert!(!ioapic.needs_eoi(0x41));
     // Remote-IRR suppresses duplicate delivery until EOI.
     assert_eq!(ioapic.set_irq(16, true), None);
     // EOI while line still asserted re-triggers once.
     let d2 = ioapic.eoi(0x40).unwrap();
     assert_eq!(d2.vector, 0x40);
+    assert!(ioapic.needs_eoi(0x40));
     // De-assert then EOI clears cleanly without re-trigger.
     ioapic.set_irq(16, false);
     assert_eq!(ioapic.eoi(0x40), None);
+    assert!(!ioapic.needs_eoi(0x40));
 }

@@ -13,7 +13,7 @@ pub use api::{
     generic_usb_desc, generic_usb_devices, generic_usb_quiesce_interface, generic_usb_reset_ep,
     generic_uvc_cameras, hid_device_count, hid_status_lines, list_devices, poll,
     poll_transfers_only, pump_usb_net, raw_control_transfer, resolve_unique_generic_usb,
-    resume_after_s3, shutdown, step_init,
+    resume_after_s3, shutdown, step_init, step_init_deferred,
 };
 pub(crate) use generic_usb::{
     attach_uvc_replay, detach_uvc_replay_all, disconnect_uvc_replay, reconnect_uvc_replay,

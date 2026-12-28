@@ -1,0 +1,231 @@
+//! Integration tests for Linux guest sparse-frame OOM pause/wait/resume/cancel state transitions
+//! and `PoolScheduler` SMP quiesce/resume coordination.
+
+use cranos_runtime::guest_memory_wait::{
+    GuestMemoryWait, MEMORY_WAIT_POLL_NS, MemoryWaitAction, MemoryWaitEligibility, MemoryWaitPhase,
+    ParkedVcpuMask, SPARSE_FRAME_BYTES,
+};
+use cranos_runtime::vcpu_sched::{InitialVcpuState, PickDecision, PoolScheduler, YieldOutcome};
+
+#[test]
+fn eligibility_allows_only_visible_sparse_linux_app_containers() {
+    let interactive = MemoryWaitEligibility {
+        is_app_slot: true,
+        has_surface: true,
+        hidden: false,
+        has_sparse_ram: true,
+        is_infra_service: false,
+    };
+    assert!(interactive.can_pause());
+
+    assert!(
+        !MemoryWaitEligibility {
+            hidden: true,
+            ..interactive
+        }
+        .can_pause()
+    );
+    assert!(
+        !MemoryWaitEligibility {
+            is_app_slot: false,
+            ..interactive
+        }
+        .can_pause()
+    );
+    assert!(
+        !MemoryWaitEligibility {
+            has_surface: false,
+            ..interactive
+        }
+        .can_pause()
+    );
+    assert!(
+        !MemoryWaitEligibility {
+            has_sparse_ram: false,
+            ..interactive
+        }
+        .can_pause()
+    );
+    assert!(
+        !MemoryWaitEligibility {
+            is_infra_service: true,
+            ..interactive
+        }
+        .can_pause()
+    );
+}
+
+#[test]
+fn pause_wait_resume_and_multi_cycle_oom_recovery() {
+    let mut wait = GuestMemoryWait::default_linux();
+    assert!(!wait.is_waiting());
+    assert_eq!(wait.min_resume_bytes(), SPARSE_FRAME_BYTES);
+    assert_eq!(wait.poll(100, 0, true), MemoryWaitAction::None);
+
+    // First sparse-frame OOM enters pause; concurrent second vCPU fault is idempotent.
+    assert_eq!(wait.on_oom_fault(1_000_000), MemoryWaitAction::EnterPause);
+    assert!(wait.is_waiting());
+    assert_eq!(wait.total_pauses(), 1);
+    assert_eq!(wait.on_oom_fault(1_000_500), MemoryWaitAction::StayPaused);
+    assert_eq!(wait.total_pauses(), 1);
+
+    // While free RAM remains below one 2 MiB block, polling stays paused and advances next_check_ns.
+    assert_eq!(
+        wait.poll(5_000_000, SPARSE_FRAME_BYTES - 1, true),
+        MemoryWaitAction::StayPaused
+    );
+    assert_eq!(
+        wait.poll(1_000_000 + MEMORY_WAIT_POLL_NS, 0, true),
+        MemoryWaitAction::StayPaused
+    );
+    assert!(matches!(
+        wait.phase(),
+        MemoryWaitPhase::WaitingForMemory {
+            paused_since_ns: 1_000_000,
+            next_check_ns,
+        } if next_check_ns == 1_000_000 + 2 * MEMORY_WAIT_POLL_NS
+    ));
+
+    // As soon as another program closes and frees >= 2 MiB, resume immediately without waiting
+    // for the next 10 ms tick.
+    assert_eq!(
+        wait.poll(12_500_000, SPARSE_FRAME_BYTES, true),
+        MemoryWaitAction::Resume
+    );
+    assert!(!wait.is_waiting());
+    assert_eq!(wait.total_pauses(), 1);
+    assert_eq!(wait.total_resumes(), 1);
+    assert_eq!(wait.total_wait_ns(), 11_500_000);
+
+    // Second OOM episode later in the same session pauses and resumes cleanly too, including
+    // when `!can_grow` becomes true.
+    assert_eq!(wait.on_oom_fault(50_000_000), MemoryWaitAction::EnterPause);
+    assert_eq!(wait.poll(53_000_000, 0, false), MemoryWaitAction::Resume);
+    assert_eq!(wait.total_pauses(), 2);
+    assert_eq!(wait.total_resumes(), 2);
+    assert_eq!(wait.total_wait_ns(), 14_500_000);
+}
+
+#[test]
+fn cancel_while_paused_aborts_cleanly_and_never_resumes() {
+    let mut wait = GuestMemoryWait::default_linux();
+    assert_eq!(wait.on_oom_fault(2_000_000), MemoryWaitAction::EnterPause);
+    assert!(wait.is_waiting());
+
+    // User clicks "End It" or closes the container while paused.
+    assert_eq!(wait.cancel(), MemoryWaitAction::AbortCleanly);
+    assert!(wait.is_cancelled());
+    assert!(!wait.is_waiting());
+
+    // Subsequent polls (even with plenty of free RAM) or late OOM faults never resume.
+    assert_eq!(
+        wait.poll(3_000_000, 64 << 20, true),
+        MemoryWaitAction::AbortCleanly
+    );
+    assert_eq!(wait.on_oom_fault(4_000_000), MemoryWaitAction::AbortCleanly);
+    assert_eq!(wait.total_resumes(), 0);
+}
+
+#[test]
+fn parked_vcpu_mask_and_pool_scheduler_quiesce_resume_and_cancel() {
+    let mask = ParkedVcpuMask::new();
+    assert!(mask.is_empty());
+    mask.mark(0);
+    mask.mark(1);
+    mask.mark(40); // Out-of-range vCPU ID ignored fail-closed.
+    assert_eq!(mask.count(), 2);
+    mask.clear(1);
+    assert_eq!(mask.snapshot(), 0b01);
+    mask.mark(1);
+    assert_eq!(mask.take_all(), 0b11);
+    assert!(mask.is_empty());
+
+    // End-to-end 3-vCPU pooled Linux VM simulation:
+    // vCPU 0 + vCPU 1 active; vCPU 2 still WaitingSipi.
+    let mut sched = PoolScheduler::new(64);
+    assert_eq!(sched.add_worker(10), Some(0));
+    assert_eq!(sched.add_worker(11), Some(1));
+    let states = [
+        InitialVcpuState::Runnable,
+        InitialVcpuState::Runnable,
+        InitialVcpuState::WaitingSipi,
+    ];
+    let (asid, _) = sched
+        .register_vm_with_states(0, &states)
+        .expect("register 3-vCPU Linux VM");
+    assert!(asid >= 1);
+
+    let key0 = match sched.pick_next(0, 100) {
+        PickDecision::Run { key, .. } => key,
+        other => panic!("expected vCPU 0 run, got {other:?}"),
+    };
+    let key1 = match sched.pick_next(1, 100) {
+        PickDecision::Run { key, .. } => key,
+        other => panic!("expected vCPU 1 run, got {other:?}"),
+    };
+    assert_eq!(key0.vcpu_id, 0);
+    assert_eq!(key1.vcpu_id, 1);
+
+    // vCPU 0 hits sparse-frame OOM -> marks parked, yields Halted(None), BSP freezes VM.
+    let mut wait = GuestMemoryWait::default_linux();
+    let parked = ParkedVcpuMask::new();
+    assert_eq!(wait.on_oom_fault(1_000), MemoryWaitAction::EnterPause);
+    parked.mark(key0.vcpu_id);
+    let _ = sched.yield_vcpu(0, key0, YieldOutcome::Halted { deadline_tsc: None });
+
+    // BSP freezes VM -> interrupts vCPU 1's AP worker; vCPU 1 parks on memory_wait too.
+    let apics = sched.set_vm_frozen(0, true);
+    assert_eq!(apics, vec![11]);
+    parked.mark(key1.vcpu_id);
+    let _ = sched.yield_vcpu(1, key1, YieldOutcome::Halted { deadline_tsc: None });
+
+    // VM is now 100% quiesced with zero runnable work and sleeping APs.
+    assert!(sched.is_vm_quiesced(0));
+    assert_eq!(sched.runnable_count(), 0);
+    assert!(matches!(
+        sched.pick_next(0, 200),
+        PickDecision::Sleep { .. }
+    ));
+    assert!(matches!(
+        sched.pick_next(1, 200),
+        PickDecision::Sleep { .. }
+    ));
+
+    // Memory frees -> BSP resumes VM, unfreezes, and wakes ONLY parked vCPUs (0 and 1),
+    // leaving vCPU 2 untouched in WaitingSipi.
+    assert_eq!(
+        wait.poll(5_000, SPARSE_FRAME_BYTES, true),
+        MemoryWaitAction::Resume
+    );
+    let _ = sched.set_vm_frozen(0, false);
+    let mut wake_bits = parked.take_all();
+    while wake_bits != 0 {
+        let v = wake_bits.trailing_zeros() as usize;
+        wake_bits &= wake_bits - 1;
+        let _ = sched.wake_vcpu_at(0, v, 5_000);
+    }
+    assert_eq!(sched.runnable_count(), 2);
+    let resumed0 = match sched.pick_next(0, 5_100) {
+        PickDecision::Run { key, .. } => key,
+        other => panic!("expected resumed vCPU run, got {other:?}"),
+    };
+    let resumed1 = match sched.pick_next(1, 5_100) {
+        PickDecision::Run { key, .. } => key,
+        other => panic!("expected resumed sibling vCPU run, got {other:?}"),
+    };
+    assert_ne!(resumed0.vcpu_id, resumed1.vcpu_id);
+    assert!(resumed0.vcpu_id < 2 && resumed1.vcpu_id < 2);
+
+    // Pause a second time, then simulate user clicking "End It" -> clean stop + unregister.
+    assert_eq!(wait.on_oom_fault(10_000), MemoryWaitAction::EnterPause);
+    parked.mark(resumed0.vcpu_id);
+    let _ = sched.yield_vcpu(0, resumed0, YieldOutcome::Halted { deadline_tsc: None });
+    parked.mark(resumed1.vcpu_id);
+    let _ = sched.yield_vcpu(1, resumed1, YieldOutcome::Halted { deadline_tsc: None });
+    let _ = sched.set_vm_frozen(0, true);
+    assert_eq!(wait.cancel(), MemoryWaitAction::AbortCleanly);
+    let _ = sched.stop_vm(0);
+    assert!(sched.is_vm_quiesced(0));
+    assert!(sched.unregister_vm(0));
+    assert_eq!(sched.active_vm_count(), 0);
+}

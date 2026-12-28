@@ -80,6 +80,17 @@ const VR_BUS_END: u64 = VR_BUS_BASE + 0x200;
 /// Base GPA of the `virtio-balloon` MMIO v2 free-page reporting & reclaim device (`IRQ 3`).
 pub const BALLOON_BASE: u64 = 0xD000_7000;
 const BALLOON_END: u64 = BALLOON_BASE + 0x200;
+/// The guest uses a register of one of its disks at `gpa`.
+pub fn is_disk(gpa: u64) -> bool {
+    [
+        VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_END,
+        VIRTIO_BLK_RW_MMIO_BASE..VIRTIO_BLK_RW_END,
+        VOLUME_BASE..VOLUME_END,
+    ]
+    .iter()
+    .any(|disk| disk.contains(&gpa))
+}
+
 const STORAGE_PARTS_END: u64 =
     STORAGE_PART_MMIO_BASE + (MAX_STORAGE_PARTITIONS as u64) * STORAGE_PART_MMIO_STRIDE;
 

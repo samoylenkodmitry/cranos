@@ -2521,7 +2521,11 @@ pub(super) unsafe fn run_vcpu_slice(
             let exit_info2 = rd_u64(v, VMCB_EXITINFO2);
             let exit_int_info = rd_u64(v, VMCB_EXITINTINFO);
             if !shared.start.is_over() {
-                stopped = Some((Stop::of(exit_code, exit_info2, regs.rcx as u32), left));
+                let stop = match Stop::of(exit_code, exit_info2, regs.rcx as u32) {
+                    Stop::Device if crate::svm_mmio::is_disk(exit_info2) => Stop::Disk,
+                    stop => stop,
+                };
+                stopped = Some((stop, left));
             }
             if (exit_int_info & (1 << 31)) != 0 {
                 // AMD APM §15.20: Event delivery (e.g. LAPIC timer/IPI vector) was intercepted

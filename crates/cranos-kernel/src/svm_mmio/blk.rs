@@ -340,16 +340,17 @@ impl<'a> BlkDevice<'a> {
                     Step::Identify { len } => {
                         let id = self.id.as_slice_bounded(len);
                         let len = id.len();
-                        let ok = unsafe { put(&active.request, id, mem, ensure_ram) };
+                        let ok = unsafe { put(&active.request, id, mem, ensure_ram, None) };
                         active.request.advance(len, ok);
                         continue;
                     }
                     Step::Read { offset, len } => {
                         let began = crate::cpu::now_nanos();
                         if let Some(data) = self.backing.known(offset, len) {
-                            let ok = unsafe { put(&active.request, &data, mem, ensure_ram) };
+                            let record = self.record.as_deref();
+                            let ok = unsafe { put(&active.request, &data, mem, ensure_ram, record) };
                             active.request.advance(len, ok);
-                            if let Some(record) = &self.record {
+                            if let Some(record) = record {
                                 let now = crate::cpu::now_nanos();
                                 record.mark(start_record::Step::Read, || now);
                                 record.read(len as u64, now.saturating_sub(began));
@@ -401,8 +402,9 @@ impl<'a> BlkDevice<'a> {
             }
             let (len, ok) = match (step, reply) {
                 (Step::Read { len, .. }, Ok(data)) => {
+                    let record = self.record.as_deref();
                     let ok = data.len() == len
-                        && unsafe { put(&active.request, &data, mem, ensure_ram) };
+                        && unsafe { put(&active.request, &data, mem, ensure_ram, record) };
                     (len, ok)
                 }
                 (Step::Write { len, .. }, reply) => (len, reply.is_ok()),
@@ -431,6 +433,12 @@ impl<'a> BlkDevice<'a> {
             if let Some(counter) = counter {
                 *counter = counter.saturating_add(1);
             }
+            if request.is_read()
+                && let Some(record) = &self.record
+            {
+                let pieces = request.pieces();
+                record.answered_read(request.size() as u64, pieces as u64, pieces >= SEG_MAX as usize);
+            }
             if mem.layout().gpa_to_offset(addr, 1).is_some() {
                 ensure_ram(addr, 1);
                 let _ = unsafe { mem.write_u8(addr, status) };
@@ -445,18 +453,31 @@ impl<'a> BlkDevice<'a> {
     }
 }
 
+/// `record` gets the time of the copy. After the first picture nobody reads the clock.
 unsafe fn put(
     request: &virtio_blk::Request,
     mut data: &[u8],
     mem: &GuestMemTable,
     ensure_ram: &mut impl FnMut(u64, usize),
+    record: Option<&StartRecord>,
 ) -> bool {
-    request.memory(data.len()).all(|(addr, len)| {
+    let record = record.filter(|record| !record.is_over());
+    let clock = || record.map_or(0, |_| crate::cpu::now_nanos());
+    let began = clock();
+    for (addr, len) in request.memory(data.len()) {
+        ensure_ram(addr, len);
+    }
+    let ready = clock();
+    let ok = request.memory(data.len()).all(|(addr, len)| {
         let (part, rest) = data.split_at(len);
         data = rest;
-        ensure_ram(addr, len);
         unsafe { mem.write_bytes(addr, part) }
-    })
+    });
+    if let Some(record) = record {
+        let room = ready.saturating_sub(began);
+        record.copied(room, clock().saturating_sub(ready));
+    }
+    ok
 }
 
 unsafe fn get(

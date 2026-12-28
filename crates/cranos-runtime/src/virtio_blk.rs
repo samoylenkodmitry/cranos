@@ -399,6 +399,18 @@ impl Request {
         self.kind == Kind::Write
     }
 
+    /// The number of bytes of the whole request.
+    #[inline]
+    pub fn size(&self) -> usize {
+        self.total
+    }
+
+    /// The number of places in the memory of the guest that hold the data.
+    #[inline]
+    pub fn pieces(&self) -> usize {
+        self.data.as_slice().len()
+    }
+
     /// The address and the value of the status byte.
     #[inline]
     pub fn status(&self) -> Option<(u64, u8)> {

@@ -296,6 +296,37 @@ fn the_time_limit_of_a_request_does_not_run_in_a_pause() {
     assert_eq!(clock.time(5_001), 501);
 }
 
+/// The computer time goes on only in the pauses here, so the clock always shows its first time.
+#[test]
+fn a_reader_beside_the_end_of_a_pause_counts_it_once() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    const FIRST: u64 = 1 << 40;
+    const PAUSE: u64 = 40_000_000_000;
+    const PAUSES: u64 = 300_000;
+    let (clock, now) = (PausedClock::new(), AtomicU64::new(FIRST));
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                loop {
+                    let at = now.load(SeqCst);
+                    let shows = clock.time(at);
+                    // An earlier time of the computer says nothing about a pause after it.
+                    if now.load(SeqCst) == at {
+                        assert_eq!(shows, FIRST, "{} pauses", (at - FIRST) / PAUSE);
+                    }
+                    if at == FIRST + PAUSES * PAUSE {
+                        break;
+                    }
+                }
+            });
+        }
+        for _ in 0..PAUSES {
+            clock.stop(now.load(SeqCst));
+            clock.go_on(now.fetch_add(PAUSE, SeqCst) + PAUSE);
+        }
+    });
+}
+
 #[test]
 fn a_program_that_ends_gets_memory_from_the_reserve() {
     // Another program waits at the limit, and this one frees much memory with its end.

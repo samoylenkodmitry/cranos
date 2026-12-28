@@ -201,7 +201,7 @@ impl<'a> SmpShared<'a> {
             // The first processor starts the disk requests that found no memory.
             self.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);
             match self.pooled_slot {
-                Some(slot) => wake_vcpu_mask(slot, 1),
+                Some(slot) => wake_vcpu_mask(slot, !0),
                 None => self.wake_all_aps(),
             }
         }

@@ -445,7 +445,10 @@ def full(args, tmp, service, ejects=False):
         assert vfs(client, "write", "/vol0/homes/times/go", "")["ok"]
         wait("the pause", lambda: said("the service stands still") or said("ended without an unmount"), 30)
         longest[0], pause = 0, time.monotonic()
-        with ThreadPoolExecutor(1) as pool:
+        with ThreadPoolExecutor(2) as pool:
+            # A request in the pause waits for its end.
+            waits = pool.submit(client.post_json, "/storage/vfs", dict(action="stat", path="/vol0/homes/times/ready", text=""),
+                                timeout=90)
             stop = pool.submit(client.post_json, "/storage/service/stop", {}, timeout=90) if ejects else None
             while time.monotonic() - pause < 5:
                 state = answer(desktop, longest)
@@ -454,10 +457,16 @@ def full(args, tmp, service, ejects=False):
                   f"is {state}. The desktop answers after {longest[0]:.3f} s at most", flush=True)
             if not args.no_check:
                 assert state["generation"] == before and longest[0] < 1, "the service ended or the desktop stood still"
+                assert ejects or not waits.done(), "a request got its answer from a service that stands still"
             began = time.monotonic()
-            desktop.press(label="End It")
+            # The first program can stand still too, and it has the same button.
+            panel = desktop.control(label="Second stands still", reachable=True)["window"]
+            desktop.press(window=panel, label="End It")
             wait("the end of the second program", lambda: holder not in surfaces(desktop.get("/vm/window")), 60)
             print(f"  the second program ended after {time.monotonic() - began:.1f} s", flush=True)
+            code, reply = waits.result()
+            print(f"  the request that waited: {code} {reply}", flush=True)
+            assert ejects or json.loads(reply)["ok"], reply
             if ejects:
                 code, reply = stop.result()
                 print(f"  the eject ended after {time.monotonic() - began:.1f} s: {code} {reply}", flush=True)

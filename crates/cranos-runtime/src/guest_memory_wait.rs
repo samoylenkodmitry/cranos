@@ -31,11 +31,11 @@ pub const ROOM_FOR_DEVICES: usize = 64 << 20;
 pub const ROOM_TO_GO_ON: usize = ROOM_FOR_DEVICES + (16 << 20);
 
 /// The storage service leaves this memory to the programs that end. Its file cache would take all of it.
-pub const ROOM_FOR_ENDS: usize = ROOM_FOR_DEVICES / 2;
+pub const ROOM_FOR_ENDS: usize = ROOM_FOR_DEVICES / 4 * 3;
 
 /// A program that the person ends leaves only this memory. It needs a few blocks for its end, and then it frees all of
 /// its own.
-pub const ROOM_FOR_SERVICES: usize = ROOM_FOR_ENDS / 2;
+pub const ROOM_FOR_SERVICES: usize = ROOM_FOR_DEVICES / 2;
 
 /// A guest that looks for memory itself does it in this distance.
 pub const LOOK_NS: u64 = 5_000_000;
@@ -280,44 +280,57 @@ impl GuestMemoryWait {
 /// not fail only because of this pause. Each processor can read it. One at a time stops it or lets it go on.
 #[derive(Debug)]
 pub struct PausedClock {
-    /// The begin of the pause, or 0.
-    since_ns: AtomicU64,
-    /// All earlier pauses together.
-    paused_ns: AtomicU64,
+    /// The length of all pauses while the clock runs. With [`STANDS`]: the time that it shows in the pause. One word
+    /// holds both, so a reader beside [`PausedClock::go_on`] cannot count a pause twice.
+    state: AtomicU64,
+    /// The length of all pauses before this one.
+    before_ns: AtomicU64,
 }
+
+const STANDS: u64 = 1 << 63;
 
 impl PausedClock {
     pub const fn new() -> Self {
         Self {
-            since_ns: AtomicU64::new(0),
-            paused_ns: AtomicU64::new(0),
+            state: AtomicU64::new(0),
+            before_ns: AtomicU64::new(0),
         }
     }
 
     pub fn stop(&self, now_ns: u64) {
-        if self.stands_ns(now_ns).is_none() {
-            self.since_ns.store(now_ns.max(1), Ordering::Release);
+        let paused = self.state.load(Ordering::Acquire);
+        if paused & STANDS == 0 {
+            self.before_ns.store(paused, Ordering::Release);
+            let shows = now_ns.saturating_sub(paused);
+            self.state.store(STANDS | shows, Ordering::Release);
         }
     }
 
     pub fn go_on(&self, now_ns: u64) {
-        // The sum comes first. A reader between both steps sees an earlier time, and no request fails too early.
-        if let Some(paused) = self.stands_ns(now_ns) {
-            self.paused_ns.fetch_add(paused, Ordering::Release);
-            self.since_ns.store(0, Ordering::Release);
+        let state = self.state.load(Ordering::Acquire);
+        if state & STANDS != 0 {
+            let paused = now_ns.saturating_sub(state & !STANDS);
+            self.state.store(paused, Ordering::Release);
         }
     }
 
     /// The length of the pause until now. None: the service works.
     pub fn stands_ns(&self, now_ns: u64) -> Option<u64> {
-        let since = self.since_ns.load(Ordering::Acquire);
-        (since != 0).then(|| now_ns.saturating_sub(since))
+        let state = self.state.load(Ordering::Acquire);
+        (state & STANDS != 0).then(|| {
+            let shows = state & !STANDS;
+            now_ns.saturating_sub(shows + self.before_ns.load(Ordering::Acquire))
+        })
     }
 
     /// The time of this clock at the time `now_ns` of the computer.
     pub fn time(&self, now_ns: u64) -> u64 {
-        let pause = self.stands_ns(now_ns).unwrap_or(0);
-        now_ns.saturating_sub(pause.saturating_add(self.paused_ns.load(Ordering::Acquire)))
+        let state = self.state.load(Ordering::Acquire);
+        if state & STANDS != 0 {
+            state & !STANDS
+        } else {
+            now_ns.saturating_sub(state)
+        }
     }
 }
 

@@ -45,6 +45,12 @@ def info(kind, body, chain=b""):
     return u64(1) + u32(kind) + (u64(1) + chain if chain else u64(0)) + body
 
 
+def text(value):
+    """A text fills a multiple of four bytes. A guest leaves the unused bytes as they were in its memory."""
+    data = value.encode() + b"\0"
+    return u64(len(data)) + data + os.urandom(-len(data) % 4)
+
+
 def create(command, owner, structure, handle):
     return u32(command, 0) + owner + structure + u64(0, 1, handle)
 
@@ -147,7 +153,7 @@ class Program:
 
     def start(self, size):
         """Open the card and take card memory and memory that the program can read."""
-        application = info(0, u64(0) + u32(0) + u64(0) + u32(0, 1 << 22 | 1 << 12))
+        application = info(0, text("probe") + u32(0) + u64(0) + u32(0, 1 << 22 | 1 << 12))
         self.submit(create(0, b"", info(1, u32(0) + application + u32(0) + u64(0) + u32(0) + u64(0)), INSTANCE),
                     u32(2, 0) + u64(INSTANCE, 1) + u32(1) + u64(1, GPU))
         self.submit(u32(178, 0) + u64(1) + u32(SHARED) + u64(REPLY, SHARED_SIZE - REPLY),
@@ -160,8 +166,8 @@ class Program:
         card = next(i for i, flags in enumerate(kinds) if flags & DEVICE_LOCAL)
         host = next(i for i, flags in enumerate(kinds) if flags & HOST_VISIBLE and flags & HOST_COHERENT)
         queues = u32(2) + u64(0) + u32(0, 0, 1) + u64(1) + struct.pack("<f", 1)
-        self.submit(create(11, u64(GPU), info(3, u32(0, 1) + u64(1) + queues + u32(0) + u64(0) + u32(0) + u64(0, 0)),
-                           DEVICE),
+        self.submit(create(11, u64(GPU), info(3, u32(0, 1) + u64(1) + queues + u32(0) + u64(0)
+                                             + u32(1) + u64(1) + text("VK_KHR_multiview") + u64(0)), DEVICE),
                     # The first ring index belongs to the processor. The queue has the second.
                     u32(155, 0) + u64(DEVICE) + info(1000145003, u32(0, 0, 0), u32(1000384005) + u64(0) + u32(1))
                     + u64(1, QUEUE),

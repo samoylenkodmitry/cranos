@@ -1,7 +1,8 @@
 The driver of the card takes 70 to 190 ms for a device. The renderer keeps the parameters of the first device of each
 context in the folder of the container. At the next start of the container a waiting process makes this device before
-the program asks for it. The program gets it when it asks for exactly the same, and it gets a new one else. The
-variable VIRGL_RENDER_AHEAD=1 turns this on. VIRGL_RENDER_FILES_FD tells when the files of the container are complete.
+the program asks for it. The program gets it when it asks for exactly the same, and it gets a new one else. A guest
+does not set the unused bytes behind a text. They do not count. The variable VIRGL_RENDER_AHEAD=1 turns this on.
+VIRGL_RENDER_FILES_FD tells when the files of the container are complete.
 Apply this after virgl-ready-instance.patch.
 Copyright 2021 Google LLC
 SPDX-License-Identifier: MIT
@@ -125,7 +126,7 @@ SPDX-License-Identifier: MIT
     'venus/vkr_command_buffer.c',
 --- /dev/null
 +++ b/src/venus/vkr_ahead.c
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,495 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + */
@@ -191,8 +192,10 @@ SPDX-License-Identifier: MIT
 +   int64_t device_ms;
 +
 +   /* what this start asks for */
-+   uint8_t *instance_info;
++   void *instance_info;
 +   size_t instance_size;
++   void *device_info;
++   size_t device_size;
 +   bool kept;
 +} ahead = {
 +   .mutex = PTHREAD_MUTEX_INITIALIZER,
@@ -284,6 +287,39 @@ SPDX-License-Identifier: MIT
 +   vkr_cs_decoder_fini(&decoder->dec);
 +   mtx_destroy(&decoder->object_mutex);
 +   _mesa_hash_table_destroy(decoder->objects, NULL);
++}
++
++/* A text fills a multiple of four bytes.  The guest does not set the unused ones, so
++ * they differ from start to start.  Returns a copy of the info with zeros there.
++ */
++static void *
++vkr_ahead_copy(const void *data, size_t size, bool is_device)
++{
++   void *copy = size <= VKR_AHEAD_MAX_SIZE ? malloc(size) : NULL;
++   if (!copy)
++      return NULL;
++   memcpy(copy, data, size);
++
++   struct vkr_ahead_decoder decoder;
++   if (!vkr_ahead_decoder_init(&decoder, copy, size)) {
++      free(copy);
++      return NULL;
++   }
++   decoder.dec.clears_unused = true;
++   if (is_device) {
++      VkDeviceCreateInfo info;
++      vn_decode_VkDeviceCreateInfo_temp((struct vn_cs_decoder *)&decoder.dec, &info);
++   } else {
++      VkInstanceCreateInfo info;
++      vn_decode_VkInstanceCreateInfo_temp((struct vn_cs_decoder *)&decoder.dec, &info);
++   }
++   vkr_ahead_decoder_fini(&decoder);
++
++   if (decoder.fatal) {
++      free(copy);
++      return NULL;
++   }
++   return copy;
 +}
 +
 +static VkInstance
@@ -430,14 +466,15 @@ SPDX-License-Identifier: MIT
 +bool
 +vkr_ahead_take_instance(const void *info, size_t size, VkInstance *out_instance)
 +{
++   void *copy = vkr_ahead_copy(info, size, false);
 +   bool ok = false;
 +
 +   pthread_mutex_lock(&ahead.mutex);
 +   while (ahead.state == VKR_AHEAD_MAKES_INSTANCE)
 +      pthread_cond_wait(&ahead.cond, &ahead.mutex);
 +
-+   if (ahead.instance && !ahead.instance_taken && !ahead.dropped &&
-+       ahead.record->instance_size == size && !memcmp(ahead.record->data, info, size)) {
++   if (ahead.instance && !ahead.instance_taken && !ahead.dropped && copy &&
++       ahead.record->instance_size == size && !memcmp(ahead.record->data, copy, size)) {
 +      *out_instance = ahead.instance;
 +      ahead.instance_taken = true;
 +      ok = true;
@@ -447,10 +484,8 @@ SPDX-License-Identifier: MIT
 +   }
 +
 +   free(ahead.instance_info);
-+   ahead.instance_info = size <= VKR_AHEAD_MAX_SIZE ? malloc(size) : NULL;
-+   ahead.instance_size = ahead.instance_info ? size : 0;
-+   if (ahead.instance_info)
-+      memcpy(ahead.instance_info, info, size);
++   ahead.instance_info = copy;
++   ahead.instance_size = size;
 +   pthread_mutex_unlock(&ahead.mutex);
 +
 +   return ok;
@@ -476,12 +511,13 @@ SPDX-License-Identifier: MIT
 +                      size_t size,
 +                      VkDevice *out_device)
 +{
++   void *copy = vkr_ahead_copy(info, size, true);
 +   bool ok = false;
 +
 +   pthread_mutex_lock(&ahead.mutex);
-+   if (ahead.instance_taken && !ahead.device_taken && !ahead.dropped &&
++   if (ahead.instance_taken && !ahead.device_taken && !ahead.dropped && copy &&
 +       ahead.physical_device == physical_device &&
-+       vkr_ahead_is_same(physical_device_index, extensions, info, size)) {
++       vkr_ahead_is_same(physical_device_index, extensions, copy, size)) {
 +      const int64_t now_ms = vkr_ahead_now_ms();
 +      while (ahead.state == VKR_AHEAD_MAKES_DEVICE)
 +         pthread_cond_wait(&ahead.cond, &ahead.mutex);
@@ -499,41 +535,55 @@ SPDX-License-Identifier: MIT
 +         vkr_log("context %u: another device than at the last start", ahead.number);
 +      ahead.dropped = true;
 +   }
++   free(ahead.device_info);
++   ahead.device_info = copy;
++   ahead.device_size = size;
 +   pthread_cond_broadcast(&ahead.cond);
 +   pthread_mutex_unlock(&ahead.mutex);
 +
 +   return ok;
 +}
 +
-+void
-+vkr_ahead_keep(uint32_t physical_device_index,
-+               uint32_t extensions,
-+               const void *info,
-+               size_t size)
++/* The first device of the context counts. */
++static struct vkr_ahead_record *
++vkr_ahead_make_record(uint32_t physical_device_index, uint32_t extensions, size_t *out_size)
 +{
-+   /* The first device of the context counts. */
-+   if (ahead.kept || !ahead.instance_info)
-+      return;
-+   ahead.kept = true;
++   const size_t size = sizeof(struct vkr_ahead_record) + ahead.instance_size + ahead.device_size;
++   if (ahead.kept || !ahead.instance_info || !ahead.device_info || size > VKR_AHEAD_MAX_SIZE)
++      return NULL;
 +
-+   const size_t total = sizeof(struct vkr_ahead_record) + ahead.instance_size + size;
-+   char path[512], other[512];
-+   if (total > VKR_AHEAD_MAX_SIZE || !vkr_ahead_path(path, sizeof(path), "") ||
-+       !vkr_ahead_path(other, sizeof(other), ".new"))
-+      return;
-+
-+   struct vkr_ahead_record *record = malloc(total);
++   struct vkr_ahead_record *record = malloc(size);
 +   if (!record)
-+      return;
++      return NULL;
 +   *record = (struct vkr_ahead_record){
 +      .magic = VKR_AHEAD_MAGIC,
 +      .physical_device_index = physical_device_index,
 +      .extensions = extensions,
 +      .instance_size = ahead.instance_size,
-+      .device_size = size,
++      .device_size = ahead.device_size,
 +   };
 +   memcpy(record->data, ahead.instance_info, ahead.instance_size);
-+   memcpy(record->data + ahead.instance_size, info, size);
++   memcpy(record->data + ahead.instance_size, ahead.device_info, ahead.device_size);
++   ahead.kept = true;
++   *out_size = size;
++   return record;
++}
++
++void
++vkr_ahead_keep(uint32_t physical_device_index, uint32_t extensions)
++{
++   char path[512], other[512];
++   if (!vkr_ahead_path(path, sizeof(path), "") ||
++       !vkr_ahead_path(other, sizeof(other), ".new"))
++      return;
++
++   size_t total = 0;
++   pthread_mutex_lock(&ahead.mutex);
++   struct vkr_ahead_record *record =
++      vkr_ahead_make_record(physical_device_index, extensions, &total);
++   pthread_mutex_unlock(&ahead.mutex);
++   if (!record)
++      return;
 +
 +   const int fd = open(other, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
 +   if (fd >= 0) {
@@ -574,7 +624,7 @@ SPDX-License-Identifier: MIT
 +}
 --- /dev/null
 +++ b/src/venus/vkr_ahead.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,56 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + */
@@ -620,10 +670,7 @@ SPDX-License-Identifier: MIT
 +
 +/* The program has its device.  The next start makes it before. */
 +void
-+vkr_ahead_keep(uint32_t physical_device_index,
-+               uint32_t extensions,
-+               const void *info,
-+               size_t size);
++vkr_ahead_keep(uint32_t physical_device_index, uint32_t extensions);
 +
 +/* The instance ends.  A device that nobody took ends before it. */
 +void
@@ -636,17 +683,19 @@ SPDX-License-Identifier: MIT
 +#endif /* VKR_AHEAD_H */
 --- a/src/venus/vkr_cs.h
 +++ b/src/venus/vkr_cs.h
-@@ -67,6 +67,9 @@ struct vkr_cs_decoder {
+@@ -67,6 +67,11 @@ struct vkr_cs_decoder {
     bool *fatal_error;
     struct vkr_cs_decoder_temp_pool temp_pool;
  
 +   /* the start of the current command */
 +   const uint8_t *command;
++   /* Sets the unused bytes behind a value to zero.  The stream must be writable. */
++   bool clears_unused;
 +
     /* Support vkExecuteCommandStreamsMESA for command buffer recording and indirect
      * submission. Only a single level nested decoder state is needed. Base level is
      * always from context or ring submit buffer, and no resource tracking is needed.
-@@ -244,8 +247,9 @@ vkr_cs_decoder_check_stream(struct vkr_cs_decoder *dec, const struct vkr_resourc
+@@ -244,8 +249,9 @@ vkr_cs_decoder_check_stream(struct vkr_cs_decoder *dec, const struct vkr_resourc
  }
  
  static inline bool
@@ -657,6 +706,19 @@ SPDX-License-Identifier: MIT
     return dec->cur < dec->end;
  }
  
+@@ -285,8 +291,11 @@ vkr_cs_decoder_peek_internal(const struct vkr_cs_decoder *dec,
+ static inline void
+ vkr_cs_decoder_read(struct vkr_cs_decoder *dec, size_t size, void *val, size_t val_size)
+ {
+-   if (vkr_cs_decoder_peek_internal(dec, size, val, val_size))
++   if (vkr_cs_decoder_peek_internal(dec, size, val, val_size)) {
++      if (size != val_size && dec->clears_unused)
++         memset((uint8_t *)dec->cur + val_size, 0, size - val_size);
+       dec->cur += size;
++   }
+ }
+ 
+ static inline void
 --- a/src/venus/vkr_device.c
 +++ b/src/venus/vkr_device.c
 @@ -7,10 +7,12 @@
@@ -785,7 +847,7 @@ SPDX-License-Identifier: MIT
        return;
     }
  
-+   vkr_ahead_keep(index, extensions, info, info_size);
++   vkr_ahead_keep(index, extensions);
 +
     dev->physical_device = physical_dev;
  

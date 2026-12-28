@@ -366,7 +366,7 @@ SPDX-License-Identifier: MIT
  
     enum vkr_ahead_state state;
     bool instance_taken;
-@@ -81,23 +85,33 @@ vkr_ahead_now_ms(void)
+@@ -83,23 +87,33 @@ vkr_ahead_now_ms(void)
  }
  
  static bool
@@ -405,7 +405,7 @@ SPDX-License-Identifier: MIT
        return NULL;
  
     const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-@@ -246,6 +260,7 @@ vkr_ahead_thread(UNUSED void *data)
+@@ -281,6 +295,7 @@ vkr_ahead_thread(UNUSED void *data)
     ahead.record = vkr_ahead_load();
     if (!ahead.record || !vkr_library_load(&lib)) {
        vkr_ahead_set_state(VKR_AHEAD_READY);
@@ -413,7 +413,7 @@ SPDX-License-Identifier: MIT
        return NULL;
     }
  
-@@ -261,14 +276,21 @@ vkr_ahead_thread(UNUSED void *data)
+@@ -296,14 +311,21 @@ vkr_ahead_thread(UNUSED void *data)
                                       ahead.physical_device);
     if (device)
        u_thread_setname("virgl-ready");
@@ -437,7 +437,7 @@ SPDX-License-Identifier: MIT
     const bool ends = device && !ahead.device_taken && !ahead.leaves;
     pthread_mutex_unlock(&ahead.mutex);
  
-@@ -290,13 +312,23 @@ vkr_ahead_set_number(uint32_t number)
+@@ -325,13 +347,23 @@ vkr_ahead_set_number(uint32_t number)
  }
  
  void
@@ -463,18 +463,17 @@ SPDX-License-Identifier: MIT
  }
  
  bool
-@@ -390,8 +422,9 @@ vkr_ahead_keep(uint32_t physical_device_index,
- 
-    const size_t total = sizeof(struct vkr_ahead_record) + ahead.instance_size + size;
+@@ -444,8 +476,8 @@ void
+ vkr_ahead_keep(uint32_t physical_device_index, uint32_t extensions)
+ {
     char path[512], other[512];
--   if (total > VKR_AHEAD_MAX_SIZE || !vkr_ahead_path(path, sizeof(path), "") ||
+-   if (!vkr_ahead_path(path, sizeof(path), "") ||
 -       !vkr_ahead_path(other, sizeof(other), ".new"))
-+   if (total > VKR_AHEAD_MAX_SIZE ||
-+       !vkr_ahead_path(path, sizeof(path), ahead.number, "") ||
++   if (!vkr_ahead_path(path, sizeof(path), ahead.number, "") ||
 +       !vkr_ahead_path(other, sizeof(other), ahead.number, ".new"))
        return;
  
-    struct vkr_ahead_record *record = malloc(total);
+    size_t total = 0;
 --- a/src/venus/vkr_ahead.h
 +++ b/src/venus/vkr_ahead.h
 @@ -18,15 +18,21 @@

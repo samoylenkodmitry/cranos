@@ -1428,7 +1428,7 @@ pub fn run_selftest() -> SnapshotRetentionSelftestReport {
         },
         SnapshotSlotMeta {
             slot_id: 3,
-            app_key: "user:chromium",
+            app_key: "user:app_a",
             class: SnapshotClass::UserSavedAppState,
             bytes: 512 * MIB,
             generation: 9,
@@ -1448,7 +1448,7 @@ pub fn run_selftest() -> SnapshotRetentionSelftestReport {
         },
         SnapshotSlotMeta {
             slot_id: 5,
-            app_key: "cache:gimp",
+            app_key: "cache:app_b",
             class: SnapshotClass::OptionalPrewarmCache,
             bytes: 128 * MIB,
             generation: 2,
@@ -1458,7 +1458,7 @@ pub fn run_selftest() -> SnapshotRetentionSelftestReport {
         },
         SnapshotSlotMeta {
             slot_id: 6,
-            app_key: "user:chromium",
+            app_key: "user:app_a",
             class: SnapshotClass::SupersededGeneration,
             bytes: 128 * MIB,
             generation: 7,
@@ -1468,7 +1468,7 @@ pub fn run_selftest() -> SnapshotRetentionSelftestReport {
         },
         SnapshotSlotMeta {
             slot_id: 7,
-            app_key: "user:chromium",
+            app_key: "user:app_a",
             class: SnapshotClass::SupersededGeneration,
             bytes: 128 * MIB,
             generation: 8,
@@ -1602,13 +1602,13 @@ pub fn run_selftest() -> SnapshotRetentionSelftestReport {
         );
 
     let prev = SlotPromotionBaseline {
-        app_key: "user:chromium",
+        app_key: "user:app_a",
         generation: 4,
         sha256: [0x11; 32],
         header_seal_valid: true,
     };
     let good_cand = SlotPromotionCandidate {
-        app_key: "user:chromium",
+        app_key: "user:app_a",
         generation: 5,
         prev_generation: 4,
         sha256: [0x22; 32],

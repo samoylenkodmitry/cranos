@@ -405,49 +405,41 @@ pub fn open_steam_container() -> Result<String, String> {
     Ok(String::from("Opening Steam container..."))
 }
 
-/// Stops any active VR / Steam container cleanly (for `Play` / `Steam` Stop button).
+/// Stops any active VR container cleanly (for `Play` / `Steam` Stop button).
 pub fn stop_vr_container() -> Result<String, String> {
     let rt = crate::vr_runtime::summary();
-    let catalog = crate::desktop_bridge::local_catalog();
+    let local = crate::desktop_bridge::local_catalog();
     if let Some((_, binding)) =
-        cranos_runtime::host_desktop::CatalogItem::active_vr_stop_target(&catalog, rt.game_owner)
+        cranos_runtime::host_desktop::CatalogItem::active_vr_stop_target(&local, rt.game_owner)
     {
         let subject = cranos_runtime::host_desktop::CatalogItem::format_binding_subject(binding);
         return crate::desktop_bridge::run_local_catalog_action("cranos.close", Some(&subject))
             .map_err(|e| format_vr_stop_err("Failed to stop VR container (", &e));
     }
-    for item in &catalog {
-        if let cranos_runtime::host_desktop::CatalogKind::Container {
-            running: Some(live),
-            ..
-        } = item.kind
-            && (contains_ascii_ignore_case(&item.title, "steam")
-                || contains_ascii_ignore_case(&item.title, "vr"))
-        {
-            let subject =
-                cranos_runtime::host_desktop::CatalogItem::format_binding_subject(live.binding);
-            return crate::desktop_bridge::run_local_catalog_action("cranos.close", Some(&subject))
-                .map_err(|e| format_vr_stop_err("Failed to stop Steam container (", &e));
-        }
+    let entries = live_window::catalog();
+    let sys_cfg = crate::system_config::snapshot();
+    let preferred = sys_cfg.preferred_vr_entry(&entries);
+    if let Some((_, binding)) =
+        cranos_runtime::host_desktop::CatalogItem::running_vr_container(&local, &entries, preferred)
+    {
+        let subject = cranos_runtime::host_desktop::CatalogItem::format_binding_subject(binding);
+        return crate::desktop_bridge::run_local_catalog_action("cranos.close", Some(&subject))
+            .map_err(|e| format_vr_stop_err("Failed to stop VR container (", &e));
     }
-    Ok(String::from("No Steam or VR container is running."))
+    Ok(String::from("No VR container is running."))
 }
 
 /// Returns `(steam_configured, steam_running)` for `cranvr_host_core::app_model::AppModel`.
 pub fn steam_container_status() -> (bool, bool) {
-    let catalog = live_window::catalog();
+    let entries = live_window::catalog();
     let sys_cfg = crate::system_config::snapshot();
-    let configured = sys_cfg.preferred_vr_entry(&catalog).is_some();
-    let running = crate::desktop_bridge::local_catalog().iter().any(|item| {
-        matches!(
-            item.kind,
-            cranos_runtime::host_desktop::CatalogKind::Container {
-                running: Some(_),
-                ..
-            }
-        ) && (contains_ascii_ignore_case(&item.title, "steam")
-            || contains_ascii_ignore_case(&item.title, "vr"))
-    });
+    let preferred = sys_cfg.preferred_vr_entry(&entries);
+    let configured = preferred.is_some();
+    let local = crate::desktop_bridge::local_catalog();
+    let running = cranos_runtime::host_desktop::CatalogItem::running_vr_container(
+        &local, &entries, preferred,
+    )
+    .is_some();
     (configured, running)
 }
 

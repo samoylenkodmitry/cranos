@@ -332,7 +332,9 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vm/warm_base" {
             let mut json_scratch = self.take_api_json_scratch();
             let image_slot = parse_net_opt_str_field(body_part, "image", &mut json_scratch);
-            let image = image_slot.map_or("chrome", |x| x.resolve(&json_scratch));
+            let image = image_slot.map_or(cranos_runtime::linux_base::KEY, |x| {
+                x.resolve(&json_scratch)
+            });
             match crate::tools::warm_base_container(image) {
                 Ok(msg) => {
                     let mut body = core::mem::take(&mut self.api_body_scratch);

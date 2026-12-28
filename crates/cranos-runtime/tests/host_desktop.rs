@@ -960,3 +960,83 @@ fn a_late_press_of_a_headset_leaves_a_window_in_the_dock_alone() {
     assert_eq!(button(true, false, false), delivered(true));
     assert_eq!(button(false, false, true), delivered(false));
 }
+
+#[test]
+fn running_vr_container_resolves_by_vrbus_property_not_title_words() {
+    use cranos_runtime::host_desktop::{
+        CatalogItem, CatalogKind, ContainerPersistence, RunningContainer,
+    };
+
+    let entries = cranos_runtime::linux_app::parse(
+        b"calc calc Steam Calculator\n\
+          notes notes VR Notepad\n\
+          playbox playbox+web+render=venus+nvenc+vrbus+openvr=opencomposite My Play Box\n\
+          playbox2 playbox2+web+render=venus+nvenc+vrbus+openvr=steamvr Second Play Box\n",
+    )
+    .expect("parse LINUX.CFG entries");
+
+    let b_calc = Binding {
+        instance: 1,
+        surface: 10,
+    };
+    let b_notes = Binding {
+        instance: 2,
+        surface: 20,
+    };
+    let b_vr_primary = Binding {
+        instance: 3,
+        surface: 30,
+    };
+    let b_vr_secondary = Binding {
+        instance: 4,
+        surface: 40,
+    };
+
+    let make_item = |idx: usize, title: &str, binding: Option<Binding>| CatalogItem {
+        id: format!("linux:{idx}"),
+        title: String::from(title),
+        detail: String::new(),
+        kind: CatalogKind::Container {
+            persistence: ContainerPersistence::TemporaryOnly,
+            running: binding.map(|b| RunningContainer {
+                binding: b,
+                saved: false,
+            }),
+        },
+    };
+
+    // 1) Running non-VR containers whose titles contain "Steam" and "VR" MUST NOT match.
+    let decoy_only = vec![
+        make_item(0, "Steam Calculator", Some(b_calc)),
+        make_item(1, "VR Notepad", Some(b_notes)),
+        make_item(2, "My Play Box", None),
+        make_item(3, "Second Play Box", None),
+    ];
+    assert!(CatalogItem::running_vr_container(&decoy_only, &entries, Some(2)).is_none());
+    assert!(CatalogItem::running_vr_container(&decoy_only, &entries, None).is_none());
+
+    // 2) Running container with `+vrbus` matches even when its title contains neither "steam" nor "vr".
+    let with_primary_vr = vec![
+        make_item(0, "Steam Calculator", Some(b_calc)),
+        make_item(1, "VR Notepad", Some(b_notes)),
+        make_item(2, "My Play Box", Some(b_vr_primary)),
+        make_item(3, "Second Play Box", Some(b_vr_secondary)),
+    ];
+    let (item_pref, bind_pref) =
+        CatalogItem::running_vr_container(&with_primary_vr, &entries, Some(3))
+            .expect("preferred running VR entry must be selected");
+    assert_eq!(item_pref.id, "linux:3");
+    assert_eq!(item_pref.container_index(), Some(3));
+    assert_eq!(bind_pref, b_vr_secondary);
+
+    // 3) When the preferred VR entry is not running, fall back to any other running `+vrbus` entry.
+    let only_secondary = vec![
+        make_item(0, "Steam Calculator", Some(b_calc)),
+        make_item(2, "My Play Box", None),
+        make_item(3, "Second Play Box", Some(b_vr_secondary)),
+    ];
+    let (item_fb, bind_fb) = CatalogItem::running_vr_container(&only_secondary, &entries, Some(2))
+        .expect("fallback running VR entry must match");
+    assert_eq!(item_fb.id, "linux:3");
+    assert_eq!(bind_fb, b_vr_secondary);
+}

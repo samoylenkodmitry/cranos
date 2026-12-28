@@ -564,6 +564,7 @@ pub struct MmioBus<'a> {
     blk: BlkDevice<'a>,
     blk_rw: BlkDevice<'a>,
     volume: Option<BlkDevice<'a>>,
+    builder_toolchain: Option<BlkDevice<'a>>,
     render: Option<render_queue::Control>,
     venus: Option<venus_queue::VenusDevice>,
     local_venus_bridge: Option<&'a mut VenusBridge>,
@@ -607,6 +608,7 @@ impl<'a> MmioBus<'a> {
             console: VirtioMmioDev::new(VIRTIO_DEV_CONSOLE, 0, 2),
             blk: BlkDevice::new(blk_ro, "cranos-virtio-blk"),
             volume: None,
+            builder_toolchain: None,
             blk_rw: BlkDevice::new(blk_rw_backing, "cranos-blk-rw"),
             console_out: Vec::new(),
             console_rx,
@@ -806,6 +808,20 @@ impl<'a> MmioBus<'a> {
         self.volume = Some(BlkDevice::new(BlkBacking::Volume(volume), "cranos-volume"));
     }
 
+    pub fn attach_builder_cache(&mut self, disk: crate::builder_volumes::BuilderScratchDisk) {
+        self.volume = Some(BlkDevice::new(
+            BlkBacking::BuilderCache(disk),
+            cranos_runtime::builder_volumes::BUILDER_CACHE_SERIAL,
+        ));
+    }
+
+    pub fn attach_builder_toolchain(&mut self, file: GuestDiskFile) {
+        self.builder_toolchain = Some(BlkDevice::new(
+            BlkBacking::File(file),
+            cranos_runtime::builder_volumes::BUILDER_TOOLCHAIN_SERIAL,
+        ));
+    }
+
     /// See [`crate::guest_volume::Volume::superblock_fingerprint`]. Returns 0 without an open home.
     pub fn home_fingerprint(&mut self) -> u64 {
         match self.volume.as_mut().map(|device| &mut device.backing) {
@@ -847,6 +863,7 @@ impl<'a> MmioBus<'a> {
     pub fn volume_irq_pending(&self) -> bool {
         self.volume
             .iter()
+            .chain(&self.builder_toolchain)
             .chain(&self.storage_parts)
             .any(BlkDevice::irq_pending)
     }
@@ -871,6 +888,7 @@ impl<'a> MmioBus<'a> {
         for device in disks
             .into_iter()
             .chain(&mut self.volume)
+            .chain(&mut self.builder_toolchain)
             .chain(&mut self.storage_parts)
         {
             unsafe { device.pump(start, mem, ensure_ram, &mut self.blk_counters) };
@@ -888,6 +906,8 @@ impl<'a> MmioBus<'a> {
             (self.storage_parts.get(index as usize)?, base)
         } else if (VOLUME_BASE..VOLUME_END).contains(&gpa) {
             (self.volume.as_ref()?, VOLUME_BASE)
+        } else if (GPU_CTRL_BASE..GPU_CTRL_END).contains(&gpa) && self.gpu_ctrl.is_none() {
+            (self.builder_toolchain.as_ref()?, GPU_CTRL_BASE)
         } else if (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_END).contains(&gpa) {
             (&self.blk, VIRTIO_BLK_MMIO_BASE)
         } else if (VIRTIO_BLK_RW_MMIO_BASE..VIRTIO_BLK_RW_END).contains(&gpa) {
@@ -923,10 +943,13 @@ impl<'a> MmioBus<'a> {
             return self.volume.as_ref().map_or(0, |device| device.read32(off));
         }
         if (GPU_CTRL_BASE..GPU_CTRL_END).contains(&gpa) {
+            if let Some((dev, _)) = self.gpu_ctrl.as_ref() {
+                return dev.read32((gpa - GPU_CTRL_BASE) as u32, 0);
+            }
             return self
-                .gpu_ctrl
+                .builder_toolchain
                 .as_ref()
-                .map_or(0, |(dev, _)| dev.read32((gpa - GPU_CTRL_BASE) as u32, 0));
+                .map_or(0, |device| device.read32((gpa - GPU_CTRL_BASE) as u32));
         }
         if (VR_BUS_BASE..VR_BUS_END).contains(&gpa) {
             return self
@@ -1086,6 +1109,9 @@ impl<'a> MmioBus<'a> {
                         }
                     }
                 }
+            } else if let Some(device) = &mut self.builder_toolchain {
+                let off = (gpa - GPU_CTRL_BASE) as u32;
+                device.write32(off, val, mem, ensure_ram, &mut self.blk_counters);
             }
             return;
         }
@@ -1104,6 +1130,9 @@ impl<'a> MmioBus<'a> {
                         }
                     }
                 }
+            } else if let Some(device) = &mut self.builder_toolchain {
+                let off = (gpa - GPU_CTRL_BASE) as u32;
+                device.write32(off, val, mem, ensure_ram, &mut self.blk_counters);
             }
             return;
         }

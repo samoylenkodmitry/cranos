@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use super::GuestDiskFile;
 use super::device::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev, ensure_used_ring};
 use crate::blk_channel::{ApBlkChannel, Reply, Request};
+use crate::builder_volumes::BuilderScratchDisk;
 use crate::guest_volume::Volume;
 use crate::start_reads::{Bytes, StartReads};
 use cranos_runtime::guest_mem::GuestMemTable;
@@ -29,6 +30,7 @@ pub enum BlkBacking<'a> {
     RamRw(&'a mut [u8]),
     File(GuestDiskFile),
     Volume(Volume),
+    BuilderCache(BuilderScratchDisk),
     ApProxy {
         len: u64,
         channel: &'a ApBlkChannel,
@@ -56,6 +58,7 @@ impl<'a> BlkBacking<'a> {
             Self::RamRw(s) => s.len() as u64,
             Self::File(f) => f.size(),
             Self::Volume(v) => v.len,
+            Self::BuilderCache(d) => d.byte_len(),
             Self::ApProxy { len, .. }
             | Self::ApVolumeProxy { len, .. }
             | Self::StoragePartProxy { len, .. } => *len,
@@ -67,6 +70,7 @@ impl<'a> BlkBacking<'a> {
             self,
             Self::RamRw(_)
                 | Self::Volume(_)
+                | Self::BuilderCache(_)
                 | Self::ApVolumeProxy { .. }
                 | Self::StoragePartProxy { rw: true, .. }
         )
@@ -75,6 +79,7 @@ impl<'a> BlkBacking<'a> {
     pub(super) fn failed(&self) -> bool {
         match self {
             Self::Volume(volume) => volume.failed(),
+            Self::BuilderCache(disk) => disk.failed(),
             Self::ApVolumeProxy { channel, .. } => channel.failed(),
             _ => false,
         }
@@ -133,6 +138,13 @@ impl<'a> BlkBacking<'a> {
             }
             (Self::Volume(volume), Request::Write(offset, data)) => volume.write(offset, &data),
             (Self::Volume(volume), Request::Flush) => volume.flush(),
+            (Self::BuilderCache(disk), Request::Read(offset, len)) => {
+                return read(offset, len, &mut |at, dst| {
+                    if disk.read(at, dst) { dst.len() } else { 0 }
+                });
+            }
+            (Self::BuilderCache(disk), Request::Write(offset, data)) => disk.write(offset, &data),
+            (Self::BuilderCache(disk), Request::Flush) => disk.flush(),
             (_, Request::Flush) => true,
             _ => false,
         };

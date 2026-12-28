@@ -1,13 +1,15 @@
 /*
  * Minimal freestanding PID 1 init for CranOS disposable AMD SVM Linux micro-VM.
- * Loads virtio_mmio.ko with two block windows and an optional GPU:
- *   - 0xD000_1000 IRQ 5: read-only toolchain/rootfs ext4 image
- *   - 0xD000_2000 IRQ 6: optional read-write raw workspace transport disk (CRWS0001)
+ * Loads virtio_mmio.ko with block windows and optional devices:
+ *   - 0xD000_1000 IRQ 5: read-only rootfs/builder ext4 image (serial: cranos-virtio-blk)
+ *   - 0xD000_2000 IRQ 6: optional read-write raw workspace transport disk (CRWS0001, serial: cranos-blk-rw)
  *   - 0xD000_3000 IRQ 7: headless virtio-gpu when granted by the launcher
- *   - 0xD000_4000 IRQ 3: optional independent writable block volume
- * When the companion disk starts with "CRWS0001", unpacks all files into tmpfs /work,
- * runs /usr/bin/bash /work/.cmd.sh, packs regular files under /work/out (up to depth 2)
- * back to the companion disk as CRWS0001, syncs, and shuts down via vmmcall(HC_SHUTDOWN).
+ *   - 0xD000_4000 IRQ 3: optional writable block volume (app home, or builder cache serial: cranos-bld-cache)
+ *   - 0xD000_5000 IRQ 3/7: optional GPU-service control or read-only offline toolchain (serial: cranos-bld-tc)
+ * When the companion disk starts with "CRWS0001", unpacks all files into dynamic tmpfs /work,
+ * optionally mounts persistent rw /cache and ro /opt/toolchain, runs /usr/bin/bash /work/.cmd.sh,
+ * packs regular files under /work/out (up to 4096 files, depth 16, up to disk capacity / 256 MiB)
+ * back to the companion disk as CRWS0001, flushes and unmounts /cache, and shuts down via HC_SHUTDOWN.
  * Otherwise falls back to /mnt/run_builder.sh and dumps /tmp/slot_b/SLOTB.MET.
  */
 #include <stdint.h>
@@ -20,6 +22,7 @@
 #define SYS_umount2      166
 #define SYS_ioctl        16
 #define BLKROGET         0x125e
+#define BLKGETSIZE64     0x80081272UL
 #define SYS_lseek        8
 #define SYS_dup2         33
 #define SYS_nanosleep    35
@@ -43,6 +46,7 @@
 #define O_CREAT      0100
 #define O_TRUNC      01000
 #define O_DIRECTORY  0200000
+#define O_NOFOLLOW   0400000
 #define SEEK_SET     0
 #define SEEK_END     2
 #define DT_DIR       4
@@ -51,7 +55,9 @@
 #define HC_SHUTDOWN  0xC4A00003ULL
 #define HC_CLOCK     0xC4A00005ULL
 #define MAX_PATH     240
-#define MAX_FILES    128
+#define MAX_FILES    4096
+#define MAX_DEPTH    16
+#define MAX_FILE_BYTES (256ULL << 20)
 
 struct timespec {
     long tv_sec;
@@ -66,7 +72,9 @@ struct linux_dirent64 {
     char     d_name[];
 };
 
-static uint8_t io_buf[4096];
+static uint8_t io_buf[65536];
+static int cache_mounted = 0;
+static int tc_mounted = 0;
 
 static long sc0(long n) {
     long r;
@@ -181,7 +189,7 @@ static void put_le32(uint8_t *p, uint32_t v) {
 
 /* Device identity comes from the VMM. Never execute a workspace script
  * selected by the contents of the persistent volume. */
-static int is_workspace(int index) {
+static int has_serial(int index, const char *expected) {
     char path[] = "/sys/class/block/vda/serial";
     path[sizeof("/sys/class/block/vd") - 1] = (char)('a' + index);
     long fd = sc4(SYS_openat, AT_FDCWD, (long)path, O_RDONLY, 0);
@@ -189,11 +197,17 @@ static int is_workspace(int index) {
     char buf[32];
     long n = sc3(SYS_read, fd, (long)buf, sizeof(buf));
     sc1(SYS_close, fd);
-    const char expected[] = "cranos-blk-rw";
-    if (n > 0 && buf[n-1] == '\n') n--;
-    if (n != (long)sizeof(expected)-1) return 0;
-    for (long i=0; i<n; i++) if (buf[i] != expected[i]) return 0;
+    if (n > 0 && buf[n - 1] == '\n') n--;
+    size_t elen = slen(expected);
+    if (n != (long)elen) return 0;
+    for (long i = 0; i < n; i++) {
+        if (buf[i] != expected[i]) return 0;
+    }
     return 1;
+}
+
+static int is_workspace(int index) {
+    return has_serial(index, "cranos-blk-rw");
 }
 
 static int has_magic(const uint8_t *b) {
@@ -205,13 +219,19 @@ static int has_magic(const uint8_t *b) {
 }
 
 static int safe_rel_path(const char *p, size_t len) {
-    if (len == 0 || len >= MAX_PATH - 8 || p[0] == '/') return 0;
+    if (len == 0 || len > MAX_PATH || p[0] == '/') return 0;
     size_t seg_start = 0;
+    int depth = 0;
     for (size_t i = 0; i <= len; i++) {
         if (i == len || p[i] == '/') {
             size_t seg_len = i - seg_start;
             if (seg_len == 0) return 0;
+            if (seg_len == 1 && p[seg_start] == '.') return 0;
             if (seg_len == 2 && p[seg_start] == '.' && p[seg_start + 1] == '.') return 0;
+            if (i < len) {
+                depth++;
+                if (depth > MAX_DEPTH) return 0;
+            }
             seg_start = i + 1;
         }
     }
@@ -254,19 +274,17 @@ static void skip_bytes(long fd, uint32_t rem) {
 }
 
 static int unpack_workspace(long ws_fd, uint32_t count) {
-    if (count > MAX_FILES) count = MAX_FILES;
+    if (count > MAX_FILES) return -1;
     int unpacked = 0;
     for (uint32_t i = 0; i < count; i++) {
         uint8_t meta[8];
         if (!read_exact(ws_fd, meta, 8)) break;
         uint32_t plen = get_le32(meta);
         uint32_t dlen = get_le32(meta + 4);
-        if (plen == 0 || plen >= MAX_PATH) {
-            skip_bytes(ws_fd, plen);
-            skip_bytes(ws_fd, dlen);
-            continue;
+        if (plen == 0 || plen > MAX_PATH || (uint64_t)dlen > MAX_FILE_BYTES) {
+            return -1;
         }
-        char rel[MAX_PATH];
+        char rel[MAX_PATH + 1];
         if (!read_exact(ws_fd, (uint8_t *)rel, plen)) break;
         rel[plen] = '\0';
         char full[MAX_PATH + 16];
@@ -275,7 +293,7 @@ static int unpack_workspace(long ws_fd, uint32_t count) {
             continue;
         }
         mkdir_parents(full);
-        long out = sc4(SYS_openat, AT_FDCWD, (long)full, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+        long out = sc4(SYS_openat, AT_FDCWD, (long)full, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0755);
         uint32_t rem = dlen;
         int ok = out >= 0;
         while (rem > 0) {
@@ -295,12 +313,12 @@ static int unpack_workspace(long ws_fd, uint32_t count) {
     return unpacked;
 }
 
-static void pack_dir(long ws_fd, const char *dir_path, const char *rel_prefix, int depth, uint32_t *count, uint64_t *pos, int *err) {
+static void pack_dir(long ws_fd, uint64_t ws_cap, const char *dir_path, const char *rel_prefix, int depth, uint32_t *count, uint64_t *pos, int *err) {
     if (*err) return;
-    if (depth > 2) { *err = 1; return; }
-    long dfd = sc4(SYS_openat, AT_FDCWD, (long)dir_path, O_RDONLY | O_DIRECTORY, 0);
+    if (depth > MAX_DEPTH) { *err = 1; return; }
+    long dfd = sc4(SYS_openat, AT_FDCWD, (long)dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
     if (dfd < 0) { *err = 1; return; }
-    uint8_t dbuf[2048];
+    uint8_t dbuf[1024];
     while (!*err) {
         long n = sc3(SYS_getdents64, dfd, (long)dbuf, sizeof(dbuf));
         if (n < 0) *err = 1;
@@ -311,7 +329,7 @@ static void pack_dir(long ws_fd, const char *dir_path, const char *rel_prefix, i
             off += de->d_reclen;
             if (is_dot_entry(de->d_name)) continue;
             char child_full[MAX_PATH + 16];
-            char child_rel[MAX_PATH];
+            char child_rel[MAX_PATH + 1];
             if (!join_path(child_full, sizeof(child_full), dir_path, de->d_name)) { *err = 1; break; }
             if (rel_prefix[0]) {
                 if (!join_path(child_rel, sizeof(child_rel), rel_prefix, de->d_name)) { *err = 1; break; }
@@ -319,18 +337,23 @@ static void pack_dir(long ws_fd, const char *dir_path, const char *rel_prefix, i
                 if (!join_path(child_rel, sizeof(child_rel), "", de->d_name)) { *err = 1; break; }
             }
             if (de->d_type == DT_DIR) {
-                pack_dir(ws_fd, child_full, child_rel, depth + 1, count, pos, err);
+                pack_dir(ws_fd, ws_cap, child_full, child_rel, depth + 1, count, pos, err);
             } else if (de->d_type == DT_REG) {
                 if (*count >= MAX_FILES) { *err = 1; break; }
-                long ffd = sc4(SYS_openat, AT_FDCWD, (long)child_full, O_RDONLY, 0);
+                long ffd = sc4(SYS_openat, AT_FDCWD, (long)child_full, O_RDONLY | O_NOFOLLOW, 0);
                 if (ffd < 0) { *err = 1; break; }
                 long sz = sc3(SYS_lseek, ffd, 0, SEEK_END);
-                if (sz < 0 || sz > (32L << 20) || sc3(SYS_lseek, ffd, 0, SEEK_SET) != 0) {
+                uint32_t plen = (uint32_t)slen(child_rel);
+                if (sz < 0
+                    || (uint64_t)sz > MAX_FILE_BYTES
+                    || plen == 0
+                    || plen > MAX_PATH
+                    || (*pos) + 8ULL + (uint64_t)plen + (uint64_t)sz > ws_cap
+                    || sc3(SYS_lseek, ffd, 0, SEEK_SET) != 0) {
                     *err = 1;
                     sc1(SYS_close, ffd);
                     break;
                 }
-                uint32_t plen = (uint32_t)slen(child_rel);
                 uint32_t dlen = (uint32_t)sz;
                 uint8_t meta[8];
                 put_le32(meta, plen);
@@ -365,6 +388,13 @@ static int pack_workspace(const char *ws_dev) {
         puts_raw("VM_WS_OPEN_WR_ERR rc="); put_num(ws_fd); puts_raw("\n");
         return 1;
     }
+    uint64_t ws_cap = 0;
+    if (sc3(SYS_ioctl, ws_fd, (long)BLKGETSIZE64, (long)&ws_cap) != 0 || ws_cap < 4096ULL) {
+        long end = sc3(SYS_lseek, ws_fd, 0, SEEK_END);
+        ws_cap = end > 0 ? (uint64_t)end : (32ULL << 20);
+        sc3(SYS_lseek, ws_fd, 0, SEEK_SET);
+    }
+    if (ws_cap > MAX_FILE_BYTES) ws_cap = MAX_FILE_BYTES;
     uint8_t hdr[12] = {'C','R','W','S','0','0','0','1',0,0,0,0};
     uint64_t pos = 0;
     uint32_t count = 0;
@@ -372,10 +402,10 @@ static int pack_workspace(const char *ws_dev) {
     if (!write_exact(ws_fd, hdr, 12, &pos)) {
         err = 1;
     } else {
-        pack_dir(ws_fd, "/work/out", "", 0, &count, &pos, &err);
+        pack_dir(ws_fd, ws_cap, "/work/out", "", 0, &count, &pos, &err);
     }
     size_t rem_pad = (size_t)((4096ULL - (pos & 4095ULL)) & 4095ULL);
-    if (!err && rem_pad > 0) {
+    if (!err && rem_pad > 0 && pos + (uint64_t)rem_pad <= ws_cap) {
         for (size_t i = 0; i < rem_pad; i++) io_buf[i] = 0;
         if (!write_exact(ws_fd, io_buf, rem_pad, &pos)) err = 1;
     }
@@ -387,6 +417,7 @@ static int pack_workspace(const char *ws_dev) {
     puts_raw("VM_OUT_FILES="); put_num((long)count);
     puts_raw(" err="); put_num(err);
     puts_raw(" bytes="); put_num((long)pos);
+    puts_raw(" cap="); put_num((long)ws_cap);
     puts_raw("\n");
     return err;
 }
@@ -498,15 +529,33 @@ static int run(char *argv[], const char *home_env, const char *log_path) {
                 if (lfd > 2) sc1(SYS_close, lfd);
             }
         }
-        char *envp[] = {
-            "PATH=/mnt/rust/bin:/usr/local/bin:/usr/bin:/bin",
-            "LD_LIBRARY_PATH=/mnt/rust/lib:/mnt/usr/lib",
-            (char *)home_env,
-            "TMPDIR=/tmp",
-            "CARGO_NET_OFFLINE=true",
-            "RUSTUP_HOME=/tmp/rustup",
-            NULL
-        };
+        char *envp[14];
+        int ei = 0;
+        envp[ei++] = tc_mounted
+            ? "PATH=/opt/toolchain/rust/bin:/opt/toolchain/bin:/mnt/rust/bin:/usr/local/bin:/usr/bin:/bin"
+            : "PATH=/mnt/rust/bin:/usr/local/bin:/usr/bin:/bin";
+        envp[ei++] = tc_mounted
+            ? "LD_LIBRARY_PATH=/opt/toolchain/rust/lib:/opt/toolchain/lib:/mnt/rust/lib:/mnt/usr/lib"
+            : "LD_LIBRARY_PATH=/mnt/rust/lib:/mnt/usr/lib";
+        envp[ei++] = (char *)home_env;
+        envp[ei++] = "TMPDIR=/tmp";
+        envp[ei++] = "CARGO_NET_OFFLINE=true";
+        envp[ei++] = "RUSTUP_HOME=/tmp/rustup";
+        if (cache_mounted) {
+            envp[ei++] = "CRANOS_BUILDER_CACHE=/cache";
+            envp[ei++] = "CARGO_HOME=/cache/cargo";
+            envp[ei++] = "CARGO_TARGET_DIR=/cache/target";
+            envp[ei++] = "CRANOS_CACHE_ATTACHED=1";
+        } else {
+            envp[ei++] = "CRANOS_CACHE_ATTACHED=0";
+        }
+        if (tc_mounted) {
+            envp[ei++] = "CRANOS_TOOLCHAIN_DIR=/opt/toolchain";
+            envp[ei++] = "CRANOS_TOOLCHAIN_ATTACHED=1";
+        } else {
+            envp[ei++] = "CRANOS_TOOLCHAIN_ATTACHED=0";
+        }
+        envp[ei] = NULL;
         long erc = sc3(SYS_execve, (long)argv[0], (long)argv, (long)envp);
         puts_raw("EXEC_ERR rc="); put_num(erc); puts_raw("\n");
         sc1(SYS_exit, 127);
@@ -548,6 +597,9 @@ void _start(void) {
     sc2(SYS_mkdir, (long)"/mnt", 0755);
     sc2(SYS_mkdir, (long)"/tmp", 0755);
     sc2(SYS_mkdir, (long)"/work", 0755);
+    sc2(SYS_mkdir, (long)"/cache", 0755);
+    sc2(SYS_mkdir, (long)"/opt", 0755);
+    sc2(SYS_mkdir, (long)"/opt/toolchain", 0755);
     sc2(SYS_mkdir, (long)"/proc", 0755);
 
     long rc_dev = sc5(SYS_mount, (long)"devtmpfs", (long)"/dev", (long)"devtmpfs", 0, 0);
@@ -558,7 +610,7 @@ void _start(void) {
         if (kmsg > 2) sc1(SYS_close, kmsg);
     }
     long rc_tmp = sc5(SYS_mount, (long)"tmpfs", (long)"/tmp", (long)"tmpfs", 0, (long)"size=50%");
-    long rc_work = sc5(SYS_mount, (long)"tmpfs", (long)"/work", (long)"tmpfs", 0, (long)"size=256M");
+    long rc_work = sc5(SYS_mount, (long)"tmpfs", (long)"/work", (long)"tmpfs", 0, (long)"size=75%");
     long rc_proc = sc5(SYS_mount, (long)"proc", (long)"/proc", (long)"proc", 0, 0);
     puts_raw("MOUNTS dev="); put_num(rc_dev);
     puts_raw(" tmp="); put_num(rc_tmp);
@@ -583,28 +635,53 @@ void _start(void) {
         shutdown_vm(1);
         return;
     }
-    const char *disks[] = {"/dev/vda", "/dev/vdb", "/dev/vdc"};
+    const char *disks[] = {"/dev/vda", "/dev/vdb", "/dev/vdc", "/dev/vdd", "/dev/vde", "/dev/vdf"};
     const char *ws_dev = "";
+    const char *cache_dev = "";
+    const char *tc_dev = "";
     long rc_mnt = -1;
+    long rc_cache = -1;
+    long rc_tc = -1;
     for (int i = 0; i < 80; i++) {
-        for (int j = 0; j < 3; j++) {
+        for (int j = 0; j < 6; j++) {
             long fd = sc4(SYS_openat, AT_FDCWD, (long)disks[j], O_RDONLY, 0);
             if (fd < 0) continue;
             int ro = 0;
             long check = sc3(SYS_ioctl, fd, BLKROGET, (long)&ro);
-            if (check == 0 && ro && rc_mnt != 0) {
+            if (check == 0 && ro && has_serial(j, "cranos-bld-tc")) {
+                if (rc_tc != 0) {
+                    rc_tc = sc5(SYS_mount, (long)disks[j], (long)"/opt/toolchain", (long)"ext4", MS_RDONLY, 0);
+                    if (rc_tc == 0) {
+                        tc_mounted = 1;
+                        tc_dev = disks[j];
+                    }
+                }
+            } else if (check == 0 && ro && rc_mnt != 0) {
                 rc_mnt = sc5(SYS_mount, (long)disks[j], (long)"/mnt", (long)"ext4", MS_RDONLY, 0);
             } else if (check == 0 && !ro && is_workspace(j)) {
                 ws_dev = disks[j];
+            } else if (check == 0 && !ro && has_serial(j, "cranos-bld-cache")) {
+                if (rc_cache != 0) {
+                    rc_cache = sc5(SYS_mount, (long)disks[j], (long)"/cache", (long)"ext4", 0, 0);
+                    if (rc_cache == 0) {
+                        cache_mounted = 1;
+                        cache_dev = disks[j];
+                        sc2(SYS_mkdir, (long)"/cache/cargo", 0755);
+                        sc2(SYS_mkdir, (long)"/cache/target", 0755);
+                        sc2(SYS_mkdir, (long)"/cache/tmp", 0755);
+                    }
+                }
             }
             sc1(SYS_close, fd);
         }
-        if (rc_mnt == 0 && (ws_dev[0] || i >= 3)) break;
+        if (rc_mnt == 0 && ((ws_dev[0] && i >= 1) || i >= 3)) break;
         sleep_ms(10);
     }
     sc2(SYS_umount2, (long)"/sys", 0);
     puts_raw("MOUNT_ROOT rc="); put_num(rc_mnt);
     puts_raw(" ws="); puts_raw(ws_dev);
+    puts_raw(" cache="); puts_raw(cache_dev);
+    puts_raw(" tc="); puts_raw(tc_dev);
     puts_raw("\n");
     if (rc_mnt != 0) {
         puts_raw(ALWAYS "MOUNT_ROOT_FAILED\n");
@@ -674,6 +751,12 @@ void _start(void) {
         }
         puts_raw("VM_EXEC_STATUS="); put_num(code); puts_raw("\n");
         int pack_err = pack_workspace(ws_dev);
+        if (cache_mounted) {
+            send_all_writes();
+            long um_rc = sc2(SYS_umount2, (long)"/cache", 0);
+            sc0(SYS_sync);
+            puts_raw("VM_CACHE_UMOUNT rc="); put_num(um_rc); puts_raw("\n");
+        }
         puts_raw("CRANOS_VM_EXEC_DONE\n");
         sleep_ms(20);
         shutdown_vm((pack_err || status_err) ? 3 : (code == 0 ? 0 : 2));

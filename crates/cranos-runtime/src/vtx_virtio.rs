@@ -360,6 +360,10 @@ pub trait VtxBlkStorage {
     fn read_range(&mut self, offset: u64, dst: &mut [u8]) -> bool;
     /// Writes `src.len()` bytes starting at byte `offset`.
     fn write_range(&mut self, offset: u64, src: &[u8]) -> bool;
+    /// Flushes buffered writes to durable storage (`VIRTIO_BLK_T_FLUSH`).
+    fn flush(&mut self) -> bool {
+        true
+    }
 }
 
 impl VtxBlkStorage for VtxMemDisk {
@@ -936,8 +940,9 @@ impl<S: VtxBlkStorage> VtxVirtioBlk<S> {
                     req.advance(len, ok);
                 }
                 BlkStep::Flush => {
+                    let ok = self.disk.flush();
                     self.stats.flushes = self.stats.flushes.saturating_add(1);
-                    req.advance(0, true);
+                    req.advance(0, ok);
                 }
                 BlkStep::Identify { len } => {
                     let dev_id = *self.disk.device_id();

@@ -2432,6 +2432,63 @@ fn kernel_main(
     trace.mark("memory");
     fb::diag_strip(2, 0x0038_BDF8, 6);
 
+    *KERNEL_MAIN_AFTER_STD.lock() = Some(KernelMainAfterStd {
+        boot_info_ptr,
+        external_app,
+        trace,
+        has_update,
+        roots,
+        feats,
+        tsc_hz,
+        tsc_source,
+        mem_stats,
+        trial_watchdog_secs,
+    });
+    pal::enter_std_runtime(kernel_main_after_std_trampoline)
+}
+
+struct KernelMainAfterStd {
+    boot_info_ptr: u64,
+    external_app: Option<ExternalApp>,
+    trace: boot_trace::Trace,
+    has_update: bool,
+    roots: Option<[u8; 8]>,
+    feats: cpu::CpuFeatures,
+    tsc_hz: u64,
+    tsc_source: &'static str,
+    mem_stats: mem::MemoryStats,
+    trial_watchdog_secs: u32,
+}
+
+static KERNEL_MAIN_AFTER_STD: sync::SpinMutex<Option<KernelMainAfterStd>> =
+    sync::SpinMutex::new(None);
+
+fn kernel_main_after_std_trampoline() -> ! {
+    let ctx = KERNEL_MAIN_AFTER_STD
+        .lock()
+        .take()
+        .expect("kernel_main_after_std invoked once");
+    kernel_main_after_std(ctx)
+}
+
+fn kernel_main_after_std(ctx: KernelMainAfterStd) -> ! {
+    let KernelMainAfterStd {
+        boot_info_ptr,
+        external_app,
+        mut trace,
+        has_update,
+        roots,
+        feats,
+        tsc_hz,
+        tsc_source,
+        mem_stats,
+        trial_watchdog_secs,
+    } = ctx;
+    let boot_info = unsafe { &*(boot_info_ptr as *const BootInfo) };
+    let extended = has_update
+        .then(|| unsafe { &*(boot_info_ptr as *const cranos_boot_info::slots::BootInfoV2) });
+    let update = extended.map(|b| b.update);
+
     if boot_info.active_slot == cranos_boot_info::CANDIDATE_GUEST_SLOT {
         std::panic::set_hook(std::boxed::Box::new(|info| {
             kprintln!("CRANOS CANDIDATE PANIC: {}", info);
@@ -2834,6 +2891,12 @@ fn kernel_main(
     fb::register_live_fb(&mut hw_fb, cursor_x as u32, cursor_y as u32);
     trace.mark("ui");
     if diagnostics && power::snapshot().is_hypervisor {
+        assert_eq!(
+            std::env::var("CRANOS_UNSET_ENV_PROBE"),
+            Err(std::env::VarError::NotPresent),
+            "std::sys::env::hermit must be initialized before env queries"
+        );
+        assert_eq!(std::env::vars().count(), 0);
         let prim_ok = cranscript::run_script(
             "fb_begin(); clear(0x0A1020); fill_tri(10,10,80,20,40,90,0x38BDF8); raycast(1.5,1.5,0.0,'11111..11..11111',4,4,0,0,320,200); fb_present(); return audio_ready();",
             None,

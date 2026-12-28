@@ -242,6 +242,7 @@ mod vfs_ro;
 mod virtio_gpu;
 mod vm_snapshot_host;
 mod vm_snapshot_store;
+mod vmm_profiles;
 mod volume_health_status;
 mod vr_bench;
 mod vr_captures;

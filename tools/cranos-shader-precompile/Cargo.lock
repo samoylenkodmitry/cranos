@@ -172,8 +172,8 @@ dependencies = [
 
 [[package]]
 name = "cranpose-gl-templates"
-version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=2d5f051e3abcc8b85217f6d6b67c6145561b5179#2d5f051e3abcc8b85217f6d6b67c6145561b5179"
+version = "0.35.0"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=16a208c7bc52dbaf77e0624fbce64b42047af17d#16a208c7bc52dbaf77e0624fbce64b42047af17d"
 dependencies = [
  "cranpose-naga",
  "cranpose-shader-passes",
@@ -182,7 +182,7 @@ dependencies = [
 [[package]]
 name = "cranpose-naga"
 version = "31.0.1"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=2d5f051e3abcc8b85217f6d6b67c6145561b5179#2d5f051e3abcc8b85217f6d6b67c6145561b5179"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=16a208c7bc52dbaf77e0624fbce64b42047af17d#16a208c7bc52dbaf77e0624fbce64b42047af17d"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -207,8 +207,8 @@ dependencies = [
 
 [[package]]
 name = "cranpose-shader-passes"
-version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=2d5f051e3abcc8b85217f6d6b67c6145561b5179#2d5f051e3abcc8b85217f6d6b67c6145561b5179"
+version = "0.35.0"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=16a208c7bc52dbaf77e0624fbce64b42047af17d#16a208c7bc52dbaf77e0624fbce64b42047af17d"
 dependencies = [
  "cranpose-naga",
  "log",
@@ -216,8 +216,8 @@ dependencies = [
 
 [[package]]
 name = "cranpose-shader-precompile"
-version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=2d5f051e3abcc8b85217f6d6b67c6145561b5179#2d5f051e3abcc8b85217f6d6b67c6145561b5179"
+version = "0.35.0"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=16a208c7bc52dbaf77e0624fbce64b42047af17d#16a208c7bc52dbaf77e0624fbce64b42047af17d"
 dependencies = [
  "cranpose-gl-templates",
  "cranpose-naga",
@@ -229,8 +229,8 @@ dependencies = [
 
 [[package]]
 name = "cranpose-ui-graphics"
-version = "0.34.0"
-source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=2d5f051e3abcc8b85217f6d6b67c6145561b5179#2d5f051e3abcc8b85217f6d6b67c6145561b5179"
+version = "0.35.0"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=16a208c7bc52dbaf77e0624fbce64b42047af17d#16a208c7bc52dbaf77e0624fbce64b42047af17d"
 dependencies = [
  "arrayvec",
  "bytemuck",

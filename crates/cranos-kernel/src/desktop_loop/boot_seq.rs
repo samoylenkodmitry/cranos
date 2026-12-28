@@ -385,7 +385,7 @@ pub(super) fn init(ctx: KernelMainAfterStd) -> DesktopLoop {
         s.desktop.clock_text = local_time::clock_text();
     }
     let shared_for_ui = Rc::clone(&shared);
-    let mut hw_fb = fb::Framebuffer::new(boot_info.fb);
+    let mut hw_fb = Box::new(fb::Framebuffer::new(boot_info.fb));
     if let Some(app) = external_app {
         let cx = (boot_info.fb.width as f32) * 0.5;
         let cy = (boot_info.fb.height as f32) * 0.5;

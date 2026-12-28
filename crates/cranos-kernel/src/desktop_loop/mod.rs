@@ -7,6 +7,7 @@ mod http_api;
 mod input_events;
 mod ui_actions;
 
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -40,7 +41,8 @@ pub(super) struct DesktopLoop {
     pub(super) logical_h: f32,
     pub(super) ui_fonts: [&'static [u8]; 4],
     pub(super) shared: Rc<RefCell<UiShared>>,
-    pub(super) hw_fb: fb::Framebuffer,
+    // Heap-boxed so `fb::register_live_fb` holds a stable address across moves of `DesktopLoop`.
+    pub(super) hw_fb: Box<fb::Framebuffer>,
     pub(super) ui: CranposeHost,
     #[cfg(feature = "desktop-demo")]
     pub(super) demo_ui: Option<demo_host::DemoSession>,

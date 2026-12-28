@@ -45,8 +45,8 @@ fn bounded_slots_alignment_and_overflow() {
     let mut a = Arena::new();
     assert!(a.reserve(2 * PAGE - 1, 1, 1).is_err());
     assert!(a.reserve(usize::MAX, 0, usize::MAX).is_err());
-    let cap = (SLOTS + 1) * PAGE;
-    for _ in 0..SLOTS {
+    let cap = (MAX_DYNAMIC_SLOTS + 1) * PAGE;
+    for _ in 0..MAX_DYNAMIC_SLOTS {
         assert_eq!(a.reserve(cap, 0, 0).unwrap().bytes(), PAGE);
     }
     assert!(a.reserve(cap, 0, 1).is_err());

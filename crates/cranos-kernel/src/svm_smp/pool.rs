@@ -12,13 +12,14 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use cranos_runtime::guest_memory::SLOT_CHUNK_SIZE;
 use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{
     InlineCopyBuf, VcpuPoolStatsJsonView, with_initial_vcpu_states, write_vcpu_pool_stats_json_into,
 };
 use cranos_runtime::start_record::Clock;
 use cranos_runtime::vcpu_sched::{
-    CoreWaits, DEFAULT_COMPUTE_POOL_FLOOR, DEFAULT_SLICE_US, InitialVcpuState, MAX_POOL_APS,
-    MAX_POOL_SLOTS, PickDecision, PoolScheduler, YieldOutcome,
+    CoreWaits, DEFAULT_COMPUTE_POOL_FLOOR, DEFAULT_SLICE_US, InitialVcpuState, MAX_APP_SLOTS,
+    MAX_POOL_APS, MAX_POOL_SLOTS, PickDecision, PoolScheduler, UEFI_SLOT, YieldOutcome,
 };
 
 use crate::mem;
@@ -104,7 +105,8 @@ struct PoolInner {
     sched: PoolScheduler,
     workers: [Option<ApHandle>; MAX_POOL_APS],
     worker_dma: [Option<(u64, u64)>; MAX_POOL_APS],
-    vms: [Option<PooledVmEntry>; MAX_POOL_SLOTS],
+    app_vms: Vec<Option<PooledVmEntry>>,
+    uefi_vm: Option<PooledVmEntry>,
     apic_scratch: Vec<u32>,
     drain_scratch: Vec<(usize, u32)>,
 }
@@ -115,10 +117,45 @@ impl PoolInner {
             sched: PoolScheduler::new(64),
             workers: [None; MAX_POOL_APS],
             worker_dma: [None; MAX_POOL_APS],
-            vms: [const { None }; MAX_POOL_SLOTS],
+            app_vms: Vec::new(),
+            uefi_vm: None,
             apic_scratch: Vec::with_capacity(MAX_POOL_APS),
             drain_scratch: Vec::with_capacity(MAX_POOL_APS),
         }
+    }
+
+    #[inline]
+    fn vm(&self, slot: usize) -> Option<&PooledVmEntry> {
+        if slot == UEFI_SLOT {
+            self.uefi_vm.as_ref()
+        } else {
+            self.app_vms.get(slot).and_then(Option::as_ref)
+        }
+    }
+
+    #[inline]
+    fn vm_slot_mut(&mut self, slot: usize) -> Option<&mut Option<PooledVmEntry>> {
+        if slot == UEFI_SLOT {
+            Some(&mut self.uefi_vm)
+        } else {
+            self.app_vms.get_mut(slot)
+        }
+    }
+
+    fn ensure_vm_slot(&mut self, slot: usize) -> Option<&mut Option<PooledVmEntry>> {
+        if slot == UEFI_SLOT {
+            return Some(&mut self.uefi_vm);
+        }
+        if slot >= MAX_APP_SLOTS {
+            return None;
+        }
+        if slot >= self.app_vms.len() {
+            let new_len = ((slot / SLOT_CHUNK_SIZE) + 1)
+                .saturating_mul(SLOT_CHUNK_SIZE)
+                .min(MAX_APP_SLOTS);
+            self.app_vms.resize_with(new_len, || None);
+        }
+        self.app_vms.get_mut(slot)
     }
 
     fn publish_demand(&self) {
@@ -139,8 +176,9 @@ impl PoolInner {
     }
 
     fn total_registered_vcpus(&self) -> usize {
-        self.vms
+        self.app_vms
             .iter()
+            .chain(core::iter::once(&self.uefi_vm))
             .filter_map(|v| v.as_ref().map(|e| e.vcpu_count))
             .sum()
     }
@@ -747,14 +785,19 @@ fn attach_guest(
     }
     let vcpu_count = vcpu_states.len();
     let wake_apics = with_pool(|inner| {
-        if inner.vms[slot_idx].is_some() {
+        if inner.vm(slot_idx).is_some() {
             return Err(String::from("pooled SMP app slot already registered"));
         }
-        inner.vms[slot_idx] = Some(PooledVmEntry { guest, vcpu_count });
+        let Some(entry_slot) = inner.ensure_vm_slot(slot_idx) else {
+            return Err(String::from("invalid pooled SMP app slot"));
+        };
+        *entry_slot = Some(PooledVmEntry { guest, vcpu_count });
         let sched = &mut inner.sched;
         let scratch = &mut inner.apic_scratch;
         let Some(_asid) = sched.register_vm_with_states_into(slot_idx, vcpu_states, scratch) else {
-            inner.vms[slot_idx] = None;
+            if let Some(entry_slot) = inner.vm_slot_mut(slot_idx) {
+                *entry_slot = None;
+            }
             return Err(String::from("failed to register VM in vCPU pool scheduler"));
         };
         let mut wakes = InlineCopyBuf::<u32, MAX_POOL_APS>::new(0);
@@ -845,7 +888,7 @@ pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
     if slot_idx >= MAX_POOL_SLOTS {
         return;
     }
-    let guest = with_pool(|inner| inner.vms[slot_idx].as_ref().map(|vm| vm.guest));
+    let guest = with_pool(|inner| inner.vm(slot_idx).map(|vm| vm.guest));
     if let Some(guest) = guest {
         // SAFETY: the owner of the guest keeps it until this function returns.
         unsafe { guest.stop() };
@@ -880,7 +923,9 @@ pub(super) fn stop_and_detach_pooled_vm(slot_idx: usize) {
     }
     let (drain_excess, no_vms_left) = with_pool(|inner| {
         let _ = inner.sched.unregister_vm(slot_idx);
-        inner.vms[slot_idx] = None;
+        if let Some(entry_slot) = inner.vm_slot_mut(slot_idx) {
+            *entry_slot = None;
+        }
         inner.publish_workers();
         inner.publish_demand();
         let desired = inner.total_registered_vcpus().min(MAX_POOL_APS);
@@ -927,7 +972,7 @@ fn wake_with(
         return false;
     }
     let (in_pool, wake) = with_pool(|inner| {
-        if inner.vms[slot_idx].is_none() {
+        if inner.vm(slot_idx).is_none() {
             return (false, None);
         }
         let w = wake(&mut inner.sched, slot_idx, vcpu_id, unsafe {
@@ -1029,7 +1074,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                     inner.publish_demand();
                     let guest = match dec {
                         PickDecision::Run { key, .. } => {
-                            inner.vms[key.slot as usize].as_ref().map(|vm| vm.guest)
+                            inner.vm(key.slot as usize).map(|vm| vm.guest)
                         }
                         PickDecision::Sleep { .. } | PickDecision::ExitWorker => None,
                     };

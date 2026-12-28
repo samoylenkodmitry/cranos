@@ -9,7 +9,7 @@ use cranos_runtime::surface::Binding;
 
 use super::pool;
 use super::shared::SmpShared;
-use super::slots::{SMP_PROXY_PENDING, SMP_VFS_PENDING, SmpSlot};
+use super::slots::{SMP_VFS_PENDING, SmpSlot, app_slot_entry};
 use crate::svm::{
     DecodedVfsHypercall, decode_vfs_ro_hypercall, handle_vfs_ro_hypercall, write_vfs_ro_reply,
 };
@@ -159,7 +159,9 @@ impl BspVmProxy {
     #[inline]
     pub(super) fn set_pending(&self, val: bool) {
         if let Some(i) = self.app_slot_idx {
-            SMP_PROXY_PENDING[i].store(val, Ordering::Release);
+            app_slot_entry(i)
+                .proxy_pending
+                .store(val, Ordering::Release);
         }
     }
 

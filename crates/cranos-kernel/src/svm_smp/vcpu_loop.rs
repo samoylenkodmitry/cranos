@@ -17,8 +17,8 @@ use super::direct_vfs;
 use super::pool;
 use super::shared::{SmpShared, VcpuRunner};
 use super::slots::{
-    ExitStat, LAPIC_BASE, LAPIC_END, SERVICE_WAIT_US, SMP_APP_SAVE_ORDER, SMP_SVC_DONE, SmpSlot,
-    VMEXIT_VINTR, has_disk_request,
+    ExitStat, LAPIC_BASE, LAPIC_END, SERVICE_WAIT_US, SMP_SVC_DONE, SmpSlot, VMEXIT_VINTR,
+    has_disk_request, try_app_slot_entry,
 };
 use super::vcpu::{
     ApHostContext, ApHostTimer, ApTimerFlags, VcpuExecContext, VcpuSliceResult, arm_vintr,
@@ -1667,7 +1667,8 @@ pub(super) unsafe fn run_vcpu_slice(
                             };
                             let order = shared
                                 .pooled_slot
-                                .and_then(|slot| SMP_APP_SAVE_ORDER.get(slot));
+                                .and_then(try_app_slot_entry)
+                                .map(|entry| &entry.save_order);
                             let val = crate::home_mark::guest_asks(id, order, regs.rbx, regs.rcx);
                             wr_u64(v, SAVE_RAX, val);
                             wr_u64(v, SAVE_RIP, next_pc);

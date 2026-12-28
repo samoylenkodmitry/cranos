@@ -29,15 +29,16 @@ pub use pool::{
 pub(crate) use shared::SmpDevices;
 use shared::SmpShared;
 use slots::SMP_VFS_PENDING;
-pub use slots::{
-    MAX_SMP_APP_SLOTS, SMP_APP_BLK_CHANNELS, SMP_APP_VOL_CHANNELS, active_app_surface, give_order,
-    release_smp_app_slot, save_order, set_background, set_still, smp_app_pending_instances,
-    try_acquire_smp_app_slot, waits_for_disk, waits_for_memory, works_now,
-};
 pub(crate) use slots::{
-    SmpSlot, SmpVcpuReservation, clear_smp_service_stats_flag, exit_stats_snap,
+    ChunkedSlab, SmpSlot, SmpVcpuReservation, clear_smp_service_stats_flag, exit_stats_snap,
     is_smp_service_active, is_smp_service_done, page_waits_snap, record_ipi_skipped,
     release_smp_slot_for, smp_service_exit_stats_snap, try_acquire_smp_slot_for, wake_app_vcpu0,
+};
+pub use slots::{
+    SMP_APP_BLK_CHANNELS, SMP_APP_VOL_CHANNELS, active_app_surface, any_smp_app_pending,
+    for_each_pending_smp_app_instance, give_order, release_smp_app_slot, save_order,
+    set_background, set_still, try_acquire_smp_app_slot, waits_for_disk, waits_for_memory,
+    works_now,
 };
 pub(crate) use snapshot::SmpSnapshotCaptureCfg;
 use vcpu::{ApHostContext, ApHostTimer, VcpuExecContext, VcpuSliceResult};

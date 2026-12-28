@@ -333,7 +333,7 @@ fn package_details(name: &str, state: &Rc<InstallerSnapshot>, shared: &Shared) {
                     "home",
                     "installer:option:home",
                     "Saved home",
-                    "Logins and documents stay after the app closes.",
+                    "Logins and documents stay after the app closes. Saved on ext4 when available.",
                     state.persistent_home,
                 ),
                 (
@@ -354,8 +354,7 @@ fn package_details(name: &str, state: &Rc<InstallerSnapshot>, shared: &Shared) {
                 );
             }
         }
-        if (state.persistent_home || joined.is_none())
-            && let Some(notice) = &state.home_notice
+        if let Some(notice) = &state.home_notice
             && state.install_block_reason.as_deref() != Some(notice.as_str())
         {
             rows.note(notice.as_str());

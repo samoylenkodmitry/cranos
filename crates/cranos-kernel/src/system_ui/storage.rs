@@ -7,7 +7,8 @@ use cranos_runtime::app_model::is_own_tool;
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::clipboard::ClipboardPolicy;
 use cranos_runtime::home_volume::{
-    HomeVolumePlan, plan_home_volumes, plan_ui_home_volumes, volume_of_home_dir,
+    HomeNoticeSeverity, HomeVolumePlan, plan_home_volumes, plan_ui_home_volumes,
+    volume_of_home_dir_str,
 };
 use cranos_runtime::kernel_system_ui_vr_host_hotpath::{
     append_container_summary_detail_into, append_disk_partition_into, append_home_dir_path_into,
@@ -150,15 +151,15 @@ pub(super) fn storage_page(props: &Rc<SystemViewProps>, shared: &Shared) {
             append_partition_detail_into(&mut detail, p.mib, p.disk, p.part, p.esp, &p.fs);
             let name = numbered_name(&p.vol, &svc_vol.partitions);
             rows.row(name, detail, move || Badge(state.into(), color));
-            if p.fs == "ntfs3"
+            if (p.fs == "ntfs3" || p.fs == "ntfs")
                 && !p.rw
                 && let Some(why) = home_plan
                     .ranked
                     .iter()
-                    .find(|v| v.vol == p.vol)
+                    .find(|v| v.vol.eq_ignore_ascii_case(&p.vol))
                     .and_then(|v| v.read_only_reason.as_deref())
             {
-                rows.note(why);
+                rows.warning_note(why);
             }
         }
     });
@@ -272,36 +273,23 @@ fn place_name_with(path: &str, partitions: &[LivePartitionStatus]) -> String {
     }
 }
 
-fn home_fs_tag(fs: FsKind) -> &'static str {
-    match fs {
-        FsKind::Ext4 => "ext4",
-        FsKind::Ntfs => "NTFS",
-        _ => fs.label(),
-    }
-}
-
 fn home_name<'a>(
     entry: &Entry,
     store: &'a StorageSnapshot,
     home_plan: &HomeVolumePlan,
 ) -> Cow<'a, str> {
     if let Some(dir) = &entry.home_dir {
-        let vol = volume_of_home_dir(dir);
-        let read_only = vol
-            .as_deref()
-            .is_some_and(|v| home_plan.is_read_only_vol(v));
-        let on_ntfs = vol.as_deref().is_some_and(|v| {
-            home_plan
-                .ranked
-                .iter()
-                .find(|r| r.vol == v)
-                .map_or_else(|| v.starts_with("ntfs"), |r| r.fs == FsKind::Ntfs)
-        });
-        return Cow::Borrowed(match (on_ntfs, read_only) {
-            (true, true) => "saved home on NTFS (read-only)",
-            (true, false) => "saved home on NTFS",
-            (false, true) => "saved home (read-only)",
-            (false, false) => "saved home",
+        let vol = volume_of_home_dir_str(dir);
+        let read_only = vol.is_some_and(|v| home_plan.is_read_only_vol(v));
+        let fs = vol.and_then(|v| home_plan.fs_of_vol(v));
+        let on_ntfs = home_plan.is_ntfs_home_dir(dir);
+        return Cow::Borrowed(match (fs, on_ntfs, read_only) {
+            (_, true, true) => "saved home on NTFS (read-only)",
+            (_, true, false) => "saved home on NTFS",
+            (Some(FsKind::Ext4), false, true) => "saved home on ext4 (read-only)",
+            (Some(FsKind::Ext4), false, false) => "saved home on ext4",
+            (_, false, true) => "saved home (read-only)",
+            (_, false, false) => "saved home",
         });
     }
     let Some(id) = entry.home else {
@@ -994,57 +982,64 @@ pub(super) fn container_page(
             Rc::clone(&p_vols),
             Rc::clone(&parts_home),
         );
-        rows.row("Files of the user", "A saved home keeps logins and documents after the container closes. CranOS prefers ext4 over NTFS.", move || {
-            let set = |home: Option<Id>, dir: Option<String>| draft(&sh_row, move |d| {
-                d.home = home;
-                d.home_dir = dir.clone();
-            });
-            let mut choices = Vec::with_capacity(8 + p_vols_row.storage.volumes.len());
-            choices.push(choice("Temporary", dr_row.home.is_none() && dr_row.home_dir.is_none(), set(None, None)));
-            for v in plan_for_row.ranked.iter().filter(|v| v.writable).take(6) {
-                let mut dir = String::with_capacity(15 + v.vol.len() + dr_row.program.len());
-                append_home_dir_path_into(&mut dir, &v.vol, &dr_row.program);
-                let on = dr_row.home_dir.as_deref() == Some(dir.as_str());
-                let numbered = numbered_name(&v.vol, &parts_row);
-                let fs_tag = home_fs_tag(v.fs);
-                let mut label = String::with_capacity(12 + numbered.len() + fs_tag.len());
-                append_saved_home_label_into(&mut label, &numbered, fs_tag);
-                choices.push(choice(label, on, set(None, Some(dir))));
-            }
-            if let Some(dir) = &dr_row.home_dir
-                && !choices.iter().any(|c| c.on)
-            {
-                let ro = volume_of_home_dir(dir)
-                    .is_some_and(|vol| plan_for_row.is_read_only_vol(&vol));
-                let place = place_name_with(dir, &parts_row);
-                let mut label = String::with_capacity(24 + place.len());
-                append_saved_as_label_into(&mut label, &place, ro);
-                choices.push(choice(label, true, set(None, Some(dir.clone()))));
-            }
-            for v in p_vols_row.storage.volumes.iter().filter(|v| !v.duplicate) {
-                if let Some(id) = Id::parse(&v.id_hex) {
-                    let on = dr_row.home == Some(id) && dr_row.home_dir.is_none();
-                    let mut label = String::with_capacity(v.short_name.len() + 20 + v.kind.len());
-                    append_volume_choice_label_into(&mut label, &v.short_name, v.size_mib, v.kind);
-                    choices.push(choice(label, on, set(Some(id), None)));
+        rows.row(
+            "Files of the user",
+            "A saved home keeps logins and documents after the container closes. ext4 is offered first because its journal repairs itself after a power cut.",
+            move || {
+                let set = |home: Option<Id>, dir: Option<String>| {
+                    draft(&sh_row, move |d| {
+                        d.home = home;
+                        d.home_dir = dir.clone();
+                    })
+                };
+                let mut choices = Vec::with_capacity(8 + p_vols_row.storage.volumes.len());
+                for v in plan_for_row.ranked.iter().filter(|v| v.writable).take(6) {
+                    let mut dir = String::with_capacity(15 + v.vol.len() + dr_row.program.len());
+                    append_home_dir_path_into(&mut dir, &v.vol, &dr_row.program);
+                    let on = dr_row.home_dir.as_deref() == Some(dir.as_str());
+                    let numbered = numbered_name(&v.vol, &parts_row);
+                    let fs_tag = plan_for_row.picker_fs_tag(v);
+                    let mut label = String::with_capacity(12 + numbered.len() + fs_tag.len());
+                    append_saved_home_label_into(&mut label, &numbered, fs_tag);
+                    choices.push(choice(label, on, set(None, Some(dir))));
                 }
+                if let Some(dir) = &dr_row.home_dir
+                    && !choices.iter().any(|c| c.on)
+                {
+                    let ro = volume_of_home_dir_str(dir)
+                        .is_some_and(|vol| plan_for_row.is_read_only_vol(vol));
+                    let place = place_name_with(dir, &parts_row);
+                    let mut label = String::with_capacity(24 + place.len());
+                    append_saved_as_label_into(&mut label, &place, ro);
+                    choices.push(choice(label, true, set(None, Some(dir.clone()))));
+                }
+                for v in p_vols_row.storage.volumes.iter().filter(|v| !v.duplicate) {
+                    if let Some(id) = Id::parse(&v.id_hex) {
+                        let on = dr_row.home == Some(id) && dr_row.home_dir.is_none();
+                        let mut label =
+                            String::with_capacity(v.short_name.len() + 20 + v.kind.len());
+                        append_volume_choice_label_into(
+                            &mut label,
+                            &v.short_name,
+                            v.size_mib,
+                            v.kind,
+                        );
+                        choices.push(choice(label, on, set(Some(id), None)));
+                    }
+                }
+                choices.push(choice(
+                    "Temporary",
+                    dr_row.home.is_none() && dr_row.home_dir.is_none(),
+                    set(None, None),
+                ));
+                PopUp(&sh_row, "container:home", "Home", choices);
+            },
+        );
+        if let Some(notice) = home_plan.settings_notice(dr.home_dir.as_deref()) {
+            match notice.severity {
+                HomeNoticeSeverity::Warning => rows.warning_note(notice.text),
+                HomeNoticeSeverity::Info => rows.note(notice.text),
             }
-            PopUp(&sh_row, "container:home", "Home", choices);
-        });
-        let explain: Option<Cow<'_, str>> = dr
-            .home_dir
-            .as_deref()
-            .and_then(|dir| home_plan.explain_home_dir(dir))
-            .map(Cow::Owned)
-            .or_else(|| {
-                (!home_plan.has_writable_ext4)
-                    .then_some(home_plan.fallback_notice.as_deref())
-                    .flatten()
-                    .map(Cow::Borrowed)
-            })
-            .or_else(|| home_plan.ntfs_notice.as_deref().map(Cow::Borrowed));
-        if let Some(note) = explain {
-            rows.note(note.into_owned());
         }
     });
 }

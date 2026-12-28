@@ -13,10 +13,7 @@ use cranos_runtime::vm_snapshot::{
 use super::channels::{BspPendingVfs, poll_pooled_vfs, wake_vcpu_mask};
 use super::pool;
 use super::shared::SmpShared;
-use super::slots::{
-    SMP_APP_BLK_CHANNELS, SMP_APP_SAVE_ORDER, SMP_APP_SURFACES, SMP_APP_VOL_CHANNELS,
-    SMP_VFS_PENDING,
-};
+use super::slots::{SMP_APP_BLK_CHANNELS, SMP_APP_VOL_CHANNELS, SMP_VFS_PENDING, app_slot_entry};
 use super::vcpu::VcpuExecContext;
 use crate::gpu_bridge::parking::may_copy;
 use crate::svm::{SAVE_RAX, SAVE_RIP, Window, rd_u64, wr_u64};
@@ -148,7 +145,7 @@ pub(super) unsafe fn perform_pooled_snapshot_capture(
     };
     if let Some(reason) = declined {
         crate::kprintln!("[vm-snapshot-smp] declined capture on slot {slot_idx}: {reason}");
-        SMP_APP_SAVE_ORDER[slot_idx].clear();
+        app_slot_entry(slot_idx).save_order.clear();
         shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
         shared.snapshot_freeze.store(false, Ordering::Release);
         pool::unfreeze_pooled_vm(slot_idx);
@@ -179,7 +176,7 @@ pub(super) unsafe fn perform_pooled_snapshot_capture(
     if !copy {
         // The guest has written its files, and its requests have ended. The end of the volume flushes
         // the disk.
-        SMP_APP_SAVE_ORDER[slot_idx].clear();
+        app_slot_entry(slot_idx).save_order.clear();
         shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
         shared.snapshot_freeze.store(false, Ordering::Release);
         if exit_after {
@@ -196,8 +193,9 @@ pub(super) unsafe fn perform_pooled_snapshot_capture(
     }
 
     // The file requests of the guest have ended, so the mark covers all of its own changes.
-    let home = saved_home
-        .or_else(|| crate::home_mark::keep(SMP_APP_SURFACES[slot_idx].load(Ordering::Acquire)));
+    let home = saved_home.or_else(|| {
+        crate::home_mark::keep(app_slot_entry(slot_idx).surface.load(Ordering::Acquire))
+    });
     let home_write_seq = home.unwrap_or(0);
 
     let host_tsc = unsafe { core::arch::x86_64::_rdtsc() };
@@ -379,7 +377,7 @@ pub(super) unsafe fn perform_pooled_snapshot_capture(
                         image_size,
                         home_write_seq: store_home_seq,
                         prepared: crate::live_window::is_hidden(
-                            SMP_APP_SURFACES[slot_idx].load(Ordering::Acquire),
+                            app_slot_entry(slot_idx).surface.load(Ordering::Acquire),
                         ),
                     });
                 }
@@ -390,7 +388,7 @@ pub(super) unsafe fn perform_pooled_snapshot_capture(
         }
     }
 
-    SMP_APP_SAVE_ORDER[slot_idx].clear();
+    app_slot_entry(slot_idx).save_order.clear();
     shared.snapshot_req_vcpu.store(u32::MAX, Ordering::Release);
     shared.snapshot_freeze.store(false, Ordering::Release);
     if exit_after {

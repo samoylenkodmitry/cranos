@@ -6,8 +6,12 @@ use super::{
 };
 use crate::{guest_memory, surface::Binding};
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 
+// Maximum number of active sources captured in one `Gap` snapshot.
 pub(super) const SLOTS: usize = guest_memory::SLOTS + 4;
+/// Maximum concurrent audio sources mixed dynamically across growable guest slots.
+pub const MAX_SLOTS: usize = guest_memory::MAX_DYNAMIC_SLOTS + 4;
 pub const CAPACITY: usize = PACKET_BYTES * 32;
 pub const CHUNK_FRAMES: usize = RATE / 20;
 pub const LEAD: usize = RATE / 20;
@@ -213,7 +217,7 @@ pub struct ActiveSource {
 }
 
 pub struct Mixer {
-    streams: [Option<Queue>; SLOTS],
+    streams: Vec<Option<Queue>>,
     // The player sets the clocks at each step. A gap keeps a copy of them.
     pub(super) moment: Moment,
     pub underruns: u64,
@@ -234,7 +238,7 @@ impl Default for Mixer {
 impl Mixer {
     pub const fn new() -> Self {
         Self {
-            streams: [const { None }; SLOTS],
+            streams: Vec::new(),
             moment: Moment::without_device(0),
             underruns: 0,
             causes: Causes::NONE,
@@ -248,10 +252,7 @@ impl Mixer {
         if self.streams.iter().flatten().any(|q| q.owner == owner) {
             return false;
         }
-        let Some(slot) = self.streams.iter_mut().find(|q| q.is_none()) else {
-            return false;
-        };
-        *slot = Some(Queue {
+        let queue = Queue {
             owner,
             samples: VecDeque::with_capacity(CAPACITY),
             started: false,
@@ -265,7 +266,15 @@ impl Mixer {
             underruns: 0,
             causes: Causes::NONE,
             dropped: 0,
-        });
+        };
+        if let Some(slot) = self.streams.iter_mut().find(|q| q.is_none()) {
+            *slot = Some(queue);
+            return true;
+        }
+        if self.streams.len() >= MAX_SLOTS {
+            return false;
+        }
+        self.streams.push(Some(queue));
         true
     }
 
@@ -420,11 +429,12 @@ impl Mixer {
         }
     }
 
-    // Count an underrun of each playing source with a cause. Keep the state of all sources.
+    // Count an underrun of each playing source with a cause. Keep the state of up to `SLOTS` sources.
     fn interrupt(&mut self, cause: impl Fn(&Queue) -> Option<Cause>) {
         let mut sources = [None; SLOTS];
+        let mut recorded = 0usize;
         let mut gap = false;
-        for (source, q) in sources.iter_mut().zip(self.streams.iter_mut().flatten()) {
+        for q in self.streams.iter_mut().flatten() {
             let cause = if q.started { cause(q) } else { None };
             if let Some(cause) = cause {
                 gap = true;
@@ -433,7 +443,10 @@ impl Mixer {
                 q.underruns += 1;
                 q.causes.add(cause);
             }
-            *source = Some(q.describe(&self.moment, cause));
+            if recorded < sources.len() {
+                sources[recorded] = Some(q.describe(&self.moment, cause));
+                recorded += 1;
+            }
         }
         if gap {
             self.gaps.push(self.moment, sources);

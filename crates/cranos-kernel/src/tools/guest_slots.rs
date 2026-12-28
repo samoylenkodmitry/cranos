@@ -225,10 +225,9 @@ pub fn poll_guest() -> bool {
             serviced_ap_bsp = true;
         }
     }
-    let (pending_smp, pending_count) = crate::svm_smp::smp_app_pending_instances();
-    if pending_count > 0 {
+    if crate::svm_smp::any_smp_app_pending() {
         let mut jobs = guests();
-        for &smp_id in &pending_smp[..pending_count] {
+        crate::svm_smp::for_each_pending_smp_app_instance(|smp_id| {
             for slot in jobs.apps.iter_mut() {
                 if slot.running_id() == Some(smp_id) {
                     slot.tick(cpu::now_nanos);
@@ -236,7 +235,7 @@ pub fn poll_guest() -> bool {
                     break;
                 }
             }
-        }
+        });
     }
     let slot_ids = {
         let jobs = guests();

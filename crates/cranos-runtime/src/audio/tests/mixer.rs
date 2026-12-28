@@ -48,10 +48,10 @@ fn mixed_streams_clip_once_and_cancel_independently() {
 #[test]
 fn queue_is_bounded_and_drops_backlog_on_close() {
     let mut m = Mixer::new();
-    for i in 0..SLOTS as u64 {
+    for i in 0..MAX_SLOTS as u64 {
         assert!(m.open(guest(i)));
     }
-    assert!(!m.open(guest(100)));
+    assert!(!m.open(guest(MAX_SLOTS as u64 + 1)));
     for n in [0, 1, 5, CHUNK_FRAMES * FRAME_BYTES + 4] {
         assert_eq!(m.write(0, guest(0), &vec![1; n]), None);
     }
@@ -68,9 +68,10 @@ fn queue_is_bounded_and_drops_backlog_on_close() {
     assert_eq!(m.active_sources()[0].dropped_frames, m.dropped_frames);
     assert_eq!(m.pending(), CAPACITY / FRAME_BYTES - 1);
     m.close(guest(0));
-    assert!(m.open(guest(100)));
+    let replacement = guest(MAX_SLOTS as u64 + 1);
+    assert!(m.open(replacement));
     assert_eq!(m.pending(), 0);
-    assert_eq!(m.write(0, guest(100), &bytes), Some(PACKET_BYTES));
+    assert_eq!(m.write(0, replacement, &bytes), Some(PACKET_BYTES));
     m.admit(0, 0);
     m.render(&mut [[0; 2]; PACKET_BYTES / FRAME_BYTES]);
     m.starved(0);

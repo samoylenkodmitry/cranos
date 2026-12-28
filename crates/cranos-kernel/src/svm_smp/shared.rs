@@ -17,8 +17,8 @@ use super::channels::{BspPendingVfs, BspVmProxy, VcpuNotify, wake_vcpu_mask};
 use super::pool;
 use super::slots::{
     AtomicExitStats, ExitStat, LocalExitCounts, PAGE_WAITS, SMP_APP_BLK_CHANNELS,
-    SMP_APP_VOL_CHANNELS, SMP_APP_WAITS_MEMORY, SMP_EXIT_STATS, SMP_SVC_EXIT_STATS,
-    SMP_VFS_PENDING, SmpSlot, VcpuDmaPages, release_smp_slot_for,
+    SMP_APP_VOL_CHANNELS, SMP_EXIT_STATS, SMP_SVC_EXIT_STATS, SMP_VFS_PENDING, SmpSlot,
+    VcpuDmaPages, app_slot_entry, release_smp_slot_for,
 };
 use crate::mem;
 use crate::npt::{DemandRamBitmap, NptTable};
@@ -156,7 +156,9 @@ impl<'a> SmpShared<'a> {
 
     pub(super) fn request_memory_pause(&self) {
         if let SmpSlot::App(slot_idx) = self.slot {
-            SMP_APP_WAITS_MEMORY[slot_idx].store(true, Ordering::Release);
+            app_slot_entry(slot_idx)
+                .waits_memory
+                .store(true, Ordering::Release);
         }
         let was_waiting = self.memory_wait.swap(true, Ordering::SeqCst);
         crate::smp::wake_bsp();

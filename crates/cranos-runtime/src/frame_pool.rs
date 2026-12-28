@@ -15,7 +15,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::guest_memory::{MAX_GUEST_RAM_MIB, SLOTS};
+use crate::guest_memory::{MAX_DYNAMIC_SLOTS, MAX_GUEST_RAM_MIB, SLOT_CHUNK_SIZE};
 
 /// Physical frame granule managed by [`FramePool`] (matches AMD NPT 2 MiB huge pages).
 pub const FRAME_2M: usize = 2 << 20;
@@ -90,7 +90,7 @@ pub struct FramePool {
     base_hpa: u64,
     frames: Vec<FrameState>,
     free_words: Vec<u64>,
-    contiguous_slots: [Option<ContiguousLease>; SLOTS],
+    contiguous_slots: Vec<Option<ContiguousLease>>,
     // The guests with frames of their own (sorted by SparseVmId for O(log V) lookup).
     guests: Vec<(SparseVmId, GuestFrames)>,
     generation: u64,
@@ -117,7 +117,7 @@ impl FramePool {
             base_hpa,
             frames: vec![FrameState::Free; count],
             free_words,
-            contiguous_slots: [None; SLOTS],
+            contiguous_slots: vec![None; SLOT_CHUNK_SIZE],
             guests: Vec::new(),
             generation: 0,
             contiguous_count: 0,
@@ -392,11 +392,10 @@ impl FramePool {
         model_used_bytes: usize,
         bytes: usize,
     ) -> Result<ContiguousLease, &'static str> {
-        let slot = self
-            .contiguous_slots
-            .iter()
-            .position(Option::is_none)
-            .ok_or("no free guest slot")?;
+        let existing_free = self.contiguous_slots.iter().position(Option::is_none);
+        if existing_free.is_none() && self.contiguous_slots.len() >= MAX_DYNAMIC_SLOTS {
+            return Err("no free guest slot");
+        }
         let short = "insufficient contiguous arena RAM for micro-VM";
         let need = bytes.max(1).div_ceil(FRAME_2M);
 
@@ -405,6 +404,15 @@ impl FramePool {
             .highest_free_run_in_range(0, self.model_first, need)
             .or_else(|| self.highest_free_run_in_range(model_end, self.frames.len(), need))
             .ok_or(short)?;
+        let slot = match existing_free {
+            Some(idx) => idx,
+            None => {
+                let idx = self.contiguous_slots.len();
+                let new_len = (idx + SLOT_CHUNK_SIZE).min(MAX_DYNAMIC_SLOTS);
+                self.contiguous_slots.resize(new_len, None);
+                idx
+            }
+        };
         self.generation = self
             .generation
             .checked_add(1)
@@ -424,7 +432,9 @@ impl FramePool {
     }
 
     pub fn contains_contiguous(&self, lease: ContiguousLease) -> bool {
-        lease.slot < SLOTS && self.contiguous_slots[lease.slot] == Some(lease)
+        self.contiguous_slots
+            .get(lease.slot)
+            .is_some_and(|slot| *slot == Some(lease))
     }
 
     pub fn accessible_contiguous(&self, lease: ContiguousLease) -> bool {

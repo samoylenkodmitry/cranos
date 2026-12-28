@@ -371,12 +371,27 @@ pub(super) static SERVICE_WAKE_APIC: AtomicU32 = AtomicU32::new(u32::MAX);
 pub(super) static SERVICE_POLLING: AtomicBool = AtomicBool::new(false);
 pub(super) static SERVICE_IPI_SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(super) static PENDING_FB_UPDATES_HINT: AtomicBool = AtomicBool::new(false);
-pub(super) static SMP_CLIENT_WAKE_APICS: [AtomicU32; crate::svm_smp::MAX_SMP_APP_SLOTS] =
-    [const { AtomicU32::new(u32::MAX) }; crate::svm_smp::MAX_SMP_APP_SLOTS];
-pub(super) static SMP_CLIENT_GRANTS: [AtomicU64; crate::svm_smp::MAX_SMP_APP_SLOTS] =
-    [const { AtomicU64::new(0) }; crate::svm_smp::MAX_SMP_APP_SLOTS];
-pub(super) static SMP_CLIENT_POLLING: [AtomicBool; crate::svm_smp::MAX_SMP_APP_SLOTS] =
-    [const { AtomicBool::new(false) }; crate::svm_smp::MAX_SMP_APP_SLOTS];
+pub(super) struct SmpClientSlot {
+    wake_apic: AtomicU32,
+    grant: AtomicU64,
+    polling: AtomicBool,
+}
+
+impl SmpClientSlot {
+    fn new() -> Self {
+        Self {
+            wake_apic: AtomicU32::new(u32::MAX),
+            grant: AtomicU64::new(0),
+            polling: AtomicBool::new(false),
+        }
+    }
+}
+
+pub(super) static SMP_CLIENTS: crate::svm_smp::ChunkedSlab<
+    SmpClientSlot,
+    { cranos_runtime::guest_memory::SLOT_CHUNK_SIZE },
+    { cranos_runtime::guest_memory::MAX_SLOT_CHUNKS },
+> = crate::svm_smp::ChunkedSlab::new();
 pub(super) static SERVICE_READY_HINT: AtomicBool = AtomicBool::new(false);
 pub(super) static SERVICE_TX_HINT: AtomicBool = AtomicBool::new(false);
 pub(super) static SERVICE_HC_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -643,25 +658,30 @@ pub fn set_smp_client_wake_apic(slot_idx: usize, apic_id: Option<u32>) {
 }
 
 pub fn set_smp_client_wake_target(slot_idx: usize, apic_id: Option<u32>, client_gen: u64) {
-    if slot_idx >= crate::svm_smp::MAX_SMP_APP_SLOTS {
+    if apic_id.is_none() {
+        let Some(slot) = SMP_CLIENTS.get(slot_idx) else {
+            return;
+        };
+        slot.polling.store(false, Ordering::Release);
+        slot.grant.store(0, Ordering::Release);
+        slot.wake_apic.store(u32::MAX, Ordering::Release);
         return;
     }
-    if apic_id.is_none() {
-        SMP_CLIENT_POLLING[slot_idx].store(false, Ordering::Release);
-        SMP_CLIENT_GRANTS[slot_idx].store(0, Ordering::Release);
-    } else {
-        SMP_CLIENT_GRANTS[slot_idx].store(client_gen, Ordering::Release);
-    }
-    SMP_CLIENT_WAKE_APICS[slot_idx].store(apic_id.unwrap_or(u32::MAX), Ordering::Release);
+    let Some(slot) = SMP_CLIENTS.get_or_init(slot_idx, SmpClientSlot::new) else {
+        return;
+    };
+    slot.grant.store(client_gen, Ordering::Release);
+    slot.wake_apic
+        .store(apic_id.unwrap_or(u32::MAX), Ordering::Release);
 }
 
 /// Announces whether SMP app `slot_idx`'s vCPU 0 is currently halt-polling lock-free hints.
 #[inline]
 pub fn set_smp_client_polling(slot_idx: usize, polling: bool) {
-    if slot_idx >= crate::svm_smp::MAX_SMP_APP_SLOTS {
+    let Some(slot) = SMP_CLIENTS.get(slot_idx) else {
         return;
-    }
-    SMP_CLIENT_POLLING[slot_idx].store(
+    };
+    slot.polling.store(
         polling,
         if polling {
             Ordering::Release
@@ -673,9 +693,9 @@ pub fn set_smp_client_polling(slot_idx: usize, polling: bool) {
 
 #[inline]
 pub(super) fn has_any_smp_client_apic() -> bool {
-    SMP_CLIENT_WAKE_APICS
-        .iter()
-        .any(|slot| slot.load(Ordering::Acquire) != u32::MAX)
+    SMP_CLIENTS
+        .find_allocated(|_, slot| slot.wake_apic.load(Ordering::Acquire) != u32::MAX)
+        .is_some()
 }
 
 #[inline]
@@ -695,8 +715,8 @@ pub(super) fn slot_has_ready_reply_hint(client_gen: u64) -> bool {
 }
 
 #[inline]
-pub(super) fn wake_smp_client_slot(i: usize, apic: u32) {
-    if SMP_CLIENT_POLLING[i].load(Ordering::SeqCst) {
+pub(super) fn wake_smp_client_slot(i: usize, slot: &SmpClientSlot, apic: u32) {
+    if slot.polling.load(Ordering::SeqCst) {
         crate::svm_smp::record_ipi_skipped();
     } else if !crate::svm_smp::wake_app_vcpu0(i) {
         crate::smp::wake_ap(apic);
@@ -707,25 +727,25 @@ pub(super) fn wake_smp_client_slot(i: usize, apic: u32) {
 // eliminating cross-container broadcast IPI storms when multiple Linux containers run concurrently.
 #[inline]
 pub(super) fn notify_smp_clients_with_ready_work() {
-    for (i, slot) in SMP_CLIENT_WAKE_APICS.iter().enumerate() {
-        let apic = slot.load(Ordering::Acquire);
+    SMP_CLIENTS.for_each_allocated(|i, slot| {
+        let apic = slot.wake_apic.load(Ordering::Acquire);
         if apic != u32::MAX {
-            let cgen = SMP_CLIENT_GRANTS[i].load(Ordering::Acquire);
+            let cgen = slot.grant.load(Ordering::Acquire);
             if slot_has_ready_reply_hint(cgen) {
-                wake_smp_client_slot(i, apic);
+                wake_smp_client_slot(i, slot, apic);
             }
         }
-    }
+    });
 }
 
 #[inline]
 pub(super) fn notify_smp_client_reply_ready() {
-    for (i, slot) in SMP_CLIENT_WAKE_APICS.iter().enumerate() {
-        let apic = slot.load(Ordering::Acquire);
+    SMP_CLIENTS.for_each_allocated(|i, slot| {
+        let apic = slot.wake_apic.load(Ordering::Acquire);
         if apic != u32::MAX {
-            wake_smp_client_slot(i, apic);
+            wake_smp_client_slot(i, slot, apic);
         }
-    }
+    });
 }
 
 /// Immediately wakes a halted SMP app guest's vCPU 0 (for example when fresh mouse/keyboard

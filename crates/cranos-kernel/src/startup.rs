@@ -137,8 +137,10 @@ impl Startup {
             }
             Probe::CoreVolumes => {
                 self.step_xhci_background(info);
-                self.ntfs = ntfs::init();
-                self.ext4 = ext4::init(crate::storage_bridge::refresh_partitions());
+                let named = crate::storage_bridge::refresh_partitions();
+                self.ext4 = ext4::init(named.ext4);
+                self.ntfs = ntfs::init(named.ntfs);
+                let _ = exfat::init(named.exfat);
                 self.usb_disk_start = nvme::disk_count() + ahci::disk_count();
                 trace.mark("core_volumes");
                 Probe::Audio
@@ -186,15 +188,21 @@ impl Startup {
                 if self.waits_for_sticks() {
                     return;
                 }
-                if block::disk_count() > self.usb_disk_start
-                    && let Some(number) = crate::storage_bridge::free_ext4_number()
-                {
-                    // `sticks` shows these disks to a person.
-                    ext4::scan_additional_disks(self.usb_disk_start, number);
+                let late = crate::storage_bridge::refresh_partitions();
+                self.ext4 += ext4::add_volumes(late.ext4);
+                self.ntfs += ntfs::add_volumes(late.ntfs);
+                let _ = exfat::add_volumes(late.exfat);
+                if block::disk_count() > self.usb_disk_start {
+                    if let Some(number) = crate::storage_bridge::free_ext4_number() {
+                        // `sticks` shows these disks to a person.
+                        ext4::scan_additional_disks(self.usb_disk_start, number);
+                    }
+                    let exfat_start = crate::storage_bridge::free_exfat_number()
+                        .unwrap_or_else(crate::storage_bridge::safe_usb_exfat_start);
+                    let _ = exfat::scan_additional_disks(self.usb_disk_start, exfat_start);
                 }
-                let exfat = exfat::init();
+                let exfat = exfat::volume_count();
                 let iso = iso9660::init(info);
-                crate::storage_bridge::refresh_partitions();
                 kprintln!(
                     "[storage] usb_disks={} exfat={} iso={} ventoy={}",
                     xhci::attached_count(),

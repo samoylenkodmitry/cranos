@@ -1187,6 +1187,21 @@ impl NetStack {
             self.api_conns[conn_idx].state = ApiConnState::WaitingLlm;
             self.pending_http_actions
                 .push(PendingHttpAction::StopStorageService { conn_idx });
+        } else if method == "POST" && path_base == "/storage/service/allow-writes" {
+            match crate::storage_bridge::allow_writes_with_faulted_disk() {
+                Ok(changed) => {
+                    let svc = crate::storage_bridge::status_json();
+                    let mut body = core::mem::take(&mut self.api_body_scratch);
+                    body.clear();
+                    body.reserve(svc.len() + 48);
+                    let _ = writeln!(
+                        body,
+                        "{{\"ok\":true,\"changed\":{changed},\"storage_service\":{svc}}}"
+                    );
+                    self.finish_api_scratch(conn_idx, "200 OK", "application/json", body);
+                }
+                Err(err) => self.send_api_debug_ok_err(conn_idx, "200 OK", &err),
+            }
         } else if method == "GET" && path_base == "/storage/sticks" {
             let status = crate::sticks::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);

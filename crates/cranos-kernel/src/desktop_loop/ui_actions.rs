@@ -732,6 +732,20 @@ impl DesktopLoop {
                         }
                         s.notify();
                     }
+                    UiAction::AllowWritesWithFaultedDisk => {
+                        let msg = match storage_bridge::allow_writes_with_faulted_disk() {
+                            Ok(true) => String::from(
+                                "Healthy disks are reopening for writing; the faulted disk stays read-only.",
+                            ),
+                            Ok(false) => {
+                                String::from("Healthy disks are already open for writing.")
+                            }
+                            Err(err) => err,
+                        };
+                        let mut s = shared.borrow_mut();
+                        s.desktop.show_toast(msg, cpu::now_nanos());
+                        s.notify();
+                    }
                     UiAction::OpenContainerEditor(idx_opt) => {
                         disk_look::start();
                         let draft = idx_opt.and_then(|idx| {

@@ -1,8 +1,11 @@
 //! Pure-Rust bare-metal exFAT (Rev 1.00) reader over the unified `block` disk index.
 //!
-//! Mounts exFAT partitions across NVMe, SATA AHCI, and xHCI USB drives via `cranos-fs`.
+//! Uses canonical volume numbers assigned by `storage_bridge` / `StorageLeaseTable` for internal
+//! NVMe/SATA drives so kernel reads and `storage-service` always agree on `exfat<N>` names, while
+//! scanning additional removable USB drives starting after reserved internal indices.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Deref;
 
@@ -17,10 +20,12 @@ use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
     ends_with_ascii_case, format_vol_prefixed, is_cranos_iso_filename,
 };
+use cranos_runtime::storage_service::ExfatPart;
 
 use crate::block::{self, KernelBlock};
 use crate::ext4::{self, DiscoveredModel, ModelSource};
 use crate::kprintln;
+use crate::sync::SpinMutex;
 
 #[derive(Clone, Debug)]
 pub struct ExfatFile(ExfatFileHandle);
@@ -35,12 +40,14 @@ impl Deref for ExfatFile {
 
 type ExfatVolume = cranos_fs::exfat::ExfatVolume<KernelBlock>;
 
-static mut EXFAT_VOLUMES: Vec<ExfatVolume> = Vec::new();
+static EXFAT_VOLUMES: SpinMutex<Vec<Arc<ExfatVolume>>> = SpinMutex::new(Vec::new());
 
-#[inline]
-fn volumes() -> &'static [ExfatVolume] {
-    let ptr = &raw const EXFAT_VOLUMES;
-    unsafe { &*ptr }
+fn find_volume(vol_idx: usize) -> Option<Arc<ExfatVolume>> {
+    EXFAT_VOLUMES
+        .lock()
+        .iter()
+        .find(|v| v.vol_idx == vol_idx)
+        .cloned()
 }
 
 fn probe_volume(
@@ -50,7 +57,7 @@ fn probe_volume(
     part_num: usize,
     part_start: u64,
     part_len: u64,
-) -> Option<ExfatVolume> {
+) -> Option<Arc<ExfatVolume>> {
     if part_len < 65_536 {
         return None;
     }
@@ -72,43 +79,146 @@ fn probe_volume(
         vol.cluster_size / 1024,
         vol.label
     );
-    Some(vol)
+    Some(Arc::new(vol))
 }
 
-/// Scans all NVMe, SATA AHCI, and xHCI USB disks for exFAT partitions and mounts them read-only.
-pub fn init() -> usize {
-    let mut vols = Vec::new();
-    for disk_idx in 0..block::disk_count() {
+fn open_part(found: ExfatPart) -> Option<Arc<ExfatVolume>> {
+    let ExfatPart { number, disk, part } = found;
+    let info = block::disk_info(disk)?;
+    probe_volume(
+        number,
+        disk,
+        &info.name,
+        part.part_num,
+        part.byte_start,
+        part.byte_len,
+    )
+}
+
+/// Mounts the internal exFAT volumes discovered by `storage_bridge` using their exact canonical
+/// `StorageLeaseTable` numbers.
+pub fn init(found: Vec<ExfatPart>) -> usize {
+    let mut vols = Vec::with_capacity(found.len());
+    for part in found {
+        if let Some(v) = open_part(part) {
+            vols.push(v);
+        }
+    }
+    vols.sort_by_key(|v| v.vol_idx);
+    let n = vols.len();
+    *EXFAT_VOLUMES.lock() = vols;
+    n
+}
+
+/// Appends newly discovered internal exFAT volumes (for example from a late-answering disk)
+/// without renumbering any already-mounted volume.
+pub fn add_volumes(found: Vec<ExfatPart>) -> usize {
+    if found.is_empty() {
+        return 0;
+    }
+    let mut opened = Vec::with_capacity(found.len());
+    for part in found {
+        let already = {
+            let guard = EXFAT_VOLUMES.lock();
+            guard.iter().any(|v| {
+                v.vol_idx == part.number
+                    || (v.disk_idx == part.disk && v.part_num == part.part.part_num)
+            })
+        };
+        if !already && let Some(v) = open_part(part) {
+            opened.push(v);
+        }
+    }
+    if opened.is_empty() {
+        return 0;
+    }
+    let mut guard = EXFAT_VOLUMES.lock();
+    let mut added = 0usize;
+    for v in opened {
+        if !guard.iter().any(|existing| {
+            existing.vol_idx == v.vol_idx
+                || (existing.disk_idx == v.disk_idx && existing.part_num == v.part_num)
+        }) {
+            guard.push(v);
+            added += 1;
+        }
+    }
+    guard.sort_by_key(|v| v.vol_idx);
+    added
+}
+
+/// Scans additional disks (such as USB storage starting at `start_disk`) for exFAT partitions,
+/// assigning volume indices starting from `start_number` while skipping any already-used numbers.
+pub fn scan_additional_disks(start_disk: usize, mut number: usize) -> usize {
+    let mut added = Vec::new();
+    let existing_nums: Vec<usize> = EXFAT_VOLUMES.lock().iter().map(|v| v.vol_idx).collect();
+    let next_free = |cur: &mut usize| -> usize {
+        while existing_nums.contains(cur) {
+            *cur += 1;
+        }
+        let chosen = *cur;
+        *cur += 1;
+        chosen
+    };
+    for disk_idx in start_disk..block::disk_count() {
         let Some(info) = block::disk_info(disk_idx) else {
             continue;
         };
         let parts = block::disk_partitions(disk_idx);
         if parts.is_empty() {
             let total = info.total_sectors.saturating_mul(info.sector_size as u64);
-            if let Some(v) = probe_volume(vols.len(), disk_idx, &info.name, 0, 0, total) {
-                vols.push(v);
+            let vol_idx = next_free(&mut number);
+            if let Some(v) = probe_volume(vol_idx, disk_idx, &info.name, 0, 0, total) {
+                added.push(v);
+            } else {
+                number = vol_idx;
             }
         } else {
             for (pnum, start, len) in parts {
-                if let Some(v) = probe_volume(vols.len(), disk_idx, &info.name, pnum, start, len) {
-                    vols.push(v);
+                let vol_idx = next_free(&mut number);
+                if let Some(v) = probe_volume(vol_idx, disk_idx, &info.name, pnum, start, len) {
+                    added.push(v);
+                } else {
+                    number = vol_idx;
                 }
             }
         }
     }
-    let n = vols.len();
-    unsafe {
-        EXFAT_VOLUMES = vols;
+    if added.is_empty() {
+        return 0;
     }
-    n
+    let mut guard = EXFAT_VOLUMES.lock();
+    let mut count = 0usize;
+    for v in added {
+        if !guard.iter().any(|existing| {
+            existing.vol_idx == v.vol_idx
+                || (existing.disk_idx == v.disk_idx && existing.part_num == v.part_num)
+        }) {
+            guard.push(v);
+            count += 1;
+        }
+    }
+    guard.sort_by_key(|v| v.vol_idx);
+    count
 }
 
+/// Returns `true` when `exfat<vol_idx>` is currently mounted by the kernel direct reader.
+pub fn has_volume(vol_idx: usize) -> bool {
+    EXFAT_VOLUMES.lock().iter().any(|v| v.vol_idx == vol_idx)
+}
+
+/// Upper bound (`max(vol_idx) + 1`) of mounted exFAT volume indices.
 pub fn volume_count() -> usize {
-    volumes().len()
+    EXFAT_VOLUMES
+        .lock()
+        .iter()
+        .map(|v| v.vol_idx + 1)
+        .max()
+        .unwrap_or(0)
 }
 
 pub fn summary_line() -> String {
-    let vols = volumes();
+    let vols: Vec<Arc<ExfatVolume>> = EXFAT_VOLUMES.lock().clone();
     let mut out = String::with_capacity(24 + vols.len() * 32);
     write_exfat_summary_line_into(
         vols.iter().map(|v| ExfatSummaryEntry {
@@ -134,31 +244,21 @@ fn parse_vol_path(raw: &str) -> Result<(usize, &str), &'static str> {
 
 /// Resolves `raw_path` to `(is_dir, size_bytes)` with zero heap or directory-listing allocations.
 pub fn stat_path(raw_path: &str) -> Result<(bool, u64), &'static str> {
-    let vols = volumes();
     let trimmed = raw_path.trim().trim_end_matches('/');
     if trimmed == "/exfat" || trimmed == "exfat" {
         return Ok((true, 0));
     }
     let (idx, rel) = parse_vol_path(raw_path)?;
-    let vol = vols.get(idx).ok_or("exFAT volume not mounted")?;
+    let vol = find_volume(idx).ok_or("exFAT volume not mounted")?;
     vol.stat(rel)
 }
 
-fn list_dir_in_vol(
-    vols: &[ExfatVolume],
-    idx: usize,
-    rel: &str,
-) -> Result<Vec<ExfatEntry>, &'static str> {
-    let vol = vols.get(idx).ok_or("exFAT volume not mounted")?;
-    vol.list_dir(rel)
-}
-
 pub fn list_dir(raw_path: &str) -> Result<Vec<ExfatEntry>, &'static str> {
-    let vols = volumes();
     let trimmed = raw_path.trim().trim_end_matches('/');
     if trimmed == "/exfat" || trimmed == "exfat" {
+        let vols: Vec<Arc<ExfatVolume>> = EXFAT_VOLUMES.lock().clone();
         let mut out = Vec::with_capacity(vols.len());
-        for v in vols {
+        for v in &vols {
             out.push(ExfatEntry {
                 name: format_vol_prefixed("exfat", v.vol_idx),
                 is_dir: true,
@@ -169,7 +269,8 @@ pub fn list_dir(raw_path: &str) -> Result<Vec<ExfatEntry>, &'static str> {
         return Ok(out);
     }
     let (idx, rel) = parse_vol_path(raw_path)?;
-    list_dir_in_vol(vols, idx, rel)
+    let vol = find_volume(idx).ok_or("exFAT volume not mounted")?;
+    vol.list_dir(rel)
 }
 
 pub fn open_file(raw_path: &str) -> Result<ExfatFile, &'static str> {
@@ -178,32 +279,30 @@ pub fn open_file(raw_path: &str) -> Result<ExfatFile, &'static str> {
 }
 
 pub fn open_on_disk_part(disk_idx: usize, part_num: usize, rel_path: &str) -> Option<ExfatFile> {
-    let vols = volumes();
-    let vol = vols
+    let vol = EXFAT_VOLUMES
+        .lock()
         .iter()
-        .find(|v| v.disk_idx == disk_idx && (part_num == 0 || v.part_num == part_num))?;
-    open_on_volume(vol.vol_idx, rel_path).ok()
+        .find(|v| v.disk_idx == disk_idx && (part_num == 0 || v.part_num == part_num))
+        .cloned()?;
+    vol.open_file(rel_path).ok().map(ExfatFile)
 }
 
 fn open_on_volume(vol_idx: usize, rel: &str) -> Result<ExfatFile, &'static str> {
-    let vols = volumes();
-    let vol = vols.get(vol_idx).ok_or("exFAT volume not mounted")?;
+    let vol = find_volume(vol_idx).ok_or("exFAT volume not mounted")?;
     Ok(ExfatFile(vol.open_file(rel)?))
 }
 
 impl ExfatFile {
     pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
-        let vols = volumes();
-        let vol = vols.get(self.0.vol_idx).ok_or("exFAT volume not mounted")?;
-        self.0.read_at_on(vol, offset, dst)
+        let vol = find_volume(self.0.vol_idx).ok_or("exFAT volume not mounted")?;
+        self.0.read_at_on(&vol, offset, dst)
     }
 
     pub fn collect_extents(
         &self,
     ) -> Result<(usize, Vec<cranos_runtime::model_load::DiskExtent>), &'static str> {
-        let vols = volumes();
-        let vol = vols.get(self.0.vol_idx).ok_or("exFAT volume not mounted")?;
-        Ok((vol.disk_idx, self.0.collect_extents_on(vol)?))
+        let vol = find_volume(self.0.vol_idx).ok_or("exFAT volume not mounted")?;
+        Ok((vol.disk_idx, self.0.collect_extents_on(&vol)?))
     }
 }
 
@@ -213,8 +312,7 @@ pub fn read_file_range(
     max_len: usize,
 ) -> Result<(Vec<u8>, u64), &'static str> {
     let (idx, rel) = parse_vol_path(raw_path)?;
-    let vols = volumes();
-    let vol = vols.get(idx).ok_or("exFAT volume not mounted")?;
+    let vol = find_volume(idx).ok_or("exFAT volume not mounted")?;
     vol.read_file_range(rel, offset, max_len)
 }
 
@@ -231,15 +329,15 @@ pub fn read_text_file(
 }
 
 pub fn discover_models() -> Vec<DiscoveredModel> {
-    let vols = volumes();
+    let vols: Vec<Arc<ExfatVolume>> = EXFAT_VOLUMES.lock().clone();
     if vols.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut hdr = Vec::new();
-    for vol in vols {
+    for vol in &vols {
         for base in ["/cranos", "/models", "/llm", "/gguf", "/"] {
-            let Ok(entries) = list_dir_in_vol(vols, vol.vol_idx, base) else {
+            let Ok(entries) = vol.list_dir(base) else {
                 continue;
             };
             for e in entries {
@@ -252,7 +350,9 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
                 }
                 let mut rel = String::with_capacity(base.len() + 1 + e.name.len());
                 write_fs_joined_path_into(base, &e.name, &mut rel);
-                let (title, arch) = open_on_volume(vol.vol_idx, &rel)
+                let (title, arch) = vol
+                    .open_file(&rel)
+                    .map(ExfatFile)
                     .and_then(|f| {
                         let want = (32 * 1024).min(f.size as usize);
                         hdr.resize(want, 0);
@@ -277,14 +377,14 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
 }
 
 pub fn discover_zims() -> Vec<(String, String)> {
-    let vols = volumes();
+    let vols: Vec<Arc<ExfatVolume>> = EXFAT_VOLUMES.lock().clone();
     if vols.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for vol in vols {
+    for vol in &vols {
         for base in ["/kiwix", "/zim", "/cranos/kiwix", "/cranos/zim", "/"] {
-            let Ok(entries) = list_dir_in_vol(vols, vol.vol_idx, base) else {
+            let Ok(entries) = vol.list_dir(base) else {
                 continue;
             };
             for e in entries {
@@ -302,20 +402,20 @@ pub fn discover_zims() -> Vec<(String, String)> {
 
 /// Returns top-level `cranos*.iso` images on mounted exFAT volumes for automatic ISO discovery.
 pub fn find_cranos_isos() -> Vec<(String, ExfatFile)> {
-    let vols = volumes();
+    let vols: Vec<Arc<ExfatVolume>> = EXFAT_VOLUMES.lock().clone();
     if vols.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
     let mut rel_buf = String::with_capacity(64);
-    for vol in vols {
-        let Ok(entries) = list_dir_in_vol(vols, vol.vol_idx, "/") else {
+    for vol in &vols {
+        let Ok(entries) = vol.list_dir("/") else {
             continue;
         };
         for e in entries {
             if !e.is_dir && e.size >= 65536 && is_cranos_iso_filename(&e.name) {
                 write_fs_joined_path_into("/", &e.name, &mut rel_buf);
-                if let Ok(f) = open_on_volume(vol.vol_idx, &rel_buf) {
+                if let Ok(f) = vol.open_file(&rel_buf).map(ExfatFile) {
                     let mut full = String::with_capacity(10 + e.name.len());
                     write_vol_joined_path_into("exfat", vol.vol_idx, "/", &e.name, &mut full);
                     out.push((full, f));

@@ -1646,7 +1646,13 @@ fn ambient_root_entries() -> Vec<VfsDirEntry> {
         ("iso", iso_count),
     ] {
         for idx in 0..count {
-            if let Some(name) = format_vol_name_stack(prefix, idx, &mut name_buf) {
+            let mounted = match prefix {
+                "vol" => crate::ext4::has_volume(idx),
+                "ntfs" => crate::ntfs::has_volume(idx),
+                "exfat" => crate::exfat::has_volume(idx),
+                _ => true,
+            };
+            if mounted && let Some(name) = format_vol_name_stack(prefix, idx, &mut name_buf) {
                 out.push(VfsDirEntry {
                     name: String::from(name),
                     is_dir: true,

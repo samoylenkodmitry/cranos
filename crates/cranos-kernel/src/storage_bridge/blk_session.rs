@@ -384,10 +384,126 @@ pub(super) fn look_at(disk: usize, with_windows: bool) -> DiskLook {
     }
 }
 
+const VOLUMES_MAP_MAX_BYTES: usize = 32 * 1024;
+const VOLUMES_MAP_WAIT_NS: u64 = 3_000_000_000;
+static IDENTITIES_LOADED: AtomicBool = AtomicBool::new(false);
+static PENDING_IDENTITIES_SAVE: SpinMutex<Option<(u64, u64)>> = SpinMutex::new(None);
+
+async fn wait_identities_ticket(ticket: u64, rev: u64) {
+    let deadline = crate::cpu::now_nanos().saturating_add(VOLUMES_MAP_WAIT_NS);
+    loop {
+        if let Some(outcome) = crate::fat32::result(ticket) {
+            if outcome.is_ok() {
+                LEASES.lock().mark_volume_identities_persisted(rev);
+            }
+            return;
+        }
+        if crate::cpu::now_nanos() >= deadline {
+            *PENDING_IDENTITIES_SAVE.lock() = Some((ticket, rev));
+            return;
+        }
+        cranos_runtime::checkpoint().await;
+    }
+}
+
+pub(super) fn init_volume_identities() {
+    if IDENTITIES_LOADED.load(Ordering::Acquire) || crate::fat32::esp_count() == 0 {
+        return;
+    }
+    IDENTITIES_LOADED.store(true, Ordering::Release);
+    match crate::fat32::read_complete(VOLUMES_MAP_PATH, VOLUMES_MAP_MAX_BYTES) {
+        Ok(bytes) => {
+            let mut leases = LEASES.lock();
+            leases.load_volume_identities(&bytes);
+            crate::kprintln!(
+                "[storage] loaded {} volume identity binding(s) from {}",
+                leases.volume_identities().bindings().len(),
+                VOLUMES_MAP_PATH
+            );
+        }
+        Err(_) => {
+            LEASES.lock().enable_identity_store();
+        }
+    }
+}
+
+pub(super) fn poll_pending_identities_save() {
+    let mut pending = PENDING_IDENTITIES_SAVE.lock();
+    let Some((ticket, rev)) = *pending else {
+        return;
+    };
+    if let Some(outcome) = crate::fat32::result(ticket) {
+        *pending = None;
+        drop(pending);
+        if outcome.is_ok() {
+            LEASES.lock().mark_volume_identities_persisted(rev);
+        }
+    }
+}
+
+pub(super) fn queue_volume_identities_save() {
+    poll_pending_identities_save();
+    if crate::fat32::esp_count() == 0 || PENDING_IDENTITIES_SAVE.lock().is_some() {
+        return;
+    }
+    let dirty = {
+        let leases = LEASES.lock();
+        if leases.closed == Closed::Asleep {
+            None
+        } else {
+            leases.encode_dirty_volume_identities()
+        }
+    };
+    let Some((rev, bytes)) = dirty else {
+        return;
+    };
+    match crate::fat32::replace_only_later(VOLUMES_MAP_PATH, Arc::new(bytes)) {
+        Ok(ticket) => {
+            *PENDING_IDENTITIES_SAVE.lock() = Some((ticket, rev));
+        }
+        Err(why) => {
+            crate::kprintln!("[storage] could not queue {}: {why}", VOLUMES_MAP_PATH);
+        }
+    }
+}
+
+pub(super) async fn flush_volume_identities() {
+    init_volume_identities();
+    if crate::fat32::esp_count() == 0 {
+        return;
+    }
+    let pending = PENDING_IDENTITIES_SAVE.lock().take();
+    if let Some((ticket, rev)) = pending {
+        wait_identities_ticket(ticket, rev).await;
+    }
+    if PENDING_IDENTITIES_SAVE.lock().is_some() {
+        return;
+    }
+    let dirty = {
+        let leases = LEASES.lock();
+        if leases.closed == Closed::Asleep {
+            None
+        } else {
+            leases.encode_dirty_volume_identities()
+        }
+    };
+    let Some((rev, bytes)) = dirty else {
+        return;
+    };
+    match crate::fat32::replace_only_later(VOLUMES_MAP_PATH, Arc::new(bytes)) {
+        Ok(ticket) => wait_identities_ticket(ticket, rev).await,
+        Err(why) => {
+            crate::kprintln!("[storage] could not save {}: {why}", VOLUMES_MAP_PATH);
+        }
+    }
+}
+
 /// Looks at the disks in the computer after the power-on. A disk without an answer gives no partitions. Returns the
-/// new ext4 volumes.
+/// newly named ext4, NTFS, and exFAT volumes so kernel direct readers use the exact same numbering as `storage-service`.
 /// [`crate::sticks`] does the same for USB sticks, because they come and go.
-pub fn refresh_partitions() -> Vec<Ext4Part> {
+pub fn refresh_partitions() -> NamedVolumes {
+    init_volume_identities();
+    poll_pending_identities_save();
     let count = crate::block::inside_count();
     let mut looks = Vec::with_capacity(count);
     for disk in 0..count {
@@ -396,26 +512,50 @@ pub fn refresh_partitions() -> Vec<Ext4Part> {
             looks.push(look);
         }
     }
-    take_looks(looks)
+    let named = take_looks(looks);
+    queue_volume_identities_save();
+    named
 }
 
 /// The first number that no ext4 volume of the computer has. `None`: a disk gave no answer yet, and its volumes can
 /// need the next numbers.
 pub fn free_ext4_number() -> Option<usize> {
     let leases = LEASES.lock();
-    let number = leases.free_name(FsKind::Ext4)[FsKind::Ext4.vol_prefix().len()..]
-        .parse()
-        .ok();
+    let number = leases.free_number(FsKind::Ext4);
     number.filter(|_| leases.unknown_disk(crate::block::inside_count()).is_none())
 }
 
-pub(super) fn take_looks(looks: Vec<DiskLook>) -> Vec<Ext4Part> {
+/// The first number that no exFAT volume of the computer has. `None`: an internal disk gave no answer yet.
+pub fn free_exfat_number() -> Option<usize> {
+    let leases = LEASES.lock();
+    let number = leases.free_number(FsKind::Exfat);
+    number.filter(|_| leases.unknown_disk(crate::block::inside_count()).is_none())
+}
+
+/// Safe starting index for removable USB exFAT volumes when an internal disk is still silent so
+/// USB/Ventoy scanning never collides with low internal `exfat0..15` numbers.
+pub fn safe_usb_exfat_start() -> usize {
+    LEASES
+        .lock()
+        .free_number(FsKind::Exfat)
+        .unwrap_or(0)
+        .max(16)
+}
+
+pub(super) fn take_looks(looks: Vec<DiskLook>) -> NamedVolumes {
+    let identities = crate::block::inside_identities();
     let mut guard = LEASES.lock();
-    let mut ext4 = Vec::new();
+    let mut named = NamedVolumes::default();
     for DiskLook { disk, found, .. } in &looks {
         if let Some(info) = crate::block::disk_info(*disk) {
-            ext4.extend(guard.name_volumes(
+            let (disk_id, unique_serial) = identities
+                .get(*disk)
+                .map(|(id, unique)| (id.clone(), *unique))
+                .unwrap_or_else(|| (crate::block::disk_identity(*disk), false));
+            named.extend(guard.name_volumes_with_identity(
                 *disk,
+                &disk_id,
+                unique_serial,
                 found,
                 info.sector_size,
                 crate::block::is_writable(*disk),
@@ -427,7 +567,7 @@ pub(super) fn take_looks(looks: Vec<DiskLook>) -> Vec<Ext4Part> {
             crate::kprintln!("[storage] {vol} is {state:?}, so the service only reads there");
         }
     }
-    ext4
+    named
 }
 
 pub(super) fn disk_name(disk: usize) -> String {
@@ -440,6 +580,7 @@ pub(super) fn disk_name(disk: usize) -> String {
 }
 
 pub(super) fn look_for_linux() {
+    let places = crate::block::not_started_places();
     let (is_new, closed) = {
         let mut leases = LEASES.lock();
         let (variable, disks) = (
@@ -447,7 +588,7 @@ pub(super) fn look_for_linux() {
             crate::block::inside_count(),
         );
         (
-            leases.look_for_linux(variable, disks, crate::block::not_started()),
+            leases.look_for_linux_places(variable, disks, &places),
             leases.closed,
         )
     };
@@ -497,7 +638,11 @@ pub(crate) async fn begin_service_session() -> Result<(u64, Vec<LeasedPartitionS
             None => silent.push(disk),
         }
     }
-    take_looks(present);
+    flush_volume_identities().await;
+    let named = take_looks(present);
+    crate::ext4::add_volumes(named.ext4);
+    crate::ntfs::add_volumes(named.ntfs);
+    crate::exfat::add_volumes(named.exfat);
     for &disk in &silent {
         LEASES.lock().note_silence(disk);
         let text = user_message::silent_disk(&disk_name(disk));
@@ -505,6 +650,7 @@ pub(crate) async fn begin_service_session() -> Result<(u64, Vec<LeasedPartitionS
         crate::zygote_bridge::set_notice(text);
     }
     look_for_linux();
+    flush_volume_identities().await;
     let mut leases = LEASES.lock();
     let only_reads = leases.closed.is_closed();
     let (generation, slots) =

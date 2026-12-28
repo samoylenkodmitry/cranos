@@ -11,6 +11,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -36,6 +37,7 @@ use cranos_runtime::last_save::Refusal;
 use cranos_runtime::ld_userdrv_zygote_hotpath::copy_utf8_prefix_into;
 use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
+use cranos_runtime::sleeping_linux::Closed;
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     validate_readdir_page, write_disk_fallback_name_into, write_host_vfs_path_ok_json_into,
     write_host_vfs_stat_json_into, write_host_vfs_statfs_json_into,
@@ -50,13 +52,13 @@ use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
 };
 use cranos_runtime::storage_service::{
-    CLAIMED_WRITE, DirectRead, Ext4Part, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS,
+    CLAIMED_WRITE, DirectRead, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, NamedVolumes,
     PartitionDesc, PartitionOwner, Restarts, StorageLeaseTable,
 };
 use cranos_runtime::storage_vfs_hotpath::{
-    StoragePartitionView, decode_vfs2_reply_header, iter_readdir_page,
+    StorageClosedView, StoragePartitionView, decode_vfs2_reply_header, iter_readdir_page,
     normalize_service_host_path_into, parse_storage_hello, split_normalized_service_path,
-    write_host_vfs_read_json, write_storage_status_json,
+    write_host_vfs_read_json, write_storage_status_json_with_closed,
 };
 use cranos_runtime::unsaved_files::{self, Unsaved};
 use cranos_runtime::user_message;
@@ -66,6 +68,7 @@ use cranos_runtime::vfs_bridge::{
     OP_SYNC_UNMOUNT, OP_SYNC_VOLUME, OP_UNLINK, OP_WRITE, REPLACE_LATER, STATUS_EEXIST, STATUS_EIO,
     STATUS_EROFS, STATUS_OK, VFS2_MAGIC,
 };
+use cranos_runtime::volume_identity::VOLUMES_MAP_PATH;
 use cranos_runtime::windows_disk::WindowsDisk;
 
 use crate::blk_channel::{ApBlkChannel, Reply, Request};
@@ -203,8 +206,8 @@ mod volumes;
 #[allow(unused_imports)]
 use blk_session::*;
 pub use blk_session::{
-    StoragePartBlkChannel, claim_legacy_range, free_ext4_number, is_service_ready,
-    refresh_partitions, release_legacy_range,
+    StoragePartBlkChannel, claim_legacy_range, free_exfat_number, free_ext4_number,
+    is_service_ready, refresh_partitions, release_legacy_range, safe_usb_exfat_start,
 };
 pub(crate) use blk_session::{begin_service_session, begin_stick_session};
 #[allow(unused_imports)]
@@ -229,8 +232,9 @@ pub(crate) use volumes::note_page_fault;
 #[allow(unused_imports)]
 use volumes::*;
 pub use volumes::{
-    Direct, active_service_vol, can_replace, closed_by_linux, comes_back, direct_read,
-    disk_answers, guests_stay_in_folder, last_crash, lost_changes, marks_homes, names_after,
-    requests_stay_inside, service_volumes, sums_homes, sync_volume, vol_file_map, volume_id,
-    why_home_is_closed, why_read_only, why_silent, writable_volumes,
+    Direct, active_service_vol, allow_writes_with_faulted_disk, can_replace, closed_by_linux,
+    closed_state, comes_back, direct_read, disk_answers, guests_stay_in_folder, last_crash,
+    lost_changes, marks_homes, names_after, requests_stay_inside, service_volumes, sums_homes,
+    sync_volume, vol_file_map, volume_id, why_home_is_closed, why_read_only, why_silent,
+    writable_volumes,
 };

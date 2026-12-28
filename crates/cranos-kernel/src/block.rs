@@ -14,6 +14,7 @@ use cranos_runtime::kernel_tail_apps_pol_hotpath::{
     BlockBackendKind, resolve_block_target, write_block_disk_name_into,
 };
 use cranos_runtime::sleeping_linux::Place;
+use cranos_runtime::volume_identity::{DiskIdentity, disk_serial_is_unique};
 
 use crate::ahci;
 use crate::nvme;
@@ -121,21 +122,63 @@ pub fn disk_partitions(disk_idx: usize) -> Vec<(usize, u64, u64)> {
     cranos_fs::block::disk_partitions(&KernelBlock(disk_idx), sector_size, total_sectors)
 }
 
-static NOT_STARTED: SpinMutex<Option<Place>> = SpinMutex::new(None);
+/// Physical hardware identity for `disk_idx` (NVMe PCI/NSID/serial, SATA PCI/port/serial, or slot).
+pub fn disk_identity(disk_idx: usize) -> DiskIdentity {
+    match resolve_disk(disk_idx) {
+        Some((BlockBackendKind::Nvme, unit)) => match nvme::disk_info(unit) {
+            Some(info) => DiskIdentity::Nvme {
+                pci: info.pci_loc,
+                nsid: info.nsid,
+                serial: String::from(info.serial.trim()),
+            },
+            None => DiskIdentity::Slot(disk_idx),
+        },
+        Some((BlockBackendKind::Sata, unit)) => match ahci::disk_info(unit) {
+            Some(info) => DiskIdentity::Sata {
+                pci: info.pci_loc,
+                port: info.port_num,
+                serial: String::from(info.serial.trim()),
+            },
+            None => DiskIdentity::Slot(disk_idx),
+        },
+        Some((BlockBackendKind::Usb, _)) | None => DiskIdentity::Slot(disk_idx),
+    }
+}
+
+/// Physical identities and per-disk serial-uniqueness flags for every internal disk (`0..inside_count()`).
+pub fn inside_identities() -> Vec<(DiskIdentity, bool)> {
+    let count = inside_count();
+    let mut ids = Vec::with_capacity(count);
+    for disk in 0..count {
+        ids.push(disk_identity(disk));
+    }
+    let mut out = Vec::with_capacity(count);
+    for (idx, id) in ids.iter().enumerate() {
+        let unique = disk_serial_is_unique(&ids, idx);
+        out.push((id.clone(), unique));
+    }
+    out
+}
+
+const MAX_NOT_STARTED_PLACES: usize = 16;
+static NOT_STARTED: SpinMutex<Vec<Place>> = SpinMutex::new(Vec::new());
 static HAS_NOT_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn did_not_start(place: Place, why: impl core::fmt::Display) {
     crate::kprintln!("[storage] the disk {place} did not start: {why}");
     let mut guard = NOT_STARTED.lock();
-    guard.get_or_insert(place);
+    if guard.len() < MAX_NOT_STARTED_PLACES && !guard.contains(&place) {
+        guard.push(place);
+    }
     HAS_NOT_STARTED.store(true, Ordering::Release);
 }
 
-pub fn not_started() -> Option<Place> {
+/// All hardware disk locations that failed initialization at power-on.
+pub fn not_started_places() -> Vec<Place> {
     if !HAS_NOT_STARTED.load(Ordering::Acquire) {
-        return None;
+        return Vec::new();
     }
-    *NOT_STARTED.lock()
+    NOT_STARTED.lock().clone()
 }
 
 pub fn read_raw_sectors(disk_idx: usize, lba: u64, count: usize) -> Result<Vec<u8>, &'static str> {

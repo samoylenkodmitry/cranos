@@ -828,7 +828,15 @@ pub(super) fn checked(op: u16, reply: Result<VfsMessage, i16>) -> Result<VfsMess
 
 pub(crate) fn status_json() -> String {
     let (state, generation) = service_state_label(main_service());
-    let snap = LEASES.lock().snapshot();
+    let (snap, closed_val, ack_disks) = {
+        let leases = LEASES.lock();
+        (
+            leases.snapshot(),
+            leases.closed,
+            leases.acknowledged_faulted_disks().to_vec(),
+        )
+    };
+    let closed_text = closed_val.tell(disk_name);
     let request = if main_service().disks.has_pending() {
         "disk"
     } else if main_service().disks.has_reply() {
@@ -838,7 +846,7 @@ pub(crate) fn status_json() -> String {
     };
     let file_requests = crate::svm_smp::direct_vfs::counts_json();
     let saving = crate::last_save::programs();
-    let est = 192 + file_requests.len() + snap.len().saturating_mul(112);
+    let est = 256 + file_requests.len() + snap.len().saturating_mul(112);
     let mut out = String::with_capacity(est);
     let mut views = [StoragePartitionView {
         vol: "",
@@ -880,7 +888,7 @@ pub(crate) fn status_json() -> String {
         }
     }
     let slice = overflow.as_deref().unwrap_or(&views[..view_len]);
-    write_storage_status_json(
+    write_storage_status_json_with_closed(
         &mut out,
         state,
         generation,
@@ -889,6 +897,11 @@ pub(crate) fn status_json() -> String {
         &file_requests,
         &saving,
         slice,
+        StorageClosedView {
+            reason: closed_text.as_deref(),
+            can_allow_writes: closed_val.can_allow_writes_on_other_disks(),
+            acknowledged_faulted_disks: &ack_disks,
+        },
     );
     out
 }

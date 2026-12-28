@@ -114,6 +114,7 @@ pub enum UiAction {
     RefreshStorage,
     StartStorageService,
     StopStorageService,
+    AllowWritesWithFaultedDisk,
     RefreshDisplays,
     ApplyDisplayMode {
         name: String,

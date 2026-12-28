@@ -410,6 +410,7 @@ pub mod vcpu_sched;
 pub mod vlapic;
 pub mod vm_snapshot;
 pub mod vmm_guest_profiles;
+pub mod volume_identity;
 pub mod vulkan;
 pub mod wgpu_batch;
 pub mod wgsl_pipeline;

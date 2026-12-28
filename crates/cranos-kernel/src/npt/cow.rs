@@ -38,7 +38,7 @@ impl NptTable {
             }
             Step::Copy(pages) => {
                 self.others_leave();
-                self.copy_some(piece, gpa, pages, alloc_frame)?;
+                self.copy_some(piece, gpa, pages, alloc_frame, true)?;
                 flush_tlb();
                 Ok(true)
             }
@@ -54,8 +54,20 @@ impl NptTable {
     ) -> Result<bool, String> {
         let to = alloc_frame().ok_or_else(|| String::from(NO_MEMORY))?;
         self.copy_frames += 1;
-        for page in 0..PAGES {
-            copy_page(&self.mem_table, piece, page, to + page as u64 * PAGE_4K)?;
+        if !self.mem_table.is_split(piece)
+            && let Some(src_hpa) = self.cow_source_hpa(gpa)
+        {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src_hpa as *const u8,
+                    to as *mut u8,
+                    PAGE_2M as usize,
+                );
+            }
+        } else {
+            for page in 0..PAGES {
+                copy_page(&self.mem_table, piece, page, to + page as u64 * PAGE_4K)?;
+            }
         }
         let mem_table = &self.mem_table;
         if let Some(small) = self.small.as_mut() {
@@ -70,6 +82,7 @@ impl NptTable {
         gpa: u64,
         pages: impl ExactSizeIterator<Item = usize>,
         alloc_frame: impl FnOnce() -> Option<u64>,
+        do_fence: bool,
     ) -> Result<(), String> {
         const NO_TABLE: &str = "internal NPT error: no table of the copies";
         let start = gpa & !(PAGE_2M - 1);
@@ -87,19 +100,24 @@ impl NptTable {
         if !has_place || !(self.mem_table.is_split(piece) || self.mem_table.split_chunk(piece)) {
             return Err(String::from(NO_MEMORY));
         }
+        let small = self.small.as_mut().ok_or(NO_TABLE)?;
+        let pt = self
+            .pages
+            .get_mut(&pt_pa)
+            .ok_or_else(|| fmt_npt_untracked_table_page_err(pt_pa))?;
+        let mem_table = &self.mem_table;
         for page in pages {
-            let to = self
-                .small
-                .as_mut()
-                .ok_or(NO_TABLE)?
+            let to = small
                 .take(piece, page)
                 .ok_or_else(|| String::from(NO_MEMORY))?;
-            copy_page(&self.mem_table, piece, page, to)?;
+            copy_page(mem_table, piece, page, to)?;
             let entry = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
-            self.page_mut(pt_pa)?[page] = entry;
-            self.mem_table.set_page_hpa(piece, page, to);
+            pt.0[page] = entry;
+            mem_table.set_page_hpa(piece, page, to);
         }
-        fence(Ordering::SeqCst);
+        if do_fence {
+            fence(Ordering::SeqCst);
+        }
         self.cow_faults += 1;
         Ok(())
     }
@@ -111,6 +129,7 @@ impl NptTable {
         known: &PageSet,
         mut alloc_frame: impl FnMut() -> Option<u64>,
     ) {
+        let mut copied_any = false;
         for (piece, pages) in known.pieces() {
             let gpa = self.piece_gpa(piece);
             if self.small.is_none() || !self.is_cow_gpa(gpa) {
@@ -120,11 +139,15 @@ impl NptTable {
                 self.copy_piece(piece, gpa, &mut alloc_frame, || {})
                     .map(|_| ())
             } else {
-                self.copy_some(piece, gpa, pages.into_iter(), &mut alloc_frame)
+                copied_any = true;
+                self.copy_some(piece, gpa, pages.into_iter(), &mut alloc_frame, false)
             };
             if done.is_err() {
-                return;
+                break;
             }
+        }
+        if copied_any {
+            fence(Ordering::SeqCst);
         }
     }
 

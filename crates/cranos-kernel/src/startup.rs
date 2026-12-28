@@ -49,9 +49,11 @@ pub struct Startup {
 }
 
 impl Startup {
-    pub fn new(scan_models: bool) -> Self {
+    pub fn new(scan_models: bool, xhci_none: bool) -> Self {
         Self {
             scan_models,
+            xhci_started: true,
+            xhci_none,
             ..Self::default()
         }
     }

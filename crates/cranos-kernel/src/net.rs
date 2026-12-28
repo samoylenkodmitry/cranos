@@ -2969,6 +2969,13 @@ impl NetStack {
                 }
                 Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
             }
+        } else if method == "POST" && path_base == "/build/stage3/verify" {
+            match crate::build_service::run_stage3_frozen_verify_json(body_part) {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
+            }
         } else if method == "POST"
             && matches!(
                 path_base,

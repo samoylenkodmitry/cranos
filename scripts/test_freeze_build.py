@@ -240,6 +240,58 @@ class Projection(unittest.TestCase):
         self.assertEqual((self.dest / "macros/pm_dep.elf").stat().st_mode & 0o777, 0o755)
         self.assertGreater(LIVE_MACRO_WORKERS_LIMIT, worker.stat().st_size)
 
+    def test_scoped_v5_projects_sandboxed_build_scripts_and_rejects_invalid(self):
+        bs_elf = self.base / "dep_build.elf"
+        bs_elf.write_bytes(b"\x7fELF" + b"\x00" * 512)
+        bs_src = self.root / "vendor/dep/build.rs"
+        bs_src.write_text('fn main() { println!("cargo:rustc-cfg=from_script"); }\n')
+        self.graph["units"].append({
+            "pkg_id": "lib",
+            "mode": "run-custom-build",
+            "platform": str(self.root / "cranos" / TARGET),
+            "features": [],
+            "dependencies": [],
+            "target": {"name": "build-script-build", "kind": ["custom-build"], "crate_types": ["bin"], "edition": "2024", "src_path": str(bs_src)},
+        })
+        self.graph["units"][1]["dependencies"].append({"index": 2, "extern_crate_name": "build_script_build"})
+        expected_sha = hashlib.sha256(b"cargo:rustc-cfg=from_script\n").hexdigest()
+
+        # build-script:elf projection
+        dest_elf = self.base / "proj_bs_elf"
+        project(
+            self.root, dest_elf, "b" * 64, "a" * 64, self.graph, self.meta,
+            scoped=True,
+            build_scripts={"lib": {"elf": bs_elf, "stdout_sha256": expected_sha}},
+        )
+        plan_elf = (dest_elf / "plan").read_text().splitlines()
+        self.assertIn(f"build-script:elf scripts/dep_build.elf {expected_sha}", plan_elf)
+        self.assertEqual((dest_elf / "scripts/dep_build.elf").stat().st_mode & 0o777, 0o755)
+
+        # build-script:src projection
+        dest_src = self.base / "proj_bs_src"
+        project(
+            self.root, dest_src, "b" * 64, "a" * 64, self.graph, self.meta,
+            scoped=True,
+            build_scripts={"lib": {"src": bs_src, "edition": "2024", "stdout_sha256": expected_sha}},
+        )
+        plan_src = (dest_src / "plan").read_text().splitlines()
+        self.assertIn(f"build-script:src 2024 vendor/dep/build.rs {expected_sha}", plan_src)
+        self.assertIn("vendor/dep/build.rs", (dest_src / "inputs/0").read_text().splitlines())
+
+        # Fail-closed on ambiguous elf+src or invalid script filename
+        with self.assertRaises(ValueError):
+            project(
+                self.root, self.base / "proj_bad1", "b" * 64, "a" * 64, self.graph, self.meta,
+                scoped=True,
+                build_scripts={"lib": {"elf": bs_elf, "src": bs_src}},
+            )
+        with self.assertRaises(ValueError):
+            project(
+                self.root, self.base / "proj_bad2", "b" * 64, "a" * 64, self.graph, self.meta,
+                scoped=True,
+                build_scripts={"lib": {"elf": bs_elf, "name": "../escape.elf"}},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

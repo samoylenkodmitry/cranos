@@ -72,6 +72,10 @@ pub struct FrozenInputs {
 }
 
 impl FrozenInputs {
+    pub fn index(&self) -> &cranos_runtime::source_store::Index {
+        self.volume.index()
+    }
+
     pub async fn verify_closure(&mut self, plan: &Plan) -> Result<ClosureReport> {
         self.volume.verify_closure(&mut self.disk, plan).await
     }
@@ -79,6 +83,30 @@ impl FrozenInputs {
     pub async fn grant(&mut self, plan: &Plan, i: usize, ws: Workspace) -> Result<Workspace> {
         self.volume.grant_unit(&mut self.disk, plan, i, ws).await
     }
+
+    pub async fn load_build_script(&mut self, path: &str) -> Result<Vec<u8>> {
+        self.volume.load_build_script(&mut self.disk, path).await
+    }
+
+    pub async fn load_macro_worker(&mut self, path: &str) -> Result<Vec<u8>> {
+        self.volume.load_macro_worker(&mut self.disk, path).await
+    }
+
+    pub async fn grant_build_script_workspace(
+        &mut self,
+        plan: &Plan,
+        i: usize,
+    ) -> Result<Workspace> {
+        self.volume
+            .grant_build_script_workspace(&mut self.disk, plan, i)
+            .await
+    }
+}
+
+pub async fn open_frozen_volume(pin: Id, compiler: Id) -> Result<(LoadedFrozen, FrozenInputs)> {
+    let (loaded, inputs) = load_frozen(pin, compiler).await?;
+    let inputs = inputs.ok_or("stage3 verification requires a scoped v5 frozen source volume")?;
+    Ok((loaded, inputs))
 }
 
 pub async fn load_frozen(pin: Id, compiler: Id) -> Result<(LoadedFrozen, Option<FrozenInputs>)> {

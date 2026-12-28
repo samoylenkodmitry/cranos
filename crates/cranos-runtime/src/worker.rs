@@ -755,6 +755,12 @@ impl Workspace {
         Ok(())
     }
 
+    pub(crate) fn insert_scoped_input(&mut self, path: &str, data: Vec<u8>) -> Result<(), i64> {
+        self.insert_input(path, data)?;
+        self.step_inputs.push(String::from(path));
+        Ok(())
+    }
+
     // Reserve new paths for a single compiler step. Existing inputs,
     // including mounted files, must never expire with the step.
     pub(crate) fn scope_inputs(&mut self, paths: &[&str]) -> Result<(), i64> {

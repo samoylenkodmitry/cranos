@@ -22,6 +22,25 @@ use crate::mem;
 use super::storage::{FoundMsc, Place, Stick};
 use super::types::*;
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct ProbeStageTimings {
+    pub(super) addr_ms: u64,
+    pub(super) dev_ms: u64,
+    pub(super) cfg_ms: u64,
+    pub(super) setcfg_ms: u64,
+    pub(super) bind_ms: u64,
+}
+
+struct FoundHid {
+    kind: HidKind,
+    iface_num: u8,
+    boot_proto: bool,
+    descriptor_len: u16,
+    ep_addr: u8,
+    mps: u16,
+    interval: u8,
+}
+
 impl XhciController {
     pub(super) fn record_bound_slot(&mut self, route: UsbRoute, slot_id: u8) {
         if route.depth == 0 {
@@ -275,7 +294,8 @@ impl XhciController {
             self.disable_slot(slot_id);
             return Err(("address_device", code));
         }
-        self.wait_us_draining(15_000);
+        // USB 2.0 §9.2.6.3 SetAddress recovery interval is 2 ms.
+        self.wait_us_draining(2_000);
         Ok((slot_id, ep0_ring))
     }
 
@@ -612,37 +632,46 @@ impl XhciController {
         Ok(())
     }
 
-    pub(super) fn probe_enabled_port(&mut self, port: u8) -> ProbeOutcome {
+    pub(super) fn probe_enabled_port_timed(
+        &mut self,
+        port: u8,
+    ) -> (ProbeOutcome, ProbeStageTimings) {
+        let mut timing = ProbeStageTimings::default();
         let sc = self.rd32(self.portsc_addr(port));
         if (sc & PORTSC_CCS) == 0 {
-            return ProbeOutcome::Empty;
+            return (ProbeOutcome::Empty, timing);
         }
         if (sc & PORTSC_PED) == 0 || (sc & PORTSC_CSC) != 0 {
-            return ProbeOutcome::Retryable;
+            return (ProbeOutcome::Retryable, timing);
         }
         let Some(dev_ctx) = mem::alloc_dma_zeroed(32 * self.ctx_size, 4096) else {
-            return ProbeOutcome::Retryable;
+            return (ProbeOutcome::Retryable, timing);
         };
         let Some(in_ctx) = mem::alloc_dma_zeroed(33 * self.ctx_size, 4096) else {
-            return ProbeOutcome::Retryable;
+            return (ProbeOutcome::Retryable, timing);
         };
         let Some(ep0_phys) = mem::alloc_dma_zeroed(RING_LEN * 16, 4096) else {
-            return ProbeOutcome::Retryable;
+            return (ProbeOutcome::Retryable, timing);
         };
         let speed = (sc >> 10) & 0xF;
+        let t_addr = cpu::now_nanos();
         let Ok((slot_id, ep0_ring)) =
             self.address_slot(UsbRoute::root(port), speed, dev_ctx, in_ctx, ep0_phys)
         else {
-            return ProbeOutcome::Retryable;
+            timing.addr_ms = cpu::now_nanos().saturating_sub(t_addr) / 1_000_000;
+            return (ProbeOutcome::Retryable, timing);
         };
-        self.probe_addressed(
+        timing.addr_ms = cpu::now_nanos().saturating_sub(t_addr) / 1_000_000;
+        let outcome = self.probe_addressed_timed(
             UsbRoute::root(port),
             speed,
             dev_ctx,
             in_ctx,
             slot_id,
             ep0_ring,
-        )
+            &mut timing,
+        );
+        (outcome, timing)
     }
 
     pub(super) fn probe_port(&mut self, port: u8) -> ProbeOutcome {
@@ -681,12 +710,36 @@ impl XhciController {
         dev_ctx: u64,
         in_ctx: u64,
         slot_id: u8,
+        ep0_ring: TrbRing,
+    ) -> ProbeOutcome {
+        let mut timing = ProbeStageTimings::default();
+        self.probe_addressed_timed(
+            route,
+            speed,
+            dev_ctx,
+            in_ctx,
+            slot_id,
+            ep0_ring,
+            &mut timing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_addressed_timed(
+        &mut self,
+        route: UsbRoute,
+        speed: u32,
+        dev_ctx: u64,
+        in_ctx: u64,
+        slot_id: u8,
         mut ep0_ring: TrbRing,
+        timing: &mut ProbeStageTimings,
     ) -> ProbeOutcome {
         let Some(desc_buf) = mem::alloc_dma_zeroed(4096, 4096) else {
             self.disable_slot(slot_id);
             return ProbeOutcome::Retryable;
         };
+        let t_dev = cpu::now_nanos();
 
         if speed == 1
             && self.control_transfer(
@@ -737,6 +790,8 @@ impl XhciController {
         }
 
         // GET_DESCRIPTOR(Configuration=2, index=0), 9 bytes
+        let t_cfg = cpu::now_nanos();
+        timing.dev_ms = t_cfg.saturating_sub(t_dev) / 1_000_000;
         let Some(got_hdr) = self.control_transfer_len(
             slot_id,
             &mut ep0_ring,
@@ -765,22 +820,15 @@ impl XhciController {
             make_setup(0x80, 6, 0x0200, 0, fetch_len),
             Some((desc_buf, fetch_len, true)),
         ) else {
+            timing.cfg_ms = cpu::now_nanos().saturating_sub(t_cfg) / 1_000_000;
             self.disable_slot(slot_id);
             return ProbeOutcome::Retryable;
         };
+        timing.cfg_ms = cpu::now_nanos().saturating_sub(t_cfg) / 1_000_000;
 
         let cfg = unsafe {
             core::slice::from_raw_parts(desc_buf as *const u8, got_cfg_len.min(fetch_len as usize))
         };
-        struct FoundHid {
-            kind: HidKind,
-            iface_num: u8,
-            boot_proto: bool,
-            descriptor_len: u16,
-            ep_addr: u8,
-            mps: u16,
-            interval: u8,
-        }
         let mut found = XhciInlineVec::<FoundHid, 8>::new();
         let mut descriptor_len = 0;
         let mut cur_hid: Option<(HidKind, u8, bool)> = None;
@@ -973,18 +1021,22 @@ impl XhciController {
         }
 
         // 5. SET_CONFIGURATION
+        let t_setcfg = cpu::now_nanos();
         if !self.control_transfer(
             slot_id,
             &mut ep0_ring,
             make_setup(0x00, 9, cfg_val as u16, 0, 0),
             None,
         ) {
+            timing.setcfg_ms = cpu::now_nanos().saturating_sub(t_setcfg) / 1_000_000;
             self.disable_slot(slot_id);
             return ProbeOutcome::Retryable;
         }
+        let t_bind = cpu::now_nanos();
+        timing.setcfg_ms = t_bind.saturating_sub(t_setcfg) / 1_000_000;
 
-        if probe_hub {
-            return self.bind_hub(
+        let bind_outcome = if probe_hub {
+            self.bind_hub(
                 HubTarget {
                     route,
                     speed,
@@ -995,10 +1047,8 @@ impl XhciController {
                     intr_ep: found_hub_ep,
                 },
                 ep0_ring,
-            );
-        }
-
-        if found.is_empty()
+            )
+        } else if found.is_empty()
             && let Some(msc) = found_msc
         {
             let place = Place {
@@ -1007,18 +1057,16 @@ impl XhciController {
                 dev_ctx,
                 in_ctx,
             };
-            return self.bind_msc(route, place, ep0_ring, msc);
-        }
-
-        let dev_meta = UsbDeviceMeta {
-            vendor: dev_vendor,
-            product: dev_product,
-            serial_str_idx,
-        };
-        if found.is_empty()
+            self.bind_msc(route, place, ep0_ring, msc)
+        } else if found.is_empty()
             && let Some(ncm) = found_ncm
         {
-            return self.bind_ncm(
+            let dev_meta = UsbDeviceMeta {
+                vendor: dev_vendor,
+                product: dev_product,
+                serial_str_idx,
+            };
+            self.bind_ncm(
                 UsbDeviceBindCtx {
                     route,
                     speed,
@@ -1031,13 +1079,16 @@ impl XhciController {
                 },
                 ncm,
                 found_adb,
-            );
-        }
-
-        if found.is_empty()
+            )
+        } else if found.is_empty()
             && let Some(adb) = found_adb
         {
-            return self.bind_adb(
+            let dev_meta = UsbDeviceMeta {
+                vendor: dev_vendor,
+                product: dev_product,
+                serial_str_idx,
+            };
+            self.bind_adb(
                 UsbDeviceBindCtx {
                     route,
                     speed,
@@ -1049,13 +1100,11 @@ impl XhciController {
                     meta: dev_meta,
                 },
                 adb,
-            );
-        }
-
-        if found.is_empty()
+            )
+        } else if found.is_empty()
             && let Some(parsed) = parsed_generic
         {
-            return self.bind_generic_usb(
+            self.bind_generic_usb(
                 route,
                 speed,
                 slot_id,
@@ -1066,9 +1115,28 @@ impl XhciController {
                 dev_product,
                 parsed,
                 cfg,
-            );
-        }
+            )
+        } else {
+            self.bind_hid_device(
+                route, speed, slot_id, dev_ctx, in_ctx, desc_buf, ep0_ring, found,
+            )
+        };
+        timing.bind_ms = cpu::now_nanos().saturating_sub(t_bind) / 1_000_000;
+        bind_outcome
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn bind_hid_device(
+        &mut self,
+        route: UsbRoute,
+        speed: u32,
+        slot_id: u8,
+        dev_ctx: u64,
+        in_ctx: u64,
+        desc_buf: u64,
+        mut ep0_ring: TrbRing,
+        found: XhciInlineVec<FoundHid, 8>,
+    ) -> ProbeOutcome {
         // 6. Configure ALL HID Interrupt IN endpoints of this (possibly composite)
         // device in a single xHCI Configure Endpoint command.
         struct PendingEp {

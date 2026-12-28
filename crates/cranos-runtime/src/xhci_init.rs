@@ -17,11 +17,12 @@ pub const RESET_TIMEOUT_NS: u64 = 500_000_000;
 /// Maximum time to wait for `USBSTS.HCH` (bit 0) to clear after setting `USBCMD.RS`.
 pub const RUN_TIMEOUT_NS: u64 = 200_000_000;
 /// Post-run controller settle delay before sampling root-hub `PORTSC` registers.
-pub const CONTROLLER_SETTLE_NS: u64 = 30_000_000;
+pub const CONTROLLER_SETTLE_NS: u64 = 10_000_000;
 /// Maximum time to wait for a root-port reset (`PORTSC.PR` clear and `PED` set).
 pub const PORT_RESET_TIMEOUT_NS: u64 = 300_000_000;
-/// Post-reset recovery settle delay before sending `Enable Slot` + `Address Device`.
-pub const PORT_SETTLE_NS: u64 = 20_000_000;
+/// Post-reset recovery settle delay before sending `Enable Slot` + `Address Device`
+/// (USB 2.0 §7.1.7.3 `TRSTRCY` = 10 ms).
+pub const PORT_SETTLE_NS: u64 = 10_000_000;
 
 /// Bits preserved when writing `PORTSC` without accidentally clearing RW1C status bits.
 pub const PORTSC_PRESERVE_MASK: u32 = 0x0E00_C200;

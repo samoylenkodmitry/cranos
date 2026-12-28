@@ -3,7 +3,7 @@
 
 use cranos_runtime::guest_memory_wait::{
     ASKS_AFTER_NS, GuestMemoryWait, MEMORY_WAIT_POLL_NS, MemoryWaitAction, MemoryWaitEligibility,
-    MemoryWaitPhase, ParkedVcpuMask, ROOM_FOR_DEVICES, ROOM_FOR_SERVICES, ROOM_TO_GO_ON,
+    MemoryWaitPhase, ParkedVcpuMask, PausedClock, ROOM_FOR_DEVICES, ROOM_FOR_ENDS, ROOM_FOR_SERVICES, ROOM_TO_GO_ON,
     SPARSE_FRAME_BYTES,
 };
 use cranos_runtime::vcpu_sched::{InitialVcpuState, PickDecision, PoolScheduler, YieldOutcome};
@@ -16,6 +16,7 @@ fn eligibility_allows_only_visible_sparse_linux_app_containers() {
         hidden: false,
         has_sparse_ram: true,
         is_infra_service: false,
+        serves_disks: false,
         ends: false,
     };
     assert!(interactive.can_pause());
@@ -250,6 +251,7 @@ fn a_program_stops_before_the_devices_lack_memory() {
         hidden: false,
         has_sparse_ram: true,
         is_infra_service: false,
+        serves_disks: false,
         ends: false,
     };
     // A prepared program leaves the room too, but nobody can answer for it.
@@ -264,6 +266,34 @@ fn a_program_stops_before_the_devices_lack_memory() {
     assert!(program.leaves() == ROOM_FOR_DEVICES && program.can_pause());
     assert!(prepared.leaves() == ROOM_FOR_DEVICES && !prepared.can_pause());
     assert!(service.leaves() == 0 && !service.can_pause());
+    // The storage service has no window, and it waits all the same.
+    let disks = MemoryWaitEligibility {
+        has_surface: false,
+        serves_disks: true,
+        ..service
+    };
+    assert!(disks.leaves() == ROOM_FOR_ENDS && disks.can_pause() && !disks.is_program());
+    // Its files never take the memory for the end of a program.
+    const { assert!(ROOM_FOR_ENDS >= ROOM_FOR_SERVICES + 8 * SPARSE_FRAME_BYTES) };
+}
+
+#[test]
+fn the_time_limit_of_a_request_does_not_run_in_a_pause() {
+    let clock = PausedClock::new();
+    assert_eq!((clock.time(100), clock.stands_ns(100)), (100, None));
+    clock.stop(200);
+    // Another processor finds no memory either.
+    clock.stop(250);
+    assert_eq!((clock.time(900), clock.stands_ns(900)), (200, Some(700)));
+    clock.go_on(1_000);
+    clock.go_on(1_100);
+    assert_eq!((clock.time(1_000), clock.stands_ns(1_000)), (200, None));
+    assert_eq!(clock.time(1_300), 500);
+    // The second pause adds to the first one.
+    clock.stop(1_300);
+    assert_eq!(clock.time(5_000), 500);
+    clock.go_on(5_000);
+    assert_eq!(clock.time(5_001), 501);
 }
 
 #[test]
@@ -288,6 +318,7 @@ fn a_program_that_ends_gets_memory_from_the_reserve() {
         hidden: false,
         has_sparse_ram: true,
         is_infra_service: false,
+        serves_disks: false,
         ends: true,
     };
     assert!(program.leaves() == ROOM_FOR_SERVICES && program.can_pause());

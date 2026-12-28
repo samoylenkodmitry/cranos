@@ -23,6 +23,7 @@ use cranos_runtime::disk_look::{self, Look};
 use cranos_runtime::document;
 use cranos_runtime::frame_pool::{FRAME_2M, SparseVmId};
 use cranos_runtime::guest_bell::{GuestBell, NextRequest};
+use cranos_runtime::guest_memory_wait::PausedClock;
 use cranos_runtime::guest_user::PageFault;
 use cranos_runtime::kernel_dock_native_vr_storage_pass2_hotpath::{
     append_host_vfs_readdir_footer_into, append_host_vfs_readdir_page_into, copy_str_stack,
@@ -133,6 +134,12 @@ pub struct Service {
     /// The memory of the guest that runs this service, see [`guest_ram_bytes`]. No guest has the number 0.
     ram: AtomicU64,
     cache: SpinMutex<CacheRequests>,
+    /// The time limits of the requests use this clock. It stops while the service has no memory.
+    pub(crate) clock: PausedClock,
+    /// One processor at a time changes the pause and its clock.
+    pause_turn: SpinMutex<()>,
+    /// What the desktop has told about this pause: 1 the log, 2 the person.
+    told_wait: AtomicU8,
 }
 
 static SERVICES: [Service; 1 + sticks::OPEN] = [

@@ -9,9 +9,55 @@ impl Service {
         crate::mem::guest_frames(SparseVmId(self.ram.load(Ordering::Acquire))).now * FRAME_2M
     }
 
-    // A service of an earlier version gives its cache back only after a minute without work.
+    // A service of an earlier version gives its cache back only after a minute without work. A service without memory
+    // cannot answer.
     fn takes_request(&self) -> bool {
-        self.is_ready() && self.gives_cache.load(Ordering::Acquire)
+        self.is_ready()
+            && self.gives_cache.load(Ordering::Acquire)
+            && self.clock.stands_ns(0).is_none()
+    }
+
+    /// No memory is left for the service. `pause` holds its processors. Returns the state before.
+    pub(crate) fn stands_still(&self, pause: &AtomicBool) -> bool {
+        let _turn = self.pause_turn.lock();
+        self.clock.stop(crate::cpu::now_nanos());
+        pause.swap(true, Ordering::SeqCst)
+    }
+
+    /// Ends the pause and starts the clock of the time limits. Returns the state before.
+    pub(crate) fn goes_on(&self, pause: &AtomicBool) -> bool {
+        let _turn = self.pause_turn.lock();
+        self.clock.go_on(crate::cpu::now_nanos());
+        pause.swap(false, Ordering::SeqCst)
+    }
+
+    /// True during a pause and until the desktop has told its end.
+    pub(super) fn tells_memory_wait(&self) -> bool {
+        self.clock.stands_ns(0).is_some() || self.told_wait.load(Ordering::Relaxed) != 0
+    }
+
+    /// The desktop tells a long pause of the service. The programs that wait for a file cannot do it.
+    pub(crate) fn tell_memory_wait(&self) {
+        const LOG_NS: u64 = 100_000_000;
+        const PERSON_NS: u64 = 3_000_000_000;
+        let free_mib = || crate::mem::free_guest_ram_bytes() >> 20;
+        let told = self.told_wait.load(Ordering::Relaxed);
+        match self.clock.stands_ns(crate::cpu::now_nanos()) {
+            None if told == 0 => {}
+            None => {
+                crate::kprintln!("[storage] the service has memory and goes on, {} MiB are free", free_mib());
+                self.told_wait.store(0, Ordering::Relaxed);
+            }
+            Some(ns) if told == 0 && ns >= LOG_NS => {
+                crate::kprintln!("[storage] the service stands still: {} MiB are free", free_mib());
+                self.told_wait.store(1, Ordering::Relaxed);
+            }
+            Some(ns) if told == 1 && ns >= PERSON_NS => {
+                crate::zygote_bridge::set_notice(String::from(user_message::FILES_WAIT_FOR_MEMORY));
+                self.told_wait.store(2, Ordering::Relaxed);
+            }
+            Some(_) => {}
+        }
     }
 
     fn ask_for_cache(&self, now_ns: u64, needed: bool) -> bool {

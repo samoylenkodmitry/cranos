@@ -233,6 +233,9 @@ impl Service {
             last_eject: SpinMutex::new(None),
             ram: AtomicU64::new(0),
             cache: SpinMutex::new(CacheRequests::new()),
+            clock: PausedClock::new(),
+            pause_turn: SpinMutex::new(()),
+            told_wait: AtomicU8::new(0),
         }
     }
 
@@ -328,6 +331,7 @@ impl Service {
             || self.is_stopping()
             || self.is_ejecting()
             || self.eject_received()
+            || self.tells_memory_wait()
     }
 
     pub(crate) fn serve_disks(&self) -> bool {

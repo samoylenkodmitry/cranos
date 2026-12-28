@@ -13,6 +13,7 @@ use super::super::platform::*;
 use super::super::processors::*;
 use super::super::stored;
 use super::super::windows_base;
+use super::lazy_eoi::sync_lazy_eoi;
 
 impl Guest<'_> {
     pub(super) fn poll_preparation(
@@ -104,6 +105,28 @@ impl Guest<'_> {
             } else {
                 let mut varstore = vec![0u8; fw_varstore_len];
                 read_chunk(fw_start_off, &mut varstore);
+                let vp0_assist_msr = b.exec.hyperv.vp_assist_page_msr;
+                sync_lazy_eoi(
+                    &mut b.npt,
+                    &b.guest_mem,
+                    b.vm_id,
+                    vp0_assist_msr,
+                    &mut b.apics,
+                    p,
+                    true,
+                );
+                for id in 1..all.count() {
+                    let other = unsafe { all.at(id) };
+                    sync_lazy_eoi(
+                        &mut b.npt,
+                        &b.guest_mem,
+                        b.vm_id,
+                        vp0_assist_msr,
+                        &mut b.apics,
+                        other,
+                        true,
+                    );
+                }
                 let quiet = self.quiet;
                 let disk = &mut self.disk;
                 let stopped = stored::Stopped {

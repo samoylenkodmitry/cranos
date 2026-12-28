@@ -240,9 +240,17 @@ fn x2apic_msr_interface_handles_id_ldr_eoi_icr_self_ipi_timer_and_topology() {
             vector: 0xF6,
         })
     );
+    assert_eq!(lapic.isr_count(), 0);
     lapic.mark_in_service(0xFD);
+    assert_eq!(lapic.isr_count(), 1);
     assert_eq!(lapic.highest_isr(), Some(0xFD));
+    lapic.mark_in_service(0x80);
+    assert_eq!(lapic.isr_count(), 2);
     assert_eq!(lapic.x2apic_write_msr(0x80B, 0, 0), Some(IcrAction::None));
+    assert_eq!(lapic.isr_count(), 1);
+    assert_eq!(lapic.highest_isr(), Some(0x80));
+    assert_eq!(lapic.x2apic_write_msr(0x80B, 0, 0), Some(IcrAction::None));
+    assert_eq!(lapic.isr_count(), 0);
     assert_eq!(lapic.highest_isr(), None);
 
     // CPUID(0xB) Extended Topology reports exact x2APIC ID and core count.

@@ -167,6 +167,8 @@ impl Guest<'_> {
                 vmcb,
                 vmcb_clean: &mut p.vmcb_clean,
                 me,
+                assist_page: p.assist_page,
+                lazy_eoi_active: &mut p.lazy_eoi_active,
                 vm_id,
                 exits,
                 mmio_now,

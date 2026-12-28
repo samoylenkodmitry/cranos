@@ -14,6 +14,7 @@ use cranos_runtime::win_platform::{
 
 use super::super::api::*;
 use super::super::disks::*;
+use super::super::guest_run::lazy_eoi::sync_lazy_eoi;
 use super::super::processors::*;
 use crate::cpu;
 use crate::kprintln;
@@ -46,6 +47,21 @@ impl Guest<'_> {
             ..
         } = *b;
         let exec = &mut **exec;
+
+        if matches!(
+            msr,
+            X2APIC_MSR_BASE..=X2APIC_MSR_END | HV_X64_MSR_EOI | HV_X64_MSR_VP_ASSIST_PAGE
+        ) {
+            sync_lazy_eoi(
+                npt,
+                guest_mem,
+                vm_id,
+                exec.hyperv.vp_assist_page_msr,
+                apics,
+                p,
+                true,
+            );
+        }
 
         if is_write {
             let eax = unsafe { rd_u64(vmcb, SAVE_RAX) } & 0xFFFF_FFFF;

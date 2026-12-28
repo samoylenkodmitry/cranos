@@ -164,6 +164,20 @@ impl VirtualIoapic {
         d
     }
 
+    /// Returns `true` when any level-triggered pin currently holds Remote-IRR for `vector`.
+    #[inline]
+    pub fn needs_eoi(&self, vector: u8) -> bool {
+        let mut pending = self.remote_irr_mask;
+        while pending != 0 {
+            let pin = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            if (self.redtbl[pin] as u8) == vector {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Broadcast EOI from a guest LAPIC: clears Remote-IRR on matching level-triggered pins and
     /// re-delivers if the line is still asserted.
     pub fn eoi(&mut self, vector: u8) -> Option<IoapicDelivery> {

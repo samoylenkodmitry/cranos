@@ -19,6 +19,7 @@ use crate::svm_smp::Turn;
 use super::super::api::*;
 use super::super::platform::*;
 use super::super::processors::*;
+use super::lazy_eoi::{arm_lazy_eoi, sync_lazy_eoi};
 
 impl Guest<'_> {
     pub(in crate::svm_uefi) fn before(
@@ -157,6 +158,15 @@ impl Guest<'_> {
             p.hlt.on_yield();
             return Ok(Some(Slice::Rest { until_ns: u64::MAX }));
         }
+        sync_lazy_eoi(
+            &mut b.npt,
+            &b.guest_mem,
+            b.vm_id,
+            b.exec.hyperv.vp_assist_page_msr,
+            &mut b.apics,
+            p,
+            false,
+        );
         let Apic {
             lapic, irr, nmi, ..
         } = &mut b.apics[me];
@@ -234,14 +244,50 @@ impl Guest<'_> {
                 }
                 p.long_rest = None;
                 let (want_misc1, want_int_ctl) = if let Some(vec) = inject_vector {
+                    if p.lazy_eoi_active {
+                        sync_lazy_eoi(
+                            &mut b.npt,
+                            &b.guest_mem,
+                            b.vm_id,
+                            b.exec.hyperv.vp_assist_page_msr,
+                            &mut b.apics,
+                            p,
+                            true,
+                        );
+                    } else if b.apics[me].lapic.isr_count() == 1
+                        && b.apics[me].irr == [0; 4]
+                        && !b.exec.ioapic.needs_eoi(vec)
+                    {
+                        arm_lazy_eoi(
+                            &mut b.npt,
+                            &b.guest_mem,
+                            b.vm_id,
+                            b.exec.hyperv.vp_assist_page_msr,
+                            p,
+                        );
+                    }
                     unsafe { wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | u64::from(vec)) };
                     (BASE_MISC1_INTERCEPTS, base_int_ctl | v_tpr)
-                } else if let Some((vec, ignore_tpr)) = arm_vintr {
-                    let ign = if ignore_tpr { 1 << 20 } else { 0 };
-                    let arm = base_int_ctl | (1 << 8) | (u32::from(vec >> 4) << 16) | ign | v_tpr;
-                    (BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR, arm)
                 } else {
-                    (BASE_MISC1_INTERCEPTS, base_int_ctl | v_tpr)
+                    if p.lazy_eoi_active && b.apics[me].irr != [0; 4] {
+                        sync_lazy_eoi(
+                            &mut b.npt,
+                            &b.guest_mem,
+                            b.vm_id,
+                            b.exec.hyperv.vp_assist_page_msr,
+                            &mut b.apics,
+                            p,
+                            true,
+                        );
+                    }
+                    if let Some((vec, ignore_tpr)) = arm_vintr {
+                        let ign = if ignore_tpr { 1 << 20 } else { 0 };
+                        let arm =
+                            base_int_ctl | (1 << 8) | (u32::from(vec >> 4) << 16) | ign | v_tpr;
+                        (BASE_MISC1_INTERCEPTS | INTERCEPT_VINTR, arm)
+                    } else {
+                        (BASE_MISC1_INTERCEPTS, base_int_ctl | v_tpr)
+                    }
                 };
                 unsafe {
                     if rd_u32(vmcb, VMCB_INTERCEPT_MISC1) != want_misc1 {

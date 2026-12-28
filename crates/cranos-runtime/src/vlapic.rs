@@ -492,6 +492,15 @@ impl VirtualLapic {
         highest_bit(&self.isr)
     }
 
+    /// Returns how many vectors are currently in service (`ISR`).
+    #[inline]
+    pub const fn isr_count(&self) -> u32 {
+        self.isr[0].count_ones()
+            + self.isr[1].count_ones()
+            + self.isr[2].count_ones()
+            + self.isr[3].count_ones()
+    }
+
     /// Returns the highest-priority deliverable vector in `irr` whose priority class
     /// exceeds both `TPR` and the highest vector currently in `ISR`.
     #[inline]

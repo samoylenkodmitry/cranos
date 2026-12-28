@@ -5,8 +5,8 @@ use cranos_runtime::kernel_fs_xhci_wgpu_dflash_pass2_hotpath::{
 };
 use cranos_runtime::usb_generic::GENERIC_USB_MAX_CONFIG_BYTES;
 use cranos_runtime::xhci_init::{
-    DeviceDescriptorFollowup, PORTSC_CCS, PORTSC_CSC, PORTSC_PED, full_speed_ep0_mps_update,
-    plan_device_descriptor_followup,
+    DeviceDescriptorFollowup, PORTSC_CCS, PORTSC_CSC, PORTSC_PED, PortBatchOutcome,
+    full_speed_ep0_mps_update, plan_device_descriptor_followup,
 };
 
 use crate::cpu;
@@ -132,6 +132,40 @@ impl ParallelPortProbe {
             PortEp0Stage::ReadyToBind | PortEp0Stage::Failed(_)
         )
     }
+
+    fn next_deadline_ns(&self) -> Option<u64> {
+        match self.stage {
+            PortEp0Stage::WaitAddress { deadline_ns, .. }
+            | PortEp0Stage::EvalCtx { deadline_ns, .. }
+            | PortEp0Stage::ResetEp0 { deadline_ns, .. }
+            | PortEp0Stage::SetDeqEp0 { deadline_ns, .. } => Some(deadline_ns),
+            PortEp0Stage::WaitAddrRecovery { until_ns } => Some(until_ns),
+            PortEp0Stage::Ep0 { xfer, .. } => Some(xfer.deadline_ns),
+            PortEp0Stage::ReadyToBind | PortEp0Stage::Failed(_) => None,
+        }
+    }
+}
+
+enum BatchPhase {
+    Enabling {
+        cmds: Vec<(usize, u64, bool)>,
+        left: usize,
+        deadline_ns: u64,
+    },
+    ActiveEp0,
+    Binding {
+        next_idx: usize,
+    },
+}
+
+pub(super) struct ParallelPortBatch {
+    t_total_ns: u64,
+    t_addr_ns: u64,
+    addr_done_ns: u64,
+    ep0_done_ns: u64,
+    bind_work_ns: u64,
+    probes: Vec<Option<ParallelPortProbe>>,
+    phase: BatchPhase,
 }
 
 impl XhciController {
@@ -311,28 +345,16 @@ impl XhciController {
         self.start_ep0_reset(p, after, now);
     }
 
-    // Probes a batch of simultaneously settled root ports on this controller by pipelining
-    // EnableSlot and AddressDevice commands, overlapping each slot's EP0 descriptor pipeline
-    // (GET_DESCRIPTOR(Device) + GET_DESCRIPTOR(Config)) immediately as its AddressDevice
-    // finishes while remaining slots are still being addressed, and invoking `on_idle` during
-    // hardware polling waits so independent boot work (e.g. Wi-Fi bringup) overlaps cleanly.
-    pub(super) fn probe_enabled_ports_parallel<'a>(
+    // Starts a non-blocking parallel probe batch for one or more settled root ports on this
+    // controller, queuing `EnableSlot` commands in one doorbell and returning immediately so
+    // multiple xHCI controllers, desktop input/rendering, Wi-Fi, Ethernet DHCP, and background
+    // boot services progress concurrently while USB hardware responds.
+    pub(super) fn start_parallel_port_batch(
         &mut self,
         ports: &[u8],
-        mut on_idle: Option<&mut (dyn FnMut() + 'a)>,
-    ) {
-        if ports.len() < 2 {
-            for &port in ports {
-                let (outcome, _) = self.probe_enabled_port_timed(port);
-                if outcome == ProbeOutcome::NonHid {
-                    self.port_probe_attempts[port as usize] = 255;
-                }
-            }
-            return;
-        }
-
-        let t_total = cpu::now_nanos();
-        let mut probes: Vec<ParallelPortProbe> = Vec::with_capacity(ports.len());
+        now_ns: u64,
+    ) -> Option<ParallelPortBatch> {
+        let mut probes: Vec<Option<ParallelPortProbe>> = Vec::with_capacity(ports.len());
         for &port in ports {
             let sc = self.rd32(self.portsc_addr(port));
             if (sc & PORTSC_CCS) == 0 || (sc & PORTSC_PED) == 0 || (sc & PORTSC_CSC) != 0 {
@@ -347,7 +369,7 @@ impl XhciController {
                 continue;
             };
             let speed = (sc >> 10) & 0xF;
-            probes.push(ParallelPortProbe {
+            probes.push(Some(ParallelPortProbe {
                 port,
                 speed,
                 dev_ctx,
@@ -383,281 +405,397 @@ impl XhciController {
                 t_cfg_ns: 0,
                 timing: ProbeStageTimings::default(),
                 stage: PortEp0Stage::Failed(ProbeOutcome::Retryable),
-            });
+            }));
         }
         if probes.is_empty() {
-            return;
+            return None;
         }
 
         // Phase A: Batch `EnableSlot` for every live port in one command-ring doorbell.
-        let t_addr = cpu::now_nanos();
-        let mut enable_cmds: Vec<(usize, u64, bool)> = Vec::with_capacity(probes.len());
+        let mut cmds: Vec<(usize, u64, bool)> = Vec::with_capacity(probes.len());
         for idx in 0..probes.len() {
             let cmd_trb = self.cmd_ring.push(0, 0, TRB_TYPE_ENABLE_SLOT << 10);
-            enable_cmds.push((idx, cmd_trb, false));
+            cmds.push((idx, cmd_trb, false));
         }
         self.ring_doorbell(0, 0);
+        let left = cmds.len();
+        Some(ParallelPortBatch {
+            t_total_ns: now_ns,
+            t_addr_ns: now_ns,
+            addr_done_ns: now_ns,
+            ep0_done_ns: now_ns,
+            bind_work_ns: 0,
+            probes,
+            phase: BatchPhase::Enabling {
+                cmds,
+                left,
+                deadline_ns: now_ns.saturating_add(PARALLEL_CMD_TIMEOUT_NS),
+            },
+        })
+    }
 
-        let enable_deadline = t_addr.saturating_add(PARALLEL_CMD_TIMEOUT_NS);
-        let mut enable_left = enable_cmds.len();
-        while enable_left > 0 && cpu::now_nanos() < enable_deadline {
-            if let Some(ev) = self.pop_event() {
-                let ty = (ev.control >> 10) & 0x3F;
-                if ty == TRB_TYPE_CMD_COMPLETION
-                    && let Some(entry) = enable_cmds
-                        .iter_mut()
-                        .find(|(_, trb, done)| !*done && *trb == ev.param)
-                {
-                    entry.2 = true;
-                    enable_left -= 1;
-                    let cc = (ev.status >> 24) & 0xFF;
-                    if cc == 1 {
-                        probes[entry.0].slot_id = ((ev.control >> 24) & 0xFF) as u8;
+    // Advances an in-flight `ParallelPortBatch` non-blockingly through EnableSlot, overlapped
+    // AddressDevice + EP0 descriptor reads, and bounded single-port binding (`allow_bind`).
+    // Binding only begins after every in-flight async command and EP0 transfer on this
+    // controller has finished so synchronous `finalize_probed_device` calls cannot consume
+    // another port's completion event from the shared event ring.
+    pub(super) fn step_parallel_port_batch(
+        &mut self,
+        batch: &mut ParallelPortBatch,
+        now_ns: u64,
+        allow_bind: bool,
+    ) -> PortBatchOutcome {
+        match &mut batch.phase {
+            BatchPhase::Enabling {
+                cmds,
+                left,
+                deadline_ns,
+            } => {
+                let mut progressed = false;
+                for _ in 0..64 {
+                    if *left == 0 {
+                        break;
                     }
-                } else {
-                    self.pass_on(ev);
-                }
-            } else {
-                if let Some(idle) = on_idle.as_deref_mut() {
-                    idle();
-                }
-                core::hint::spin_loop();
-            }
-        }
-
-        // Phase B + C (overlapped): Queue all `AddressDevice` commands onto the command ring
-        // in one doorbell, then run ONE unified event loop so each slot enters its 2 ms
-        // SetAddress recovery and EP0 GET_DESCRIPTOR(Device/Config) pipeline immediately as
-        // soon as its own AddressDevice completes — without waiting for slower sibling slots
-        // still queued on the xHCI command ring.
-        let mut addr_queued = 0u64;
-        for p in &mut probes {
-            if p.slot_id == 0 {
-                continue;
-            }
-            p.ep0_ring = self.prepare_address_device_contexts(
-                UsbRoute::root(p.port),
-                p.speed,
-                p.slot_id,
-                p.dev_ctx,
-                p.in_ctx,
-                p.ep0_phys,
-            );
-            let address = (TRB_TYPE_ADDRESS_DEVICE << 10) | ((p.slot_id as u32) << 24);
-            let cmd_trb = self.cmd_ring.push(p.in_ctx, 0, address);
-            addr_queued += 1;
-            p.stage = PortEp0Stage::WaitAddress {
-                cmd_trb,
-                deadline_ns: 0,
-            };
-        }
-        let addr_deadline =
-            cpu::now_nanos().saturating_add(PARALLEL_CMD_TIMEOUT_NS * addr_queued.max(1));
-        for p in &mut probes {
-            if let PortEp0Stage::WaitAddress { deadline_ns, .. } = &mut p.stage {
-                *deadline_ns = addr_deadline;
-            }
-        }
-        if addr_queued > 0 {
-            self.ring_doorbell(0, 0);
-        }
-
-        let mut addr_done_ns = t_addr;
-        while probes.iter().any(ParallelPortProbe::is_active_ep0) {
-            let now = cpu::now_nanos();
-            // Advance slots whose SetAddress recovery expired or whose in-flight op timed out.
-            for p in &mut probes {
-                match p.stage {
-                    PortEp0Stage::WaitAddress { deadline_ns, .. } if now >= deadline_ns => {
-                        p.stage = PortEp0Stage::Failed(ProbeOutcome::Retryable);
-                    }
-                    PortEp0Stage::WaitAddrRecovery { until_ns } if now >= until_ns => {
-                        self.start_ep0_op(p, Ep0Op::DevDesc18, now);
-                    }
-                    PortEp0Stage::Ep0 { xfer, .. } if now >= xfer.deadline_ns => {
-                        p.stage = PortEp0Stage::Failed(ProbeOutcome::Retryable);
-                    }
-                    PortEp0Stage::EvalCtx { deadline_ns, .. }
-                    | PortEp0Stage::ResetEp0 { deadline_ns, .. }
-                    | PortEp0Stage::SetDeqEp0 { deadline_ns, .. }
-                        if now >= deadline_ns =>
-                    {
-                        p.stage = PortEp0Stage::Failed(ProbeOutcome::Retryable);
-                    }
-                    _ => {}
-                }
-            }
-
-            let Some(ev) = self.pop_event() else {
-                if let Some(idle) = on_idle.as_deref_mut() {
-                    idle();
-                }
-                core::hint::spin_loop();
-                continue;
-            };
-            let ty = (ev.control >> 10) & 0x3F;
-            let now = cpu::now_nanos();
-            if ty == TRB_TYPE_TRANSFER_EVENT {
-                let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
-                let ev_dci = ((ev.control >> 16) & 0x1F) as u8;
-                if ev_dci == 1
-                    && let Some(p) = probes.iter_mut().find(|p| {
-                        p.slot_id == ev_slot && matches!(p.stage, PortEp0Stage::Ep0 { .. })
-                    })
-                {
-                    let cc = (ev.status >> 24) & 0xFF;
-                    let PortEp0Stage::Ep0 { op, mut xfer } = p.stage else {
-                        unreachable!()
+                    let Some(ev) = self.pop_event() else {
+                        break;
                     };
-                    if let Some((d_addr, d_len)) = xfer.data_trb
-                        && ev.param == d_addr
+                    let ty = (ev.control >> 10) & 0x3F;
+                    if ty == TRB_TYPE_CMD_COMPLETION
+                        && let Some(entry) = cmds
+                            .iter_mut()
+                            .find(|(_, trb, done)| !*done && *trb == ev.param)
                     {
-                        if cc == 1 || cc == 13 {
-                            let residual = (ev.status & 0x00FF_FFFF) as usize;
-                            xfer.data_got = d_len.saturating_sub(residual);
-                            p.stage = PortEp0Stage::Ep0 { op, xfer };
-                        } else {
-                            self.on_ep0_error(p, op, now);
+                        entry.2 = true;
+                        *left -= 1;
+                        progressed = true;
+                        let cc = (ev.status >> 24) & 0xFF;
+                        if cc == 1
+                            && let Some(p) = batch.probes[entry.0].as_mut()
+                        {
+                            p.slot_id = ((ev.control >> 24) & 0xFF) as u8;
                         }
-                        continue;
+                    } else if ty == TRB_TYPE_TRANSFER_EVENT {
+                        self.dispatch_transfer_event(ev);
+                    } else {
+                        self.pass_on(ev);
                     }
-                    if ev.param == xfer.status_trb {
-                        if cc == 1 || cc == 13 {
-                            self.on_ep0_completed(p, op, xfer.data_got, now);
-                        } else {
-                            self.on_ep0_error(p, op, now);
-                        }
-                        continue;
-                    }
-                    if ev.param == xfer.setup_trb && cc != 1 && cc != 13 {
-                        self.on_ep0_error(p, op, now);
-                        continue;
-                    }
-                    continue;
                 }
-                self.dispatch_transfer_event(ev);
-            } else if ty == TRB_TYPE_CMD_COMPLETION {
-                let mut handled = false;
-                for p in &mut probes {
+                let now = now_ns.max(cpu::now_nanos());
+                if *left == 0 || now >= *deadline_ns {
+                    // Phase B + C (overlapped): Queue all `AddressDevice` commands onto the
+                    // command ring in one doorbell so each slot enters its 2 ms SetAddress
+                    // recovery and EP0 GET_DESCRIPTOR(Device/Config) pipeline as soon as its
+                    // own AddressDevice completes.
+                    let mut addr_queued = 0u64;
+                    for p in batch.probes.iter_mut().flatten() {
+                        if p.slot_id == 0 {
+                            continue;
+                        }
+                        p.ep0_ring = self.prepare_address_device_contexts(
+                            UsbRoute::root(p.port),
+                            p.speed,
+                            p.slot_id,
+                            p.dev_ctx,
+                            p.in_ctx,
+                            p.ep0_phys,
+                        );
+                        let address = (TRB_TYPE_ADDRESS_DEVICE << 10) | ((p.slot_id as u32) << 24);
+                        let cmd_trb = self.cmd_ring.push(p.in_ctx, 0, address);
+                        addr_queued += 1;
+                        p.stage = PortEp0Stage::WaitAddress {
+                            cmd_trb,
+                            deadline_ns: 0,
+                        };
+                    }
+                    let addr_deadline =
+                        now.saturating_add(PARALLEL_CMD_TIMEOUT_NS * addr_queued.max(1));
+                    for p in batch.probes.iter_mut().flatten() {
+                        if let PortEp0Stage::WaitAddress { deadline_ns, .. } = &mut p.stage {
+                            *deadline_ns = addr_deadline;
+                        }
+                    }
+                    if addr_queued > 0 {
+                        self.ring_doorbell(0, 0);
+                    }
+                    if batch
+                        .probes
+                        .iter()
+                        .flatten()
+                        .any(ParallelPortProbe::is_active_ep0)
+                    {
+                        batch.phase = BatchPhase::ActiveEp0;
+                    } else {
+                        batch.ep0_done_ns = now;
+                        batch.phase = BatchPhase::Binding { next_idx: 0 };
+                    }
+                    return PortBatchOutcome::Progressed;
+                }
+                if progressed {
+                    PortBatchOutcome::Progressed
+                } else {
+                    PortBatchOutcome::Waiting {
+                        earliest_deadline_ns: Some(*deadline_ns),
+                    }
+                }
+            }
+            BatchPhase::ActiveEp0 => {
+                let mut progressed = false;
+                let now = now_ns.max(cpu::now_nanos());
+                for p in batch.probes.iter_mut().flatten() {
                     match p.stage {
-                        PortEp0Stage::WaitAddress { cmd_trb, .. } if ev.param == cmd_trb => {
-                            handled = true;
-                            addr_done_ns = addr_done_ns.max(now);
-                            p.timing.addr_ms = now.saturating_sub(t_addr) / 1_000_000;
-                            let cc = (ev.status >> 24) & 0xFF;
-                            if cc == 1 {
-                                p.stage = PortEp0Stage::WaitAddrRecovery {
-                                    until_ns: now.saturating_add(SET_ADDRESS_RECOVERY_NS),
-                                };
-                            } else {
-                                p.stage = PortEp0Stage::Failed(ProbeOutcome::Retryable);
-                            }
-                            break;
+                        PortEp0Stage::WaitAddress { deadline_ns, .. } if now >= deadline_ns => {
+                            p.stage = PortEp0Stage::Failed(ProbeOutcome::Retryable);
+                            progressed = true;
                         }
-                        PortEp0Stage::EvalCtx { cmd_trb, after, .. } if ev.param == cmd_trb => {
-                            handled = true;
-                            let next_op = match after {
-                                AfterEval::DevDescReread => Ep0Op::DevDescReread,
-                                AfterEval::CfgHdr9 => Ep0Op::CfgHdr9,
-                            };
-                            self.start_ep0_op(p, next_op, now);
-                            break;
+                        PortEp0Stage::WaitAddrRecovery { until_ns } if now >= until_ns => {
+                            self.start_ep0_op(p, Ep0Op::DevDesc18, now);
+                            progressed = true;
                         }
-                        PortEp0Stage::ResetEp0 { cmd_trb, after, .. } if ev.param == cmd_trb => {
-                            handled = true;
-                            let ep_ctrl = (1u32 << 16) | ((p.slot_id as u32) << 24);
-                            let deq = (p.ep0_ring.phys + (p.ep0_ring.enq as u64) * 16)
-                                | u64::from(p.ep0_ring.cycle);
-                            let deq_trb =
-                                self.cmd_ring
-                                    .push(deq, 0, (TRB_TYPE_SET_TR_DEQ << 10) | ep_ctrl);
-                            self.ring_doorbell(0, 0);
-                            p.stage = PortEp0Stage::SetDeqEp0 {
-                                cmd_trb: deq_trb,
-                                after,
-                                deadline_ns: now.saturating_add(PARALLEL_CMD_TIMEOUT_NS),
-                            };
-                            break;
+                        PortEp0Stage::Ep0 { xfer, .. } if now >= xfer.deadline_ns => {
+                            p.stage = PortEp0Stage::Failed(ProbeOutcome::Retryable);
+                            progressed = true;
                         }
-                        PortEp0Stage::SetDeqEp0 { cmd_trb, after, .. } if ev.param == cmd_trb => {
-                            handled = true;
-                            match after {
-                                AfterReset::FallbackDevDesc8 => {
-                                    self.start_ep0_op(p, Ep0Op::DevDesc8, now);
-                                }
-                                AfterReset::ProceedCfgHdr9 => {
-                                    self.start_ep0_op(p, Ep0Op::CfgHdr9, now);
-                                }
-                                AfterReset::Fail(outcome) => {
-                                    p.stage = PortEp0Stage::Failed(outcome);
-                                }
-                            }
-                            break;
+                        PortEp0Stage::EvalCtx { deadline_ns, .. }
+                        | PortEp0Stage::ResetEp0 { deadline_ns, .. }
+                        | PortEp0Stage::SetDeqEp0 { deadline_ns, .. }
+                            if now >= deadline_ns =>
+                        {
+                            p.stage = PortEp0Stage::Failed(ProbeOutcome::Retryable);
+                            progressed = true;
                         }
                         _ => {}
                     }
                 }
-                if !handled {
-                    self.pass_on(ev);
-                }
-            } else {
-                self.pass_on(ev);
-            }
-        }
 
-        // Phase D: Clean up failed slots and bind ready devices in ascending port order.
-        let t_bind = cpu::now_nanos();
-        let addr_wall_ms = addr_done_ns.saturating_sub(t_addr) / 1_000_000;
-        let ep0_wall_ms = t_bind.saturating_sub(t_addr) / 1_000_000;
-        let port_count = probes.len();
-        for mut p in probes {
-            let outcome = match p.stage {
-                PortEp0Stage::ReadyToBind => self.finalize_probed_device(
-                    UsbRoute::root(p.port),
-                    p.speed,
-                    p.dev_ctx,
-                    p.in_ctx,
-                    p.slot_id,
-                    p.ep0_ring,
-                    p.desc_buf,
-                    p.usb_info,
-                    p.serial_str_idx,
-                    p.raw_total_len,
-                    p.fetch_len,
-                    p.cfg_val,
-                    p.got_cfg_len,
-                    &mut p.timing,
-                ),
-                PortEp0Stage::Failed(outcome) => {
-                    if p.slot_id != 0 {
-                        self.disable_slot(p.slot_id);
+                for _ in 0..64 {
+                    let Some(ev) = self.pop_event() else {
+                        break;
+                    };
+                    let ty = (ev.control >> 10) & 0x3F;
+                    let ev_now = now.max(cpu::now_nanos());
+                    if ty == TRB_TYPE_TRANSFER_EVENT {
+                        let ev_slot = ((ev.control >> 24) & 0xFF) as u8;
+                        let ev_dci = ((ev.control >> 16) & 0x1F) as u8;
+                        if ev_dci == 1
+                            && let Some(p) = batch.probes.iter_mut().flatten().find(|p| {
+                                p.slot_id == ev_slot && matches!(p.stage, PortEp0Stage::Ep0 { .. })
+                            })
+                        {
+                            progressed = true;
+                            let cc = (ev.status >> 24) & 0xFF;
+                            let PortEp0Stage::Ep0 { op, mut xfer } = p.stage else {
+                                unreachable!()
+                            };
+                            if let Some((d_addr, d_len)) = xfer.data_trb
+                                && ev.param == d_addr
+                            {
+                                if cc == 1 || cc == 13 {
+                                    let residual = (ev.status & 0x00FF_FFFF) as usize;
+                                    xfer.data_got = d_len.saturating_sub(residual);
+                                    p.stage = PortEp0Stage::Ep0 { op, xfer };
+                                } else {
+                                    self.on_ep0_error(p, op, ev_now);
+                                }
+                                continue;
+                            }
+                            if ev.param == xfer.status_trb {
+                                if cc == 1 || cc == 13 {
+                                    self.on_ep0_completed(p, op, xfer.data_got, ev_now);
+                                } else {
+                                    self.on_ep0_error(p, op, ev_now);
+                                }
+                                continue;
+                            }
+                            if ev.param == xfer.setup_trb && cc != 1 && cc != 13 {
+                                self.on_ep0_error(p, op, ev_now);
+                                continue;
+                            }
+                            continue;
+                        }
+                        self.dispatch_transfer_event(ev);
+                    } else if ty == TRB_TYPE_CMD_COMPLETION {
+                        let mut handled = false;
+                        for p in batch.probes.iter_mut().flatten() {
+                            match p.stage {
+                                PortEp0Stage::WaitAddress { cmd_trb, .. }
+                                    if ev.param == cmd_trb =>
+                                {
+                                    handled = true;
+                                    progressed = true;
+                                    batch.addr_done_ns = batch.addr_done_ns.max(ev_now);
+                                    p.timing.addr_ms =
+                                        ev_now.saturating_sub(batch.t_addr_ns) / 1_000_000;
+                                    let cc = (ev.status >> 24) & 0xFF;
+                                    if cc == 1 {
+                                        p.stage = PortEp0Stage::WaitAddrRecovery {
+                                            until_ns: ev_now
+                                                .saturating_add(SET_ADDRESS_RECOVERY_NS),
+                                        };
+                                    } else {
+                                        p.stage = PortEp0Stage::Failed(ProbeOutcome::Retryable);
+                                    }
+                                    break;
+                                }
+                                PortEp0Stage::EvalCtx { cmd_trb, after, .. }
+                                    if ev.param == cmd_trb =>
+                                {
+                                    handled = true;
+                                    progressed = true;
+                                    let next_op = match after {
+                                        AfterEval::DevDescReread => Ep0Op::DevDescReread,
+                                        AfterEval::CfgHdr9 => Ep0Op::CfgHdr9,
+                                    };
+                                    self.start_ep0_op(p, next_op, ev_now);
+                                    break;
+                                }
+                                PortEp0Stage::ResetEp0 { cmd_trb, after, .. }
+                                    if ev.param == cmd_trb =>
+                                {
+                                    handled = true;
+                                    progressed = true;
+                                    let ep_ctrl = (1u32 << 16) | ((p.slot_id as u32) << 24);
+                                    let deq = (p.ep0_ring.phys + (p.ep0_ring.enq as u64) * 16)
+                                        | u64::from(p.ep0_ring.cycle);
+                                    let deq_trb = self.cmd_ring.push(
+                                        deq,
+                                        0,
+                                        (TRB_TYPE_SET_TR_DEQ << 10) | ep_ctrl,
+                                    );
+                                    self.ring_doorbell(0, 0);
+                                    p.stage = PortEp0Stage::SetDeqEp0 {
+                                        cmd_trb: deq_trb,
+                                        after,
+                                        deadline_ns: ev_now.saturating_add(PARALLEL_CMD_TIMEOUT_NS),
+                                    };
+                                    break;
+                                }
+                                PortEp0Stage::SetDeqEp0 { cmd_trb, after, .. }
+                                    if ev.param == cmd_trb =>
+                                {
+                                    handled = true;
+                                    progressed = true;
+                                    match after {
+                                        AfterReset::FallbackDevDesc8 => {
+                                            self.start_ep0_op(p, Ep0Op::DevDesc8, ev_now);
+                                        }
+                                        AfterReset::ProceedCfgHdr9 => {
+                                            self.start_ep0_op(p, Ep0Op::CfgHdr9, ev_now);
+                                        }
+                                        AfterReset::Fail(outcome) => {
+                                            p.stage = PortEp0Stage::Failed(outcome);
+                                        }
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !handled {
+                            self.pass_on(ev);
+                        }
+                    } else {
+                        self.pass_on(ev);
                     }
-                    outcome
                 }
-                _ => {
-                    if p.slot_id != 0 {
-                        self.disable_slot(p.slot_id);
+
+                if !batch
+                    .probes
+                    .iter()
+                    .flatten()
+                    .any(ParallelPortProbe::is_active_ep0)
+                {
+                    batch.ep0_done_ns = now.max(cpu::now_nanos());
+                    batch.phase = BatchPhase::Binding { next_idx: 0 };
+                    return PortBatchOutcome::Progressed;
+                }
+                if progressed {
+                    PortBatchOutcome::Progressed
+                } else {
+                    let earliest = batch
+                        .probes
+                        .iter()
+                        .flatten()
+                        .filter_map(ParallelPortProbe::next_deadline_ns)
+                        .min();
+                    PortBatchOutcome::Waiting {
+                        earliest_deadline_ns: earliest,
                     }
-                    ProbeOutcome::Retryable
                 }
-            };
-            if outcome == ProbeOutcome::NonHid {
-                self.port_probe_attempts[p.port as usize] = 255;
+            }
+            BatchPhase::Binding { next_idx } => {
+                if !allow_bind {
+                    return PortBatchOutcome::Waiting {
+                        earliest_deadline_ns: None,
+                    };
+                }
+                while *next_idx < batch.probes.len() {
+                    let idx = *next_idx;
+                    *next_idx += 1;
+                    let Some(mut p) = batch.probes[idx].take() else {
+                        continue;
+                    };
+                    let t_bind_one = cpu::now_nanos();
+                    let outcome = match p.stage {
+                        PortEp0Stage::ReadyToBind => self.finalize_probed_device(
+                            UsbRoute::root(p.port),
+                            p.speed,
+                            p.dev_ctx,
+                            p.in_ctx,
+                            p.slot_id,
+                            p.ep0_ring,
+                            p.desc_buf,
+                            p.usb_info,
+                            p.serial_str_idx,
+                            p.raw_total_len,
+                            p.fetch_len,
+                            p.cfg_val,
+                            p.got_cfg_len,
+                            &mut p.timing,
+                        ),
+                        PortEp0Stage::Failed(outcome) => {
+                            if p.slot_id != 0 {
+                                self.disable_slot(p.slot_id);
+                            }
+                            outcome
+                        }
+                        _ => {
+                            if p.slot_id != 0 {
+                                self.disable_slot(p.slot_id);
+                            }
+                            ProbeOutcome::Retryable
+                        }
+                    };
+                    batch.bind_work_ns = batch
+                        .bind_work_ns
+                        .saturating_add(cpu::now_nanos().saturating_sub(t_bind_one));
+                    if outcome == ProbeOutcome::NonHid {
+                        self.port_probe_attempts[p.port as usize] = 255;
+                    }
+                    if *next_idx >= batch.probes.len() {
+                        let now_end = cpu::now_nanos();
+                        let addr_wall_ms =
+                            batch.addr_done_ns.saturating_sub(batch.t_addr_ns) / 1_000_000;
+                        let ep0_wall_ms =
+                            batch.ep0_done_ns.saturating_sub(batch.t_addr_ns) / 1_000_000;
+                        let bind_wall_ms = batch.bind_work_ns / 1_000_000;
+                        let total_wall_ms = now_end.saturating_sub(batch.t_total_ns) / 1_000_000;
+                        kprintln!(
+                            "[xhci] {:02x}:{:02x}.{} parallel-probed {} port(s) in {}ms (addr_done={}ms addr+ep0={}ms bind={}ms)",
+                            self.pci_loc.0,
+                            self.pci_loc.1,
+                            self.pci_loc.2,
+                            batch.probes.len(),
+                            total_wall_ms,
+                            addr_wall_ms,
+                            ep0_wall_ms,
+                            bind_wall_ms
+                        );
+                        return PortBatchOutcome::Done;
+                    }
+                    return PortBatchOutcome::BoundOne;
+                }
+                PortBatchOutcome::Done
             }
         }
-        let now_end = cpu::now_nanos();
-        let bind_wall_ms = now_end.saturating_sub(t_bind) / 1_000_000;
-        let total_wall_ms = now_end.saturating_sub(t_total) / 1_000_000;
-        kprintln!(
-            "[xhci] {:02x}:{:02x}.{} parallel-probed {} port(s) in {}ms (addr_done={}ms addr+ep0={}ms bind={}ms)",
-            self.pci_loc.0,
-            self.pci_loc.1,
-            self.pci_loc.2,
-            port_count,
-            total_wall_ms,
-            addr_wall_ms,
-            ep0_wall_ms,
-            bind_wall_ms
-        );
     }
 }

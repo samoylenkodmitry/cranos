@@ -176,6 +176,33 @@ impl ControllerFailReason {
     }
 }
 
+/// Result of offering a batch of simultaneously settled root ports to [`XhciInitOps::start_port_batch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortBatchStart {
+    /// Implementation does not support batched/async probing; fall back to [`XhciInitOps::address_port`].
+    Declined,
+    /// Non-blocking batch accepted and queued; drive to completion via [`XhciInitOps::step_port_batch`].
+    InProgress,
+    /// Batch completed synchronously inside [`XhciInitOps::start_port_batch`].
+    Done,
+}
+
+/// Outcome of one non-blocking [`XhciInitOps::step_port_batch`] tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortBatchOutcome {
+    /// All ports in this batch have completed enumeration and binding.
+    Done,
+    /// Non-blocking command/transfer state advanced without performing a blocking device bind.
+    Progressed,
+    /// One device in this batch was finalized/bound; remaining ports still wait to bind.
+    BoundOne,
+    /// All active ports in this batch are waiting on hardware completions or recovery timers.
+    Waiting {
+        /// Earliest timer/timeout deadline across pending ports, if any.
+        earliest_deadline_ns: Option<u64>,
+    },
+}
+
 /// Hardware operations invoked by [`ParallelXhciInit`] for controller `idx`.
 pub trait XhciInitOps {
     /// Maps BAR0, validates capability offsets, allocates rings, and starts BIOS handoff.
@@ -201,6 +228,9 @@ pub trait XhciInitOps {
     /// Called when controller `idx` fails a startup timeout and should be dropped.
     fn on_controller_failed(&mut self, idx: usize, reason: ControllerFailReason);
     /// Non-blockingly drains pending events from controller `idx`'s event ring.
+    ///
+    /// Not invoked while an asynchronous batch started by [`start_port_batch`](Self::start_port_batch)
+    /// is in flight on controller `idx`, so the batch retains ownership of the event ring.
     fn drain_events(&mut self, idx: usize);
     /// Reads `PORTSC` for 1-based root port `port` on controller `idx`.
     fn read_portsc(&mut self, idx: usize, port: u8) -> u32;
@@ -208,12 +238,29 @@ pub trait XhciInitOps {
     fn write_portsc(&mut self, idx: usize, port: u8, val: u32);
     /// Addresses and probes an already-reset, settled root port on controller `idx`.
     fn address_port(&mut self, idx: usize, port: u8);
-    /// Addresses and probes a batch of simultaneously settled root ports on controller `idx`.
+    /// Starts addressing and probing one or more simultaneously settled root ports on
+    /// controller `idx`.
     ///
-    /// Returns `true` when the implementation handled the full batch, or `false` to fall back
-    /// to bounded single-port `address_port` probing.
-    fn address_ready_ports(&mut self, _idx: usize, _ports: &[u8]) -> bool {
-        false
+    /// Returning [`PortBatchStart::InProgress`] keeps all offered ports in flight across
+    /// subsequent ticks via [`step_port_batch`](Self::step_port_batch), allowing multiple
+    /// controllers and desktop input/rendering to run concurrently. Returning
+    /// [`PortBatchStart::Declined`] falls back to bounded single-port
+    /// [`address_port`](Self::address_port) probing.
+    fn start_port_batch(&mut self, _idx: usize, _ports: &[u8], _now_ns: u64) -> PortBatchStart {
+        PortBatchStart::Declined
+    }
+    /// Advances an in-flight asynchronous batch started by
+    /// [`start_port_batch`](Self::start_port_batch) on controller `idx`.
+    ///
+    /// When `allow_bind` is `true`, the batch may finalize at most one ready device after all
+    /// in-flight async commands/transfers on controller `idx` have completed.
+    fn step_port_batch(
+        &mut self,
+        _idx: usize,
+        _now_ns: u64,
+        _allow_bind: bool,
+    ) -> PortBatchOutcome {
+        PortBatchOutcome::Done
     }
     /// Called once all connected ports on controller `idx` have finished probing.
     fn on_controller_ready(&mut self, idx: usize, now_ns: u64);
@@ -224,6 +271,7 @@ enum PortStage {
     Resetting { deadline_ns: u64 },
     Settling { until_ns: u64 },
     Ready,
+    Addressing,
     Done,
 }
 
@@ -294,6 +342,13 @@ impl PortList {
             }
         }
         None
+    }
+
+    fn any_addressing(&self) -> bool {
+        self.inline[..usize::from(self.inline_len)]
+            .iter()
+            .any(|p| p.stage == PortStage::Addressing)
+            || self.extra.iter().any(|p| p.stage == PortStage::Addressing)
     }
 
     fn all_done(&self) -> bool {
@@ -409,12 +464,17 @@ impl ParallelXhciInit {
             }
         }
 
-        // 2. Advance port-level reset/settle stages across every ProbingPorts controller.
+        // 2. Advance port-level reset/settle stages and any in-flight async batches across
+        // every ProbingPorts controller in parallel.
+        let mut did_blocking_bind = false;
         for idx in 0..self.stages.len() {
             if !matches!(self.stages[idx], ControllerStage::ProbingPorts) {
                 continue;
             }
-            ops.drain_events(idx);
+            let has_active_batch = self.port_lists[idx].any_addressing();
+            if !has_active_batch {
+                ops.drain_events(idx);
+            }
             self.port_lists[idx].for_each_mut(|entry| {
                 match entry.stage {
                     PortStage::Resetting { deadline_ns } => {
@@ -456,15 +516,44 @@ impl ParallelXhciInit {
                                 Some(earliest_deadline.map_or(until_ns, |cur| cur.min(until_ns)));
                         }
                     }
-                    PortStage::Ready | PortStage::Done => {}
+                    PortStage::Ready | PortStage::Addressing | PortStage::Done => {}
                 }
             });
+            if has_active_batch {
+                match ops.step_port_batch(idx, now_ns, allow_address_port && !did_blocking_bind) {
+                    PortBatchOutcome::Done => {
+                        self.port_lists[idx].for_each_mut(|entry| {
+                            if entry.stage == PortStage::Addressing {
+                                entry.stage = PortStage::Done;
+                            }
+                        });
+                        progressed = true;
+                        did_blocking_bind = true;
+                    }
+                    PortBatchOutcome::BoundOne => {
+                        progressed = true;
+                        did_blocking_bind = true;
+                    }
+                    PortBatchOutcome::Progressed => {
+                        progressed = true;
+                    }
+                    PortBatchOutcome::Waiting {
+                        earliest_deadline_ns,
+                    } => {
+                        if let Some(t) = earliest_deadline_ns {
+                            earliest_deadline = Some(earliest_deadline.map_or(t, |cur| cur.min(t)));
+                        }
+                    }
+                }
+            }
         }
 
-        // 3. Address settled ready ports on at most ONE controller per tick (PCI order).
-        // When multiple root ports on the same controller are simultaneously ready, offer the
-        // full batch to `address_ready_ports` so controllers can overlap USB enumeration across
-        // slots; otherwise fall back to addressing one ready port per tick.
+        // 3. Start port addressing batches across every idle ProbingPorts controller (PCI order).
+        // Non-blocking batches (`PortBatchStart::InProgress`) launch across all controllers on
+        // the same tick so independent xHCI controllers enumerate concurrently while desktop
+        // input, rendering, Ethernet DHCP, Wi-Fi, and background services run between ticks.
+        // Synchronous batches (`PortBatchStart::Done`) and single-port fallbacks (`address_port`)
+        // remain capped at one blocking bind per tick.
         //
         // If a sibling port on the same controller is already in `Settling` (guaranteed <= 10 ms
         // `PORT_SETTLE_NS`), wait briefly so slightly staggered USB2 root ports coalesce into one
@@ -473,7 +562,9 @@ impl ParallelXhciInit {
         // stuck port address immediately).
         if allow_address_port {
             for idx in 0..self.stages.len() {
-                if !matches!(self.stages[idx], ControllerStage::ProbingPorts) {
+                if !matches!(self.stages[idx], ControllerStage::ProbingPorts)
+                    || self.port_lists[idx].any_addressing()
+                {
                     continue;
                 }
                 let mut live_ports = [0u8; INLINE_XHCI_PORTS];
@@ -504,45 +595,56 @@ impl ParallelXhciInit {
                     PortStage::Settling { .. } => {
                         settling_sibling = true;
                     }
-                    PortStage::Resetting { .. } | PortStage::Done => {}
+                    PortStage::Resetting { .. } | PortStage::Addressing | PortStage::Done => {}
                 });
                 let total_live = live_len + live_extra.len();
                 if total_live == 0 || settling_sibling {
                     continue;
                 }
-                let batched = if total_live >= 2 {
-                    if live_extra.is_empty() {
-                        ops.address_ready_ports(idx, &live_ports[..live_len])
-                    } else {
-                        let mut all = Vec::with_capacity(total_live);
-                        all.extend_from_slice(&live_ports[..live_len]);
-                        all.extend_from_slice(&live_extra);
-                        ops.address_ready_ports(idx, &all)
-                    }
+                let start = if live_extra.is_empty() {
+                    ops.start_port_batch(idx, &live_ports[..live_len], now_ns)
                 } else {
-                    false
+                    let mut all = Vec::with_capacity(total_live);
+                    all.extend_from_slice(&live_ports[..live_len]);
+                    all.extend_from_slice(&live_extra);
+                    ops.start_port_batch(idx, &all, now_ns)
                 };
-                if batched {
-                    self.port_lists[idx].for_each_mut(|entry| {
-                        if entry.stage == PortStage::Ready {
-                            entry.stage = PortStage::Done;
-                        }
-                    });
-                    progressed = true;
-                    break;
-                }
-                let first_port = live_ports[0];
-                let _ = self.port_lists[idx].find_map_mut(|entry| {
-                    if entry.stage == PortStage::Ready && entry.port == first_port {
-                        entry.stage = PortStage::Done;
-                        Some(())
-                    } else {
-                        None
+                match start {
+                    PortBatchStart::InProgress => {
+                        self.port_lists[idx].for_each_mut(|entry| {
+                            if entry.stage == PortStage::Ready {
+                                entry.stage = PortStage::Addressing;
+                            }
+                        });
+                        progressed = true;
                     }
-                });
-                ops.address_port(idx, first_port);
-                progressed = true;
-                break;
+                    PortBatchStart::Done => {
+                        self.port_lists[idx].for_each_mut(|entry| {
+                            if entry.stage == PortStage::Ready {
+                                entry.stage = PortStage::Done;
+                            }
+                        });
+                        progressed = true;
+                        break;
+                    }
+                    PortBatchStart::Declined => {
+                        if did_blocking_bind {
+                            continue;
+                        }
+                        let first_port = live_ports[0];
+                        let _ = self.port_lists[idx].find_map_mut(|entry| {
+                            if entry.stage == PortStage::Ready && entry.port == first_port {
+                                entry.stage = PortStage::Done;
+                                Some(())
+                            } else {
+                                None
+                            }
+                        });
+                        ops.address_port(idx, first_port);
+                        progressed = true;
+                        break;
+                    }
+                }
             }
         }
 

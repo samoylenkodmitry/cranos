@@ -219,26 +219,29 @@ fn three_controllers_and_multiple_ports_reset_in_parallel_with_bounded_addressin
     ]);
     let mut init = ParallelXhciInit::new(3);
 
-    // Tick 0 (t=0): all 3 controllers start and enter Settling(30ms) in one tick.
+    // Tick 0 (t=0): all 3 controllers start and enter Settling(CONTROLLER_SETTLE_NS) in one tick.
     assert_eq!(bus.step_init(&mut init, 0), StepOutcome::Progressed);
     for c in &bus.ctrls {
         assert!(c.configured && c.running_logged);
     }
 
-    // t=29ms: still settling; non-blocking step returns Waiting with 30ms deadline.
+    let c_settle = CONTROLLER_SETTLE_NS;
+    let p_settle = PORT_SETTLE_NS;
+
+    // 1ms before controller settle completes: non-blocking step returns Waiting.
     assert_eq!(
-        bus.step_init(&mut init, 29 * ms),
+        bus.step_init(&mut init, c_settle - ms),
         StepOutcome::Waiting {
-            earliest_deadline_ns: Some(CONTROLLER_SETTLE_NS),
+            earliest_deadline_ns: Some(c_settle),
         }
     );
     assert!(!init.is_controller_ready(1));
 
-    // t=30ms: ctrl 1 (empty) becomes Ready immediately; ctrl 0 & ctrl 2 start ALL connected
+    // At c_settle: ctrl 1 (empty) becomes Ready immediately; ctrl 0 & ctrl 2 start ALL connected
     // port resets in parallel and clear change bits on ctrl 0's already-enabled USB3 port 4.
-    assert_eq!(bus.step_init(&mut init, 30 * ms), StepOutcome::Progressed);
+    assert_eq!(bus.step_init(&mut init, c_settle), StepOutcome::Progressed);
     assert!(init.is_controller_ready(1));
-    assert_eq!(bus.ctrls[1].ready_at, Some(30 * ms));
+    assert_eq!(bus.ctrls[1].ready_at, Some(c_settle));
     assert_eq!(bus.ctrls[0].ports[0].reset_writes, 1);
     assert_eq!(bus.ctrls[0].ports[2].reset_writes, 1);
     assert_eq!(bus.ctrls[0].ports[4].reset_writes, 1);
@@ -246,43 +249,47 @@ fn three_controllers_and_multiple_ports_reset_in_parallel_with_bounded_addressin
     assert_eq!(bus.ctrls[2].ports[0].reset_writes, 1);
     assert_eq!(bus.ctrls[2].ports[1].reset_writes, 1);
 
-    // t=50ms: USB3 port 4 (already enabled at 30ms + 20ms settle) addresses at 50ms!
-    assert_eq!(bus.step_init(&mut init, 50 * ms), StepOutcome::Progressed);
-    assert_eq!(bus.addressed, vec![(50 * ms, 0, 4)]);
+    // At c_settle + p_settle: USB3 port 4 (already enabled + port settle) addresses!
+    let t_usb3 = c_settle + p_settle;
+    assert_eq!(bus.step_init(&mut init, t_usb3), StepOutcome::Progressed);
+    assert_eq!(bus.addressed, vec![(t_usb3, 0, 4)]);
 
-    // t=80ms: all 4 healthy USB2 ports finish 50ms PR simultaneously and enter 20ms settle.
-    assert_eq!(bus.step_init(&mut init, 80 * ms), StepOutcome::Progressed);
+    // At c_settle + 50ms: all 4 healthy USB2 ports finish 50ms PR simultaneously and enter settle.
+    let t_pr_done = c_settle + 50 * ms;
+    assert_eq!(bus.step_init(&mut init, t_pr_done), StepOutcome::Progressed);
     assert_eq!(bus.addressed.len(), 1);
 
-    // t=100ms: all 4 USB2 ports are Ready simultaneously, but bounded addressing handles AT MOST
-    // ONE port per tick so the desktop stays responsive between devices!
+    // At c_settle + 50ms + p_settle: all 4 USB2 ports are Ready simultaneously, but bounded
+    // addressing handles AT MOST ONE port per tick so the desktop stays responsive between devices!
+    let t_usb2 = t_pr_done + p_settle;
     for expected in [(0, 1), (0, 3), (0, 5), (2, 1)] {
-        assert_eq!(bus.step_init(&mut init, 100 * ms), StepOutcome::Progressed);
+        assert_eq!(bus.step_init(&mut init, t_usb2), StepOutcome::Progressed);
         assert_eq!(
             bus.addressed.last(),
-            Some(&(100 * ms, expected.0, expected.1))
+            Some(&(t_usb2, expected.0, expected.1))
         );
     }
     assert_eq!(bus.max_addressed_per_tick, 1);
-    // ctrl 0 finished at 100ms (single 30+50+20ms window for 3 USB2 + 1 USB3 ports!),
+    // ctrl 0 finished in a single settle+50ms+port_settle window for 3 USB2 + 1 USB3 ports,
     // while ctrl 2 still waits only on its hung port 2!
     assert!(init.is_controller_ready(0));
-    assert_eq!(bus.ctrls[0].ready_at, Some(100 * ms));
+    assert_eq!(bus.ctrls[0].ready_at, Some(t_usb2));
     assert!(!init.is_controller_ready(2));
 
-    // t=329ms: hung port on ctrl 2 still waiting up to 30ms + 300ms = 330ms.
+    // 1ms before hung port reset timeout expires.
+    let t_hung = c_settle + PORT_RESET_TIMEOUT_NS;
     assert_eq!(
-        bus.step_init(&mut init, 329 * ms),
+        bus.step_init(&mut init, t_hung - ms),
         StepOutcome::Waiting {
-            earliest_deadline_ns: Some(30 * ms + PORT_RESET_TIMEOUT_NS),
+            earliest_deadline_ns: Some(t_hung),
         }
     );
 
-    // t=330ms: hung port times out cleanly and entire init completes!
-    assert_eq!(bus.step_init(&mut init, 330 * ms), StepOutcome::Done);
+    // At t_hung: hung port times out cleanly and entire init completes!
+    assert_eq!(bus.step_init(&mut init, t_hung), StepOutcome::Done);
     assert!(init.is_done());
     assert!(init.is_controller_ready(2));
-    assert_eq!(bus.ctrls[2].ready_at, Some(330 * ms));
+    assert_eq!(bus.ctrls[2].ready_at, Some(t_hung));
     assert_eq!(bus.addressed.len(), 5);
     assert!(bus.ctrls[0].drained_events > 0);
 }
@@ -418,11 +425,14 @@ fn keyboard_plugged_in_during_controller_settle_is_detected_and_addressed() {
     ])]);
     let mut init = ParallelXhciInit::new(1);
 
+    let c_settle = CONTROLLER_SETTLE_NS;
+    let p_settle = PORT_SETTLE_NS;
+
     assert_eq!(bus.step_init(&mut init, 0), StepOutcome::Progressed);
     assert_eq!(
-        bus.step_init(&mut init, 15 * ms),
+        bus.step_init(&mut init, c_settle / 2),
         StepOutcome::Waiting {
-            earliest_deadline_ns: Some(CONTROLLER_SETTLE_NS),
+            earliest_deadline_ns: Some(c_settle),
         }
     );
 
@@ -433,15 +443,17 @@ fn keyboard_plugged_in_during_controller_settle_is_detected_and_addressed() {
         ..MockPort::default()
     };
 
-    // At 30ms settle completes, scans PORTSC, and begins resetting port 1.
-    assert_eq!(bus.step_init(&mut init, 30 * ms), StepOutcome::Progressed);
+    // At c_settle settle completes, scans PORTSC, and begins resetting port 1.
+    assert_eq!(bus.step_init(&mut init, c_settle), StepOutcome::Progressed);
     assert!(!init.is_controller_ready(0));
     assert_eq!(bus.ctrls[0].ports[0].reset_writes, 1);
 
-    // At 80ms reset completes and enters 20ms recovery settle; at 100ms keyboard is addressed.
-    assert_eq!(bus.step_init(&mut init, 80 * ms), StepOutcome::Progressed);
-    assert_eq!(bus.step_init(&mut init, 100 * ms), StepOutcome::Done);
-    assert_eq!(bus.addressed, vec![(100 * ms, 0, 1)]);
+    // At c_settle + 50ms reset completes and enters port recovery settle; at +p_settle addressed.
+    let t_pr_done = c_settle + 50 * ms;
+    let t_done = t_pr_done + p_settle;
+    assert_eq!(bus.step_init(&mut init, t_pr_done), StepOutcome::Progressed);
+    assert_eq!(bus.step_init(&mut init, t_done), StepOutcome::Done);
+    assert_eq!(bus.addressed, vec![(t_done, 0, 1)]);
     assert!(init.is_controller_ready(0));
 }
 
@@ -541,6 +553,6 @@ fn zero_controllers_and_portsc_masks() {
     assert_eq!(clr & PORTSC_CHANGE_BITS, (1 << 17) | (1 << 18) | PORTSC_PRC);
     assert_eq!(clr & PORTSC_PR, 0);
 
-    // Ensure PORT_SETTLE_NS constant matches 20 ms recovery time.
-    assert_eq!(PORT_SETTLE_NS, 20_000_000);
+    // Ensure PORT_SETTLE_NS constant matches USB 2.0 TRSTRCY 10 ms recovery time.
+    assert_eq!(PORT_SETTLE_NS, 10_000_000);
 }

@@ -304,6 +304,7 @@ impl XhciInitOps for KernelXhciInitOps<'_> {
             });
         }
         let ir0 = ctrl.rt_base + 0x20;
+        ctrl.wr32(ir0 + 0x04, 0); // IMOD = 0 (zero event moderation delay in polling mode)
         ctrl.wr32(ir0 + 0x08, 1); // ERSTSZ = 1
         ctrl.wr64(ir0 + 0x18, slot.evt_ring_phys); // ERDP
         ctrl.wr64(ir0 + 0x10, slot.erst_phys); // ERSTBA
@@ -375,16 +376,21 @@ impl XhciInitOps for KernelXhciInitOps<'_> {
     fn address_port(&mut self, idx: usize, port: u8) {
         if let Some(ctrl) = self.slots[idx].ctrl.as_mut() {
             let t0 = cpu::now_nanos();
-            let outcome = ctrl.probe_enabled_port(port);
+            let (outcome, timing) = ctrl.probe_enabled_port_timed(port);
             let elapsed_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
             if elapsed_ms >= 20 {
                 kprintln!(
-                    "[xhci] {:02x}:{:02x}.{} port {} probe took {}ms",
+                    "[xhci] {:02x}:{:02x}.{} port {} probe took {}ms (addr={}ms dev={}ms cfg={}ms setcfg={}ms bind={}ms)",
                     ctrl.pci_loc.0,
                     ctrl.pci_loc.1,
                     ctrl.pci_loc.2,
                     port,
-                    elapsed_ms
+                    elapsed_ms,
+                    timing.addr_ms,
+                    timing.dev_ms,
+                    timing.cfg_ms,
+                    timing.setcfg_ms,
+                    timing.bind_ms
                 );
             }
             if outcome == ProbeOutcome::NonHid {

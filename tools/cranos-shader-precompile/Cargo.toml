@@ -10,10 +10,10 @@ description = "CranOS offline NVIDIA NAK shader precompiler wired to cranpose-sh
 
 [dependencies]
 cranos-runtime = { path = "../../crates/cranos-runtime" }
-cranpose-shader-precompile = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "9d702a30da75e75790ae854991ca70a2aebe3a95" }
-cranpose-ui-graphics = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "9d702a30da75e75790ae854991ca70a2aebe3a95" }
-naga = { package = "cranpose-naga", git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "9d702a30da75e75790ae854991ca70a2aebe3a95", features = ["wgsl-in", "spv-out"] }
+cranpose-shader-precompile = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "55349cde6a9afa646729dbdd12e84a7ba4c3b121" }
+cranpose-ui-graphics = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "55349cde6a9afa646729dbdd12e84a7ba4c3b121" }
+naga = { package = "cranpose-naga", git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "55349cde6a9afa646729dbdd12e84a7ba4c3b121", features = ["wgsl-in", "spv-out"] }
 serde_json = "1.0.149"
 
 [patch.crates-io]
-cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "9d702a30da75e75790ae854991ca70a2aebe3a95" }
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "55349cde6a9afa646729dbdd12e84a7ba4c3b121" }

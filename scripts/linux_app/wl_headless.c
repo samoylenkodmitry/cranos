@@ -58,8 +58,10 @@
 #define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
 
 #define HC_CLOCK 0xc4a00005ULL
+#define CLOCK_ASKS_LOOK 2
 #define CLOCK_ASKS_SCALE 3
 #define SCALE_ONE 120
+#include "wine_registry_sync.h"
 #define MAX_CANVAS_W 1920
 #define MAX_CANVAS_H 1080
 /* The desktop accepts a picture of this size for one window (`MAX_SURFACE_W` in cranos-runtime). */
@@ -2240,20 +2242,49 @@ static void send_screen_size(struct server_state *srv) {
         send_output(srv, out->res);
 }
 
+static void sync_wine_prefix(const struct server_state *srv) {
+    const char *prefix = getenv("WINEPREFIX");
+    if (!prefix || !prefix[0])
+        return;
+    unsigned look = WINE_SYNC_LOOK_UNKNOWN;
+    if (srv->hypercall) {
+        uint64_t ans = cranos_vmmcall(HC_CLOCK, 0, CLOCK_ASKS_LOOK, 0);
+        if (ans == WINE_SYNC_LOOK_DARK || ans == WINE_SYNC_LOOK_LIGHT)
+            look = (unsigned)ans;
+    }
+    if (look == WINE_SYNC_LOOK_UNKNOWN) {
+        const char *path = getenv("CRANOS_TEST_LOOK");
+        int fd = open((path && path[0]) ? path : "/tools/look", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char ch = '\0';
+            if (read(fd, &ch, 1) == 1)
+                look = (ch == '1') ? WINE_SYNC_LOOK_DARK
+                                   : (ch == '2') ? WINE_SYNC_LOOK_LIGHT : WINE_SYNC_LOOK_UNKNOWN;
+            close(fd);
+        }
+    }
+    unsigned scale = (srv->scale >= SCALE_ONE && srv->scale <= 4 * SCALE_ONE)
+                         ? (unsigned)srv->scale
+                         : WINE_SYNC_SCALE_UNKNOWN;
+    (void)wine_registry_sync_prefix(prefix, look, scale);
+}
+
 /* Asks the desktop for its scale. A program from saved memory can come back on another screen. An older
  * desktop answers with the time. */
-static void follow_scale(struct server_state *srv) {
+static int follow_scale(struct server_state *srv) {
     uint64_t answer = srv->hypercall ? cranos_vmmcall(HC_CLOCK, 0, CLOCK_ASKS_SCALE, 0) : SCALE_ONE;
     int32_t scale = answer >= SCALE_ONE && answer <= 4 * SCALE_ONE ? (int32_t)answer : SCALE_ONE;
     if (scale == srv->scale)
-        return;
+        return 0;
     srv->scale = scale;
+    sync_wine_prefix(srv);
     struct surface_state *s;
     wl_list_for_each(s, &srv->surfaces, all_link) {
         if (s->fractional)
             wp_fractional_scale_v1_send_preferred_scale(s->fractional, (uint32_t)scale);
     }
     send_screen_size(srv);
+    return 1;
 }
 
 static void handle_resize_event(struct server_state *srv, int32_t new_w, int32_t new_h) {
@@ -5917,9 +5948,12 @@ static void present_cached_canvas(struct server_state *srv) {
 
 static int on_instant_present(int sig, void *data) {
     (void)sig;
+    struct server_state *srv = data;
     // The desktop may have other layouts than at the time of the snapshot.
-    offer_layouts(data, SURFACE_META_WOKE);
-    present_cached_canvas((struct server_state *)data);
+    offer_layouts(srv, SURFACE_META_WOKE);
+    present_cached_canvas(srv);
+    if (!follow_scale(srv))
+        sync_wine_prefix(srv);
     return 0;
 }
 
@@ -6338,7 +6372,8 @@ int main(int argc, char **argv) {
     wl_display_add_shm_format(srv.display, WL_SHM_FORMAT_ARGB8888);
 
     srv.scale = SCALE_ONE;
-    follow_scale(&srv);
+    if (!follow_scale(&srv))
+        sync_wine_prefix(&srv);
     wl_global_create(srv.display, &wl_compositor_interface, 4, &srv, bind_compositor);
     wl_global_create(srv.display, &wl_subcompositor_interface, 1, &srv, bind_subcompositor);
     wl_global_create(srv.display, &wl_output_interface, 3, &srv, bind_output);

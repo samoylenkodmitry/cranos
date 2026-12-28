@@ -515,6 +515,7 @@ static void test_live_x11_lifecycle(const char *tmp_dir) {
 
     atomic_store(&g_stop_bridge, 1);
     assert(pthread_join(th, NULL) == 0);
+    assert(unsetenv("WINEPREFIX") == 0);
     XCloseDisplay(obs);
     puts("PASS live X11 XSETTINGS + HiDPI scale + RESOURCE_MANAGER + idempotency + SelectionClear");
 }
@@ -527,6 +528,8 @@ static void test_snapshot_restore_and_user_overrides(const char *tmp_dir) {
     char ini_path[PATH_MAX + 64];
     char dconf_dir[PATH_MAX + 32];
     char dconf_path[PATH_MAX + 64];
+    char wine_pfx[PATH_MAX + 32];
+    char wine_user_reg[PATH_MAX + 64];
     snprintf(home_dir, sizeof(home_dir), "%s/home2", tmp_dir);
     snprintf(xres_path, sizeof(xres_path), "%s/.Xresources", home_dir);
     snprintf(cfg_home, sizeof(cfg_home), "%s/cfg2", tmp_dir);
@@ -534,10 +537,16 @@ static void test_snapshot_restore_and_user_overrides(const char *tmp_dir) {
     snprintf(ini_path, sizeof(ini_path), "%s/settings.ini", gtk3_dir);
     snprintf(dconf_dir, sizeof(dconf_dir), "%s/dconf", cfg_home);
     snprintf(dconf_path, sizeof(dconf_path), "%s/user", dconf_dir);
+    snprintf(wine_pfx, sizeof(wine_pfx), "%s/wine_pfx", tmp_dir);
+    snprintf(wine_user_reg, sizeof(wine_user_reg), "%s/user.reg", wine_pfx);
     assert(mkdir(home_dir, 0755) == 0);
     assert(mkdir(cfg_home, 0755) == 0);
     assert(mkdir(gtk3_dir, 0755) == 0);
     assert(mkdir(dconf_dir, 0755) == 0);
+    assert(mkdir(wine_pfx, 0755) == 0);
+    const char *seed_reg =
+        "WINE REGISTRY Version 2\n\n[Control Panel\\\\Desktop] 1735123456\n\"FontSmoothing\"=\"2\"\n";
+    write_file_bytes(wine_user_reg, seed_reg, strlen(seed_reg));
 
     /* Part A: Snapshot restore via HC_CLOCK(0, 2) + HC_CLOCK(0, 3) + SIGHUP wake (1080p Dark -> 4K Light). */
     assert(unsetenv("CRANOS_TEST_LOOK") == 0);
@@ -545,6 +554,7 @@ static void test_snapshot_restore_and_user_overrides(const char *tmp_dir) {
     assert(unsetenv("CRANOS_X11_READY") == 0);
     assert(setenv("XDG_CONFIG_HOME", cfg_home, 1) == 0);
     assert(setenv("HOME", home_dir, 1) == 0);
+    assert(setenv("WINEPREFIX", wine_pfx, 1) == 0);
     atomic_store(&g_host_look, X11_XSETTINGS_LOOK_DARK);
     atomic_store(&g_host_scale, 120U); /* 1.0x (1080p) */
     atomic_store(&g_stop_bridge, 0);
@@ -572,6 +582,19 @@ static void test_snapshot_restore_and_user_overrides(const char *tmp_dir) {
     read_xsettings_prop(obs, owner, &st);
     assert(st.serial == 1U && st.prefer_dark == 1 && strcmp(st.theme, "Adwaita-dark") == 0);
     assert(st.has_xft_dpi && st.xft_dpi == 98304 && st.unscaled_dpi == 98304 && st.window_scale == 1);
+    {
+        char *reg = NULL;
+        size_t rlen = 0;
+        assert(wine_sync_read_file(wine_user_reg, &reg, &rlen, NULL));
+        char *z = malloc(rlen + 1U);
+        assert(z != NULL);
+        memcpy(z, reg, rlen);
+        z[rlen] = '\0';
+        assert(strstr(z, "\"AppsUseLightTheme\"=dword:00000000") != NULL);
+        assert(strstr(z, "\"LogPixels\"=dword:00000060") != NULL);
+        free(z);
+        free(reg);
+    }
 
     XSelectInput(obs, owner, PropertyChangeMask);
     XSync(obs, False);
@@ -587,6 +610,19 @@ static void test_snapshot_restore_and_user_overrides(const char *tmp_dir) {
     char rm[256];
     read_resource_manager(obs, root, rm, sizeof(rm));
     assert(strcmp(rm, "Xft.dpi: 168\n") == 0);
+    {
+        char *reg = NULL;
+        size_t rlen = 0;
+        assert(wine_sync_read_file(wine_user_reg, &reg, &rlen, NULL));
+        char *z = malloc(rlen + 1U);
+        assert(z != NULL);
+        memcpy(z, reg, rlen);
+        z[rlen] = '\0';
+        assert(strstr(z, "\"AppsUseLightTheme\"=dword:00000001") != NULL);
+        assert(strstr(z, "\"LogPixels\"=dword:000000a8") != NULL);
+        free(z);
+        free(reg);
+    }
 
     /* Part B: Explicit user overrides (`settings.ini` gtk-theme-name + gtk-xft-dpi, `.Xresources`, `dconf/user`). */
     const char *ini = "[Settings]\ngtk-theme-name=Adwaita\ngtk-xft-dpi=147456\n";
@@ -623,6 +659,7 @@ static void test_snapshot_restore_and_user_overrides(const char *tmp_dir) {
 
     atomic_store(&g_stop_bridge, 1);
     assert(pthread_join(th, NULL) == 0);
+    assert(unsetenv("WINEPREFIX") == 0);
     XCloseDisplay(obs);
     puts("PASS snapshot-restore HiDPI/theme wake and $HOME settings.ini / .Xresources / dconf overrides");
 }

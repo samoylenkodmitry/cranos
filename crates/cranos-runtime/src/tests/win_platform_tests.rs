@@ -70,3 +70,39 @@ fn hpet_pm_cmos_fwcfg_and_hyperv_respond_to_ovmf_and_windows_probes() {
         500
     );
 }
+
+#[test]
+fn hpet_poll_irqs_fires_at_exact_comparator_boundary_and_restored_fwcfg_applies_snapshot() {
+    let mut hpet = VirtualHpet::new(1_000_000);
+    hpet.write64(0x010, 0x3, 1_000_000); // enable + legacy replacement route
+    // Unarmed timers return no IRQs.
+    assert_eq!(hpet.poll_irqs(1_500_000), [None, None, None]);
+    // Arm timer 0 as one-shot with IRQ enabled (bit 2) at counter = 500 (50_000 ns after base).
+    hpet.write64(0x100, 1 << 2, 1_000_000);
+    hpet.write64(0x108, 500, 1_000_000);
+    // 1 ns before due must not fire.
+    assert_eq!(hpet.poll_irqs(1_049_999), [None, None, None]);
+    // At exact due timestamp, timer 0 fires legacy GSI 2 and disarms.
+    assert_eq!(hpet.poll_irqs(1_050_000), [Some(2), None, None]);
+    assert_eq!(hpet.poll_irqs(1_100_000), [None, None, None]);
+
+    let ram = GuestRamLayout::new(4096 << 20);
+    let cfg = GuestAcpiConfig::new(2, ram);
+    let mut full = FwCfg::new(&cfg);
+    full.write_selector(FW_CFG_SIGNATURE);
+    let _ = full.read_data_byte();
+    let snap = full.encode_snapshot();
+
+    let mut restored = FwCfg::new_restored(2);
+    restored.apply_snapshot(&snap).unwrap();
+    assert_eq!(restored.encode_snapshot(), snap);
+    // Signature selector still works on restored FwCfg from byte offset 1 ("EMU").
+    assert_eq!(
+        [
+            restored.read_data_byte(),
+            restored.read_data_byte(),
+            restored.read_data_byte(),
+        ],
+        *b"EMU"
+    );
+}

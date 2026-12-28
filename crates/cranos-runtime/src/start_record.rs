@@ -70,6 +70,8 @@ pub enum Stop {
     Io,
     Msr,
     X2apicMsr,
+    HvApicMsr,
+    SpecCtrlMsr,
     Cpuid,
     Vmmcall,
     /// The guest used a register of a device.
@@ -81,13 +83,15 @@ pub enum Stop {
     Other,
 }
 
-const STOPS: [(Stop, &str); 12] = [
+const STOPS: [(Stop, &str); 14] = [
     (Stop::Intr, "intr"),
     (Stop::Vintr, "vintr"),
     (Stop::Hlt, "hlt"),
     (Stop::Io, "io"),
     (Stop::Msr, "msr"),
     (Stop::X2apicMsr, "x2apic_msr"),
+    (Stop::HvApicMsr, "hv_apic_msr"),
+    (Stop::SpecCtrlMsr, "spec_ctrl_msr"),
     (Stop::Cpuid, "cpuid"),
     (Stop::Vmmcall, "vmmcall"),
     (Stop::Device, "device"),
@@ -109,6 +113,8 @@ impl Stop {
             0x78 => Self::Hlt,
             0x7B => Self::Io,
             0x7C if (0x800..0x900).contains(&msr) => Self::X2apicMsr,
+            0x7C if (0x4000_0070..=0x4000_0072).contains(&msr) => Self::HvApicMsr,
+            0x7C if matches!(msr, 0x48 | 0x49) => Self::SpecCtrlMsr,
             0x7C => Self::Msr,
             0x81 => Self::Vmmcall,
             0x400 if DEVICES.contains(&address) => Self::Device,

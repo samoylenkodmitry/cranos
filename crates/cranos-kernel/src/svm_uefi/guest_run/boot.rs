@@ -156,9 +156,14 @@ impl Guest<'_> {
         // The building of the devices takes a while, so it does not lie between two readings.
         let start = cpu::moment();
         let boot_start_ns = start.ns;
-        let mut fw_cfg_init = FwCfg::new(&self.acpi_cfg);
-        // Tell OVMF to reserve a 64-bit PCI MMIO window without colliding with our RAM.
-        fw_cfg_init.add_file("opt/ovmf/X-PciMmio64Mb", b"2048\0".to_vec());
+        let fw_cfg_init = if copy.is_some() {
+            FwCfg::new_restored(all.count() as u8)
+        } else {
+            let mut fc = FwCfg::new(&self.acpi_cfg);
+            // Tell OVMF to reserve a 64-bit PCI MMIO window without colliding with our RAM.
+            fc.add_file("opt/ovmf/X-PciMmio64Mb", b"2048\0".to_vec());
+            fc
+        };
         // SAFETY: this processor holds the lock of the guest, and no processor is inside of it.
         unsafe { all.power_on() };
         let mut apics = Apics::new(all.count(), self.tsc_hz);

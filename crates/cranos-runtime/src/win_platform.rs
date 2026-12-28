@@ -202,6 +202,21 @@ impl VirtualHpet {
         if (self.config & 1) == 0 {
             return fired;
         }
+        let mut min_match = u64::MAX;
+        for i in 0..3 {
+            if self.timer_armed[i] && self.timer_next_match[i] < min_match {
+                min_match = self.timer_next_match[i];
+            }
+        }
+        if min_match == u64::MAX {
+            return fired;
+        }
+        if let Some(delta_ticks) = min_match.checked_sub(self.frozen_counter)
+            && let Some(delta_ns) = delta_ticks.checked_mul(100)
+            && now_ns.saturating_sub(self.base_ns) < delta_ns
+        {
+            return fired;
+        }
         let now_cnt = self.main_counter(now_ns);
         let legacy_rt = (self.config & 2) != 0;
         for i in 0..3 {
@@ -575,6 +590,25 @@ impl FwCfg {
         fc.push_file_raw("etc/table-loader", bundle.table_loader);
         fc.rebuild_dir();
         fc
+    }
+
+    /// Lightweight `fw_cfg` state for guests restored past UEFI Boot Services, avoiding
+    /// upfront ACPI/E820 table generation until a warm reset boots firmware again.
+    pub const fn new_restored(vcpu_count: u8) -> Self {
+        let count = if vcpu_count == 0 {
+            1
+        } else {
+            vcpu_count as u16
+        };
+        Self {
+            selector: 0,
+            offset: 0,
+            vcpu_count: count,
+            files: Vec::new(),
+            file_dir_blob: Vec::new(),
+            dma_addr_hi: 0,
+            dma_scratch: Vec::new(),
+        }
     }
 
     fn push_file_raw(&mut self, name: &str, data: Vec<u8>) {

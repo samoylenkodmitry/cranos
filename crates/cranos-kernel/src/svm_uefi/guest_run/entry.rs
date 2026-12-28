@@ -267,10 +267,10 @@ impl Guest<'_> {
                 wrmsr(MSR_VM_HSAVE_PA, core.hsave_pa);
             }
             // A piece of memory moved from the copy to this container. The old place must not stay in use.
+            let mut need_tlb_flush = false;
             if b.npt.cow_fault_count() != p.flushed_moves {
                 p.flushed_moves = b.npt.cow_fault_count();
-                wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
-                p.vmcb_clean &= !VMCB_CLEAN_NP;
+                need_tlb_flush = true;
             }
             if exits == 0 {
                 UEFI_STATUS.lock().start_us =
@@ -280,7 +280,10 @@ impl Guest<'_> {
             b.halted &= !(1 << me);
             // Another processor waits from here to the end of the run, so nothing between them takes the lock.
             if all.enters(p, core) {
-                wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                need_tlb_flush = true;
+            }
+            if need_tlb_flush {
+                wr_u8(vmcb, VMCB_TLB_CONTROL, self.flush_tlb_ctrl);
                 p.vmcb_clean &= !VMCB_CLEAN_NP;
             }
             wr_u32(

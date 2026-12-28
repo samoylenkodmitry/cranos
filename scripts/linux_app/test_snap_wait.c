@@ -33,7 +33,7 @@ static struct {
     /* What CranOS answers to a guest that wants to leave its card, and how long the card works. */
     uint64_t card_answer;
     int asked_for_card, busy_turns, tries, moved;
-    volatile sig_atomic_t detached, attached, shown;
+    volatile sig_atomic_t detached, attached, shown, bridge_shown;
 } *g_seen;
 
 /* The program writes here how often it has worked. */
@@ -135,6 +135,12 @@ static void on_display(int number) {
     if (fd >= 0) close(fd);
 }
 
+/* The X11 bridge stops with the programs. It sees a signal only after it goes on. */
+static void on_bridge(int number) {
+    (void)number;
+    g_seen->bridge_shown = 1;
+}
+
 static int has_text(const char *path) {
     struct stat info;
     return !stat(path, &info) && info.st_size > 0;
@@ -165,6 +171,16 @@ static void run_with(int holds_card, int drops_card, uint64_t order, uint64_t an
     char number[16];
     snprintf(number, sizeof(number), "%d\n", (int)display);
     put("/tmp/cranos-wl.pid", number);
+    pid_t bridge = fork();
+    if (bridge == 0) {
+        signal(SIGHUP, on_bridge);
+        raise(SIGSTOP);
+        for (;;) pause();
+    }
+    int stopped = 0;
+    assert(waitpid(bridge, &stopped, WUNTRACED) == bridge && WIFSTOPPED(stopped));
+    snprintf(number, sizeof(number), "%d\n", (int)bridge);
+    put("/tmp/cranos-x11.pid", number);
     pid_t driver = fork();
     if (driver == 0) {
         while (!drops_card || !has_text(files[3])) usleep(200);
@@ -258,12 +274,12 @@ static int tests(void) {
     for (int turns = 0; turns <= 7; turns += 7) {
         run_with(1, 1, 2, NEW_DESKTOP, SNAP_KEEPS_CARD, turns);
         check_card_stayed();
-        assert(g_seen->copied && g_seen->shown && g_seen->tries == turns + 1);
+        assert(g_seen->copied && g_seen->shown && g_seen->bridge_shown && g_seen->tries == turns + 1);
     }
     /* The card never comes to an end. The program goes on, and the desktop asks it to close. */
     run_with(1, 1, 2, NEW_DESKTOP, SNAP_KEEPS_CARD, 1 << 30);
     check_card_stayed();
-    assert(!g_seen->copied && !g_seen->shown && g_seen->reason == SNAP_CANNOT_GRAPHICS);
+    assert(!g_seen->copied && !g_seen->shown && !g_seen->bridge_shown && g_seen->reason == SNAP_CANNOT_GRAPHICS);
     /* A disk does not take the last writes. The program keeps them and goes on. */
     put("/tmp/meminfo", "MemTotal: 1024 kB\nDirty: 0 kB\nWriteback: 4 kB\nWritebackTmp: 0 kB\n");
     assert(unsent_kib() == 4);

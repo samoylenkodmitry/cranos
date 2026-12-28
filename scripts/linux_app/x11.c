@@ -9,6 +9,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,6 +61,29 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     return op;
 }
 #endif
+
+/* The last picture of the display. After a click the bridge goes on before the X server and the programs, so it
+ * shows this picture at once. The signal can come at any moment, also in a request to the X server. */
+static struct { uint64_t op, pixels, dims, stride; } g_kept;
+static volatile sig_atomic_t g_has_kept = 0;
+
+static void keep_picture(uint64_t op, const uint32_t *pixels, unsigned w, unsigned h) {
+    g_has_kept = 0;
+    atomic_signal_fence(memory_order_seq_cst);
+    g_kept.op = op;
+    g_kept.pixels = (uintptr_t)pixels;
+    g_kept.dims = (uint64_t)w << 32 | h;
+    g_kept.stride = (uint64_t)w * 4;
+    atomic_signal_fence(memory_order_seq_cst);
+    g_has_kept = pixels != NULL;
+}
+
+__attribute__((unused)) static void on_x11_sighup(int sig) {
+    (void)sig;
+    if (g_has_kept)
+        (void)call(g_kept.op, (uintptr_t)g_kept.pixels, g_kept.dims, g_kept.stride);
+    g_force_present = 1;
+}
 
 struct x11_clip_state {
     Window win;
@@ -879,6 +903,9 @@ static int apply_x11_resize(Display *d, Window root, struct x11_randr *rr,
     }
     XGCValues all = {.subwindow_mode = IncludeInferiors, .graphics_exposures = False};
     GC new_gc = XCreateGC(d, new_copy, GCSubwindowMode | GCGraphicsExposures, &all);
+#ifndef CRANOS_X11_TEST
+    keep_picture(0, NULL, 0, 0);
+#endif
     free(c->last);
     free(c->rgba);
     XFreeGC(d, c->gc);
@@ -1078,6 +1105,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             }
             if (started && (forced || memcmp(src, c.last, c.n * 4))) {
                 busy_ms = probe_clock() / 1000000;
+#ifndef CRANOS_X11_TEST
+                keep_picture(0, NULL, 0, 0);
+#endif
                 memcpy(c.last, src, c.n * 4);
                 if (!c.native) {
                     for (size_t i = 0; i < c.n; ++i)
@@ -1091,6 +1121,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                 if (call(c.native ? 0xc4a00008 : 0xc4a00004, (uintptr_t)(c.native ? src : c.rgba),
                          ((uint64_t)c.w << 32) | c.h, c.w * 4))
                     return 6;
+#ifndef CRANOS_X11_TEST
+                keep_picture(c.native ? 0xc4a00008 : 0xc4a00004, c.native ? c.last : c.rgba, c.w, c.h);
+#endif
                 // Tell the session that the window shows an application.
                 if (first_frame) {
                     int fd = open(first_frame, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
@@ -1222,11 +1255,6 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
 }
 
 #if !defined(CRANOS_X11_TEST) && !defined(CRANOS_X11_CALL_TEST)
-static void on_x11_sighup(int sig) {
-    (void)sig;
-    g_force_present = 1;
-}
-
 int main(int argc, char **argv) {
     /* A guest asks a new copy of this program if it starts with the libraries of its image. */
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return 0;

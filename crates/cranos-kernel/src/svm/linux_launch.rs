@@ -429,20 +429,35 @@ pub async fn run_installed_with_handoff(
     run_installed_with_handoff_mode(target, id, handoff, Session::Saved).await
 }
 
-/// The name of the files from a clean start of the program. A shared container takes those of its first program.
+/// The names of the files from the clean starts of the programs that can run in this guest. The first name belongs to
+/// the program that starts now. In a shared container another program can join at any time. The graphics driver reads
+/// the files only at the start of the container.
 fn clean_files(
     target: &cranos_runtime::linux_app::Entry,
     id: cranos_runtime::surface::Binding,
     image: cranos_runtime::vm_snapshot::SnapshotImage,
-) -> Option<String> {
-    use cranos_runtime::{container_shaders::clean_name, system_config::container_key};
+) -> alloc::vec::Vec<String> {
+    use cranos_runtime::{container_shaders::clean_name, prepare::can_start_clean, system_config::container_key};
+    if !image.has_identity() {
+        return Default::default();
+    }
     let catalog = crate::live_window::catalog();
     let first = crate::zygote_bridge::programs_of(&catalog, id)
         .into_iter()
         .find_map(|(_, _, app)| catalog.get(app?));
-    image
-        .has_identity()
-        .then(|| clean_name(&container_key(first.unwrap_or(target)), image.version()))
+    let joins = |entry: &&cranos_runtime::linux_app::Entry| {
+        first.is_some_and(|first| first.share_group.is_some() && entry.share_group == first.share_group)
+            && entry.image() == target.image()
+            && can_start_clean(entry)
+    };
+    let mut names = alloc::vec::Vec::new();
+    for entry in core::iter::once(first.unwrap_or(target)).chain(catalog.iter().filter(joins)) {
+        let name = clean_name(&container_key(entry), image.version());
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 pub async fn run_installed_with_handoff_mode(
@@ -675,11 +690,11 @@ pub async fn run_installed_with_handoff_mode(
         (None, None)
     };
     let wants_card = target.render == Some(cranos_runtime::render::Backend::Venus);
-    let clean = snapshot_image.and_then(|image| clean_files(target, id, image));
+    let clean = snapshot_image.map(|image| clean_files(target, id, image)).unwrap_or_default();
     let (container, clean) = match session {
-        Session::Clean => (clean.as_deref(), None),
-        Session::Saved if target.keep_memory => (Some(app_key.as_str()), clean.as_deref()),
-        _ => (None, clean.as_deref()),
+        Session::Clean => (clean.first().map(String::as_str), &[][..]),
+        Session::Saved if target.keep_memory => (Some(app_key.as_str()), &clean[..]),
+        _ => (None, &clean[..]),
     };
     let new_card = || {
         crate::gpu_bridge::acquire_venus_client(

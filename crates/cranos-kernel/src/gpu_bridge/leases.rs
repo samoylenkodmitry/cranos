@@ -201,11 +201,12 @@ pub fn waits_for_shaders() -> bool {
 /// it is not already running. When `nvenc` is `true`, also registers the guest on `0xD000_5000`;
 /// when `vrbus` is `true`, also registers it on the `0xD000_6000` `"CVRB"` VR session bus.
 /// The service keeps compiled shaders for the next start of `container`. A temporary start has no name here.
-/// `clean` names the files for a start without files of its own, see [`cranos_runtime::container_shaders::clean_name`].
+/// `clean` names the files from the clean starts of its programs, see
+/// [`cranos_runtime::container_shaders::clean_name`].
 pub async fn acquire_venus_client(
     binding: Binding,
     container: Option<&str>,
-    clean: Option<&str>,
+    clean: &[String],
     scanout_w: u32,
     scanout_h: u32,
     nvenc: bool,
@@ -303,8 +304,7 @@ pub async fn acquire_venus_client(
     }
     crate::kept_cards::make_place(has_all_clients).await;
     let number = container.and_then(container_number);
-    let names: Vec<&str> = container.into_iter().chain(clean).collect();
-    let shaders = crate::compiled_shaders::of(&names).await;
+    let files = crate::compiled_shaders::of(container, clean).await;
 
     // Register isolated client worker (OP_CLIENT_OPEN) and opt-in NVENC side channel.
     let grant = {
@@ -315,9 +315,10 @@ pub async fn acquire_venus_client(
                     .bridge
                     .as_mut()
                     .ok_or_else(|| String::from("GPU-service bridge missing"))?;
-                if let Some((name, set)) = &shaders
-                    && !number.is_some_and(|number| bridge.knows_container(number))
-                {
+                let is_known = number.is_some_and(|number| bridge.knows_container(number));
+                let own = files.own.as_ref().zip(container).filter(|_| !is_known);
+                let clean = files.clean.iter().map(|(name, set)| (set, name.as_str()));
+                for (set, name) in own.into_iter().chain(clean) {
                     crate::kprintln!(
                         "[shaders] '{}' gets {} KiB of compiled shaders from '{name}'",
                         container.unwrap_or("a temporary start"),
@@ -331,7 +332,7 @@ pub async fn acquire_venus_client(
                     scanout_h,
                     Container {
                         number,
-                        shaders: shaders.as_ref().map(|(_, set)| &set[..]),
+                        files: Some(&files),
                     },
                 )?;
                 if nvenc && let Err(err) = svc.nvenc.register_client(grant) {

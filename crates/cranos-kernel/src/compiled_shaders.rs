@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::checkpoint;
-use cranos_runtime::container_shaders::{MOST_IN_ALL, RECORD, ShaderSets, clean_program};
+use cranos_runtime::container_shaders::{MOST_IN_ALL, RECORD, ShaderSets, StartFiles, clean_program};
 use cranos_runtime::packed_chunk::CHUNK;
 use cranos_runtime::store_keys::Kind;
 
@@ -42,15 +42,13 @@ static CHANGED_NS: AtomicU64 = AtomicU64::new(0);
 /// The end of a session waits since this time, or 0.
 static WAITS_SINCE_NS: AtomicU64 = AtomicU64::new(0);
 
-/// The stored set for the first start of a container after a power-on, with its name. The first one of `names`
-/// with a set gives it.
-pub async fn of<'a>(names: &[&'a str]) -> Option<(&'a str, Arc<[u8]>)> {
+/// The stored files of a container and the sets of these clean starts.
+pub async fn of(container: Option<&str>, clean: &[String]) -> StartFiles {
     let limit = now_nanos() + START_WAIT_NS;
     while !IS_LOADED.load(Ordering::Acquire) && vm_snapshot_store::is_open() && now_nanos() < limit {
         checkpoint().await;
     }
-    let mut sets = SETS.lock();
-    names.iter().find_map(|name| Some((*name, sets.start(name)?)))
+    SETS.lock().for_start(container, clean)
 }
 
 /// CranOS has no set from a clean start with this name.

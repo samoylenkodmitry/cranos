@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "shader_files.h"
 #include "worker_user.h"
 
 #define SHADER_STORES 32u
@@ -155,7 +156,7 @@ static struct shader_store *shader_store_open(uint64_t container) {
  * learned the folder. So a worker without a program must not tell it the folder. */
 static bool shader_store_use(const struct shader_store *store, bool has_program) {
     char path[256];
-    return shader_store_path(store, path, sizeof(path))
+    return shader_store_path(store, path, sizeof(path)) && shader_files_names()
         && setenv(has_program ? "XDG_CACHE_HOME" : "VIRGL_RENDER_CACHE_HOME", path, 1) == 0;
 }
 

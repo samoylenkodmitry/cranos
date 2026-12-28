@@ -13,7 +13,8 @@ use cranos_runtime::kernel_io_pass2_fs_hda_uefi_hotpath::xhci_collect_connected_
 use cranos_runtime::usb_generic::{GenericDmaPool, resolve_unique_usb_instance};
 use cranos_runtime::worker::ENOENT;
 use cranos_runtime::xhci_init::{
-    ControllerFailReason, ControllerStart, ParallelXhciInit, StepOutcome, XhciInitOps,
+    ControllerFailReason, ControllerStart, ParallelXhciInit, PortBatchOutcome, PortBatchStart,
+    StepOutcome, XhciInitOps,
 };
 
 use crate::cpu;
@@ -22,6 +23,7 @@ use crate::mem;
 use crate::pci;
 
 use super::generic_usb::UVC_REPLAY_DEVICES;
+use super::parallel_probe::ParallelPortBatch;
 use super::types::*;
 
 pub(super) static mut XHCI_CONTROLLERS: Vec<XhciController> = Vec::new();
@@ -29,6 +31,7 @@ pub(super) static mut XHCI_CONTROLLERS: Vec<XhciController> = Vec::new();
 struct ControllerSlot {
     pci: PciXhci,
     ctrl: Option<XhciController>,
+    active_batch: Option<ParallelPortBatch>,
     max_slots: u8,
     max_scratchpads: usize,
     bios_cap_off: Option<u64>,
@@ -71,14 +74,14 @@ fn xhci_init_mut() -> &'static mut Option<XhciInit> {
     unsafe { &mut *ptr }
 }
 
-struct KernelXhciInitOps<'a, 'b, 'c> {
+struct KernelXhciInitOps<'a> {
     slots: &'a mut [ControllerSlot],
     has_intel_ehci: bool,
     pml4_phys: u64,
-    on_idle: Option<&'b mut (dyn FnMut() + 'c)>,
+    allow_bind: bool,
 }
 
-impl XhciInitOps for KernelXhciInitOps<'_, '_, '_> {
+impl XhciInitOps for KernelXhciInitOps<'_> {
     fn begin_controller(&mut self, idx: usize) -> ControllerStart {
         let now_ns = cpu::now_nanos();
         let slot = &mut self.slots[idx];
@@ -400,13 +403,29 @@ impl XhciInitOps for KernelXhciInitOps<'_, '_, '_> {
         }
     }
 
-    fn address_ready_ports(&mut self, idx: usize, ports: &[u8]) -> bool {
-        if let Some(ctrl) = self.slots[idx].ctrl.as_mut() {
-            ctrl.probe_enabled_ports_parallel(ports, self.on_idle.as_deref_mut());
-            true
+    fn start_port_batch(&mut self, idx: usize, ports: &[u8], now_ns: u64) -> PortBatchStart {
+        let slot = &mut self.slots[idx];
+        let Some(ctrl) = slot.ctrl.as_mut() else {
+            return PortBatchStart::Declined;
+        };
+        if let Some(batch) = ctrl.start_parallel_port_batch(ports, now_ns) {
+            slot.active_batch = Some(batch);
+            PortBatchStart::InProgress
         } else {
-            false
+            PortBatchStart::Done
         }
+    }
+
+    fn step_port_batch(&mut self, idx: usize, now_ns: u64, allow_bind: bool) -> PortBatchOutcome {
+        let slot = &mut self.slots[idx];
+        let (Some(ctrl), Some(batch)) = (slot.ctrl.as_mut(), slot.active_batch.as_mut()) else {
+            return PortBatchOutcome::Done;
+        };
+        let outcome = ctrl.step_parallel_port_batch(batch, now_ns, allow_bind && self.allow_bind);
+        if outcome == PortBatchOutcome::Done {
+            slot.active_batch = None;
+        }
+        outcome
     }
 
     fn on_controller_ready(&mut self, idx: usize, _now_ns: u64) {
@@ -465,6 +484,7 @@ pub fn begin_init(devices: &[pci::Device]) -> bool {
         slots.push(ControllerSlot {
             pci,
             ctrl: None,
+            active_batch: None,
             max_slots: 0,
             max_scratchpads: 0,
             bios_cap_off: None,
@@ -486,19 +506,10 @@ pub fn begin_init(devices: &[pci::Device]) -> bool {
     false
 }
 
-fn step_init(pml4_phys: u64, blocking_settle: bool) -> bool {
-    step_init_deferred_with_idle(pml4_phys, blocking_settle, true, None)
-}
-
-/// Advances parallel xHCI startup while invoking `on_idle` during hardware polling waits so
-/// independent boot subsystems (such as Wi-Fi firmware decode and hardware bringup) overlap
-/// with USB device enumeration.
-pub fn step_init_with_idle<'a>(
-    pml4_phys: u64,
-    blocking_settle: bool,
-    on_idle: &mut (dyn FnMut() + 'a),
-) -> bool {
-    step_init_deferred_with_idle(pml4_phys, blocking_settle, true, Some(on_idle))
+/// Advances parallel non-blocking xHCI startup and publishes ready controllers once all
+/// controllers complete enumeration.
+pub fn step_init(pml4_phys: u64, blocking_settle: bool) -> bool {
+    step_init_deferred(pml4_phys, blocking_settle, true)
 }
 
 fn publish_ready_controllers(state: &mut XhciInit) {
@@ -514,7 +525,7 @@ fn publish_ready_controllers(state: &mut XhciInit) {
 }
 
 /// Advances only non-blocking controller and port reset/settle transitions before the first
-/// desktop frame is presented (never runs blocking USB port addressing or publishes controllers).
+/// desktop frame is presented (never runs USB port addressing or publishes controllers).
 pub fn step_init_pre_frame(pml4_phys: u64) {
     let Some(state) = xhci_init_mut().as_mut() else {
         return;
@@ -527,22 +538,17 @@ pub fn step_init_pre_frame(pml4_phys: u64) {
         slots: &mut state.slots,
         has_intel_ehci: state.has_intel_ehci,
         pml4_phys,
-        on_idle: None,
+        allow_bind: false,
     };
     let _ = state.scheduler.step_with(now_ns, &mut ops, false);
 }
 
 /// Advances parallel non-blocking xHCI hardware startup (BIOS handoff, controller
-/// reset/settle, and parallel port enumeration), deferring controller publication to
-/// `XHCI_CONTROLLERS` while `allow_publish` is `false` so early boot steps can overlap
-/// slow xHCI bringup without shifting `block` indices during core volume discovery, and
-/// invoking `on_idle` during hardware polling waits.
-pub fn step_init_deferred_with_idle<'a>(
-    pml4_phys: u64,
-    blocking_settle: bool,
-    allow_publish: bool,
-    on_idle: Option<&mut (dyn FnMut() + 'a)>,
-) -> bool {
+/// reset/settle, and non-blocking parallel port enumeration), deferring device binding and
+/// controller publication to `XHCI_CONTROLLERS` while `allow_publish` is `false` so early
+/// boot steps overlap slow xHCI bringup without stalling core volume/Ethernet bringup or
+/// shifting `block` indices.
+pub fn step_init_deferred(pml4_phys: u64, blocking_settle: bool, allow_publish: bool) -> bool {
     let done = {
         let Some(state) = xhci_init_mut().as_mut() else {
             return true;
@@ -560,7 +566,7 @@ pub fn step_init_deferred_with_idle<'a>(
                     slots: &mut state.slots,
                     has_intel_ehci: state.has_intel_ehci,
                     pml4_phys,
-                    on_idle,
+                    allow_bind: allow_publish,
                 };
                 state.scheduler.step(now_ns, &mut ops)
             };
@@ -579,8 +585,8 @@ pub fn step_init_deferred_with_idle<'a>(
                     if blocking_settle {
                         let wait_us = earliest_deadline_ns
                             .map(|dl| dl.saturating_sub(now_ns) / 1000)
-                            .unwrap_or(500)
-                            .clamp(1, 500);
+                            .unwrap_or(50)
+                            .clamp(1, 50);
                         cpu::busy_wait_us(wait_us);
                     }
                     false

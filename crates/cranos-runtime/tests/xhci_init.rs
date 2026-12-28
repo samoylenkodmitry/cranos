@@ -2,8 +2,8 @@ use cranos_runtime::xhci_init::{
     BIOS_HANDOFF_TIMEOUT_NS, CONTROLLER_SETTLE_NS, ControllerFailReason, ControllerStart,
     HALT_TIMEOUT_NS, PORT_RESET_TIMEOUT_NS, PORT_SETTLE_NS, PORTSC_CCS, PORTSC_CHANGE_BITS,
     PORTSC_CSC, PORTSC_PED, PORTSC_PR, PORTSC_PRC, PORTSC_PRESERVE_MASK, ParallelXhciInit,
-    RESET_TIMEOUT_NS, RUN_TIMEOUT_NS, StepOutcome, XhciInitOps, portsc_clear_changes_value,
-    portsc_reset_value,
+    PortBatchOutcome, PortBatchStart, RESET_TIMEOUT_NS, RUN_TIMEOUT_NS, StepOutcome, XhciInitOps,
+    portsc_clear_changes_value, portsc_reset_value,
 };
 
 #[derive(Default)]
@@ -794,12 +794,12 @@ impl XhciInitOps for BatchMockBus {
     fn address_port(&mut self, idx: usize, port: u8) {
         self.inner.address_port(idx, port)
     }
-    fn address_ready_ports(&mut self, idx: usize, ports: &[u8]) -> bool {
-        if !self.accept_batch {
-            return false;
+    fn start_port_batch(&mut self, idx: usize, ports: &[u8], _now_ns: u64) -> PortBatchStart {
+        if !self.accept_batch || ports.len() < 2 {
+            return PortBatchStart::Declined;
         }
         self.batches.push((self.inner.now_ns, idx, ports.to_vec()));
-        true
+        PortBatchStart::Done
     }
     fn on_controller_ready(&mut self, idx: usize, now_ns: u64) {
         self.inner.on_controller_ready(idx, now_ns)
@@ -1020,4 +1020,211 @@ fn stuck_sibling_reset_does_not_delay_ready_port() {
     );
     assert_eq!(bus.inner.addressed, vec![(c + 60 * ms, 0, 1)]);
     assert!(!init.is_controller_ready(0));
+}
+
+struct MockAsyncBatch {
+    ports: Vec<u8>,
+    ready_to_bind_at: u64,
+    bound_count: usize,
+}
+
+struct AsyncBatchMockBus {
+    inner: MockBus,
+    active: Vec<Option<MockAsyncBatch>>,
+    started: Vec<(u64, usize, Vec<u8>)>,
+    bound: Vec<(u64, usize, u8)>,
+    drains_while_active: usize,
+    ep0_duration_ns: u64,
+}
+
+impl AsyncBatchMockBus {
+    fn new(ctrls: Vec<MockController>, ep0_duration_ns: u64) -> Self {
+        let n = ctrls.len();
+        Self {
+            inner: MockBus::new(ctrls),
+            active: (0..n).map(|_| None).collect(),
+            started: Vec::new(),
+            bound: Vec::new(),
+            drains_while_active: 0,
+            ep0_duration_ns,
+        }
+    }
+}
+
+impl XhciInitOps for AsyncBatchMockBus {
+    fn begin_controller(&mut self, idx: usize) -> ControllerStart {
+        self.inner.begin_controller(idx)
+    }
+    fn poll_bios_handoff(&mut self, idx: usize) -> bool {
+        self.inner.poll_bios_handoff(idx)
+    }
+    fn finish_bios_handoff(&mut self, idx: usize) {
+        self.inner.finish_bios_handoff(idx)
+    }
+    fn start_halt(&mut self, idx: usize) {
+        self.inner.start_halt(idx)
+    }
+    fn is_halted(&mut self, idx: usize) -> bool {
+        self.inner.is_halted(idx)
+    }
+    fn start_reset(&mut self, idx: usize) {
+        self.inner.start_reset(idx)
+    }
+    fn is_reset_done(&mut self, idx: usize) -> bool {
+        self.inner.is_reset_done(idx)
+    }
+    fn configure_and_start(&mut self, idx: usize) {
+        self.inner.configure_and_start(idx)
+    }
+    fn is_running(&mut self, idx: usize) -> bool {
+        self.inner.is_running(idx)
+    }
+    fn on_controller_running(&mut self, idx: usize) -> u8 {
+        self.inner.on_controller_running(idx)
+    }
+    fn on_controller_failed(&mut self, idx: usize, reason: ControllerFailReason) {
+        self.inner.on_controller_failed(idx, reason)
+    }
+    fn drain_events(&mut self, idx: usize) {
+        if self.active[idx].is_some() {
+            self.drains_while_active += 1;
+        }
+        self.inner.drain_events(idx)
+    }
+    fn read_portsc(&mut self, idx: usize, port: u8) -> u32 {
+        self.inner.read_portsc(idx, port)
+    }
+    fn write_portsc(&mut self, idx: usize, port: u8, val: u32) {
+        self.inner.write_portsc(idx, port, val)
+    }
+    fn address_port(&mut self, idx: usize, port: u8) {
+        self.inner.address_port(idx, port)
+    }
+    fn start_port_batch(&mut self, idx: usize, ports: &[u8], now_ns: u64) -> PortBatchStart {
+        self.started.push((now_ns, idx, ports.to_vec()));
+        self.active[idx] = Some(MockAsyncBatch {
+            ports: ports.to_vec(),
+            ready_to_bind_at: now_ns.saturating_add(self.ep0_duration_ns),
+            bound_count: 0,
+        });
+        PortBatchStart::InProgress
+    }
+    fn step_port_batch(&mut self, idx: usize, now_ns: u64, allow_bind: bool) -> PortBatchOutcome {
+        let Some(batch) = self.active[idx].as_mut() else {
+            return PortBatchOutcome::Done;
+        };
+        if now_ns < batch.ready_to_bind_at {
+            return PortBatchOutcome::Waiting {
+                earliest_deadline_ns: Some(batch.ready_to_bind_at),
+            };
+        }
+        if !allow_bind {
+            return PortBatchOutcome::Waiting {
+                earliest_deadline_ns: None,
+            };
+        }
+        let port = batch.ports[batch.bound_count];
+        batch.bound_count += 1;
+        self.bound.push((now_ns, idx, port));
+        if batch.bound_count >= batch.ports.len() {
+            self.active[idx] = None;
+            PortBatchOutcome::Done
+        } else {
+            PortBatchOutcome::BoundOne
+        }
+    }
+    fn on_controller_ready(&mut self, idx: usize, now_ns: u64) {
+        self.inner.on_controller_ready(idx, now_ns)
+    }
+}
+
+#[test]
+fn async_port_batches_overlap_across_controllers_and_bind_one_per_tick() {
+    let ms = 1_000_000u64;
+    let usb2_port = |reset_ms: u64| MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: Some(reset_ms * ms),
+        ..MockPort::default()
+    };
+    let mut bus = AsyncBatchMockBus::new(
+        vec![
+            MockController::fast(vec![usb2_port(50), usb2_port(50)]), // ctrl 0: 2 ports
+            MockController::fast(vec![usb2_port(50), usb2_port(95)]), // ctrl 1: port 1 fast, port 2 late
+        ],
+        40 * ms,
+    );
+    let mut init = ParallelXhciInit::new(2);
+    let step = |bus: &mut AsyncBatchMockBus, init: &mut ParallelXhciInit, t: u64| {
+        bus.inner.now_ns = t;
+        init.step(t, bus)
+    };
+
+    let c = CONTROLLER_SETTLE_NS;
+    assert_eq!(step(&mut bus, &mut init, 0), StepOutcome::Progressed);
+    assert_eq!(step(&mut bus, &mut init, c), StepOutcome::Progressed);
+    assert_eq!(
+        step(&mut bus, &mut init, c + 50 * ms),
+        StepOutcome::Progressed
+    );
+
+    // At c + 60 ms, BOTH controllers launch their non-blocking batches in the SAME tick!
+    let t_start = c + 60 * ms;
+    assert_eq!(step(&mut bus, &mut init, t_start), StepOutcome::Progressed);
+    assert_eq!(
+        bus.started,
+        vec![(t_start, 0, vec![1, 2]), (t_start, 1, vec![1])]
+    );
+    assert!(bus.bound.is_empty());
+
+    // Mid-EP0: scheduler returns Waiting with the shared EP0 completion deadline and NEVER
+    // calls `drain_events` on a controller with an active batch.
+    assert_eq!(
+        step(&mut bus, &mut init, t_start + 10 * ms),
+        StepOutcome::Waiting {
+            earliest_deadline_ns: Some(t_start + 40 * ms),
+        }
+    );
+    assert_eq!(bus.drains_while_active, 0);
+
+    // Meanwhile ctrl 1 port 2 finishes reset at c + 95 ms (t_start + 35 ms) -> Settling.
+    assert_eq!(
+        step(&mut bus, &mut init, c + 95 * ms),
+        StepOutcome::Progressed
+    );
+
+    // At t_start + 40 ms (c + 100 ms), BOTH controllers finish EP0 simultaneously, but at most
+    // ONE device binds per tick so desktop input and rendering never stall:
+    // Tick 1 binds ctrl 0 port 1.
+    let t_bind = t_start + 40 * ms;
+    assert_eq!(step(&mut bus, &mut init, t_bind), StepOutcome::Progressed);
+    assert_eq!(bus.bound, vec![(t_bind, 0, 1)]);
+    assert!(!init.is_controller_ready(0));
+
+    // Tick 2 binds ctrl 0 port 2 -> ctrl 0 becomes Ready; ctrl 1 waits for next tick.
+    assert_eq!(step(&mut bus, &mut init, t_bind), StepOutcome::Progressed);
+    assert_eq!(bus.bound, vec![(t_bind, 0, 1), (t_bind, 0, 2)]);
+    assert!(init.is_controller_ready(0));
+    assert!(!init.is_controller_ready(1));
+
+    // Tick 3 binds ctrl 1 port 1 (ctrl 1 port 2 is still Settling until c + 105 ms).
+    assert_eq!(step(&mut bus, &mut init, t_bind), StepOutcome::Progressed);
+    assert_eq!(
+        bus.bound,
+        vec![(t_bind, 0, 1), (t_bind, 0, 2), (t_bind, 1, 1)]
+    );
+    assert!(!init.is_controller_ready(1));
+
+    // At c + 105 ms, ctrl 1 port 2 hits Ready and launches its second async batch cleanly.
+    let t_late = c + 105 * ms;
+    assert_eq!(step(&mut bus, &mut init, t_late), StepOutcome::Progressed);
+    assert_eq!(bus.started.len(), 3);
+    assert_eq!(bus.started[2], (t_late, 1, vec![2]));
+
+    // At t_late + 40 ms, ctrl 1 port 2 binds and the entire scheduler reaches Done.
+    assert_eq!(
+        step(&mut bus, &mut init, t_late + 40 * ms),
+        StepOutcome::Done
+    );
+    assert!(init.is_controller_ready(1));
+    assert_eq!(bus.drains_while_active, 0);
 }

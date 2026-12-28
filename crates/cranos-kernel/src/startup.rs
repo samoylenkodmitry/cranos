@@ -90,21 +90,7 @@ impl Startup {
                 return;
             }
         }
-        let allow_wifi = self.core_ready;
-        let wifi_started = &mut self.wifi_started;
-        let wifi_done = &mut self.wifi_done;
-        let network = &mut self.network;
-        let mut on_idle = || {
-            if allow_wifi {
-                let _ = advance_wifi_background(info, false, wifi_started, wifi_done, network);
-            }
-        };
-        let _ = xhci::step_init_deferred_with_idle(
-            info.pml4_phys_addr,
-            false,
-            false,
-            Some(&mut on_idle),
-        );
+        let _ = xhci::step_init_deferred(info.pml4_phys_addr, false, false);
     }
 
     fn step_wifi_background(&mut self, info: &BootInfo, volumes_ready: bool) -> bool {
@@ -174,29 +160,10 @@ impl Startup {
                         self.xhci_none = true;
                         true
                     } else {
-                        let wifi_started = &mut self.wifi_started;
-                        let wifi_done = &mut self.wifi_done;
-                        let network = &mut self.network;
-                        let mut on_idle = || {
-                            let _ = advance_wifi_background(
-                                info,
-                                false,
-                                wifi_started,
-                                wifi_done,
-                                network,
-                            );
-                        };
-                        xhci::step_init_with_idle(info.pml4_phys_addr, xhci_sleep, &mut on_idle)
+                        xhci::step_init(info.pml4_phys_addr, xhci_sleep)
                     }
                 } else {
-                    let wifi_started = &mut self.wifi_started;
-                    let wifi_done = &mut self.wifi_done;
-                    let network = &mut self.network;
-                    let mut on_idle = || {
-                        let _ =
-                            advance_wifi_background(info, false, wifi_started, wifi_done, network);
-                    };
-                    xhci::step_init_with_idle(info.pml4_phys_addr, xhci_sleep, &mut on_idle)
+                    xhci::step_init(info.pml4_phys_addr, xhci_sleep)
                 };
                 if usb_done {
                     trace.mark("usb");

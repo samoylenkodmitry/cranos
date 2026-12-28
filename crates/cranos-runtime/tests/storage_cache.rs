@@ -1,4 +1,6 @@
-use cranos_runtime::storage_cache::{COMES_NS, CacheRequests, NEXT_PART_NS, NOTHING_TO_GIVE};
+use cranos_runtime::storage_cache::{
+    COMES_NS, CacheLimit, CacheRequests, NEXT_PART_NS, NOTHING_TO_GIVE, PLENTY, SHORT,
+};
 
 const MIB: usize = 1 << 20;
 const S: u64 = 1_000_000_000;
@@ -93,4 +95,17 @@ fn a_need_does_not_wait_a_minute() {
     assert!(requests.ask(20 * S, 700 * MIB, true));
     assert!(!requests.ask(21 * S, 700 * MIB, true));
     assert!(!requests.ask(30 * S, NOTHING_TO_GIVE - 1, true));
+}
+
+#[test]
+fn the_cache_has_a_limit_until_much_memory_is_free() {
+    let limit = CacheLimit::new();
+    assert_eq!(limit.follow(1, SHORT), None);
+    let (limit, has) = limit.follow(1, SHORT - 1).unwrap();
+    assert!(has && limit.follow(1, 0).is_none() && limit.follow(1, PLENTY - 1).is_none());
+    // The next service starts without a limit.
+    assert!(limit.follow(2, PLENTY).is_none());
+    assert_eq!(limit.follow(2, SHORT - 1).unwrap().1, true);
+    let (limit, has) = limit.follow(1, PLENTY).unwrap();
+    assert!(!has && limit == CacheLimit::new());
 }

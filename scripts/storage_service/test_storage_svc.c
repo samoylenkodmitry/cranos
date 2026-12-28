@@ -43,6 +43,7 @@ static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx);
 #define syscall(nr, ...) ((nr) == SYS_cachestat ? tell_pages(__VA_ARGS__) : syscall(nr, __VA_ARGS__))
 #define mount note_mount
 #define CACHE_REST_S 1
+#define CGROUPS "groups"
 #include "storage_svc.c"
 #undef mount
 #undef syncfs
@@ -973,6 +974,41 @@ static void test_give_cache(void) {
     assert(wait_for_look() == 0);
 }
 
+static int ask_for_cache(uint64_t how) {
+    memset(buf, 0, VFS_HEADER_BYTES);
+    wr_u32(buf, VFS2_MAGIC);
+    wr_u16(buf + 4, OP_GIVE_CACHE);
+    wr_u64(buf + 8, how);
+    assert(handle_rpc(buf) == 0 && rd_u16(buf + 6) == 0);
+    return follow_limit();
+}
+
+/* The cache gets a limit and loses it again. */
+static void test_limit_cache(void) {
+    const char *high = "groups/service/memory.high";
+    char limit[32];
+    snprintf(limit, sizeof(limit), "%lu\n", CACHE_LIMIT_MIB << 20);
+    /* A Linux without groups. */
+    assert(!has_groups());
+    assert(mkdir("groups", 0755) == 0 && mkdir("groups/service", 0755) == 0);
+    put(high, "");
+    assert(!ask_for_cache(CACHE_LIMIT) && holds(high, ""));
+    g_can_limit = has_groups();
+    /* The mount fails. Then the service cannot enter the group. */
+    late.error = ENODEV;
+    assert(g_can_limit && !ask_for_cache(CACHE_ONCE) && holds(high, ""));
+    late.error = 0;
+    assert(!ask_for_cache(CACHE_ONCE) && holds(high, ""));
+    put("groups/cgroup.subtree_control", "");
+    put("groups/service/cgroup.procs", "");
+    assert(ask_for_cache(CACHE_ONCE) && holds(high, limit));
+    assert(holds("groups/cgroup.subtree_control", "+memory\n") && holds("groups/service/cgroup.procs", "0\n"));
+    put(high, "");
+    assert(!ask_for_cache(CACHE_LIMIT) && holds(high, ""));
+    assert(!ask_for_cache(CACHE_GROWS) && holds(high, "max\n"));
+    assert(ask_for_cache(CACHE_LIMIT) && holds(high, limit));
+}
+
 /* A disk gave no answer at the start of the service. It answers now. */
 static void test_late_volume(void) {
     uint32_t rw = 9;
@@ -1197,6 +1233,7 @@ int main(void) {
     test_sums("ntfs3");
     test_claims();
     test_give_cache();
+    test_limit_cache();
     test_late_volume();
     test_volume_sync();
     test_rest();

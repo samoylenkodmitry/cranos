@@ -71,6 +71,10 @@
 #define OP_SYNC_VOLUME  21U
 #define OP_OPEN_VOLUME  22U
 #define OP_GIVE_CACHE   23U
+/* `arg0` of OP_GIVE_CACHE: give the memory once, stay below a limit from now on, or grow again from now on. */
+#define CACHE_ONCE  0U
+#define CACHE_LIMIT 1U
+#define CACHE_GROWS 2U
 #define OP_SYNC_UNMOUNT 250U
 
 #define FLAG_IS_DIR     (1U << 0)
@@ -96,6 +100,7 @@
 #define REPLACE_FEATURE "replace-v1"
 #define VOLUME_SYNC_FEATURE "volume-sync-v1"
 #define GIVE_CACHE_FEATURE "give-cache-v1"
+#define LIMIT_CACHE_FEATURE "limit-cache-v1"
 #define OPEN_VOLUME_FEATURE "open-volume-v1"
 
 /* OP_REPLACE: the old content gets the name of the new file. */
@@ -153,6 +158,8 @@ static struct volume_sync g_syncs[MAX_PARTS];
 /* The looks at the file cache, see `give_cache_back`. */
 static sem_t g_look, g_hurry;
 static int g_looks, g_hurries;
+/* This Linux can limit the cache, and CranOS wants the limit. */
+static int g_can_limit, g_limit;
 
 /* The first request after a look starts the next one. So a service without requests makes no wakes. */
 static void plan_look(void) {
@@ -684,10 +691,11 @@ static void mount_all_leased_partitions(char *report, size_t report_cap) {
      * gets the owner of its folder, a change of a home folder removes its marks, a sum proves a mark after
      * another system used the volume, a file of the desktop keeps its blocks, a new file can replace a
      * document in one step, a volume gets its changes to the disk at the end of a program, a volume can
-     * open after the start and the file cache gives its memory back at once. */
-    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n", GUEST_BASE_FEATURE,
+     * open after the start, the file cache gives its memory back at once and it stays below a limit. */
+    size_t rlen = (size_t)snprintf(report, report_cap, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s", GUEST_BASE_FEATURE,
                                    FOLDER_OWNER_FEATURE, HOME_MARK_FEATURE, HOME_SUM_FEATURE, FILE_CLAIM_FEATURE,
-                                   REPLACE_FEATURE, VOLUME_SYNC_FEATURE, OPEN_VOLUME_FEATURE, GIVE_CACHE_FEATURE);
+                                   REPLACE_FEATURE, VOLUME_SYNC_FEATURE, OPEN_VOLUME_FEATURE, GIVE_CACHE_FEATURE,
+                                   g_can_limit ? LIMIT_CACHE_FEATURE "\n" : "");
 
     DIR *d = opendir(SERIALS);
     if (!d) return;
@@ -1278,6 +1286,8 @@ static int handle_rpc(uint8_t *buf) {
         return 0;
     }
     case OP_GIVE_CACHE:
+        if (rd_u64(buf + 8) != CACHE_ONCE)
+            __atomic_store_n(&g_limit, rd_u64(buf + 8) == CACHE_LIMIT, __ATOMIC_RELEASE);
         hurry_look();
         write_reply_hdr(buf, op, 0, 0, 0, 0, 0, 0);
         return 0;
@@ -1367,6 +1377,11 @@ static int handle_rpc(uint8_t *buf) {
 #ifndef CACHE_KEEPS_MIB
 #define CACHE_KEEPS_MIB 64UL
 #endif
+/* The limit while CranOS has little memory. The service grew by up to 10 MiB with it and by up to 12 MiB
+ * with 32 MiB. A read took twice the time with 16 MiB. */
+#ifndef CACHE_LIMIT_MIB
+#define CACHE_LIMIT_MIB 24UL
+#endif
 #ifndef CACHE_REST_S
 #define CACHE_REST_S 60
 #endif
@@ -1390,11 +1405,52 @@ static unsigned long cached_mib(unsigned long *waiting) {
     return memory_line(text, "\nBuffers:") + memory_line(text, "\nCached:");
 }
 
-static void write_setting(const char *path, const char *value) {
+static int write_setting(const char *path, const char *value) {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    if (write(fd, value, strlen(value)) < 0) perror(path);
-    close(fd);
+    int written = fd >= 0 && write(fd, value, strlen(value)) >= 0;
+    if (!written) perror(path);
+    if (fd >= 0) close(fd);
+    return written;
+}
+
+/* The memory groups of Linux. The start only looks for them, because the mount makes it 18 ms longer. */
+#ifndef CGROUPS
+#define CGROUPS "/sys/fs/cgroup"
+#endif
+#define CACHE_GROUP CGROUPS "/service"
+static int has_groups(void) {
+#ifdef STORAGE_TEST_NO_LIMIT
+    return 0;
+#endif
+    return access(CGROUPS, F_OK) == 0;
+}
+
+static int enter_group(void) {
+    static int mounted, entered;
+    if (entered) return 1;
+    if (!mounted && mount("cgroup2", CGROUPS, "cgroup2", 0, "") != 0) {
+        perror(CGROUPS);
+        return 0;
+    }
+    mounted = 1;
+    if (!write_setting(CGROUPS "/cgroup.subtree_control", "+memory\n")) return 0;
+    if (mkdir(CACHE_GROUP, 0755) != 0 && errno != EEXIST) return 0;
+    entered = write_setting(CACHE_GROUP "/cgroup.procs", "0\n");
+    return entered;
+}
+
+/* Linux drops old files for new ones at the limit. So a read takes no new memory from CranOS. A cache without a limit
+ * makes the next read of a file fast. Only the thread of the looks calls this. Returns 1 when the limit is new. Linux
+ * counts a page for the group that reads it first, so the older pages have to go then. */
+static int follow_limit(void) {
+    static int has;
+    int wants = __atomic_load_n(&g_limit, __ATOMIC_ACQUIRE);
+    if (!g_can_limit || wants == has || !enter_group()) return 0;
+    char high[32] = "max\n";
+    if (wants) snprintf(high, sizeof(high), "%lu\n", CACHE_LIMIT_MIB << 20);
+    if (!write_setting(CACHE_GROUP "/memory.high", high)) return 0;
+    has = wants;
+    return has;
 }
 
 /* Waits for the time of the look. Returns 1 when CranOS needs the memory before it. */
@@ -1416,9 +1472,9 @@ static void *give_cache_back(void *arg) {
     for (;;) {
         int hurries = wait_for_look();
         unsigned long waiting, before = cached_mib(&waiting);
-        if (before <= CACHE_KEEPS_MIB) continue;
         /* Linux gives no page back that waits for a disk. */
-        if (hurries && waiting > 0) sync();
+        if (hurries && waiting > 0 && before > CACHE_KEEPS_MIB) sync();
+        if (!follow_limit() && before <= CACHE_KEEPS_MIB) continue;
         /* Linux keeps the data that waits for a disk. It is on the disk at the next look. */
         if (waiting > 0) plan_look();
         uint64_t began = now_ns();
@@ -1493,6 +1549,7 @@ int main(void) {
         close(age);
     }
 
+    g_can_limit = has_groups();
     char report[2048];
     mount_all_leased_partitions(report, sizeof(report));
 

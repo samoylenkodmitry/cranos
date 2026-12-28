@@ -62,26 +62,28 @@ impl Service {
     }
 }
 
-pub(crate) fn leave_message(generation: u64, op: u16, request: VfsMessage) {
+pub(crate) fn leave_message(generation: u64, op: u16, request: VfsMessage) -> bool {
     let Some(service) = service_with(generation) else {
-        return;
+        return false;
     };
     let now = service.time();
-    let need_wake = {
+    let (sent, need_wake) = {
         let mut broker = service.broker.lock();
-        if let Ok(ticket) = broker.enqueue(
+        let ticket = broker.enqueue(
             generation,
             op,
             request,
             now.saturating_add(VFS2_RPC_TIMEOUT_NS),
-        ) {
+        );
+        if let Ok(ticket) = ticket {
             broker.leave(ticket);
         }
-        broker.advance(now, &service.rpc)
+        (ticket.is_ok(), broker.advance(now, &service.rpc))
     };
     if need_wake {
         service.wake();
     }
+    sent
 }
 
 /// Enqueues one host-validated `VFS2` POSIX RPC on the single-owner storage broker without blocking

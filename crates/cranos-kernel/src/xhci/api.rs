@@ -399,17 +399,27 @@ impl XhciInitOps for KernelXhciInitOps<'_> {
         }
     }
 
-    fn on_controller_ready(&mut self, idx: usize, now_ns: u64) {
+    fn address_ready_ports(&mut self, idx: usize, ports: &[u8]) -> bool {
+        if let Some(ctrl) = self.slots[idx].ctrl.as_mut() {
+            ctrl.probe_enabled_ports_parallel(ports);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_controller_ready(&mut self, idx: usize, _now_ns: u64) {
+        let finish_ns = cpu::now_nanos();
         let slot = &mut self.slots[idx];
         let begin_ns = slot.begin_ns;
         let handoff_ns = slot.handoff_done_ns.max(begin_ns);
         let running_ns = slot.running_ns.max(handoff_ns);
         if let Some(ctrl) = slot.ctrl.as_mut() {
-            ctrl.last_port_scan_ns = now_ns;
-            let total_ms = now_ns.saturating_sub(begin_ns) / 1_000_000;
+            ctrl.last_port_scan_ns = finish_ns;
+            let total_ms = finish_ns.saturating_sub(begin_ns) / 1_000_000;
             let handoff_ms = handoff_ns.saturating_sub(begin_ns) / 1_000_000;
             let reset_ms = running_ns.saturating_sub(handoff_ns) / 1_000_000;
-            let ports_ms = now_ns.saturating_sub(running_ns) / 1_000_000;
+            let ports_ms = finish_ns.saturating_sub(running_ns) / 1_000_000;
             kprintln!(
                 "[xhci] {:02x}:{:02x}.{} bound {} HID device(s) (total={}ms handoff={}ms reset={}ms ports={}ms)",
                 ctrl.pci_loc.0,

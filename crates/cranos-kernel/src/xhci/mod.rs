@@ -2,6 +2,7 @@ mod api;
 mod events;
 mod generic_usb;
 mod net_adb;
+mod parallel_probe;
 mod probe;
 mod storage;
 mod trb;

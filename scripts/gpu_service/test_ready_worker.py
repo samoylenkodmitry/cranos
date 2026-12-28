@@ -25,6 +25,8 @@ OP_FENCE_READY = 27
 WITH_EVENTS = 2
 # Milliseconds from a start or an end to the next ready worker.
 DELAY = 400
+# The processes of a ready worker.
+READY = 6
 
 
 class Host(Service):
@@ -51,11 +53,11 @@ class Host(Service):
         return answer
 
     def ready(self, *known):
-        """The worker without a program, as soon as its renderer has two processes with a driver."""
+        """The worker without a program, as soon as each process of its renderer has a driver."""
         def look():
             for worker in children(self.proc.pid) - set(known):
                 for server in children(worker):
-                    if len(waiting := children(server)) == 2 and all(map(has_driver, waiting)):
+                    if len(waiting := children(server)) == READY and all(map(has_driver, waiting)):
                         return worker, server, waiting
             return None
         return wait_for("ready worker", look)
@@ -102,7 +104,7 @@ def run(exe, env, store):
     assert user(worker) == FIRST_USER and not files(store)
     first = Container(service, 1, 7)
     assert first.worker == worker, "the program got another worker"
-    assert len(waiting & children(server)) == 2 and len(children(server)) == 2, "the context started a process"
+    assert waiting == children(server), "the context started a process"
     first.compile()
     kept = files(store / "0")
     assert kept, "the driver does not know the folder"

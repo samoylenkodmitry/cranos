@@ -213,7 +213,7 @@ impl<'a> BlkDevice<'a> {
         off: u32,
         val: u32,
         mem: &GuestMemTable,
-        ensure_ram: &mut impl FnMut(u64, usize),
+        ensure_ram: &mut impl FnMut(u64, usize) -> bool,
         counters: &mut Counters,
     ) {
         let notified = self.dev.write32(off, val).is_some();
@@ -254,7 +254,7 @@ impl<'a> BlkDevice<'a> {
         &mut self,
         start: bool,
         mem: &GuestMemTable,
-        ensure_ram: &mut impl FnMut(u64, usize),
+        ensure_ram: &mut impl FnMut(u64, usize) -> bool,
         counters: &mut Counters,
     ) {
         for _ in 0..QUEUE_SIZE {
@@ -262,6 +262,10 @@ impl<'a> BlkDevice<'a> {
                 Some(active) => active,
                 None if !start || !self.unread => return,
                 None => match unsafe { self.next(mem) } {
+                    Some(request) if !self.has_place(&request, ensure_ram) => {
+                        self.dev.queues[0].give_back();
+                        return;
+                    }
                     Some(request) => {
                         Active {
                             request,
@@ -275,16 +279,37 @@ impl<'a> BlkDevice<'a> {
                     }
                 },
             };
-            if !unsafe { self.advance(&mut active, mem, ensure_ram) } {
+            if !unsafe { self.advance(&mut active, mem) } {
                 self.active = Some(active);
                 return;
             }
             self.pace
                 .end(self.backing.channel().map_or(0, ApBlkChannel::replied));
             if !active.dropped {
-                unsafe { self.finish(&active.request, mem, ensure_ram, counters) };
+                unsafe { self.finish(&active.request, mem, counters) };
             }
         }
+    }
+
+    /// Gives the guest own memory for the data of a request and for the answer to it. A request that runs cannot go
+    /// back into the queue, so this comes first.
+    fn has_place(
+        &self,
+        request: &virtio_blk::Request,
+        ensure_ram: &mut impl FnMut(u64, usize) -> bool,
+    ) -> bool {
+        let record = self.record.as_ref().filter(|record| request.is_read() && !record.is_over());
+        let clock = || record.map_or(0, |_| crate::cpu::now_nanos());
+        let began = clock();
+        let has_place = request
+            .memory(request.size())
+            .chain(request.status().map(|(addr, _)| (addr, 1)))
+            .all(|(addr, len)| ensure_ram(addr, len))
+            && ensure_used_ring(&self.dev.queues[0], ensure_ram);
+        if let Some(record) = record {
+            record.copied(clock().saturating_sub(began), 0);
+        }
+        has_place
     }
 
     unsafe fn next(&mut self, mem: &GuestMemTable) -> Option<virtio_blk::Request> {
@@ -330,7 +355,6 @@ impl<'a> BlkDevice<'a> {
         &mut self,
         active: &mut Active,
         mem: &GuestMemTable,
-        ensure_ram: &mut impl FnMut(u64, usize),
     ) -> bool {
         while let Some(step) = active.request.step() {
             let reply = if active.sent {
@@ -340,7 +364,7 @@ impl<'a> BlkDevice<'a> {
                     Step::Identify { len } => {
                         let id = self.id.as_slice_bounded(len);
                         let len = id.len();
-                        let ok = unsafe { put(&active.request, [id], mem, ensure_ram, None) };
+                        let ok = unsafe { put(&active.request, [id], mem, None) };
                         active.request.advance(len, ok);
                         continue;
                     }
@@ -348,7 +372,7 @@ impl<'a> BlkDevice<'a> {
                         let began = crate::cpu::now_nanos();
                         if let Some(data) = self.backing.known(offset, len) {
                             let record = self.record.as_deref();
-                            let ok = unsafe { put(&active.request, data.slices(), mem, ensure_ram, record) };
+                            let ok = unsafe { put(&active.request, data.slices(), mem, record) };
                             active.request.advance(len, ok);
                             if let Some(record) = record {
                                 let now = crate::cpu::now_nanos();
@@ -363,7 +387,7 @@ impl<'a> BlkDevice<'a> {
                         Some(Request::Read(offset, len))
                     }
                     Step::Write { offset, len } => {
-                        let data = unsafe { get(&active.request, len, mem, ensure_ram) };
+                        let data = unsafe { get(&active.request, len, mem) };
                         data.map(|data| Request::Write(offset, data))
                     }
                     Step::Flush => Some(Request::Flush),
@@ -404,7 +428,7 @@ impl<'a> BlkDevice<'a> {
                 (Step::Read { len, .. }, Ok(data)) => {
                     let record = self.record.as_deref();
                     let ok = data.len() == len
-                        && unsafe { put(&active.request, data.slices(), mem, ensure_ram, record) };
+                        && unsafe { put(&active.request, data.slices(), mem, record) };
                     (len, ok)
                 }
                 (Step::Write { len, .. }, reply) => (len, reply.is_ok()),
@@ -419,7 +443,6 @@ impl<'a> BlkDevice<'a> {
         &mut self,
         request: &virtio_blk::Request,
         mem: &GuestMemTable,
-        ensure_ram: &mut impl FnMut(u64, usize),
         counters: &mut Counters,
     ) {
         let mut written = 0;
@@ -440,13 +463,11 @@ impl<'a> BlkDevice<'a> {
                 record.answered_read(request.size() as u64, pieces as u64, pieces >= SEG_MAX as usize);
             }
             if mem.layout().gpa_to_offset(addr, 1).is_some() {
-                ensure_ram(addr, 1);
                 let _ = unsafe { mem.write_u8(addr, status) };
             }
             written = request.written();
         }
         let queue = &mut self.dev.queues[0];
-        ensure_used_ring(queue, ensure_ram);
         if unsafe { queue.push_used(mem, request.head, written) } {
             self.dev.irq_status |= 1;
         }
@@ -459,17 +480,12 @@ unsafe fn put<'d>(
     request: &virtio_blk::Request,
     data: impl IntoIterator<Item = &'d [u8]> + Clone,
     mem: &GuestMemTable,
-    ensure_ram: &mut impl FnMut(u64, usize),
     record: Option<&StartRecord>,
 ) -> bool {
     let record = record.filter(|record| !record.is_over());
     let clock = || record.map_or(0, |_| crate::cpu::now_nanos());
     let began = clock();
     let len = data.clone().into_iter().map(<[u8]>::len).sum();
-    for (addr, len) in request.memory(len) {
-        ensure_ram(addr, len);
-    }
-    let ready = clock();
     let mut places = request.memory(len);
     let mut place = (0, 0);
     let ok = data.into_iter().all(|mut data| {
@@ -490,8 +506,7 @@ unsafe fn put<'d>(
         true
     });
     if let Some(record) = record {
-        let room = ready.saturating_sub(began);
-        record.copied(room, clock().saturating_sub(ready));
+        record.copied(0, clock().saturating_sub(began));
     }
     ok
 }
@@ -500,14 +515,12 @@ unsafe fn get(
     request: &virtio_blk::Request,
     len: usize,
     mem: &GuestMemTable,
-    ensure_ram: &mut impl FnMut(u64, usize),
 ) -> Option<Vec<u8>> {
     let mut data = alloc::vec![0; len];
     let mut rest = data.as_mut_slice();
     for (addr, len) in request.memory(len) {
         let (part, next) = core::mem::take(&mut rest).split_at_mut(len);
         rest = next;
-        ensure_ram(addr, len);
         if !unsafe { mem.read_bytes(addr, part) } {
             return None;
         }

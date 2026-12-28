@@ -435,7 +435,7 @@ impl NptTable {
             if !ro_hpa.is_multiple_of(PAGE_2M) {
                 return Err(fmt_npt_snapshot_frame_align_err(ro_hpa));
             }
-            table.mem_table.set_chunk_hpa(chunk_idx, ro_hpa);
+            table.mem_table.set_shared_chunk_hpa(chunk_idx, ro_hpa);
             let gpa = if chunk_idx < low_chunks {
                 (chunk_idx as u64) * PAGE_2M
             } else {

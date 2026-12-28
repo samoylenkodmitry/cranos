@@ -5,6 +5,8 @@
 //! - Sparse mode (`linear_base == 0`): O(1) atomic lookup in a flat 2 MiB chunk table so
 //!   demand-paged VMs claim physical 2 MiB frames only as touched and return reclaimed frames
 //!   live via `virtio-balloon` while handling host reads/writes that straddle 2 MiB boundaries.
+//! - A container shares each piece with its stored guest until the first write. The table refuses a write into a shared
+//!   piece. Else the data of one container would lie in the memory of all later ones.
 //! - A container of a stored guest can have a piece with pages in different places, see
 //!   [`crate::page_copies`]. Then the entry of the piece names a list with the place of each page.
 
@@ -18,6 +20,8 @@ use crate::page_copies::PAGES;
 
 // The entry of a piece whose pages lie in different places. No piece of 2 MiB begins at this address.
 const IN_PAGES: u64 = 1;
+// This bit beside the address of a piece says that the piece still belongs to the stored guest.
+const SHARED: u64 = 2;
 
 type PageList = [AtomicU64; PAGES];
 
@@ -109,6 +113,13 @@ impl GuestMemTable {
         }
     }
 
+    /// Records a piece of the stored guest. The container only reads it. [`Self::set_chunk_hpa`] with the copy of the
+    /// container ends this.
+    #[inline]
+    pub fn set_shared_chunk_hpa(&self, chunk_idx: usize, hpa: u64) {
+        self.set_chunk_hpa(chunk_idx, hpa | SHARED);
+    }
+
     /// Clears and returns the backing 2 MiB host physical address for `chunk_idx` in sparse mode.
     #[inline]
     pub fn clear_chunk_hpa(&self, chunk_idx: usize) -> u64 {
@@ -116,7 +127,7 @@ impl GuestMemTable {
             .frames
             .get(chunk_idx)
             .map_or(0, |slot| slot.swap(0, Ordering::AcqRel));
-        if old == IN_PAGES { 0 } else { old }
+        if old == IN_PAGES { 0 } else { old & !SHARED }
     }
 
     /// Gives each page of the piece a place of its own. At first these are the places of today.
@@ -178,7 +189,7 @@ impl GuestMemTable {
         if self.linear_base != 0 {
             return self.linear_base.checked_add((chunk_idx as u64) * PAGE_2M);
         }
-        let hpa = self.frames.get(chunk_idx)?.load(Ordering::Acquire);
+        let hpa = self.frames.get(chunk_idx)?.load(Ordering::Acquire) & !SHARED;
         (hpa != 0 && hpa != IN_PAGES).then_some(hpa)
     }
 
@@ -187,6 +198,18 @@ impl GuestMemTable {
     /// `[gpa, gpa + len)` is outside guest RAM or the first chunk is not currently backed.
     #[inline]
     pub fn translate_chunk(&self, gpa: u64, len: usize) -> Option<(u64, usize)> {
+        self.translate(gpa, len, true)
+    }
+
+    /// The place for a write, see [`Self::translate_chunk`]. `None` also stands for a shared piece. In a piece with
+    /// places for single pages the owner of the table looks at each page before the write.
+    #[inline]
+    pub fn translate_for_write(&self, gpa: u64, len: usize) -> Option<(u64, usize)> {
+        self.translate(gpa, len, false)
+    }
+
+    #[inline]
+    fn translate(&self, gpa: u64, len: usize, only_reads: bool) -> Option<(u64, usize)> {
         if len == 0 {
             return None;
         }
@@ -196,8 +219,9 @@ impl GuestMemTable {
         }
         let chunk_idx = off >> 21;
         let in_chunk = off & ((PAGE_2M as usize) - 1);
-        let chunk_hpa = self.frames.get(chunk_idx)?.load(Ordering::Acquire);
-        if chunk_hpa == 0 {
+        let entry = self.frames.get(chunk_idx)?.load(Ordering::Acquire);
+        let chunk_hpa = entry & !SHARED;
+        if chunk_hpa == 0 || !only_reads && entry != chunk_hpa {
             return None;
         }
         if chunk_hpa == IN_PAGES {
@@ -221,6 +245,27 @@ impl GuestMemTable {
         &self,
         gpa: u64,
         len: usize,
+        f: impl FnMut(u64, usize) -> bool,
+    ) -> bool {
+        self.visit(gpa, len, true, f)
+    }
+
+    /// The places for a write, see [`Self::visit_translated`] and [`Self::translate_for_write`]. The places before a
+    /// shared piece are visited.
+    pub fn visit_for_write(
+        &self,
+        gpa: u64,
+        len: usize,
+        f: impl FnMut(u64, usize) -> bool,
+    ) -> bool {
+        self.visit(gpa, len, false, f)
+    }
+
+    fn visit(
+        &self,
+        gpa: u64,
+        len: usize,
+        only_reads: bool,
         mut f: impl FnMut(u64, usize) -> bool,
     ) -> bool {
         if len == 0 {
@@ -243,8 +288,9 @@ impl GuestMemTable {
             let Some(slot) = self.frames.get(chunk_idx) else {
                 return false;
             };
-            let chunk_hpa = slot.load(Ordering::Acquire);
-            if chunk_hpa == 0 {
+            let entry = slot.load(Ordering::Acquire);
+            let chunk_hpa = entry & !SHARED;
+            if chunk_hpa == 0 || !only_reads && entry != chunk_hpa {
                 return false;
             }
             if chunk_hpa == IN_PAGES {
@@ -351,7 +397,7 @@ impl GuestMemTable {
     /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
     pub unsafe fn write_bytes(&self, gpa: u64, src: &[u8]) -> bool {
         let mut pos = 0usize;
-        self.visit_translated(gpa, src.len(), |hpa, avail| {
+        self.visit_for_write(gpa, src.len(), |hpa, avail| {
             unsafe {
                 core::ptr::copy_nonoverlapping(src.as_ptr().add(pos), hpa as *mut u8, avail);
             }
@@ -365,7 +411,7 @@ impl GuestMemTable {
     /// # Safety
     /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
     pub unsafe fn zero_range(&self, gpa: u64, len: usize) -> bool {
-        self.visit_translated(gpa, len, |hpa, avail| {
+        self.visit_for_write(gpa, len, |hpa, avail| {
             unsafe {
                 core::ptr::write_bytes(hpa as *mut u8, 0, avail);
             }
@@ -444,7 +490,7 @@ impl GuestMemTable {
     /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
     #[inline]
     pub unsafe fn write_u8(&self, gpa: u64, val: u8) -> bool {
-        let Some((hpa, _)) = self.translate_chunk(gpa, 1) else {
+        let Some((hpa, _)) = self.translate_for_write(gpa, 1) else {
             return false;
         };
         unsafe { core::ptr::write_volatile(hpa as *mut u8, val) };
@@ -457,7 +503,7 @@ impl GuestMemTable {
     /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
     #[inline]
     pub unsafe fn write_u16(&self, gpa: u64, val: u16) -> bool {
-        let Some((hpa, avail)) = self.translate_chunk(gpa, 2) else {
+        let Some((hpa, avail)) = self.translate_for_write(gpa, 2) else {
             return false;
         };
         if avail >= 2 {
@@ -473,7 +519,7 @@ impl GuestMemTable {
     /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
     #[inline]
     pub unsafe fn write_u32(&self, gpa: u64, val: u32) -> bool {
-        let Some((hpa, avail)) = self.translate_chunk(gpa, 4) else {
+        let Some((hpa, avail)) = self.translate_for_write(gpa, 4) else {
             return false;
         };
         if avail >= 4 {
@@ -489,7 +535,7 @@ impl GuestMemTable {
     /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
     #[inline]
     pub unsafe fn write_u64(&self, gpa: u64, val: u64) -> bool {
-        let Some((hpa, avail)) = self.translate_chunk(gpa, 8) else {
+        let Some((hpa, avail)) = self.translate_for_write(gpa, 8) else {
             return false;
         };
         if avail >= 8 {

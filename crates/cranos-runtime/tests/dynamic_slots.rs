@@ -7,7 +7,7 @@ use cranos_runtime::guest_memory::{
     Arena, MAX_DYNAMIC_SLOTS, MAX_SLOT_CHUNKS, SLOT_CHUNK_SIZE, SLOTS, slot_chunk_index,
 };
 use cranos_runtime::guest_memory_wait::{
-    GuestMemoryWait, MemoryWaitAction, ParkedVcpuMask, SPARSE_FRAME_BYTES,
+    GuestMemoryWait, MemoryWaitAction, ParkedVcpuMask, ROOM_TO_GO_ON,
 };
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vcpu_sched::{
@@ -249,7 +249,7 @@ fn pool_scheduler_and_memory_wait_scale_past_32_without_expanding_for_uefi() {
     assert!(sched.is_vm_quiesced(high_slot));
 
     assert_eq!(
-        wait.poll(12_000_000, SPARSE_FRAME_BYTES, true),
+        wait.poll(12_000_000, ROOM_TO_GO_ON, true),
         MemoryWaitAction::Resume
     );
     let _ = sched.set_vm_frozen(high_slot, false);

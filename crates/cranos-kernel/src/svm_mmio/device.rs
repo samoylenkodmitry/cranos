@@ -43,6 +43,11 @@ impl SplitQueue {
         (head < self.num).then_some(head)
     }
 
+    /// Leaves the last request of [`Self::pop_avail`] in the queue.
+    pub(super) fn give_back(&mut self) {
+        self.last_avail = self.last_avail.wrapping_sub(1);
+    }
+
     pub(super) unsafe fn read_desc(
         &self,
         mem: &GuestMemTable,
@@ -261,11 +266,26 @@ impl VirtioMmioDev {
     }
 }
 
-#[inline]
-pub(super) fn ensure_used_ring(q: &SplitQueue, ensure_ram: &mut impl FnMut(u64, usize)) {
-    if q.ready && q.num > 0 {
-        ensure_ram(q.device, 4 + (q.num as usize) * 8);
+/// The next request of a queue. It stays there while the guest has no own memory for the answer.
+pub(super) unsafe fn next_request(
+    q: &mut SplitQueue,
+    mem: &GuestMemTable,
+    ensure_ram: &mut impl FnMut(u64, usize) -> bool,
+) -> Option<u16> {
+    let head = unsafe { q.pop_avail(mem) }?;
+    if !ensure_used_ring(q, ensure_ram) {
+        q.give_back();
+        return None;
     }
+    Some(head)
+}
+
+#[inline]
+pub(super) fn ensure_used_ring(
+    q: &SplitQueue,
+    ensure_ram: &mut impl FnMut(u64, usize) -> bool,
+) -> bool {
+    !q.ready || q.num == 0 || ensure_ram(q.device, 4 + (q.num as usize) * 8)
 }
 
 fn set_lo(dst: &mut Option<&mut u64>, val: u32) {

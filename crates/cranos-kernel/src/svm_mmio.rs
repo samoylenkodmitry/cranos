@@ -54,7 +54,7 @@ pub use blk::BlkBacking;
 use blk::{BlkDevice, Counters};
 use device::{
     MAX_QUEUE_SIZE, QUEUE_NOTIFY, SplitQueue, VRING_DESC_F_NEXT, VRING_DESC_F_WRITE, VirtioMmioDev,
-    ensure_used_ring,
+    next_request,
 };
 
 /// Base GPA of the `virtio-console` MMIO v2 register window.
@@ -796,7 +796,7 @@ impl<'a> MmioBus<'a> {
     pub unsafe fn pump_gpu_ctrl_with_ram(
         &mut self,
         mem: &GuestMemTable,
-        ensure_ram: &mut impl FnMut(u64, usize),
+        ensure_ram: &mut impl FnMut(u64, usize) -> bool,
     ) -> bool {
         let mut progressed = false;
         if let Some((dev, role)) = self.gpu_ctrl.as_mut() {
@@ -886,13 +886,14 @@ impl<'a> MmioBus<'a> {
     }
 
     /// Puts the finished disk requests into the memory of the guest and starts the next ones.
-    /// Without `start` the other requests stay in their queues. Returns `true` when no request
-    /// runs.
+    /// Without `start` the other requests stay in their queues. So does a request without memory for its answer:
+    /// `ensure_ram` returns `false` for it, and the guest calls this function again when it has memory. Returns `true`
+    /// when no request runs.
     pub unsafe fn pump_blk(
         &mut self,
         start: bool,
         mem: &GuestMemTable,
-        ensure_ram: &mut impl FnMut(u64, usize),
+        ensure_ram: &mut impl FnMut(u64, usize) -> bool,
     ) -> bool {
         let mut idle = true;
         let disks = [&mut self.blk, &mut self.blk_rw];
@@ -1018,12 +1019,12 @@ impl<'a> MmioBus<'a> {
         &mut self,
         qidx: usize,
         mem: &GuestMemTable,
-        ensure_ram: &mut impl FnMut(u64, usize),
+        ensure_ram: &mut impl FnMut(u64, usize) -> bool,
     ) {
         let mut budget = MAX_QUEUE_SIZE;
         while budget > 0 {
             budget -= 1;
-            let Some(head) = (unsafe { self.console.queues[qidx].pop_avail(mem) }) else {
+            let Some(head) = (unsafe { next_request(&mut self.console.queues[qidx], mem, ensure_ram) }) else {
                 break;
             };
             let mut idx = head;
@@ -1067,7 +1068,6 @@ impl<'a> MmioBus<'a> {
                 }
                 idx = next;
             }
-            ensure_used_ring(&self.console.queues[qidx], ensure_ram);
             if unsafe { self.console.queues[qidx].push_used(mem, head, written) } {
                 self.console.irq_status |= 1;
             }
@@ -1079,14 +1079,11 @@ impl<'a> MmioBus<'a> {
         gpa: u64,
         val: u32,
         mem: &GuestMemTable,
-        prepare_write: &mut impl FnMut(u64, usize) -> bool,
+        ensure_ram: &mut impl FnMut(u64, usize) -> bool,
     ) {
         if self.disks_absent && (VIRTIO_BLK_MMIO_BASE..VIRTIO_BLK_RW_END).contains(&gpa) {
             return;
         }
-        let ensure_ram = &mut |addr, len| {
-            prepare_write(addr, len);
-        };
         if (STORAGE_PART_MMIO_BASE..STORAGE_PARTS_END).contains(&gpa) {
             let rel = gpa - STORAGE_PART_MMIO_BASE;
             let idx = (rel / STORAGE_PART_MMIO_STRIDE) as usize;
@@ -1186,7 +1183,7 @@ impl<'a> MmioBus<'a> {
                 return;
             }
             if let Some(gpu) = &mut self.render {
-                unsafe { gpu.write((gpa - RENDER_BASE) as u32, val, mem, prepare_write) };
+                unsafe { gpu.write((gpa - RENDER_BASE) as u32, val, mem, ensure_ram) };
             }
             return;
         }
@@ -1336,9 +1333,9 @@ impl<'a> MmioBus<'a> {
 unsafe fn write_wake_byte(
     dev: &mut VirtioMmioDev,
     mem: &GuestMemTable,
-    ensure_ram: &mut impl FnMut(u64, usize),
+    ensure_ram: &mut impl FnMut(u64, usize) -> bool,
 ) -> bool {
-    let Some(head) = (unsafe { dev.queues[0].pop_avail(mem) }) else {
+    let Some(head) = (unsafe { next_request(&mut dev.queues[0], mem, ensure_ram) }) else {
         return false;
     };
     let mut idx = head;
@@ -1363,10 +1360,9 @@ unsafe fn write_wake_byte(
         idx = next;
     }
     if !wrote {
-        dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
+        dev.queues[0].give_back();
         return false;
     }
-    ensure_used_ring(&dev.queues[0], ensure_ram);
     if unsafe { dev.queues[0].push_used(mem, head, 1) } {
         dev.irq_status |= 1;
         return true;
@@ -1378,7 +1374,7 @@ unsafe fn pump_console_ctrl(
     dev: &mut VirtioMmioDev,
     role: GpuCtrlRole,
     mem: &GuestMemTable,
-    ensure_ram: &mut impl FnMut(u64, usize),
+    ensure_ram: &mut impl FnMut(u64, usize) -> bool,
 ) -> bool {
     if (dev.status & 4) == 0 {
         return false;
@@ -1412,7 +1408,7 @@ unsafe fn pump_console_ctrl(
         if !has_tx {
             break;
         }
-        let Some(head) = (unsafe { dev.queues[0].pop_avail(mem) }) else {
+        let Some(head) = (unsafe { next_request(&mut dev.queues[0], mem, ensure_ram) }) else {
             break;
         };
         let mut idx = head;
@@ -1428,7 +1424,7 @@ unsafe fn pump_console_ctrl(
                 if mem.layout().gpa_to_offset(addr, cap).is_some() {
                     ensure_ram(addr, cap);
                     let _ = unsafe {
-                        mem.visit_chunks(addr, cap, |hpa, avail| {
+                        mem.visit_for_write(addr, cap, |hpa, avail| {
                             let dst = core::slice::from_raw_parts_mut(hpa as *mut u8, avail);
                             let n = match role {
                                 GpuCtrlRole::Service => {
@@ -1457,10 +1453,9 @@ unsafe fn pump_console_ctrl(
             idx = next;
         }
         if !got_any {
-            dev.queues[0].last_avail = dev.queues[0].last_avail.wrapping_sub(1);
+            dev.queues[0].give_back();
             break;
         }
-        ensure_used_ring(&dev.queues[0], ensure_ram);
         if unsafe { dev.queues[0].push_used(mem, head, written) } {
             dev.irq_status |= 1;
             progressed = true;
@@ -1473,12 +1468,12 @@ unsafe fn service_gpu_ctrl_tx(
     dev: &mut VirtioMmioDev,
     role: GpuCtrlRole,
     mem: &GuestMemTable,
-    ensure_ram: &mut impl FnMut(u64, usize),
+    ensure_ram: &mut impl FnMut(u64, usize) -> bool,
 ) {
     let mut budget = MAX_QUEUE_SIZE;
     while budget > 0 {
         budget -= 1;
-        let Some(head) = (unsafe { dev.queues[1].pop_avail(mem) }) else {
+        let Some(head) = (unsafe { next_request(&mut dev.queues[1], mem, ensure_ram) }) else {
             break;
         };
         let mut idx = head;
@@ -1528,7 +1523,6 @@ unsafe fn service_gpu_ctrl_tx(
             }
             idx = next;
         }
-        ensure_used_ring(&dev.queues[1], ensure_ram);
         if unsafe { dev.queues[1].push_used(mem, head, 0) } {
             dev.irq_status |= 1;
         }
@@ -1541,7 +1535,7 @@ unsafe fn service_balloon_queue(
     reclaims: &mut Vec<u64>,
     qidx: usize,
     mem: &GuestMemTable,
-    ensure_ram: &mut impl FnMut(u64, usize),
+    ensure_ram: &mut impl FnMut(u64, usize) -> bool,
 ) {
     if qidx >= BALLOON_NUM_QUEUES {
         return;
@@ -1551,7 +1545,7 @@ unsafe fn service_balloon_queue(
     let mut budget = MAX_QUEUE_SIZE;
     while budget > 0 {
         budget -= 1;
-        let Some(head) = (unsafe { dev.queues[qidx].pop_avail(mem) }) else {
+        let Some(head) = (unsafe { next_request(&mut dev.queues[qidx], mem, ensure_ram) }) else {
             break;
         };
         let mut idx = head;
@@ -1595,7 +1589,6 @@ unsafe fn service_balloon_queue(
             }
             idx = next;
         }
-        ensure_used_ring(&dev.queues[qidx], ensure_ram);
         if unsafe { dev.queues[qidx].push_used(mem, head, 0) } {
             dev.irq_status |= 1;
         }
@@ -1758,7 +1751,8 @@ pub unsafe fn emulate_npf_access(
 
 /// Emulates a trapped 64-bit guest MMIO instruction, invoking `ensure_ram(gpa, len)` before
 /// host DMA reads/writes into demand-paged guest RAM so lazy NPF zeroing never clobbers DMA.
-/// The callback reports whether the range is private and writable.
+/// The callback reports whether the range is private and writable. `false` leaves a request in its queue. The caller then
+/// runs the instruction again when the guest has memory.
 #[expect(clippy::too_many_arguments)]
 pub unsafe fn emulate_npf_with_ram(
     bus: &mut MmioBus<'_>,

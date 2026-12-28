@@ -165,18 +165,9 @@ impl SliceCtx<'_, '_> {
                             });
                         return LoopAction::Continue;
                     }
+                    // The loop stops this processor. After the pause it runs the same instruction again.
                     NpfRamOutcome::Oom if shared.can_pause_for_memory() => {
                         shared.request_memory_pause();
-                        if self.pool_ap_idx.is_some() {
-                            shared.memory_wait_parked.mark(vcpu_id);
-                            if !shared.memory_wait.load(Ordering::SeqCst) {
-                                shared.memory_wait_parked.clear(vcpu_id);
-                                return LoopAction::Continue;
-                            }
-                            return LoopAction::Break(VcpuSliceResult::Halted {
-                                deadline_tsc: None,
-                            });
-                        }
                         return LoopAction::Continue;
                     }
                     NpfRamOutcome::Oom | NpfRamOutcome::Unhandled => {}
@@ -294,7 +285,7 @@ impl SliceCtx<'_, '_> {
                     shared.wake_all_aps();
                     return LoopAction::Break(VcpuSliceResult::Exited);
                 }
-                let mut mmio_oom = false;
+                let mut no_memory = false;
                 if let Some(ilen) = pci_handled {
                     self.local_exits.inc(ExitStat::NpfPci);
                     dev.mmio_exits = dev.mmio_exits.saturating_add(1);
@@ -302,11 +293,9 @@ impl SliceCtx<'_, '_> {
                     wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
                 } else if let Some(ilen) = {
                     let mut ensure_ram = |gpa: u64, len: usize| {
-                        let ok = shared.ensure_ram_mapped(gpa, len);
-                        if !ok && shared.mem.layout().gpa_to_offset(gpa, len).is_some() {
-                            mmio_oom = true;
-                        }
-                        ok
+                        let has_place = shared.ensure_ram_mapped(gpa, len);
+                        no_memory |= !has_place;
+                        has_place
                     };
                     crate::svm_mmio::emulate_npf_with_ram(
                         &mut dev.mmio_bus,
@@ -321,6 +310,10 @@ impl SliceCtx<'_, '_> {
                 } {
                     self.local_exits.inc(ExitStat::NpfMmio);
                     dev.mmio_exits = dev.mmio_exits.saturating_add(1);
+                    if no_memory {
+                        // A request stayed in its queue. After the pause the guest tells the device about it again.
+                        return LoopAction::Continue;
+                    }
                     wr_u64(v, SAVE_RAX, rax);
                     wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
                     if dev.mmio_bus.venus_grant().is_some() {
@@ -337,7 +330,7 @@ impl SliceCtx<'_, '_> {
                                         &mut self.local_npt_gen,
                                     );
                                 },
-                                || shared.alloc_sparse_frame(),
+                                || shared.frame_for_device(),
                                 &shared.mem,
                             );
                         }
@@ -371,9 +364,8 @@ impl SliceCtx<'_, '_> {
                         }
                     }
                     if dev.mmio_bus.has_gpu_ctrl() {
-                        let mut ensure_ram = |gpa: u64, len: usize| {
-                            shared.ensure_ram_mapped(gpa, len);
-                        };
+                        let mut ensure_ram =
+                            |gpa: u64, len: usize| shared.ensure_ram_mapped(gpa, len);
                         let _ = dev
                             .mmio_bus
                             .pump_gpu_ctrl_with_ram(&shared.mem, &mut ensure_ram);
@@ -394,18 +386,6 @@ impl SliceCtx<'_, '_> {
                         shared.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);
                         shared.wake_vcpu0(vcpu_id, self.local_exits);
                     }
-                } else if mmio_oom && shared.can_pause_for_memory() {
-                    drop(dev);
-                    shared.request_memory_pause();
-                    if self.pool_ap_idx.is_some() {
-                        shared.memory_wait_parked.mark(vcpu_id);
-                        if !shared.memory_wait.load(Ordering::SeqCst) {
-                            shared.memory_wait_parked.clear(vcpu_id);
-                            return LoopAction::Continue;
-                        }
-                        return LoopAction::Break(VcpuSliceResult::Halted { deadline_tsc: None });
-                    }
-                    return LoopAction::Continue;
                 } else {
                     dev.exit_code = exit_code;
                     dev.exit_info1 = exit_info1;

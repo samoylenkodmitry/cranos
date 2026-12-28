@@ -45,6 +45,20 @@ impl SliceCtx<'_, '_> {
             } else {
                 rd_u64(v, SAVE_RIP) + 3
             };
+            // The answer of these calls goes into a range of the guest. Without memory for it the call runs again after the
+            // pause, as an instruction after a page fault does.
+            let answer = match hc {
+                HC_ZYGOTE_RECV | HC_VFS_RO | HC_OPEN_INBOX_POLL => self.regs.rcx,
+                HC_OPEN_INBOX_READ | HC_CLIPBOARD_GET => self.regs.rdx,
+                _ => 0,
+            };
+            if !shared.ensure_gva_range_writable(
+                rd_u64(v, SAVE_CR3),
+                self.regs.rbx,
+                answer as usize,
+            ) {
+                return LoopAction::Continue;
+            }
             match hc {
                 HC_SHUTDOWN => {
                     shared.devices.lock().shutdown = Some(self.regs.rbx);
@@ -58,6 +72,7 @@ impl SliceCtx<'_, '_> {
                     wr_u64(v, SAVE_RIP, next_pc);
                 }
                 HC_NET_SEND | HC_NET_RECV | HC_AUDIO_SEND | HC_AUDIO_RECV => {
+                    let mut has_room = true;
                     let result = (|| -> Option<u64> {
                         let Window::Application(id, ..) = shared.window? else {
                             return None;
@@ -68,10 +83,12 @@ impl SliceCtx<'_, '_> {
                         }
                         let cr3 = rd_u64(v, SAVE_CR3);
                         let gpa = crate::svm_mmio::packet_page(&shared.mem, cr3, self.regs.rbx)?;
-                        if hc == HC_NET_RECV || hc == HC_AUDIO_RECV {
-                            shared.ensure_ram_mapped(gpa, len);
-                        }
-                        let (host, avail) = shared.mem.translate_chunk(gpa, len)?;
+                        let (host, avail) = if hc == HC_NET_RECV || hc == HC_AUDIO_RECV {
+                            has_room = shared.ensure_ram_mapped(gpa, len);
+                            shared.mem.translate_for_write(gpa, len)?
+                        } else {
+                            shared.mem.translate_chunk(gpa, len)?
+                        };
                         if avail < len {
                             return None;
                         }
@@ -85,10 +102,14 @@ impl SliceCtx<'_, '_> {
                         let page = core::slice::from_raw_parts_mut(host as *mut u8, len);
                         crate::net::guest::transfer(id, page, hc == HC_NET_SEND).map(|n| n as u64)
                     })();
+                    if !has_room {
+                        return LoopAction::Continue;
+                    }
                     wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
                     wr_u64(v, SAVE_RIP, next_pc);
                 }
                 HC_USB_NET_SEND | HC_USB_NET_RECV => {
+                    let mut has_room = true;
                     let result = (|| -> Option<u64> {
                         let Window::Application(id, ..) = shared.window? else {
                             return None;
@@ -99,10 +120,12 @@ impl SliceCtx<'_, '_> {
                         }
                         let cr3 = rd_u64(v, SAVE_CR3);
                         let gpa = crate::svm_mmio::packet_page(&shared.mem, cr3, self.regs.rbx)?;
-                        if hc == HC_USB_NET_RECV {
-                            shared.ensure_ram_mapped(gpa, len);
-                        }
-                        let (host, avail) = shared.mem.translate_chunk(gpa, len)?;
+                        let (host, avail) = if hc == HC_USB_NET_RECV {
+                            has_room = shared.ensure_ram_mapped(gpa, len);
+                            shared.mem.translate_for_write(gpa, len)?
+                        } else {
+                            shared.mem.translate_chunk(gpa, len)?
+                        };
                         if avail < len {
                             return None;
                         }
@@ -118,6 +141,9 @@ impl SliceCtx<'_, '_> {
                         )?;
                         (val != u64::MAX).then_some(val)
                     })();
+                    if !has_room {
+                        return LoopAction::Continue;
+                    }
                     wr_u64(v, SAVE_RAX, result.unwrap_or(u64::MAX));
                     wr_u64(v, SAVE_RIP, next_pc);
                 }
@@ -299,11 +325,6 @@ impl SliceCtx<'_, '_> {
                         && crate::zygote_bridge::is_zygote_host(id)
                     {
                         let cr3 = rd_u64(v, SAVE_CR3);
-                        shared.ensure_gva_range_writable(
-                            cr3,
-                            self.regs.rbx,
-                            self.regs.rcx as usize,
-                        );
                         handle_zygote_recv(
                             id,
                             &shared.mem,
@@ -343,11 +364,6 @@ impl SliceCtx<'_, '_> {
                         && let Some(slot_idx) = shared.pooled_slot
                     {
                         if let Some(Window::Application(id, ..)) = shared.window {
-                            shared.ensure_gva_range_writable(
-                                cr3,
-                                self.regs.rbx,
-                                self.regs.rcx as usize,
-                            );
                             let req = PooledVfsReq {
                                 vcpu_id,
                                 binding: id,
@@ -399,11 +415,6 @@ impl SliceCtx<'_, '_> {
                         }
                     } else {
                         let val = if let Some(Window::Application(id, ..)) = shared.window {
-                            shared.ensure_gva_range_writable(
-                                cr3,
-                                self.regs.rbx,
-                                self.regs.rcx as usize,
-                            );
                             shared
                                 .proxy
                                 .call(
@@ -428,11 +439,6 @@ impl SliceCtx<'_, '_> {
                 HC_OPEN_INBOX_POLL => {
                     let cr3 = rd_u64(v, SAVE_CR3);
                     let val = if let Some(Window::Application(id, ..)) = shared.window {
-                        shared.ensure_gva_range_writable(
-                            cr3,
-                            self.regs.rbx,
-                            self.regs.rcx as usize,
-                        );
                         handle_open_inbox_poll(
                             id,
                             &shared.mem,
@@ -451,11 +457,6 @@ impl SliceCtx<'_, '_> {
                 HC_OPEN_INBOX_READ => {
                     let cr3 = rd_u64(v, SAVE_CR3);
                     let val = if let Some(Window::Application(id, ..)) = shared.window {
-                        shared.ensure_gva_range_writable(
-                            cr3,
-                            self.regs.rbx,
-                            self.regs.rdx as usize,
-                        );
                         handle_open_inbox_read(
                             id,
                             &shared.mem,
@@ -500,11 +501,6 @@ impl SliceCtx<'_, '_> {
                 HC_CLIPBOARD_GET => {
                     let cr3 = rd_u64(v, SAVE_CR3);
                     let val = if let Some(Window::Application(id, ..)) = shared.window {
-                        shared.ensure_gva_range_writable(
-                            cr3,
-                            self.regs.rbx,
-                            self.regs.rdx as usize,
-                        );
                         handle_clipboard_get(
                             id,
                             &shared.mem,

@@ -1,163 +1,126 @@
 #!/usr/bin/env python3
-"""Verify that a Linux guest pauses on sparse-frame OOM and resumes when memory frees (#415 #114).
+"""A Linux program stands still while CranOS has no free memory, and it goes on later (#415 point 114).
 
-Starts two Linux programs on a constrained-RAM QEMU guest:
-1. Program 1 allocates sparse guest memory until CranOS runs out of free 2 MiB blocks.
-   Instead of crashing, Program 1 stands still and the desktop shows "<name> stands still"
-   with an "End It" button while Program 1 stays alive in `/vm/window`.
-2. Closing Program 2 frees memory; the panel disappears and Program 1 resumes automatically
-   and finishes its memory verification with zero wrong bytes.
-3. A second OOM pause verifies clicking "End It" ends the paused Linux program cleanly
-   without leaving a spurious crash panel or leaked frames.
+Another program holds most of the memory. The program under test then fills more memory than CranOS has:
+
+memory  Its processor writes the memory.
+disk    Its disk writes the memory, because the program reads a large file.
+
+The desktop has to name the program, and both programs stay open. Then a click on "Quit" ends the other program, which
+needs new memory for its end. The first one goes on, checks each sector of its memory and opens a second window when all
+of them are right. A last run ends the program that stands still with "End It".
 
 Requires nested AMD SVM KVM and the same Linux guest tools as `test_memory_room_boot.py`.
 """
 
 from __future__ import annotations
 
+import subprocess
+import time
+
 from linux_guest import start_entry
 from test_close_boot import Person
-from test_guest_windows_boot import START, run, windows
+from test_guest_windows_boot import HERE, START, add_files, run, windows
 
-HUNGRY = START.replace("{arguments}", "own").replace(
-    "\n",
-    """
-python3 -c '
-import mmap, time
-blocks = []
-for i in range(900):
-    m = mmap.mmap(-1, 2 << 20)
-    m[0:8] = i.to_bytes(8, "little")
-    m[-8:] = (i ^ 0x5A5A5A5A).to_bytes(8, "little")
-    blocks.append(m)
-    if (i + 1) % 32 == 0:
-        print(f"LINUX_OOM_FILLED={i + 1}", flush=True)
-        time.sleep(0.05)
-wrong = 0
-for i, m in enumerate(blocks):
-    if m[0:8] != i.to_bytes(8, "little") or m[-8:] != (i ^ 0x5A5A5A5A).to_bytes(8, "little"):
-        wrong += 1
-print(f"LINUX_OOM_DONE={len(blocks)} wrong={wrong}", flush=True)
-time.sleep(600)
-' &
-""",
-    1,
-)
-
-PEER = START.replace("{arguments}", "own").replace(
-    "\n",
-    """
-python3 -c '
-import mmap, time
-blocks = []
-for i in range(180):
-    m = mmap.mmap(-1, 2 << 20)
-    m[0] = i & 0xFF
-    blocks.append(m)
-time.sleep(600)
-' &
-""",
-    1,
-)
+MEMORY_MIB, FILE_MIB, HELD_MIB, END_MIB = 900, 850, 850, 12
+# CranOS starts a program only when it has memory for the open ones too, so both programs wait before they take memory.
+HOLDS_AFTER, FILLS_AFTER = 10, 14
+# A second window says that the memory is right. Without it the program ends.
+HUNGRY = START.replace("{arguments}", "own").replace("\n", """
+(sleep {rest}; if /mnt/hungry {work}; then WAYLAND_DISPLAY=twins-0 exec /mnt/twins own; else kill -9 "$(cat /tmp/cranos-wl.pid)"; fi) &
+""", 1)
+PROGRAMS = {
+    "memory": HUNGRY.replace("{rest}", str(FILLS_AFTER)).replace("{work}", f"anon {MEMORY_MIB} 5"),
+    "disk": HUNGRY.replace("{rest}", str(FILLS_AFTER)).replace("{work}", "file /mnt/large 5"),
+    # It needs new memory for its end, like a program that saves its files, while the other program takes all of it.
+    "holds": HUNGRY.replace("{rest}", str(HOLDS_AFTER)).replace("{work}", f"anon {HELD_MIB} 1000")
+    + f"/mnt/hungry anon {END_MIB}\n",
+}
+LABELS = {"memory": "Fills memory", "disk": "Reads a file", "holds": "Holds memory"}
 
 
-class OomDesktop(Person):
+def change(image, tmp):
+    """Add the program and a large file with known content."""
+    hungry, large = tmp / "hungry", tmp / "large"
+    subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", HERE / "guest_memory/hungry.c", "-o", hungry],
+                   check=True)
+    subprocess.run([hungry, "make", large, str(FILE_MIB)], check=True)
+    subprocess.run(["truncate", "-s", f"+{FILE_MIB + 100}M", image], check=True)
+    subprocess.run(["e2fsck", "-fp", image], capture_output=True)
+    subprocess.run(["resize2fs", image], check=True, capture_output=True)
+    add_files(image, {"/hungry": hungry, "/large": large})
+
+
+class Memory(Person):
     def sessions(self) -> set[int]:
         return {s["surface_id"] for s in self.get("/vm/window").get("sessions", [])}
 
     def free_mib(self) -> int:
         return self.get("/vm/snapshots")["free_bytes"] >> 20
 
-    def labels(self) -> list[str]:
-        return [c["label"] for c in self.controls()]
+    def drawn(self) -> int:
+        return sum(w["picture_w"] > 0 for w in windows(self).values())
 
-    def open_entry(self, idx: int) -> int:
-        def drawn() -> int:
-            return sum(w["picture_w"] > 0 for w in windows(self).values())
+    def standing(self) -> list[str]:
+        return [c["label"] for c in self.controls() if "stands still" in c["label"]]
 
-        known, before = self.sessions(), drawn()
-        found = start_entry(
-            self,
-            idx,
-            wait=lambda: self.wait(
-                "new guest window",
-                lambda: drawn() > before and (self.sessions() - known),
-                90,
-            ),
-        )
+    def open(self, name: str) -> int:
+        known, before = self.sessions(), self.drawn()
+        found = start_entry(self, list(PROGRAMS).index(name), wait=lambda: self.wait(
+            f"window of {name}", lambda: self.drawn() > before and self.sessions() - known, 60))
         return found.pop()
+
+    def end(self, name: str, session: int) -> None:
+        self.quit_dock(name)
+
+        def ended():
+            assert f"{LABELS[name]} stands still" not in self.standing(), "the program has no memory for its end"
+            return session not in self.sessions()
+        self.wait("the end of the program", ended, 60)
+
+    def open_until_full(self, name: str) -> tuple[int, int]:
+        holds, hungry = self.open("holds"), self.open(name)
+        print(f"{name}: {self.free_mib()} MiB are free after the start", flush=True)
+
+        def full():
+            assert hungry in self.sessions(), f"the program ended with {self.free_mib()} MiB of free memory"
+            return self.standing()
+        self.wait("the panel", lambda: f"{LABELS[name]} stands still" in full(), 90)
+        return holds, hungry
 
 
 def exercise(client, log_path, capture) -> None:
-    d = OomDesktop(client, log_path, capture)
-    peer = d.open_entry(1)
-    hungry = d.open_entry(0)
-    assert {peer, hungry} <= d.sessions()
+    d = Memory(client, log_path, capture)
+    d.keep(*PROGRAMS)
+    for name in ("memory", "disk"):
+        holds, hungry = d.open_until_full(name)
+        d.screen(f"{name}-stands-still")
+        time.sleep(5)
+        assert {holds, hungry} <= d.sessions() and d.standing(), (d.sessions(), d.standing())
+        print(f"PASS {name}: the program stands still, {d.free_mib()} MiB are free", flush=True)
+        before = d.drawn()
+        d.end("holds", holds)
+        d.wait("the end of the panel", lambda: not d.standing(), 30)
 
-    d.wait(
-        "Linux OOM pause panel",
-        lambda: any("stands still" in label for label in d.labels()),
-        120,
-    )
-    assert hungry in d.sessions(), "Hungry Linux guest crashed instead of pausing"
-    d.screen("linux-oom-paused")
-    print(f"PASS Linux guest paused on OOM ({d.free_mib()} MiB free)", flush=True)
+        def goes_on():
+            assert hungry in d.sessions(), "the program found wrong memory or did not go on"
+            return d.drawn() == before
+        d.wait("the check of the memory", goes_on, 90)
+        print(f"PASS {name}: the program goes on and its memory is right, {d.free_mib()} MiB are free", flush=True)
+        d.end(name, hungry)
 
-    # Close the peer program so free memory returns and Hungry resumes seamlessly.
-    d.click(d.center(d.control(tag=f"guest:quit:{peer}", clickable=True)))
-    d.wait("peer exit", lambda: peer not in d.sessions(), 60)
-    d.wait(
-        "pause panel clears on resume",
-        lambda: not any("stands still" in label for label in d.labels()),
-        60,
-    )
-    assert hungry in d.sessions(), "Hungry Linux guest did not survive resume"
-    print(f"PASS Linux guest resumed automatically ({d.free_mib()} MiB free)", flush=True)
-
-    # Clean up the resumed guest first, then trigger a second OOM pause and click "End It".
-    d.click(d.center(d.control(tag=f"guest:quit:{hungry}", clickable=True)))
-    d.wait("hungry exit", lambda: hungry not in d.sessions(), 60)
-
-    peer2 = d.open_entry(1)
-    hungry2 = d.open_entry(0)
-    assert {peer2, hungry2} <= d.sessions()
-    d.wait(
-        "second Linux OOM pause panel",
-        lambda: any("stands still" in label for label in d.labels()),
-        120,
-    )
-    end_btn = d.wait(
-        "End It button",
-        lambda: next(
-            (
-                c
-                for c in d.controls(clickable=True)
-                if c["tag"].startswith("ended:open:") and c["label"] == "End It"
-            ),
-            None,
-        ),
-        30,
-    )
-    d.click(d.center(end_btn))
-    d.wait("hungry2 ended via End It", lambda: hungry2 not in d.sessions(), 60)
-    d.wait(
-        "pause panel clears after End It",
-        lambda: not any("stands still" in label for label in d.labels()),
-        30,
-    )
-    assert not any("ended" in label.lower() for label in d.labels()), d.labels()
-
-    d.click(d.center(d.control(tag=f"guest:quit:{peer2}", clickable=True)))
-    d.wait("peer2 exit", lambda: peer2 not in d.sessions(), 60)
-    print("PASS Linux guest OOM pause/resume and End It teardown verified", flush=True)
+    holds, hungry = d.open_until_full("memory")
+    panel = next(c["window"] for c in d.controls() if c["label"] == f"{LABELS['memory']} stands still")
+    [button] = [c for c in d.controls(clickable=True) if c["window"] == panel and c["label"] == "End It"]
+    d.click(d.center(button))
+    d.wait("the end by the person", lambda: hungry not in d.sessions(), 60)
+    d.wait("the end of the panel", lambda: not d.standing(), 30)
+    time.sleep(2)
+    assert not any("ended" in c["label"].lower() for c in d.controls()), "a panel says that the program ended by itself"
+    assert holds in d.sessions(), "the other program ended too"
+    d.end("holds", holds)
+    print("PASS the person ends a program that stands still", flush=True)
 
 
 if __name__ == "__main__":
-    run(
-        __doc__,
-        [("hungry", "Hungry"), ("peer", "Peer")],
-        exercise,
-        {"hungry": HUNGRY, "peer": PEER},
-        cpus=4,
-        memory_mib=3072,
-    )
+    run(__doc__, list(LABELS.items()), exercise, PROGRAMS, change=change, cpus=4, memory_mib=3072)

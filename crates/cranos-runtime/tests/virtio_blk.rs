@@ -274,6 +274,8 @@ mod svm_mmio {
         ram: GuestRam,
         sent: u16,
         queue: u16,
+        /// Gives the guest memory for a write of the device.
+        pub place: Box<dyn FnMut(u64, usize) -> bool>,
     }
 
     impl<'a> Guest<'a> {
@@ -311,6 +313,7 @@ mod svm_mmio {
                 ram,
                 sent: 0,
                 queue,
+                place: Box::new(|_, _| true),
             };
             guest.queue = queue.min(guest.read32(0x034) as u16);
             guest.open_queue();
@@ -319,7 +322,7 @@ mod svm_mmio {
 
         pub fn write32(&mut self, off: u32, val: u32) {
             self.device
-                .write32(off, val, &self.mem, &mut |_, _| {}, &mut self.counters);
+                .write32(off, val, &self.mem, &mut self.place, &mut self.counters);
         }
 
         pub fn open_queue(&mut self) {
@@ -392,17 +395,10 @@ mod svm_mmio {
             self.device.record = Some(start.clone());
         }
 
-        /// The device finishes its work, and each place in the memory of the guest needs `time` to become ready.
-        pub fn pump_into_new_memory(&mut self, time: u64) -> bool {
-            let mut ready = |_, _| cpu::pass(time);
-            unsafe { self.device.pump(true, &self.mem, &mut ready, &mut self.counters) };
-            self.device.is_idle()
-        }
-
         pub fn pump(&mut self, start: bool) -> bool {
             unsafe {
                 self.device
-                    .pump(start, &self.mem, &mut |_, _| {}, &mut self.counters)
+                    .pump(start, &self.mem, &mut self.place, &mut self.counters)
             };
             self.device.is_idle()
         }
@@ -1067,6 +1063,46 @@ fn one_read_takes_known_data_from_two_pieces() {
 }
 
 #[test]
+fn a_request_waits_in_its_queue_for_memory() {
+    let image: Vec<u8> = (0..MIB).map(|i| (i / 7) as u8).collect();
+    // Two places for the data, one for the status and one for the ring.
+    for refused in 0..4 {
+        for tells_again in [false, true] {
+            let channel = ApBlkChannel::new();
+            let mut file = GuestDiskFile::new(image.clone(), false);
+            let mut guest = Guest::new(proxy(&channel, image.len()));
+            let mut asked = 0;
+            guest.place = Box::new(move |_, _| {
+                asked += 1;
+                (asked - 1) % (refused + 1) != refused
+            });
+            let first = guest.put_parts(0, READ, 8, &[(8192, 4096), (65536, 8192)]);
+            let second = guest.put_parts(4, READ, 0, &[(4096, 512)]);
+            guest.notify();
+            // Nothing runs, so a copy of this guest can start now.
+            assert!(guest.pump(true) && guest.pump(false), "place {refused}");
+            assert!(!channel.has_pending() && guest.answers() == 0, "place {refused}");
+            assert_eq!([guest.status(first), guest.status(second)], [0xFF; 2]);
+
+            guest.place = Box::new(|_, _| true);
+            if tells_again {
+                guest.notify();
+            } else {
+                guest.pump(true);
+            }
+            while channel.service_once(&mut file) {
+                guest.pump(true);
+            }
+            assert_eq!(guest.answers(), 2, "place {refused}");
+            assert_eq!([guest.status(first), guest.status(second)], [0; 2]);
+            assert_eq!(guest.data(8192, 4096), image[4096..][..4096]);
+            assert_eq!(guest.data(65536, 8192), image[8192..][..8192]);
+            assert_eq!(guest.data(4096, 512), image[..512]);
+        }
+    }
+}
+
+#[test]
 fn a_start_counts_the_requests_to_the_image() {
     let image: Vec<u8> = (0..4 * MIB).map(|i| (i / 7) as u8).collect();
     let channel = ApBlkChannel::new();
@@ -1083,9 +1119,13 @@ fn a_start_counts_the_requests_to_the_image() {
     guest.put(READ, 0, 0, 4096);
     guest.notify();
     guest.put_parts(4, READ, 8, &[(8192, 4096), (MIB as u64, MIB)]);
+    guest.place = Box::new(|_, _| {
+        cpu::pass(300 * US);
+        true
+    });
     guest.notify();
     while channel.service_once(&mut file) {
-        guest.pump_into_new_memory(300 * US);
+        guest.pump(true);
     }
     assert_eq!(guest.answers(), 2);
     assert_eq!(guest.data(MIB as u64, MIB), image[8192..][..MIB]);
@@ -1101,8 +1141,8 @@ fn a_start_counts_the_requests_to_the_image() {
         ),
         "{line}"
     );
-    // The second place belongs to both steps.
-    assert!(line.ends_with(", the memory for it 0.9 ms"), "{line}");
+    // The second request needs two places for its data, one for its status and one for the answer in the ring.
+    assert!(line.ends_with(", the memory for it 1.2 ms"), "{line}");
 }
 
 const US: u64 = 1000;

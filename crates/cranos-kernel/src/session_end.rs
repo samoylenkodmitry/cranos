@@ -626,6 +626,13 @@ fn run(steps: &[Step]) {
     for &step in steps {
         crate::kprintln!("[session] {step:?}");
         match step {
+            Step::Ask(id) | Step::Save(id) | Step::Write(id) | Step::End(id) => {
+                crate::svm_smp::set_ending(id, true);
+            }
+            Step::GoOn(id) => crate::svm_smp::set_ending(id, false),
+            _ => {}
+        }
+        match step {
             Step::Ask(WINDOWS) => {
                 svm_uefi::request_graceful_shutdown();
             }

@@ -971,7 +971,8 @@ def exercise(client, log_path, capture):
 
 
 def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bridge_source=lambda source: source,
-        x11=False, x11_programs={}, own_tools=True, card=False, settings=None, **machine):
+        x11=False, x11_programs={}, own_tools=True, card=False, settings=None, change=lambda image, tmp: None,
+        **machine):
     """Boot CranOS with `programs`, a list of the mode of the test client and its label.
 
     A start script in `scripts` takes the place of the test client. A script without an entry in
@@ -980,7 +981,7 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
     the programs of a shared guest use X11. `x11_programs` names the C file and the arguments of a
     program for the X11 display. Such a program has no windows of its own. Without `own_tools` a guest
     takes the tools of the EFI. With `card` a program can open `/dev/dri/card1`. `settings`: the
-    bytes of the settings file."""
+    bytes of the settings file. `change` gets the finished image and a folder for its own files."""
     parser = argparse.ArgumentParser(description=doc)
     for key in ("efi", "kernel", "initrd", "bundle", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
@@ -1039,6 +1040,7 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
             # With this file the guest keeps the programs of its image and takes none from the EFI.
             **({"/etc/cran-own-tools": source} if own_tools else {}),
         })
+        change(image, tmp)
         cfg, esp, disk = tmp / "LINUX.CFG", tmp / "esp.img", tmp / "disk.img"
         cfg.write_text("".join(f"desktop {name} {label}\n" for name, label in programs))
         files = [("CRANOSBL.CPO", str(args.initrd)), ("LINUX.CFG", str(cfg))]

@@ -78,9 +78,7 @@ impl SliceCtx<'_, '_> {
             }
             if (rd_u64(v, VMCB_EVENTINJ) & (1 << 31)) == 0 {
                 if dev.mmio_bus.has_gpu_ctrl() {
-                    let mut ensure_ram = |gpa: u64, len: usize| {
-                        shared.ensure_ram_mapped(gpa, len);
-                    };
+                    let mut ensure_ram = |gpa: u64, len: usize| shared.ensure_ram_mapped(gpa, len);
                     let _ = dev
                         .mmio_bus
                         .pump_gpu_ctrl_with_ram(&shared.mem, &mut ensure_ram);
@@ -99,7 +97,7 @@ impl SliceCtx<'_, '_> {
                                     &mut self.local_npt_gen,
                                 );
                             },
-                            || shared.alloc_sparse_frame(),
+                            || shared.frame_for_device(),
                             &shared.mem,
                         );
                     }

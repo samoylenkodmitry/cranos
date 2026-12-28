@@ -1938,31 +1938,43 @@ pub(crate) fn require_svm_caps() -> Result<SvmCaps, String> {
 
 unsafe fn write_linux_e820(mem: &GuestMemTable, boot_params_gpa: u64, include_ecam: bool) {
     let layout = mem.layout();
-    let mut entries = [0u8; 20 * 4];
-    let mut count = 0u8;
-    let mut push = |addr: u64, size: u64, ty: u32| {
-        let base = (count as usize) * 20;
-        entries[base..base + 8].copy_from_slice(&addr.to_le_bytes());
-        entries[base + 8..base + 16].copy_from_slice(&size.to_le_bytes());
-        entries[base + 16..base + 20].copy_from_slice(&ty.to_le_bytes());
-        count += 1;
-    };
-    push(0, 0x0009_FC00, 1);
-    push(
-        0x0010_0000,
-        layout.low_bytes().saturating_sub(0x0010_0000),
-        1,
-    );
-    if include_ecam {
+    let (high_start, high_end) = layout
+        .high_gpa_range()
+        .map_or((0u64, 0u64), |r| (r.start, r.end));
+    let (count, entries) = crate::ring3_vmm::build_linux_e820_ring3(
+        layout.low_bytes(),
+        high_start,
+        high_end,
+        include_ecam,
+    )
+    .unwrap_or_else(|| {
+        let mut entries = [0u8; 20 * 4];
+        let mut count = 0u8;
+        let mut push = |addr: u64, size: u64, ty: u32| {
+            let base = (count as usize) * 20;
+            entries[base..base + 8].copy_from_slice(&addr.to_le_bytes());
+            entries[base + 8..base + 16].copy_from_slice(&size.to_le_bytes());
+            entries[base + 16..base + 20].copy_from_slice(&ty.to_le_bytes());
+            count += 1;
+        };
+        push(0, 0x0009_FC00, 1);
         push(
-            crate::pci_passthrough::VIRTUAL_ECAM_BASE,
-            crate::pci_passthrough::VIRTUAL_ECAM_SIZE,
-            2,
+            0x0010_0000,
+            layout.low_bytes().saturating_sub(0x0010_0000),
+            1,
         );
-    }
-    if let Some(high) = layout.high_gpa_range() {
-        push(high.start, high.end - high.start, 1);
-    }
+        if include_ecam {
+            push(
+                crate::pci_passthrough::VIRTUAL_ECAM_BASE,
+                crate::pci_passthrough::VIRTUAL_ECAM_SIZE,
+                2,
+            );
+        }
+        if high_end > high_start {
+            push(high_start, high_end - high_start, 1);
+        }
+        (count, entries)
+    });
     unsafe {
         let _ = mem.write_bytes(boot_params_gpa + 0x2D0, &entries[..(count as usize) * 20]);
         let _ = mem.write_u8(boot_params_gpa + 0x1E8, count);
@@ -3692,10 +3704,23 @@ impl VmExecState<'_> {
                         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
                         let dims_ok = (hc != HC_WINDOW_XRGB_GVA
                             || matches!(self.window, Some(Window::Application(..))))
-                            && (1..=MAX_VM_WINDOW_W).contains(&w)
-                            && (1..=MAX_VM_WINDOW_H).contains(&h)
-                            && stride >= row_bytes
-                            && stride.checked_mul(h as usize).is_some();
+                            && u32::try_from(stride)
+                                .ok()
+                                .and_then(|s| {
+                                    crate::ring3_vmm::validate_window_present_ring3(
+                                        hc == HC_WINDOW_XRGB_GVA,
+                                        w,
+                                        h,
+                                        s,
+                                        base_gva,
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    (1..=MAX_VM_WINDOW_W).contains(&w)
+                                        && (1..=MAX_VM_WINDOW_H).contains(&h)
+                                        && stride >= row_bytes
+                                        && stride.checked_mul(h as usize).is_some()
+                                });
                         let mut copied = false;
                         if dims_ok {
                             self.window_staging.resize(row_bytes * h as usize, 0);

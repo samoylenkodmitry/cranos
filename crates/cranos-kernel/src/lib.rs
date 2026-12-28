@@ -191,6 +191,7 @@ mod resource_quota;
 mod ring0;
 mod ring3_core_services;
 mod ring3_ui_host;
+mod ring3_vmm;
 mod s3_device_policy;
 mod s3_sleep;
 mod sandbox;

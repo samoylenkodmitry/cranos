@@ -1209,49 +1209,49 @@ impl Ring3QwenSampleReply {
 // Pure-Safe x86_64 Label-Resolving Emitter & Strict-W^X ELF64 Service Builders
 // ============================================================================
 
-const RAX: u8 = 0;
-const RCX: u8 = 1;
-const RDX: u8 = 2;
-const RBX: u8 = 3;
-const RBP: u8 = 5;
-const RSI: u8 = 6;
-const RDI: u8 = 7;
-const R8: u8 = 8;
-const R9: u8 = 9;
-const R10: u8 = 10;
-const R11: u8 = 11;
-const R12: u8 = 12;
-const R13: u8 = 13;
-const R14: u8 = 14;
-const R15: u8 = 15;
+pub(crate) const RAX: u8 = 0;
+pub(crate) const RCX: u8 = 1;
+pub(crate) const RDX: u8 = 2;
+pub(crate) const RBX: u8 = 3;
+pub(crate) const RBP: u8 = 5;
+pub(crate) const RSI: u8 = 6;
+pub(crate) const RDI: u8 = 7;
+pub(crate) const R8: u8 = 8;
+pub(crate) const R9: u8 = 9;
+pub(crate) const R10: u8 = 10;
+pub(crate) const R11: u8 = 11;
+pub(crate) const R12: u8 = 12;
+pub(crate) const R13: u8 = 13;
+pub(crate) const R14: u8 = 14;
+pub(crate) const R15: u8 = 15;
 
-const CC_B: u8 = 0x2;
-const CC_AE: u8 = 0x3;
-const CC_E: u8 = 0x4;
-const CC_NE: u8 = 0x5;
-const CC_BE: u8 = 0x6;
-const CC_A: u8 = 0x7;
-const CC_L: u8 = 0xC;
-const CC_LE: u8 = 0xE;
+pub(crate) const CC_B: u8 = 0x2;
+pub(crate) const CC_AE: u8 = 0x3;
+pub(crate) const CC_E: u8 = 0x4;
+pub(crate) const CC_NE: u8 = 0x5;
+pub(crate) const CC_BE: u8 = 0x6;
+pub(crate) const CC_A: u8 = 0x7;
+pub(crate) const CC_L: u8 = 0xC;
+pub(crate) const CC_LE: u8 = 0xE;
 
-const SVC_CODE_VA: u64 = WORKER_IMAGE_START;
+pub(crate) const SVC_CODE_VA: u64 = WORKER_IMAGE_START;
 const SVC_DATA_VA: u64 = WORKER_IMAGE_START + (2 * WORKER_PAGE as u64);
 const SVC_REQ_VA: u64 = SVC_DATA_VA;
 const SVC_REP_VA: u64 = SVC_DATA_VA + 0x1100;
 const SVC_SCRATCH_VA: u64 = SVC_DATA_VA + 0x2200;
-const SVC_DATA_PAGES: usize = 3;
+pub(crate) const SVC_DATA_PAGES: usize = 3;
 
 #[derive(Clone, Copy)]
-struct Label(usize);
+pub(crate) struct Label(usize);
 
-struct X64Asm {
+pub(crate) struct X64Asm {
     code: Vec<u8>,
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, Label)>,
 }
 
 impl X64Asm {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             code: Vec::with_capacity(1024),
             labels: Vec::with_capacity(32),
@@ -1259,13 +1259,13 @@ impl X64Asm {
         }
     }
 
-    fn label(&mut self) -> Label {
+    pub(crate) fn label(&mut self) -> Label {
         let id = self.labels.len();
         self.labels.push(None);
         Label(id)
     }
 
-    fn bind(&mut self, lbl: Label) {
+    pub(crate) fn bind(&mut self, lbl: Label) {
         self.labels[lbl.0] = Some(self.code.len());
     }
 
@@ -1297,13 +1297,13 @@ impl X64Asm {
         }
     }
 
-    fn mov_r64_imm64(&mut self, dst: u8, imm: u64) {
+    pub(crate) fn mov_r64_imm64(&mut self, dst: u8, imm: u64) {
         self.code.push(Self::rex(true, 0, 0, dst));
         self.code.push(0xB8 + (dst & 7));
         self.code.extend_from_slice(&imm.to_le_bytes());
     }
 
-    fn mov_r32_imm32(&mut self, dst: u8, imm: u32) {
+    pub(crate) fn mov_r32_imm32(&mut self, dst: u8, imm: u32) {
         if dst >= 8 {
             self.code.push(0x41);
         }
@@ -1311,13 +1311,13 @@ impl X64Asm {
         self.code.extend_from_slice(&imm.to_le_bytes());
     }
 
-    fn mov_r64_r64(&mut self, dst: u8, src: u8) {
+    pub(crate) fn mov_r64_r64(&mut self, dst: u8, src: u8) {
         self.code.push(Self::rex(true, src, 0, dst));
         self.code.push(0x89);
         self.code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
     }
 
-    fn xor_r32_r32(&mut self, dst: u8, src: u8) {
+    pub(crate) fn xor_r32_r32(&mut self, dst: u8, src: u8) {
         let rx = Self::rex(false, src, 0, dst);
         if rx != 0x40 {
             self.code.push(rx);
@@ -1326,40 +1326,97 @@ impl X64Asm {
         self.code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
     }
 
-    fn add_r64_r64(&mut self, dst: u8, src: u8) {
+    pub(crate) fn add_r64_r64(&mut self, dst: u8, src: u8) {
         self.code.push(Self::rex(true, src, 0, dst));
         self.code.push(0x01);
         self.code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
     }
 
-    fn sub_r64_r64(&mut self, dst: u8, src: u8) {
+    pub(crate) fn sub_r64_r64(&mut self, dst: u8, src: u8) {
         self.code.push(Self::rex(true, src, 0, dst));
         self.code.push(0x29);
         self.code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
     }
 
-    fn add_r64_imm32(&mut self, dst: u8, imm: i32) {
+    pub(crate) fn and_r64_r64(&mut self, dst: u8, src: u8) {
+        self.code.push(Self::rex(true, src, 0, dst));
+        self.code.push(0x21);
+        self.code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
+    }
+
+    pub(crate) fn or_r64_r64(&mut self, dst: u8, src: u8) {
+        self.code.push(Self::rex(true, src, 0, dst));
+        self.code.push(0x09);
+        self.code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
+    }
+
+    pub(crate) fn not_r64(&mut self, dst: u8) {
+        self.code.push(Self::rex(true, 0, 0, dst));
+        self.code.push(0xF7);
+        self.code.push(0xD0 | (dst & 7));
+    }
+
+    pub(crate) fn test_r64_r64(&mut self, a: u8, b: u8) {
+        self.code.push(Self::rex(true, b, 0, a));
+        self.code.push(0x85);
+        self.code.push(0xC0 | ((b & 7) << 3) | (a & 7));
+    }
+
+    pub(crate) fn add_r64_imm32(&mut self, dst: u8, imm: i32) {
         self.code.push(Self::rex(true, 0, 0, dst));
         self.code.push(0x81);
         self.code.push(0xC0 | (dst & 7));
         self.code.extend_from_slice(&imm.to_le_bytes());
     }
 
-    fn sub_r64_imm32(&mut self, dst: u8, imm: i32) {
+    pub(crate) fn sub_r64_imm32(&mut self, dst: u8, imm: i32) {
         self.code.push(Self::rex(true, 0, 0, dst));
         self.code.push(0x81);
         self.code.push(0xE8 | (dst & 7));
         self.code.extend_from_slice(&imm.to_le_bytes());
     }
 
-    fn shl_r64_imm8(&mut self, dst: u8, shift: u8) {
+    pub(crate) fn and_r64_imm32(&mut self, dst: u8, imm: i32) {
+        self.code.push(Self::rex(true, 0, 0, dst));
+        self.code.push(0x81);
+        self.code.push(0xE0 | (dst & 7));
+        self.code.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    pub(crate) fn shl_r64_imm8(&mut self, dst: u8, shift: u8) {
         self.code.push(Self::rex(true, 0, 0, dst));
         self.code.push(0xC1);
         self.code.push(0xE0 | (dst & 7));
         self.code.push(shift);
     }
 
-    fn or_r32_imm8(&mut self, dst: u8, imm: u8) {
+    pub(crate) fn shr_r64_imm8(&mut self, dst: u8, shift: u8) {
+        self.code.push(Self::rex(true, 0, 0, dst));
+        self.code.push(0xC1);
+        self.code.push(0xE8 | (dst & 7));
+        self.code.push(shift);
+    }
+
+    pub(crate) fn sar_r64_imm8(&mut self, dst: u8, shift: u8) {
+        self.code.push(Self::rex(true, 0, 0, dst));
+        self.code.push(0xC1);
+        self.code.push(0xF8 | (dst & 7));
+        self.code.push(shift);
+    }
+
+    pub(crate) fn shl_r64_cl(&mut self, dst: u8) {
+        self.code.push(Self::rex(true, 0, 0, dst));
+        self.code.push(0xD3);
+        self.code.push(0xE0 | (dst & 7));
+    }
+
+    pub(crate) fn shr_r64_cl(&mut self, dst: u8) {
+        self.code.push(Self::rex(true, 0, 0, dst));
+        self.code.push(0xD3);
+        self.code.push(0xE8 | (dst & 7));
+    }
+
+    pub(crate) fn or_r32_imm8(&mut self, dst: u8, imm: u8) {
         if dst >= 8 {
             self.code.push(0x41);
         }
@@ -1368,13 +1425,13 @@ impl X64Asm {
         self.code.push(imm);
     }
 
-    fn cmp_r64_r64(&mut self, a: u8, b: u8) {
+    pub(crate) fn cmp_r64_r64(&mut self, a: u8, b: u8) {
         self.code.push(Self::rex(true, b, 0, a));
         self.code.push(0x39);
         self.code.push(0xC0 | ((b & 7) << 3) | (a & 7));
     }
 
-    fn cmp_r32_r32(&mut self, a: u8, b: u8) {
+    pub(crate) fn cmp_r32_r32(&mut self, a: u8, b: u8) {
         let rx = Self::rex(false, b, 0, a);
         if rx != 0x40 {
             self.code.push(rx);
@@ -1383,14 +1440,14 @@ impl X64Asm {
         self.code.push(0xC0 | ((b & 7) << 3) | (a & 7));
     }
 
-    fn cmp_r64_imm32(&mut self, a: u8, imm: i32) {
+    pub(crate) fn cmp_r64_imm32(&mut self, a: u8, imm: i32) {
         self.code.push(Self::rex(true, 0, 0, a));
         self.code.push(0x81);
         self.code.push(0xF8 | (a & 7));
         self.code.extend_from_slice(&imm.to_le_bytes());
     }
 
-    fn imul_r32_imm32(&mut self, dst: u8, src: u8, imm: i32) {
+    pub(crate) fn imul_r32_imm32(&mut self, dst: u8, src: u8, imm: i32) {
         let rx = Self::rex(false, dst, 0, src);
         if rx != 0x40 {
             self.code.push(rx);
@@ -1400,7 +1457,13 @@ impl X64Asm {
         self.code.extend_from_slice(&imm.to_le_bytes());
     }
 
-    fn div_r32(&mut self, divisor: u8) {
+    pub(crate) fn mul_r64(&mut self, src: u8) {
+        self.code.push(Self::rex(true, 0, 0, src));
+        self.code.push(0xF7);
+        self.code.push(0xE0 | (src & 7));
+    }
+
+    pub(crate) fn div_r32(&mut self, divisor: u8) {
         if divisor >= 8 {
             self.code.push(0x41);
         }
@@ -1408,7 +1471,7 @@ impl X64Asm {
         self.code.push(0xF0 | (divisor & 7));
     }
 
-    fn load_u8_disp(&mut self, dst: u8, base: u8, disp: i32) {
+    pub(crate) fn load_u8_disp(&mut self, dst: u8, base: u8, disp: i32) {
         let rx = Self::rex(false, dst, 0, base);
         if rx != 0x40 {
             self.code.push(rx);
@@ -1417,7 +1480,7 @@ impl X64Asm {
         self.emit_modrm_disp32(dst, base, disp);
     }
 
-    fn load_u16_disp(&mut self, dst: u8, base: u8, disp: i32) {
+    pub(crate) fn load_u16_disp(&mut self, dst: u8, base: u8, disp: i32) {
         let rx = Self::rex(false, dst, 0, base);
         if rx != 0x40 {
             self.code.push(rx);
@@ -1426,7 +1489,7 @@ impl X64Asm {
         self.emit_modrm_disp32(dst, base, disp);
     }
 
-    fn load_u32_disp(&mut self, dst: u8, base: u8, disp: i32) {
+    pub(crate) fn load_u32_disp(&mut self, dst: u8, base: u8, disp: i32) {
         let rx = Self::rex(false, dst, 0, base);
         if rx != 0x40 {
             self.code.push(rx);
@@ -1435,19 +1498,19 @@ impl X64Asm {
         self.emit_modrm_disp32(dst, base, disp);
     }
 
-    fn load_u64_disp(&mut self, dst: u8, base: u8, disp: i32) {
+    pub(crate) fn load_u64_disp(&mut self, dst: u8, base: u8, disp: i32) {
         self.code.push(Self::rex(true, dst, 0, base));
         self.code.push(0x8B);
         self.emit_modrm_disp32(dst, base, disp);
     }
 
-    fn store_u8_disp(&mut self, base: u8, disp: i32, src: u8) {
+    pub(crate) fn store_u8_disp(&mut self, base: u8, disp: i32, src: u8) {
         self.code.push(Self::rex(false, src, 0, base));
         self.code.push(0x88);
         self.emit_modrm_disp32(src, base, disp);
     }
 
-    fn store_u16_disp(&mut self, base: u8, disp: i32, src: u8) {
+    pub(crate) fn store_u16_disp(&mut self, base: u8, disp: i32, src: u8) {
         self.code.push(0x66);
         let rx = Self::rex(false, src, 0, base);
         if rx != 0x40 {
@@ -1457,7 +1520,7 @@ impl X64Asm {
         self.emit_modrm_disp32(src, base, disp);
     }
 
-    fn store_u32_disp(&mut self, base: u8, disp: i32, src: u8) {
+    pub(crate) fn store_u32_disp(&mut self, base: u8, disp: i32, src: u8) {
         let rx = Self::rex(false, src, 0, base);
         if rx != 0x40 {
             self.code.push(rx);
@@ -1466,13 +1529,13 @@ impl X64Asm {
         self.emit_modrm_disp32(src, base, disp);
     }
 
-    fn store_u64_disp(&mut self, base: u8, disp: i32, src: u8) {
+    pub(crate) fn store_u64_disp(&mut self, base: u8, disp: i32, src: u8) {
         self.code.push(Self::rex(true, src, 0, base));
         self.code.push(0x89);
         self.emit_modrm_disp32(src, base, disp);
     }
 
-    fn load_u8_idx(&mut self, dst: u8, base: u8, idx: u8) {
+    pub(crate) fn load_u8_idx(&mut self, dst: u8, base: u8, idx: u8) {
         let rx = Self::rex(false, dst, idx, base);
         if rx != 0x40 {
             self.code.push(rx);
@@ -1481,7 +1544,7 @@ impl X64Asm {
         self.emit_modrm_sib(dst, base, idx, 0);
     }
 
-    fn load_u32_idx4(&mut self, dst: u8, base: u8, idx: u8) {
+    pub(crate) fn load_u32_idx4(&mut self, dst: u8, base: u8, idx: u8) {
         let rx = Self::rex(false, dst, idx, base);
         if rx != 0x40 {
             self.code.push(rx);
@@ -1490,47 +1553,47 @@ impl X64Asm {
         self.emit_modrm_sib(dst, base, idx, 2);
     }
 
-    fn store_u8_idx(&mut self, base: u8, idx: u8, src: u8) {
+    pub(crate) fn store_u8_idx(&mut self, base: u8, idx: u8, src: u8) {
         self.code.push(Self::rex(false, src, idx, base));
         self.code.push(0x88);
         self.emit_modrm_sib(src, base, idx, 0);
     }
 
-    fn read_cpl_to_eax(&mut self) {
+    pub(crate) fn read_cpl_to_eax(&mut self) {
         // mov ax, cs; movzx eax, ax; and eax, 3
         self.code
             .extend_from_slice(&[0x66, 0x8C, 0xC8, 0x0F, 0xB7, 0xC0, 0x83, 0xE0, 0x03]);
     }
 
-    fn int81(&mut self) {
+    pub(crate) fn int81(&mut self) {
         self.code.extend_from_slice(&[0xCD, 0x81]);
     }
 
-    fn ud2(&mut self) {
+    pub(crate) fn ud2(&mut self) {
         self.code.extend_from_slice(&[0x0F, 0x0B]);
     }
 
-    fn cli(&mut self) {
+    pub(crate) fn cli(&mut self) {
         self.code.push(0xFA);
     }
 
-    fn null_deref(&mut self) {
+    pub(crate) fn null_deref(&mut self) {
         // xor eax, eax; mov rax, [rax]
         self.code.extend_from_slice(&[0x31, 0xC0, 0x48, 0x8B, 0x00]);
     }
 
-    fn infinite_loop(&mut self) {
+    pub(crate) fn infinite_loop(&mut self) {
         self.code.extend_from_slice(&[0xEB, 0xFE]);
     }
 
-    fn jmp(&mut self, target: Label) {
+    pub(crate) fn jmp(&mut self, target: Label) {
         self.code.push(0xE9);
         let pos = self.code.len();
         self.code.extend_from_slice(&[0, 0, 0, 0]);
         self.fixups.push((pos, target));
     }
 
-    fn jcc(&mut self, cc: u8, target: Label) {
+    pub(crate) fn jcc(&mut self, cc: u8, target: Label) {
         self.code.push(0x0F);
         self.code.push(0x80 | cc);
         let pos = self.code.len();
@@ -1538,7 +1601,7 @@ impl X64Asm {
         self.fixups.push((pos, target));
     }
 
-    fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self) -> Vec<u8> {
         for (pos, lbl) in self.fixups {
             let target = self.labels[lbl.0].expect("unbound x86_64 label");
             let next_rip = pos + 4;
@@ -1554,6 +1617,24 @@ fn emit_service_preamble(
     forbidden_drv_op: u64,
     allow_ro_probe: bool,
 ) -> (Label, Label, Label) {
+    emit_service_preamble_at(
+        a,
+        SVC_REQ_VA,
+        SVC_REP_VA,
+        SVC_SCRATCH_VA,
+        forbidden_drv_op,
+        allow_ro_probe,
+    )
+}
+
+pub(crate) fn emit_service_preamble_at(
+    a: &mut X64Asm,
+    req_va: u64,
+    rep_va: u64,
+    scratch_va: u64,
+    forbidden_drv_op: u64,
+    allow_ro_probe: bool,
+) -> (Label, Label, Label) {
     let loop_poll = a.label();
     let send_reply = a.label();
     let err_einval = a.label();
@@ -1565,9 +1646,9 @@ fn emit_service_preamble(
     let lbl_ro = a.label();
     let lbl_dispatch = a.label();
 
-    a.mov_r64_imm64(R12, SVC_REQ_VA);
-    a.mov_r64_imm64(R13, SVC_REP_VA);
-    a.mov_r64_imm64(R14, SVC_SCRATCH_VA);
+    a.mov_r64_imm64(R12, req_va);
+    a.mov_r64_imm64(R13, rep_va);
+    a.mov_r64_imm64(R14, scratch_va);
 
     a.bind(loop_poll);
     a.xor_r32_r32(RDI, RDI);
@@ -1685,13 +1766,23 @@ fn emit_service_preamble(
 }
 
 fn wrap_service_elf(code_bytes: &[u8]) -> Vec<u8> {
+    wrap_service_elf_pages(code_bytes, 1, SVC_DATA_PAGES)
+}
+
+pub(crate) fn wrap_service_elf_pages(
+    code_bytes: &[u8],
+    code_pages: usize,
+    data_pages: usize,
+) -> Vec<u8> {
+    let code_seg_len = code_pages * WORKER_PAGE;
     assert!(
-        code_bytes.len() <= WORKER_PAGE,
-        "Ring-3 service code exceeds 1-page strict W^X text segment"
+        code_bytes.len() <= code_seg_len,
+        "Ring-3 service code exceeds strict W^X text segment"
     );
-    const CODE_FILE_OFF: usize = WORKER_PAGE;
-    const DATA_FILE_OFF: usize = 2 * WORKER_PAGE;
-    let total_file_len = (2 + SVC_DATA_PAGES) * WORKER_PAGE;
+    let code_file_off = WORKER_PAGE;
+    let data_file_off = (1 + code_pages) * WORKER_PAGE;
+    let data_va = SVC_CODE_VA + ((code_pages + 1) * WORKER_PAGE) as u64;
+    let total_file_len = (1 + code_pages + data_pages) * WORKER_PAGE;
     let mut elf = vec![0u8; total_file_len];
 
     // ELF64 header: ET_EXEC, EM_X86_64, entry = SVC_CODE_VA, 2 PT_LOAD PHDRs.
@@ -1712,23 +1803,23 @@ fn wrap_service_elf(code_bytes: &[u8]) -> Vec<u8> {
     write_phdr(
         &mut elf[64..120],
         5,
-        CODE_FILE_OFF as u64,
+        code_file_off as u64,
         SVC_CODE_VA,
-        WORKER_PAGE as u64,
-        WORKER_PAGE as u64,
+        code_seg_len as u64,
+        code_seg_len as u64,
     );
     // PHDR 1: RW NX data/IPC segment separated by 1 unmapped guard page (strict W^X: W=1, X=0).
-    let data_len = (SVC_DATA_PAGES * WORKER_PAGE) as u64;
+    let data_len = (data_pages * WORKER_PAGE) as u64;
     write_phdr(
         &mut elf[120..176],
         6,
-        DATA_FILE_OFF as u64,
-        SVC_DATA_VA,
+        data_file_off as u64,
+        data_va,
         data_len,
         data_len,
     );
 
-    elf[CODE_FILE_OFF..CODE_FILE_OFF + code_bytes.len()].copy_from_slice(code_bytes);
+    elf[code_file_off..code_file_off + code_bytes.len()].copy_from_slice(code_bytes);
     elf
 }
 

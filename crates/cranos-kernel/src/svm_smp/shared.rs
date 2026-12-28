@@ -188,8 +188,8 @@ impl<'a> SmpShared<'a> {
         }
     }
 
-    /// The storage service goes on when it finds a block for itself. Its processors look for it themselves, because the desktop can
-    /// wait for an answer of the service.
+    /// The storage service goes on when it finds a block for itself. Its processors look for it themselves, because the
+    /// desktop can wait for an answer of the service.
     pub(super) fn service_has_memory(&self, service: &Service) -> bool {
         let now_ns = crate::cpu::now_nanos();
         if service.clock.stands_ns(now_ns).is_some_and(|ns| ns < LOOK_NS)

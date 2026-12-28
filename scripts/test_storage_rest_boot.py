@@ -58,7 +58,7 @@ ROOM_MEMORY_MIB = 3840
 AT_REST_MIB = 180
 # CranOS starts a program only when it has memory for the open ones too, so both programs start before they take their
 # 800 MiB. The second one comes last and finds too little.
-FULL_MEMORY_MIB, HOLDS_AFTER = 2976, 20
+FULL_MEMORY_MIB, HOLDS_AFTER = 3072, 20
 # A program leaves 64 MiB to the devices of the guests and to the services.
 LEFT_MIB = 66
 # CranOS sends some requests by itself at the start.

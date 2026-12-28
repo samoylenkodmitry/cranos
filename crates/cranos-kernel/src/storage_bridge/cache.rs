@@ -40,16 +40,19 @@ impl Service {
     pub(crate) fn tell_memory_wait(&self) {
         const LOG_NS: u64 = 100_000_000;
         const PERSON_NS: u64 = 3_000_000_000;
-        let free_mib = || crate::mem::free_guest_ram_bytes() >> 20;
+        let log = |what: &str| {
+            let free = crate::mem::free_guest_ram_bytes() >> 20;
+            crate::kprintln!("[storage] the service {what}, {free} MiB are free");
+        };
         let told = self.told_wait.load(Ordering::Relaxed);
         match self.clock.stands_ns(crate::cpu::now_nanos()) {
             None if told == 0 => {}
             None => {
-                crate::kprintln!("[storage] the service has memory and goes on, {} MiB are free", free_mib());
+                log("has memory and goes on");
                 self.told_wait.store(0, Ordering::Relaxed);
             }
             Some(ns) if told == 0 && ns >= LOG_NS => {
-                crate::kprintln!("[storage] the service stands still: {} MiB are free", free_mib());
+                log("stands still");
                 self.told_wait.store(1, Ordering::Relaxed);
             }
             Some(ns) if told == 1 && ns >= PERSON_NS => {

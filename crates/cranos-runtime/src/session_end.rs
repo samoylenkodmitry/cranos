@@ -280,6 +280,8 @@ struct Member {
     // The time in which only the person can decide, and the picture at its begin.
     waits_ns: u64,
     seen: Option<u64>,
+    // Whether `Step::Ask` was already sent while the program had an open window.
+    asked_open: bool,
 }
 
 impl Member {
@@ -300,6 +302,7 @@ impl Member {
             closed_ns: 0,
             waits_ns: 0,
             seen: program.picture,
+            asked_open: false,
         }
     }
 
@@ -368,6 +371,7 @@ impl Member {
                 if way != (Way::Snapshot { kept: true }) && self.program.open =>
             {
                 self.stage = Stage::New;
+                self.asked_open = false;
                 return None;
             }
             (Stage::Ending { .. } | Stage::Keeping { .. } | Stage::Saving { .. }, _) => {
@@ -393,6 +397,15 @@ impl Member {
             (Stage::New, Way::Request) => {
                 self.waits_ns = 0;
                 self.seen = self.program.picture;
+                self.asked_open = self.program.open;
+                (Stage::Asked, Step::Ask(id))
+            }
+            // A close sent while the program was still starting (no window mapped yet) could not
+            // reach any window; re-send once as soon as the first window appears.
+            (Stage::Asked, Way::Request) if !self.asked_open && self.program.open => {
+                self.waits_ns = 0;
+                self.seen = self.program.picture;
+                self.asked_open = true;
                 (Stage::Asked, Step::Ask(id))
             }
             (_, Way::Snapshot { kept: true }) => (Stage::Keeping { since: now }, Step::Save(id)),

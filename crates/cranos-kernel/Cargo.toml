@@ -18,6 +18,7 @@ wgpu-custom = ["cranpose/wgpu-custom", "dep:cranpose-render-wgpu", "dep:cranpose
 [dependencies]
 cranos-boot-info = { path = "../cranos-boot-info" }
 cranos-llm = { path = "../cranos-llm", default-features = false }
+cranos-nv = { path = "../cranos-nv" }
 cranos-runtime = { path = "../cranos-runtime" }
 cranos-shell = { path = "../cranos-shell" }
 cranos-window = { path = "../cranos-window" }

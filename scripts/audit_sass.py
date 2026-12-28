@@ -123,10 +123,10 @@ def audit_blob(blob: dict) -> list[str]:
 
 def main() -> int:
     repo = pathlib.Path(__file__).resolve().parent.parent
-    src_dir = repo / "crates" / "cranos-kernel" / "src"
-    files = sorted(src_dir.glob("nvgpu*kernels.rs"))
+    src_dir = repo / "crates" / "cranos-nv" / "src"
+    files = sorted(src_dir.glob("*kernels.rs"))
     if not files:
-        print("No nvgpu*kernels.rs files found", file=sys.stderr)
+        print("No *kernels.rs files found in crates/cranos-nv/src", file=sys.stderr)
         return 1
 
     total_blobs = 0

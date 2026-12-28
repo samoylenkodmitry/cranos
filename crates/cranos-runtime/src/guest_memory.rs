@@ -18,6 +18,30 @@ pub const LOW_RAM_MAX_BYTES: u64 = 3072 << 20;
 pub const HIGH_RAM_GPA_BASE: u64 = 0x1_0000_0000;
 /// Maximum guest RAM configurable via `LINUX.CFG` `ram=` (8 GiB: 3 GiB low + 5 GiB high).
 pub const MAX_GUEST_RAM_MIB: usize = 8192;
+/// Minimum contiguous RAM scrub size (64 MiB) worth offloading onto dedicated APs so BSP stays
+/// responsive during boot and desktop frames.
+pub const ASYNC_AP_SCRUB_MIN_BYTES: usize = 64 << 20;
+/// Incremental slice size (4 MiB) checked between cancellation polls on dedicated scrub APs.
+pub const ASYNC_AP_SCRUB_CHUNK_BYTES: usize = 4 << 20;
+
+/// Chooses how many dedicated AP cores should scrub a contiguous guest RAM allocation
+/// asynchronously without blocking the bootstrap desktop core (BSP).
+///
+/// Returns `0` when the host has fewer than 4 physical cores or the allocation is smaller than
+/// [`ASYNC_AP_SCRUB_MIN_BYTES`], signaling the caller to use the inline scrub path.
+pub const fn plan_async_ap_scrub_workers(phys_cores: usize, total_bytes: usize) -> usize {
+    if phys_cores < 4 || total_bytes < ASYNC_AP_SCRUB_MIN_BYTES {
+        return 0;
+    }
+    let half = phys_cores / 2;
+    if half < 2 {
+        2
+    } else if half > 8 {
+        8
+    } else {
+        half
+    }
+}
 
 /// Partitions a byte slab `[0, slab_len)` into disjoint, 4 KiB-aligned slices across `workers`
 /// parallel cores so SMP RAM scrubbing covers every byte exactly once without overlap.

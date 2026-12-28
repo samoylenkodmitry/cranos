@@ -14,7 +14,8 @@ use cranos_runtime::usb_generic::{
 };
 use cranos_runtime::usb_hub::{self, Port, Position, Started, Step};
 use cranos_runtime::xhci_init::{
-    PORTSC_CCS, PORTSC_CSC, PORTSC_PED, full_speed_ep0_mps_update, initial_ep0_mps,
+    DeviceDescriptorFollowup, PORTSC_CCS, PORTSC_CSC, PORTSC_PED, full_speed_ep0_mps_update,
+    initial_ep0_mps, plan_device_descriptor_followup,
 };
 
 use crate::cpu;
@@ -738,21 +739,18 @@ impl XhciController {
         };
         let t_dev = cpu::now_nanos();
 
-        if speed == 1
-            && self.control_transfer(
-                slot_id,
-                &mut ep0_ring,
-                make_setup(0x80, 6, 0x0100, 0, 8),
-                Some((desc_buf, 8, true)),
-            )
-        {
-            let dd8 = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, 8) };
-            if let Some(new_mps) = full_speed_ep0_mps_update(speed, dd8) {
-                self.update_ep0_mps(slot_id, dev_ctx, in_ctx, new_mps);
-            }
-        }
+        let copy_desc = |len: usize| {
+            let mut buf = [0u8; 18];
+            let n = len.min(buf.len());
+            buf[..n]
+                .copy_from_slice(unsafe { core::slice::from_raw_parts(desc_buf as *const u8, n) });
+            buf
+        };
 
-        // Best-effort GET_DESCRIPTOR(Device=1, index=0), 18 bytes for generic bus inventory.
+        // Best-effort GET_DESCRIPTOR(Device=1, index=0), 18 bytes in one transfer.
+        // Full-Speed (speed == 1) starts at EP0 MPS = 64 (xHCI §4.3.3), so 64B and 32B
+        // devices return all 18 bytes immediately while 8B/16B devices return a short
+        // packet or fail and trigger an Evaluate Context + re-read.
         let mut usb_info = UsbDeviceInfo {
             controller_pci: self.pci_loc,
             port: route.root_port,
@@ -768,22 +766,71 @@ impl XhciController {
             endpoints: Vec::new(),
         };
         let mut serial_str_idx = 0u8;
-        if self.control_transfer(
+        let got_initial = self.control_transfer_len(
             slot_id,
             &mut ep0_ring,
             make_setup(0x80, 6, 0x0100, 0, 18),
             Some((desc_buf, 18, true)),
-        ) {
-            let dd = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, 18) };
-            if let Some(hdr) = parse_usb_device_descriptor(dd) {
-                usb_info.bcd_usb = hdr.bcd_usb;
-                usb_info.dev_class = hdr.dev_class;
-                usb_info.dev_subclass = hdr.dev_subclass;
-                usb_info.dev_proto = hdr.dev_proto;
-                usb_info.vendor = hdr.vendor;
-                usb_info.product = hdr.product;
-                serial_str_idx = hdr.serial_str_idx;
+        );
+        let initial_bytes = got_initial.map(|got| (copy_desc(got), got.min(18)));
+        let followup = plan_device_descriptor_followup(
+            speed,
+            initial_bytes.as_ref().map(|(buf, len)| &buf[..*len]),
+        );
+        let dev_desc = match followup {
+            DeviceDescriptorFollowup::Complete { update_ep0_mps } => {
+                if let Some(new_mps) = update_ep0_mps {
+                    self.update_ep0_mps(slot_id, dev_ctx, in_ctx, new_mps);
+                }
+                initial_bytes.map(|(buf, _)| buf)
             }
+            DeviceDescriptorFollowup::UpdateMpsAndReread { update_ep0_mps } => {
+                self.update_ep0_mps(slot_id, dev_ctx, in_ctx, update_ep0_mps);
+                self.control_transfer_len(
+                    slot_id,
+                    &mut ep0_ring,
+                    make_setup(0x80, 6, 0x0100, 0, 18),
+                    Some((desc_buf, 18, true)),
+                )
+                .filter(|&got| got >= 18)
+                .map(|_| copy_desc(18))
+            }
+            DeviceDescriptorFollowup::FallbackShortProbe => {
+                if let Some(got8) = self
+                    .control_transfer_len(
+                        slot_id,
+                        &mut ep0_ring,
+                        make_setup(0x80, 6, 0x0100, 0, 8),
+                        Some((desc_buf, 8, true)),
+                    )
+                    .filter(|&got| got >= 8)
+                {
+                    let dd8 = copy_desc(got8);
+                    if let Some(new_mps) = full_speed_ep0_mps_update(speed, &dd8[..8]) {
+                        self.update_ep0_mps(slot_id, dev_ctx, in_ctx, new_mps);
+                    }
+                }
+                self.control_transfer_len(
+                    slot_id,
+                    &mut ep0_ring,
+                    make_setup(0x80, 6, 0x0100, 0, 18),
+                    Some((desc_buf, 18, true)),
+                )
+                .filter(|&got| got >= 18)
+                .map(|_| copy_desc(18))
+            }
+            DeviceDescriptorFollowup::Unavailable => None,
+        };
+        if let Some(dd) = dev_desc
+            && let Some(hdr) = parse_usb_device_descriptor(&dd)
+        {
+            usb_info.bcd_usb = hdr.bcd_usb;
+            usb_info.dev_class = hdr.dev_class;
+            usb_info.dev_subclass = hdr.dev_subclass;
+            usb_info.dev_proto = hdr.dev_proto;
+            usb_info.vendor = hdr.vendor;
+            usb_info.product = hdr.product;
+            serial_str_idx = hdr.serial_str_idx;
         }
 
         // GET_DESCRIPTOR(Configuration=2, index=0), 9 bytes

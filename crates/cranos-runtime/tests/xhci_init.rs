@@ -664,3 +664,80 @@ fn pre_frame_step_with_false_overlaps_resets_without_addressing_ports() {
     assert_eq!(bus.addressed, vec![(t_settled + 2 * ms, 0, 1)]);
     assert!(init.is_controller_ready(0));
 }
+
+#[test]
+fn plan_device_descriptor_followup_handles_full_speed_single_transfer_and_fallbacks() {
+    use cranos_runtime::xhci_init::{DeviceDescriptorFollowup, plan_device_descriptor_followup};
+
+    let make_desc = |mps: u8| {
+        let mut d = [0u8; 18];
+        d[0] = 18;
+        d[1] = 1;
+        d[7] = mps;
+        d
+    };
+
+    // Full-Speed 64B EP0: completes in one transfer with no Evaluate Context.
+    let fs64 = make_desc(64);
+    assert_eq!(
+        plan_device_descriptor_followup(1, Some(&fs64)),
+        DeviceDescriptorFollowup::Complete {
+            update_ep0_mps: None
+        }
+    );
+
+    // Full-Speed 32B EP0: 18 <= 32 fits in one packet; updates EP0 MPS for larger config reads.
+    let fs32 = make_desc(32);
+    assert_eq!(
+        plan_device_descriptor_followup(1, Some(&fs32)),
+        DeviceDescriptorFollowup::Complete {
+            update_ep0_mps: Some(32)
+        }
+    );
+
+    // Full-Speed 16B / 8B EP0: initial 18B request yields short 16B/8B packet -> update & re-read.
+    let fs16 = make_desc(16);
+    assert_eq!(
+        plan_device_descriptor_followup(1, Some(&fs16[..16])),
+        DeviceDescriptorFollowup::UpdateMpsAndReread { update_ep0_mps: 16 }
+    );
+    let fs8 = make_desc(8);
+    assert_eq!(
+        plan_device_descriptor_followup(1, Some(&fs8[..8])),
+        DeviceDescriptorFollowup::UpdateMpsAndReread { update_ep0_mps: 8 }
+    );
+
+    // Full-Speed legacy failure or <8B short read -> fall back to 8B probe.
+    assert_eq!(
+        plan_device_descriptor_followup(1, None),
+        DeviceDescriptorFollowup::FallbackShortProbe
+    );
+    assert_eq!(
+        plan_device_descriptor_followup(1, Some(&fs8[..4])),
+        DeviceDescriptorFollowup::FallbackShortProbe
+    );
+
+    // Full-Speed short read whose MPS already matches initial 64B -> no pointless retry.
+    assert_eq!(
+        plan_device_descriptor_followup(1, Some(&fs64[..8])),
+        DeviceDescriptorFollowup::Unavailable
+    );
+
+    // Non-Full-Speed devices (LS=2, HS=3, SS=4): single transfer, no MPS update or fallback.
+    for speed in [2, 3, 4, 5] {
+        assert_eq!(
+            plan_device_descriptor_followup(speed, Some(&fs64)),
+            DeviceDescriptorFollowup::Complete {
+                update_ep0_mps: None
+            }
+        );
+        assert_eq!(
+            plan_device_descriptor_followup(speed, None),
+            DeviceDescriptorFollowup::Unavailable
+        );
+        assert_eq!(
+            plan_device_descriptor_followup(speed, Some(&fs8[..8])),
+            DeviceDescriptorFollowup::Unavailable
+        );
+    }
+}

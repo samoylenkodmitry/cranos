@@ -1,8 +1,11 @@
 use crate::nvgpu_card::GpuSysBuf;
-use crate::nvgpu_dflash2::NvGpuDFlash2;
+use crate::nvgpu_dflash2::{
+    DFlash2DraftJob, DFlash2InjectJob, DrainingFence, DrainingFences, NvGpuDFlash2,
+};
 use crate::nvgpu_exec::{self, ComputeState};
-use crate::nvgpu_qwen4_cache::ExpertVramCache;
+use crate::nvgpu_qwen4_cache::{ExpertCacheResizeJob, ExpertVramCache};
 use crate::{cpu, kprintln};
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -17,15 +20,16 @@ use cranos_runtime::nvgpu_host_hotpath::{
     write_qwen4_prof_line_into, write_qwen4_status_line_into,
 };
 use cranos_runtime::vram_layout::{
-    CacheLimit, GPU_STATE_RESET_CHUNK_BYTES, GpuStateResetPhase, GpuStateResetState,
-    ResumableBatchState, SHARED_CACHE_HEADROOM_MIB, shared_cache_limit_mib,
+    CacheLimit, FencePollDecision, GPU_STATE_RESET_CHUNK_BYTES, GpuStateResetPhase,
+    GpuStateResetState, ResumableBatchState, SHARED_CACHE_HEADROOM_MIB, decide_fence_poll,
+    shared_cache_limit_mib,
 };
 
 use super::config::{
     BatchLogitsMode, CFG_CACHE_MIB, CFG_DFLASH_DRAFT_MAX, CFG_DFLASH_ENABLED, CFG_MTP_DRAFT_MAX,
     CFG_MTP_ENABLED, CFG_QMD_PROF, HeadMode,
 };
-use super::graph::CachedGraph;
+use super::graph::{CachedGraph, GraphBuildJob};
 use super::kernels::{DenseMat, MAX_BATCH, Q4Kernels};
 
 #[derive(Clone, Copy)]
@@ -321,6 +325,149 @@ impl MtpRuntime {
     }
 }
 
+pub(super) enum BatchSubStage {
+    Idle,
+    BuildingGraph(Box<GraphBuildJob>),
+    WaitQsaPatchDma {
+        g_slot: usize,
+        qmd_prof: bool,
+        gv: u64,
+        gsys: GpuSysBuf,
+        msys: GpuSysBuf,
+        tail_first_add: usize,
+        tail_first_skip: usize,
+        tail_last_slot: usize,
+        n_handoffs: usize,
+        copy_sem: u32,
+        deadline: u64,
+        t_patch0: u64,
+    },
+    WaitPrePatchDma {
+        layer_idx: usize,
+        entry_slot: usize,
+        poff: usize,
+        target: u32,
+        copy_sem: u32,
+        deadline: u64,
+        t_patch0: u64,
+        layer_t0: u64,
+    },
+    WaitPreCompute {
+        layer_idx: usize,
+        target: u32,
+        deadline: u64,
+        t_pre0: u64,
+        layer_t0: u64,
+    },
+    WaitMoePatchDma {
+        layer_idx: usize,
+        shexp_first: usize,
+        soff: usize,
+        target: u32,
+        copy_sem: u32,
+        deadline: u64,
+        hit_cnt: usize,
+        miss_cnt: usize,
+        layer_t0: u64,
+    },
+    WaitMoeCompute {
+        layer_idx: usize,
+        target: u32,
+        deadline: u64,
+        hit_cnt: usize,
+        miss_cnt: usize,
+        t_wait0: u64,
+        layer_t0: u64,
+    },
+    WaitTailPatchDma {
+        target: u32,
+        copy_sem: u32,
+        deadline: u64,
+        t_patch0: u64,
+    },
+    WaitTailCompute {
+        target: u32,
+        deadline: u64,
+        t_tail0: u64,
+    },
+    WaitDflashInject(DFlash2InjectJob),
+}
+
+impl BatchSubStage {
+    pub(super) fn draining_fences(&self) -> DrainingFences {
+        match self {
+            Self::Idle => (None, None),
+            Self::BuildingGraph(gb) => (None, gb.draining_copy_fence()),
+            Self::WaitQsaPatchDma {
+                copy_sem, deadline, ..
+            } => (None, Some((*copy_sem, *deadline, "q4_qsa_patch_dma"))),
+            Self::WaitPrePatchDma {
+                copy_sem, deadline, ..
+            } => (None, Some((*copy_sem, *deadline, "q4_pre_patch_dma"))),
+            Self::WaitPreCompute {
+                target, deadline, ..
+            } => (Some((*target, *deadline, "q4_pre_b")), None),
+            Self::WaitMoePatchDma {
+                copy_sem, deadline, ..
+            } => (None, Some((*copy_sem, *deadline, "q4_moe_patch_dma"))),
+            Self::WaitMoeCompute {
+                target, deadline, ..
+            } => (Some((*target, *deadline, "q4_shexp_moe_b")), None),
+            Self::WaitTailPatchDma {
+                copy_sem, deadline, ..
+            } => (None, Some((*copy_sem, *deadline, "q4_tail_patch_dma"))),
+            Self::WaitTailCompute {
+                target, deadline, ..
+            } => (Some((*target, *deadline, "q4_tail_b")), None),
+            Self::WaitDflashInject(inj) => inj.draining_fences(),
+        }
+    }
+}
+
+pub(super) enum CommitSubStage {
+    WaitCommitDma {
+        copy_sem: u32,
+        deadline: u64,
+        target: u32,
+        k_acc: usize,
+        pos0: usize,
+        hpos: usize,
+        t0: u64,
+    },
+    WaitCommitCompute {
+        target: u32,
+        deadline: u64,
+        k_acc: usize,
+        pos0: usize,
+        hpos: usize,
+        t0: u64,
+    },
+    WaitDflashInject {
+        inj: DFlash2InjectJob,
+        k_acc: usize,
+    },
+    Done,
+}
+
+pub(super) struct Qwen4CommitJob {
+    pub(super) stage: CommitSubStage,
+}
+
+impl Qwen4CommitJob {
+    pub(super) fn draining_fences(&self) -> DrainingFences {
+        match &self.stage {
+            CommitSubStage::WaitCommitDma {
+                copy_sem, deadline, ..
+            } => (None, Some((*copy_sem, *deadline, "q4_commit_dma"))),
+            CommitSubStage::WaitCommitCompute {
+                target, deadline, ..
+            } => (Some((*target, *deadline, "q4_commit")), None),
+            CommitSubStage::WaitDflashInject { inj, .. } => inj.draining_fences(),
+            CommitSubStage::Done => (None, None),
+        }
+    }
+}
+
 pub(super) struct Qwen4BatchJob {
     pub(super) tokens: [u32; MAX_BATCH],
     pub(super) b_tok: usize,
@@ -336,6 +483,7 @@ pub(super) struct Qwen4BatchJob {
     pub(super) spec_budget: usize,
     pub(super) work_ns: u64,
     pub(super) progress: ResumableBatchState,
+    pub(super) sub: BatchSubStage,
     pub(super) g_slot: usize,
     pub(super) qmd_prof: bool,
     pub(super) gv: u64,
@@ -419,10 +567,21 @@ pub(super) struct NvGpuQwen4 {
     pub(super) grouped_scratch: Qwen4GroupedMoeScratch,
     pub(super) cur_host: Vec<f32>,
     pub(super) moe_host: Vec<f32>,
-    // In-flight resumable forward batch yielding Core 0 between layer windows.
+    // In-flight resumable forward batch yielding Core 0 between layer windows and GPU fences.
     pub(super) active_batch: Option<Qwen4BatchJob>,
+    // In-flight resumable DFlash2 draft job.
+    pub(super) active_draft: Option<DFlash2DraftJob>,
+    // In-flight resumable selective state commit job.
+    pub(super) active_commit: Option<Qwen4CommitJob>,
+    // In-flight non-blocking shared-VRAM expert cache resize job.
+    pub(super) pending_vram_resize: Option<(usize, ExpertCacheResizeJob)>,
     // In-flight chunked GPU state reset yielding Core 0 between 4 MiB VRAM zeroing slices.
     pub(super) pending_reset: Option<GpuStateResetState>,
+    // Cancelled GPU fences drained non-blockingly before reusing graphs or zeroing state slabs.
+    pub(super) draining_compute_sem: Option<DrainingFence>,
+    pub(super) draining_copy_sem: Option<DrainingFence>,
+    // False right after fresh upload zeroing or completed reset; avoids redundant first-prompt zeroing.
+    pub(super) state_dirty: bool,
     // One-shot diagnostic flag recording requested vs actual SMP worker count on first CPU miss.
     pub(super) logged_cpu_workers: bool,
 }
@@ -431,7 +590,40 @@ pub(super) static ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
 pub(super) static LAST_RECONCILED_VENUS_CLIENTS: AtomicUsize = AtomicUsize::new(usize::MAX);
 pub(super) static mut ACTIVE_Q4: Option<Box<NvGpuQwen4>> = None;
 
-pub(super) fn apply_shared_vram_budget(g: &mut NvGpuQwen4, st: &mut ComputeState, vc: usize) {
+pub(super) fn step_shared_vram_budget(
+    g: &mut NvGpuQwen4,
+    st: &mut ComputeState,
+) -> Result<bool, String> {
+    if !st.is_shared_card() {
+        return Ok(true);
+    }
+    let vc = crate::gpu_bridge::active_venus_client_count();
+    if let Some((target_vc, mut job)) = g.pending_vram_resize.take() {
+        let done = g.cache.step_resize_reclaim(st, &mut job)?;
+        if !done {
+            g.pending_vram_resize = Some((target_vc, job));
+            return Ok(false);
+        }
+        g.last_venus_clients = target_vc;
+        g.vram_used_mib = st.vram_used_mib();
+        LAST_RECONCILED_VENUS_CLIENTS.store(target_vc, Ordering::Release);
+        kprintln!(
+            "[nvgpu-qwen4] dynamic shared VRAM budget: venus_clients={} budget={}MiB cache={} slots ({}MiB) used={}MiB free={}MiB",
+            target_vc,
+            st.vram_budget_mib(),
+            g.cache.stats.total_slots,
+            g.cache.stats.total_mib,
+            g.vram_used_mib,
+            st.vram_free_mib()
+        );
+        if vc == target_vc {
+            return Ok(true);
+        }
+    }
+    if vc == g.last_venus_clients {
+        LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
+        return Ok(true);
+    }
     let manual_mib = CFG_CACHE_MIB.load(Ordering::Relaxed) as u64;
     let cap = shared_cache_limit_mib(
         st.vram_total_mib(),
@@ -440,29 +632,51 @@ pub(super) fn apply_shared_vram_budget(g: &mut NvGpuQwen4, st: &mut ComputeState
         SHARED_CACHE_HEADROOM_MIB,
         (manual_mib > 0).then_some(manual_mib),
     );
-    g.cache.set_limit_reclaim(st, CacheLimit::MaxMib(cap));
-    g.last_venus_clients = vc;
-    g.vram_used_mib = st.vram_used_mib();
-    LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
-    kprintln!(
-        "[nvgpu-qwen4] dynamic shared VRAM budget: venus_clients={} budget={}MiB cache={} slots ({}MiB) used={}MiB free={}MiB",
-        vc,
-        st.vram_budget_mib(),
-        g.cache.stats.total_slots,
-        g.cache.stats.total_mib,
-        g.vram_used_mib,
-        st.vram_free_mib()
-    );
+    match g.cache.begin_resize_reclaim(st, CacheLimit::MaxMib(cap)) {
+        None => {
+            g.last_venus_clients = vc;
+            g.vram_used_mib = st.vram_used_mib();
+            LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
+            kprintln!(
+                "[nvgpu-qwen4] dynamic shared VRAM budget: venus_clients={} budget={}MiB cache={} slots ({}MiB) used={}MiB free={}MiB",
+                vc,
+                st.vram_budget_mib(),
+                g.cache.stats.total_slots,
+                g.cache.stats.total_mib,
+                g.vram_used_mib,
+                st.vram_free_mib()
+            );
+            Ok(true)
+        }
+        Some(mut job) => {
+            let done = g.cache.step_resize_reclaim(st, &mut job)?;
+            if done {
+                g.last_venus_clients = vc;
+                g.vram_used_mib = st.vram_used_mib();
+                LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
+                kprintln!(
+                    "[nvgpu-qwen4] dynamic shared VRAM budget: venus_clients={} budget={}MiB cache={} slots ({}MiB) used={}MiB free={}MiB",
+                    vc,
+                    st.vram_budget_mib(),
+                    g.cache.stats.total_slots,
+                    g.cache.stats.total_mib,
+                    g.vram_used_mib,
+                    st.vram_free_mib()
+                );
+                Ok(true)
+            } else {
+                g.pending_vram_resize = Some((vc, job));
+                Ok(false)
+            }
+        }
+    }
 }
 
-/// Adjusts shared-card expert cache slabs whenever the number of open Venus clients changes,
-/// freeing 256 MiB slabs via `CardGive` when apps open and reclaiming solo VRAM when apps close.
+/// Adjusts shared-card expert cache slabs non-blockingly whenever the number of open Venus clients
+/// changes, freeing 256 MiB slabs via async `CardGive` when apps open and reclaiming solo VRAM
+/// via async `CardTake` when apps close without stalling Core 0.
 pub fn reconcile_shared_vram_budget() {
     if !ACTIVE_FLAG.load(Ordering::Acquire) {
-        return;
-    }
-    let vc = crate::gpu_bridge::active_venus_client_count();
-    if vc == LAST_RECONCILED_VENUS_CLIENTS.load(Ordering::Relaxed) {
         return;
     }
     if !nvgpu_exec::is_shared_compute_ready() {
@@ -471,26 +685,76 @@ pub fn reconcile_shared_vram_budget() {
     let Some(g) = (unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() }) else {
         return;
     };
+    let vc = crate::gpu_bridge::active_venus_client_count();
+    if g.pending_vram_resize.is_none()
+        && vc == LAST_RECONCILED_VENUS_CLIENTS.load(Ordering::Relaxed)
+    {
+        return;
+    }
     if g.active_batch
         .as_ref()
         .is_some_and(|job| !job.progress.can_reconcile_vram())
+        || g.active_draft.is_some()
+        || g.active_commit.is_some()
         || g.pending_reset.is_some()
     {
         return;
     }
-    if vc == g.last_venus_clients {
-        LAST_RECONCILED_VENUS_CLIENTS.store(vc, Ordering::Release);
-        return;
-    }
     let _ = nvgpu_exec::with_compute(|st| {
-        if st.is_shared_card() {
-            apply_shared_vram_budget(g, st, vc);
-        }
+        let _ = step_shared_vram_budget(g, st)?;
         Ok(())
     });
 }
 
 impl NvGpuQwen4 {
+    pub(super) fn record_draining_fences(
+        &mut self,
+        comp: Option<DrainingFence>,
+        copy: Option<DrainingFence>,
+    ) {
+        if let Some(c) = comp {
+            self.draining_compute_sem = Some(c);
+        }
+        if let Some(d) = copy {
+            self.draining_copy_sem = Some(d);
+        }
+    }
+
+    pub(super) fn poll_draining_fences(
+        &mut self,
+        st: &mut ComputeState,
+        tick_t0: u64,
+        budget_ns: u64,
+    ) -> Result<bool, String> {
+        loop {
+            if let Some((target, deadline, label)) = self.draining_compute_sem {
+                if !st.poll_compute_sem(target, deadline, label)? {
+                    if decide_fence_poll(cpu::now_nanos().saturating_sub(tick_t0), budget_ns)
+                        == FencePollDecision::YieldPending
+                    {
+                        return Ok(false);
+                    }
+                    core::hint::spin_loop();
+                    continue;
+                }
+                self.draining_compute_sem = None;
+            }
+            if let Some((copy_sem, deadline, label)) = self.draining_copy_sem {
+                if !st.poll_copy_sem_with_deadline(copy_sem, deadline, label)? {
+                    if decide_fence_poll(cpu::now_nanos().saturating_sub(tick_t0), budget_ns)
+                        == FencePollDecision::YieldPending
+                    {
+                        return Ok(false);
+                    }
+                    core::hint::spin_loop();
+                    continue;
+                }
+                self.draining_copy_sem = None;
+            }
+            return Ok(true);
+        }
+    }
+
     pub(super) fn dflash_ready(&self) -> bool {
         CFG_DFLASH_ENABLED.load(Ordering::Relaxed) && self.dflash.is_some()
     }
@@ -716,8 +980,23 @@ pub(super) fn step_reset_state_inner(
     tick_t0: u64,
     budget_ns: u64,
 ) -> Result<bool, String> {
+    if !m.poll_draining_fences(st, tick_t0, budget_ns)? {
+        return Ok(false);
+    }
     if matches!(reset.phase(), GpuStateResetPhase::FlushPending) {
-        m.cache.flush_pending(st);
+        if m.cache.last_ce_sem != 0 && !st.poll_copy_sem(m.cache.last_ce_sem) {
+            if st.is_lost() {
+                return Err(String::from("compute worker lost during q4_cache_flush"));
+            }
+            if decide_fence_poll(cpu::now_nanos().saturating_sub(tick_t0), budget_ns)
+                == FencePollDecision::YieldPending
+            {
+                return Ok(false);
+            }
+            m.cache.flush_pending(st);
+        } else {
+            m.cache.flush_pending(st);
+        }
         reset.finish_flush();
         if reset.should_yield_after_chunk(cpu::now_nanos().saturating_sub(tick_t0), budget_ns) {
             return Ok(false);
@@ -739,15 +1018,44 @@ pub(super) fn step_reset_state_inner(
             return Ok(false);
         }
     }
+    if reset.is_done() {
+        m.state_dirty = false;
+    }
     Ok(reset.is_done())
 }
 
 /// Arms an asynchronous, frame-budgeted GPU state reset in O(1) without stalling Core 0.
-/// Repeated calls coalesce into a single reset; the VRAM zeroing drains incrementally via
-/// [`step_reset_state`] (and is enforced before any [`step_forward_batch`] executes).
+/// Skips redundant VRAM zeroing when GPU state is already freshly zeroed after model upload or a
+/// prior reset; otherwise drains incrementally via [`step_reset_state`].
 pub fn request_reset_state() {
     if let Some(m) = unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() } {
-        m.active_batch = None;
+        if let Some(mut job) = m.active_batch.take() {
+            if let BatchSubStage::BuildingGraph(gb) =
+                core::mem::replace(&mut job.sub, BatchSubStage::Idle)
+            {
+                let copy = m.cancel_graph_build(*gb);
+                m.record_draining_fences(None, copy);
+            } else {
+                let (comp, copy) = job.sub.draining_fences();
+                m.record_draining_fences(comp, copy);
+            }
+        }
+        if let Some(draft) = m.active_draft.take() {
+            let (comp, copy) = draft.draining_fences();
+            m.record_draining_fences(comp, copy);
+        }
+        if let Some(commit) = m.active_commit.take() {
+            let (comp, copy) = commit.draining_fences();
+            m.record_draining_fences(comp, copy);
+        }
+        if !m.state_dirty
+            && m.pending_reset.is_none()
+            && m.token_history.is_empty()
+            && m.ple_hist_pos == 0
+            && m.pending_btok == 0
+        {
+            return;
+        }
         m.token_history.clear();
         m.ple_hist_pos = 0;
         m.pending_btok = 0;
@@ -766,6 +1074,27 @@ pub fn request_reset_state() {
             GPU_STATE_RESET_CHUNK_BYTES,
         ));
     }
+}
+
+/// Returns `true` while cancelled Qwen4 GPU fences are still draining asynchronously.
+pub fn has_draining_fences() -> bool {
+    unsafe {
+        (*core::ptr::addr_of!(ACTIVE_Q4))
+            .as_ref()
+            .is_some_and(|m| m.draining_compute_sem.is_some() || m.draining_copy_sem.is_some())
+    }
+}
+
+/// Advances any draining cancelled Qwen4 GPU fences without blocking Core 0 beyond `budget_ns`.
+pub fn poll_draining_fences(budget_ns: u64) -> Result<bool, String> {
+    let Some(m) = (unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() }) else {
+        return Ok(true);
+    };
+    if m.draining_compute_sem.is_none() && m.draining_copy_sem.is_none() {
+        return Ok(true);
+    }
+    let tick_t0 = cpu::now_nanos();
+    nvgpu_exec::with_compute(|st| m.poll_draining_fences(st, tick_t0, budget_ns))
 }
 
 /// Returns `true` while a chunked GPU state reset is waiting to finish zeroing VRAM slabs.
@@ -805,24 +1134,48 @@ pub fn step_reset_state(budget_ns: u64) -> Result<bool, String> {
     }
 }
 
-/// Aborts any in-flight resumable GPU forward batch without blocking Core 0. Returns `true` if a
+/// Aborts any in-flight resumable GPU forward batch, draft, or commit without blocking Core 0.
+/// Records any still-running hardware fences for non-blocking draining and returns `true` if a
 /// committing batch had already mutated GPU recurrent/KV state and a chunked state reset was armed.
 pub fn abort_active_batch() -> bool {
     let Some(g) = (unsafe { (*core::ptr::addr_of_mut!(ACTIVE_Q4)).as_mut() }) else {
         return false;
     };
-    let Some(mut job) = g.active_batch.take() else {
-        return false;
-    };
-    let outcome = job.progress.abort();
-    if outcome.requires_gpu_state_reset {
+    if let Some(draft) = g.active_draft.take() {
+        let (comp, copy) = draft.draining_fences();
+        g.record_draining_fences(comp, copy);
+    }
+    let mut needs_reset = false;
+    if let Some(commit) = g.active_commit.take() {
+        let (comp, copy) = commit.draining_fences();
+        g.record_draining_fences(comp, copy);
+        needs_reset = true;
+    }
+    if let Some(mut job) = g.active_batch.take() {
+        if let BatchSubStage::BuildingGraph(gb) =
+            core::mem::replace(&mut job.sub, BatchSubStage::Idle)
+        {
+            let copy = g.cancel_graph_build(*gb);
+            g.record_draining_fences(None, copy);
+        } else {
+            let (comp, copy) = job.sub.draining_fences();
+            g.record_draining_fences(comp, copy);
+        }
+        let outcome = job.progress.abort();
+        if outcome.requires_gpu_state_reset {
+            needs_reset = true;
+        } else {
+            g.token_history.truncate(job.pos0);
+            if !job.commit {
+                g.pending_btok = 0;
+            }
+        }
+    }
+    if needs_reset {
+        g.state_dirty = true;
         request_reset_state();
         true
     } else {
-        g.token_history.truncate(job.pos0);
-        if !job.commit {
-            g.pending_btok = 0;
-        }
         false
     }
 }

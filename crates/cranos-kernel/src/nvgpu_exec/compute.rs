@@ -103,6 +103,16 @@ impl ComputeState {
         }
     }
 
+    /// Peeks the next compute completion semaphore payload without advancing the sequence.
+    pub fn peek_next_compute_sem(&self) -> (u64, u32) {
+        match &self.backend {
+            ComputeBackend::Native(n) => {
+                (n.compute_ch.sem_va, n.compute_ch.sem_seq.wrapping_add(1))
+            }
+            ComputeBackend::Shared(s) => s.peek_next_compute_sem(),
+        }
+    }
+
     /// Reserves the next compute completion semaphore payload for a pre-built dependent QMD chain.
     pub fn next_compute_sem(&mut self) -> (u64, u32) {
         match &mut self.backend {
@@ -111,6 +121,43 @@ impl ComputeState {
                 (n.compute_ch.sem_va, n.compute_ch.sem_seq)
             }
             ComputeBackend::Shared(s) => s.next_compute_sem(),
+        }
+    }
+
+    /// Submits a QMD chain asynchronously while verifying shared-card sequence parity with `target`.
+    pub fn submit_qmd_chain_checked(
+        &mut self,
+        first_qmd_va: u64,
+        target: u32,
+        label: &str,
+    ) -> Result<(), String> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => self.submit_qmd_chain_async(first_qmd_va),
+            ComputeBackend::Shared(s) => s.submit_qmd_chain_checked(first_qmd_va, target, label),
+        }
+    }
+
+    /// Non-blocking single poll of a compute completion semaphore against `deadline`.
+    pub fn poll_compute_sem(
+        &mut self,
+        target: u32,
+        deadline: u64,
+        label: &str,
+    ) -> Result<bool, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                fence(Ordering::Acquire);
+                let cur = unsafe { read_volatile(n.compute_ch.sem_sys_pa as *const u32) };
+                if cur.wrapping_sub(target) < 0x8000_0000 {
+                    return Ok(true);
+                }
+                if cpu::now_nanos() < deadline {
+                    return Ok(false);
+                }
+                n.compute_ch.wait_sem(n.bar0, target, 0, label)?;
+                Ok(true)
+            }
+            ComputeBackend::Shared(s) => s.poll_compute_sem(target, deadline, label),
         }
     }
 
@@ -142,6 +189,13 @@ impl ComputeState {
         match &self.backend {
             ComputeBackend::Native(n) => n.model_fence.gpu_va,
             ComputeBackend::Shared(s) => s.compute_sem_va(),
+        }
+    }
+
+    pub fn peek_next_model_sem(&self) -> (u64, u32) {
+        match &self.backend {
+            ComputeBackend::Native(n) => n.model_fence.next(),
+            ComputeBackend::Shared(s) => s.peek_next_compute_sem(),
         }
     }
 

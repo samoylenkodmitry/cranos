@@ -176,6 +176,57 @@ pub trait ExpertSlabBackend {
     fn alloc_slab(&mut self, slab_bytes: u64) -> Option<(u64, u32)>;
 }
 
+/// Phase of a non-blocking, stepped shared-VRAM expert cache resize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertResizePhase {
+    /// Waiting non-blockingly for copy/compute fences to drain before returning slabs.
+    DrainGpu,
+    /// Returning unused trailing shared-card VRAM slabs one `CardGive` at a time.
+    ReclaimSlabs { bucket: usize },
+    /// Acquiring additional shared-card VRAM slabs one `CardTake` at a time.
+    GrowSlabs { bucket: usize },
+    /// Resize finished cleanly (or stopped safely after a backend error).
+    Done,
+}
+
+/// Single atomic non-blocking step emitted by [`ExpertCacheDirectory::next_resize_action`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertResizeAction {
+    /// Poll copy/compute idle state non-blockingly and report via [`ExpertCacheDirectory::finish_resize_drain`].
+    DrainGpu,
+    /// Return one shared-card slab via async `CardGive` and report via [`ExpertCacheDirectory::finish_resize_give`].
+    GiveSlab { bucket: usize, card_id: u32 },
+    /// Acquire one shared-card slab via async `CardTake` and report via [`ExpertCacheDirectory::finish_resize_alloc`].
+    AllocSlab {
+        bucket: usize,
+        slab_bytes: u64,
+        chunk_slots: usize,
+    },
+    /// No further hardware work needed.
+    Done,
+}
+
+/// Pure, stack-sized state machine for non-blocking shared-VRAM expert cache resizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertCacheResizePlan {
+    target_counts: [usize; MAX_CACHE_LAYERS],
+    bucket_count: usize,
+    phase: ExpertResizePhase,
+    reclaim_failed: bool,
+}
+
+impl ExpertCacheResizePlan {
+    /// Returns the current resize phase.
+    pub const fn phase(&self) -> ExpertResizePhase {
+        self.phase
+    }
+
+    /// Returns `true` once all slab returns/allocations have finished.
+    pub const fn is_done(&self) -> bool {
+        matches!(self.phase, ExpertResizePhase::Done)
+    }
+}
+
 /// Pure multi-bucket directory coordinating slot assignment, eviction, shrink, and regrowth.
 #[derive(Clone, Debug)]
 pub struct ExpertCacheDirectory {
@@ -475,6 +526,190 @@ impl ExpertCacheDirectory {
         }
 
         self.active_totals()
+    }
+
+    /// Begins a non-blocking, stepped shared-VRAM resize toward `limit`.
+    ///
+    /// Evicts slots beyond the new target immediately in RAM with zero RPCs, then returns an
+    /// [`ExpertCacheResizePlan`] that the caller drives one non-blocking GPU idle / `CardGive` /
+    /// `CardTake` step at a time via [`Self::next_resize_action`], [`Self::finish_resize_drain`],
+    /// [`Self::finish_resize_give`], and [`Self::finish_resize_alloc`].
+    pub fn begin_resize(&mut self, limit: CacheLimit) -> ExpertCacheResizePlan {
+        let mut target_counts = [0usize; MAX_CACHE_LAYERS];
+        let mut heap_counts = Vec::new();
+        let use_stack = Self::compute_limit_counts(
+            &self.buckets,
+            limit,
+            true,
+            &mut target_counts,
+            &mut heap_counts,
+        );
+        let bucket_count = self.buckets.len().min(MAX_CACHE_LAYERS);
+        if !use_stack {
+            for (dst, &src) in target_counts
+                .iter_mut()
+                .zip(heap_counts.iter())
+                .take(bucket_count)
+            {
+                *dst = src;
+            }
+        }
+
+        let mut need_reclaim = false;
+        let mut need_grow = false;
+        for (bi, b) in self.buckets.iter_mut().enumerate().take(bucket_count) {
+            let want = target_counts[bi];
+            let keep = want.min(b.slots.len());
+            for ent in &mut b.slots[keep..] {
+                if ent.layer != u8::MAX {
+                    self.slot_of[ent.layer as usize][ent.eid as usize] = INVALID_CACHE_SLOT;
+                    ent.layer = u8::MAX;
+                }
+            }
+            b.in_use = keep;
+            if b.in_use == 0 || b.clock_hand >= b.in_use {
+                b.clock_hand = 0;
+            }
+            if b.slabs.last().is_some_and(|s| s.slot_start >= keep) {
+                need_reclaim = true;
+            }
+            if b.slots.len() < want {
+                need_grow = true;
+            }
+        }
+
+        let phase = if need_reclaim {
+            ExpertResizePhase::DrainGpu
+        } else if need_grow {
+            ExpertResizePhase::GrowSlabs { bucket: 0 }
+        } else {
+            ExpertResizePhase::Done
+        };
+        ExpertCacheResizePlan {
+            target_counts,
+            bucket_count,
+            phase,
+            reclaim_failed: false,
+        }
+    }
+
+    /// Returns the next single non-blocking GPU/RPC action needed to advance `plan`.
+    pub fn next_resize_action(&self, plan: &mut ExpertCacheResizePlan) -> ExpertResizeAction {
+        loop {
+            match plan.phase {
+                ExpertResizePhase::DrainGpu => return ExpertResizeAction::DrainGpu,
+                ExpertResizePhase::ReclaimSlabs { bucket } => {
+                    if bucket >= plan.bucket_count {
+                        plan.phase = if plan.reclaim_failed {
+                            ExpertResizePhase::Done
+                        } else {
+                            ExpertResizePhase::GrowSlabs { bucket: 0 }
+                        };
+                        continue;
+                    }
+                    let b = &self.buckets[bucket];
+                    if let Some(last) = b.slabs.last().copied()
+                        && last.slot_start >= b.in_use
+                    {
+                        return ExpertResizeAction::GiveSlab {
+                            bucket,
+                            card_id: last.card_id,
+                        };
+                    }
+                    plan.phase = ExpertResizePhase::ReclaimSlabs { bucket: bucket + 1 };
+                }
+                ExpertResizePhase::GrowSlabs { bucket } => {
+                    if bucket >= plan.bucket_count || plan.reclaim_failed {
+                        plan.phase = ExpertResizePhase::Done;
+                        continue;
+                    }
+                    let b = &self.buckets[bucket];
+                    let want = plan.target_counts[bucket];
+                    if b.slots.len() < want {
+                        let per_slab = b.slots_per_slab.max(1);
+                        let chunk_slots = (want - b.slots.len()).min(per_slab);
+                        let raw_bytes = (chunk_slots as u64) * (b.stride as u64);
+                        let slab_bytes = (raw_bytes + (2 << 20) - 1) & !((2 << 20) - 1);
+                        return ExpertResizeAction::AllocSlab {
+                            bucket,
+                            slab_bytes,
+                            chunk_slots,
+                        };
+                    }
+                    plan.phase = ExpertResizePhase::GrowSlabs { bucket: bucket + 1 };
+                }
+                ExpertResizePhase::Done => return ExpertResizeAction::Done,
+            }
+        }
+    }
+
+    /// Records completion of the non-blocking GPU drain step before slab reclamation.
+    pub fn finish_resize_drain(&mut self, plan: &mut ExpertCacheResizePlan, ok: bool) {
+        if matches!(plan.phase, ExpertResizePhase::DrainGpu) {
+            if ok {
+                for b in &mut self.buckets {
+                    for ent in &mut b.slots {
+                        ent.ready_sem = 0;
+                    }
+                }
+                plan.phase = ExpertResizePhase::ReclaimSlabs { bucket: 0 };
+            } else {
+                plan.reclaim_failed = true;
+                plan.phase = ExpertResizePhase::Done;
+            }
+        }
+    }
+
+    /// Records completion of one asynchronous `CardGive` slab reclaim step.
+    pub fn finish_resize_give(
+        &mut self,
+        plan: &mut ExpertCacheResizePlan,
+        bucket: usize,
+        ok: bool,
+    ) {
+        if !ok {
+            plan.reclaim_failed = true;
+            plan.phase = ExpertResizePhase::Done;
+            return;
+        }
+        if let Some(b) = self.buckets.get_mut(bucket)
+            && let Some(last) = b.slabs.last().copied()
+            && last.slot_start >= b.in_use
+        {
+            let _ = b.pop_slab();
+            b.slots.truncate(last.slot_start);
+            if b.in_use == 0 || b.clock_hand >= b.in_use {
+                b.clock_hand = 0;
+            }
+        }
+    }
+
+    /// Records completion of one asynchronous `CardTake` slab growth step.
+    pub fn finish_resize_alloc(
+        &mut self,
+        plan: &mut ExpertCacheResizePlan,
+        bucket: usize,
+        chunk_slots: usize,
+        alloc: Option<(u64, u32)>,
+    ) {
+        if let Some(b) = self.buckets.get_mut(bucket) {
+            let want = plan.target_counts[bucket];
+            if let Some((va, card_id)) = alloc {
+                let start = b.slots.len();
+                b.push_slab(va, card_id, start, chunk_slots);
+                b.slots.resize(start + chunk_slots, CacheSlotEntry::EMPTY);
+                b.in_use = want.min(b.slots.len());
+                if b.in_use == 0 || b.clock_hand >= b.in_use {
+                    b.clock_hand = 0;
+                }
+            } else {
+                b.in_use = want.min(b.slots.len());
+                if b.in_use == 0 || b.clock_hand >= b.in_use {
+                    b.clock_hand = 0;
+                }
+                plan.phase = ExpertResizePhase::GrowSlabs { bucket: bucket + 1 };
+            }
+        }
     }
 
     /// Exhaustively validates all directory invariants:

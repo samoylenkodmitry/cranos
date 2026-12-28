@@ -128,3 +128,98 @@ fn desktop_release_cannot_complete_a_native_model_token() {
     assert!(fence.arm(next, 7000));
     assert!(!fence.complete(next, |pa| page[((pa - 0x8000) / 4) as usize]));
 }
+
+#[test]
+fn async_patch_dma_transitions_to_compute_and_cancels_before_compute() {
+    let mut queue = Forward::default();
+    queue.submit_dma(77, 11, 5, 10, Output::Greedy);
+    assert!(queue.pending());
+
+    // While patch DMA is still in flight, compute must never be launched.
+    let mut launched = 0;
+    let pending = queue
+        .poll_with_dma::<u32, &str>(
+            20,
+            |copy_sem, deadline| {
+                assert_eq!(copy_sem, 77);
+                assert_eq!(deadline, 4_000_000_010);
+                Ok(false)
+            },
+            |_, _| {
+                launched += 1;
+                Ok(())
+            },
+            |_, _| panic!("compute polled while DMA pending"),
+            |_| panic!("output read while DMA pending"),
+        )
+        .unwrap();
+    assert_eq!(pending, Poll::Pending);
+    assert_eq!(launched, 0);
+
+    // Once patch DMA finishes, compute launches once and returns Pending until compute retires.
+    let after_dma = queue
+        .poll_with_dma::<u32, &str>(
+            30,
+            |_, _| Ok(true),
+            |target, deadline| {
+                assert_eq!(target, 11);
+                assert_eq!(deadline, 4_000_000_030);
+                launched += 1;
+                Ok(())
+            },
+            |_, _| panic!("compute polled on same tick as DMA transition"),
+            |_| panic!("output read before compute"),
+        )
+        .unwrap();
+    assert_eq!(after_dma, Poll::Pending);
+    assert_eq!(launched, 1);
+
+    let done = queue
+        .poll_with_dma::<u32, &str>(
+            40,
+            |_, _| panic!("DMA polled after compute launched"),
+            |_, _| panic!("compute launched twice"),
+            |target, deadline| {
+                assert_eq!(target, 11);
+                assert_eq!(deadline, 4_000_000_030);
+                Ok(true)
+            },
+            |mode| {
+                assert_eq!(mode, Output::Greedy);
+                Ok(42)
+            },
+        )
+        .unwrap();
+    assert_eq!(done, Poll::Ready((5, Some(42))));
+    assert!(!queue.pending());
+
+    // Cancelling while patch DMA is still pending retires the copy fence without launching compute.
+    queue.submit_dma(88, 12, 100, 105, Output::Logits);
+    queue.cancel();
+    let still_dma = queue
+        .poll_with_dma::<u32, &str>(
+            110,
+            |copy_sem, _| {
+                assert_eq!(copy_sem, 88);
+                Ok(false)
+            },
+            |_, _| panic!("cancelled DMA must never launch compute"),
+            |_, _| panic!("cancelled DMA must never poll compute"),
+            |_| panic!("cancelled DMA must never read output"),
+        )
+        .unwrap();
+    assert_eq!(still_dma, Poll::Pending);
+    assert!(queue.pending());
+
+    let retired = queue
+        .poll_with_dma::<u32, &str>(
+            120,
+            |_, _| Ok(true),
+            |_, _| panic!("cancelled DMA must never launch compute"),
+            |_, _| panic!("cancelled DMA must never poll compute"),
+            |_| panic!("cancelled DMA must never read output"),
+        )
+        .unwrap();
+    assert_eq!(retired, Poll::Ready((100, None)));
+    assert!(!queue.pending());
+}

@@ -1341,7 +1341,7 @@ impl SharedCardState {
         }
     }
 
-    fn is_gpu_idle(&mut self) -> Result<bool, String> {
+    pub fn is_gpu_idle(&mut self) -> Result<bool, String> {
         if self.is_lost() {
             self.lost = true;
             return Err(String::from("compute worker lost"));
@@ -1373,6 +1373,59 @@ impl SharedCardState {
         let mem = self.vram_allocs.remove(pos);
         self.vram_bytes_used = self.vram_bytes_used.saturating_sub(mem.bytes);
         Ok(())
+    }
+
+    /// Starts an asynchronous `CardGive` for one VRAM slab without blocking Core 0.
+    /// Caller must ensure `is_gpu_idle()? == true` before starting.
+    /// Returns `Ok(true)` if the slab was already released, `Ok(false)` once the async RPC is in flight.
+    pub fn start_give_vram_slab(&mut self, card_id: u32) -> Result<bool, String> {
+        if !self.vram_allocs.iter().any(|m| m.id == card_id) {
+            return Ok(true);
+        }
+        if self.has_pending_card_rpc() {
+            return Err(String::from("another shared card RPC is already in flight"));
+        }
+        if let Err(e) = gpu_bridge::card_give_start(card_id) {
+            if e == CardError::Lost {
+                self.lost = true;
+            }
+            return Err(format!(
+                "shared card_give VRAM ({card_id}) start failed: {e:?}"
+            ));
+        }
+        self.pending_give = Some(PendingGive::Vram {
+            id: card_id,
+            deadline_ns: cpu::now_nanos().saturating_add(CARD_RPC_TIMEOUT_MS * 1_000_000),
+        });
+        Ok(false)
+    }
+
+    /// Polls an in-flight [`Self::start_give_vram_slab`] without blocking Core 0.
+    pub fn poll_give_vram_slab(&mut self) -> Option<Result<(), String>> {
+        let &PendingGive::Vram { id, deadline_ns } = self.pending_give.as_ref()? else {
+            return None;
+        };
+        let ans = gpu_bridge::card_poll_answer(deadline_ns)?;
+        self.pending_give = None;
+        match ans {
+            Ok(CardAnswer::Given) => {
+                if let Some(pos) = self.vram_allocs.iter().position(|m| m.id == id) {
+                    let mem = self.vram_allocs.remove(pos);
+                    self.vram_bytes_used = self.vram_bytes_used.saturating_sub(mem.bytes);
+                }
+                Some(Ok(()))
+            }
+            Ok(_) => {
+                self.lost = true;
+                Some(Err(String::from("shared card_give VRAM unexpected reply")))
+            }
+            Err(err) => {
+                if err == CardError::Lost {
+                    self.lost = true;
+                }
+                Some(Err(format!("shared card_give VRAM ({id}) failed: {err:?}")))
+            }
+        }
     }
 
     pub fn alloc_vram_zeroed_mapped(&mut self, size: u64) -> Result<(u64, u64), String> {
@@ -1878,6 +1931,34 @@ impl SharedCardState {
         }
     }
 
+    pub fn poll_copy_sem_with_deadline(
+        &mut self,
+        target: u32,
+        deadline: u64,
+        label: &str,
+    ) -> Result<bool, String> {
+        if self.is_lost() {
+            self.lost = true;
+            return Err(format!("{label}: compute worker lost"));
+        }
+        match self.copy_q.has_ended(target) {
+            Ok(true) => Ok(true),
+            Ok(false) if cpu::now_nanos() < deadline => Ok(false),
+            Ok(false) => {
+                let (info, st) = self.read_error_words(1);
+                self.lost = true;
+                Self::log_recent_service_dmesg(label);
+                Err(format!(
+                    "{label}: copy timeout (target={target}, err={info}/{st:#x})"
+                ))
+            }
+            Err(err) => {
+                self.lost = true;
+                Err(format!("{label}: copy queue error {err:?}"))
+            }
+        }
+    }
+
     /// Summarizes the fixed shared-card GPU VA regions for fault diagnostics.
     pub fn debug_va_summary(&self) -> String {
         let snap = CardVaSummary {
@@ -1954,6 +2035,13 @@ impl SharedCardState {
     /// Reserves the next sequential compute semaphore number (supports pre-allocating multiple
     /// chained targets in one batch, as `nvgpu_qwen4` does across 40 layers, matching each
     /// subsequent `submit_qmd_chain_*` call 1-to-1).
+    pub fn peek_next_compute_sem(&self) -> (u64, u32) {
+        (
+            self.compute_q.ended_address(),
+            self.planned_compute_sem.wrapping_add(1),
+        )
+    }
+
     pub fn next_compute_sem(&mut self) -> (u64, u32) {
         self.planned_compute_sem = self.planned_compute_sem.wrapping_add(1);
         (self.compute_q.ended_address(), self.planned_compute_sem)

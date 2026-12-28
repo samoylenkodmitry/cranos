@@ -310,12 +310,12 @@ pub(super) fn alloc_dense_mat(
     mat: Qwen4Mat<'_>,
     want_q4: bool,
 ) -> Result<DenseMat, String> {
-    if (mat.cols % 32) != 0 {
+    if !mat.cols.is_multiple_of(32) {
         let mut err = String::with_capacity(48);
         write_dense_cols_err_into(&mut err, mat.cols);
         return Err(err);
     }
-    let use_q4 = want_q4 && (mat.cols % 128) == 0;
+    let use_q4 = want_q4 && mat.cols.is_multiple_of(128);
     let total = mat.rows * (mat.cols / 32);
     let qs_stride = if use_q4 { 16u64 } else { 32u64 };
     let qs = slab.alloc((total as u64) * qs_stride, 256)?;
@@ -405,12 +405,21 @@ pub(crate) fn upload_dense_mat(
     upload_dense_group(st, slab, &[mat], want_q4, stg)
 }
 
+pub(super) struct ChainCheckpoint {
+    pub(super) count: usize,
+    pub(super) chain_open: bool,
+    pub(super) pending_qmd: Option<(usize, QmdV203)>,
+    pub(super) names: Vec<&'static str>,
+    pub(super) err: Option<String>,
+}
+
 pub(crate) struct ChainBuilder<'a> {
     pub(crate) base_va: u64,
     pub(crate) sys: &'a GpuSysBuf,
     pub(crate) count: usize,
     pub(crate) cap: usize,
     pub(crate) chain_open: bool,
+    pending_qmd: Option<(usize, QmdV203)>,
     pub(super) ts_base_va: u64,
     pub(super) ts_tag_base: u32,
     pub(super) names: Vec<&'static str>,
@@ -425,6 +434,7 @@ impl<'a> ChainBuilder<'a> {
             count: 0,
             cap,
             chain_open: false,
+            pending_qmd: None,
             ts_base_va: 0,
             ts_tag_base: 0,
             names: Vec::new(),
@@ -460,6 +470,7 @@ impl<'a> ChainBuilder<'a> {
             count: 0,
             cap,
             chain_open: false,
+            pending_qmd: None,
             ts_base_va,
             ts_tag_base,
             names,
@@ -467,12 +478,58 @@ impl<'a> ChainBuilder<'a> {
         }
     }
 
-    pub(crate) fn check(&self) -> Result<(), String> {
+    pub(super) fn from_checkpoint(
+        base_va: u64,
+        sys: &'a GpuSysBuf,
+        cap: usize,
+        ts_base_va: u64,
+        ts_tag_base: u32,
+        cp: ChainCheckpoint,
+    ) -> Self {
+        Self {
+            base_va,
+            sys,
+            count: cp.count,
+            cap,
+            chain_open: cp.chain_open,
+            pending_qmd: cp.pending_qmd,
+            ts_base_va,
+            ts_tag_base,
+            names: cp.names,
+            err: cp.err,
+        }
+    }
+
+    pub(super) fn into_checkpoint(mut self) -> ChainCheckpoint {
+        ChainCheckpoint {
+            count: self.count,
+            chain_open: self.chain_open,
+            pending_qmd: self.pending_qmd.take(),
+            names: core::mem::take(&mut self.names),
+            err: self.err.take(),
+        }
+    }
+
+    pub(crate) fn flush_pending(&mut self) {
+        if let Some((prev_off, prev_qmd)) = self.pending_qmd.take()
+            && self.err.is_none()
+            && let Err(e) = self.sys.write_bytes(prev_off, &prev_qmd.bytes)
+        {
+            self.err = Some(e);
+        }
+    }
+
+    pub(super) fn check_err(&self) -> Result<(), String> {
         if let Some(ref e) = self.err {
             Err(e.clone())
         } else {
             Ok(())
         }
+    }
+
+    pub(crate) fn check(&mut self) -> Result<(), String> {
+        self.flush_pending();
+        self.check_err()
     }
 
     pub(crate) fn push(
@@ -489,10 +546,29 @@ impl<'a> ChainBuilder<'a> {
         let off = idx * SLOT_STRIDE;
         let qmd_va = self.base_va + off as u64;
         let cbuf_va = qmd_va + 256;
+
+        // Flush previous QMD once with `dependent` already populated (zero per-QMD RMW/flush).
+        if let Some((prev_off, mut prev_qmd)) = self.pending_qmd.take() {
+            if self.chain_open {
+                prev_qmd.set_dependent(qmd_va);
+            }
+            if self.err.is_none()
+                && let Err(e) = self.sys.write_bytes(prev_off, &prev_qmd.bytes)
+            {
+                self.err = Some(e);
+            }
+        }
+
         let mut cbuf = [0u8; 512];
         init_cbuf0_header(&mut cbuf, grid_x, block_x);
         let poff = kern.param_off as usize;
         cbuf[poff..poff + params.len()].copy_from_slice(params);
+        if self.err.is_none()
+            && let Err(e) = self.sys.write_bytes(off + 256, &cbuf)
+        {
+            self.err = Some(e);
+        }
+
         let mut qmd = QmdV203::build_kernel(kern, prog_va, cbuf_va, grid_x, block_x);
         if self.ts_base_va != 0 {
             qmd.set_release1_timestamp(
@@ -501,32 +577,26 @@ impl<'a> ChainBuilder<'a> {
             );
             self.names.push(kern.name);
         }
-        if self.err.is_none()
-            && let Err(e) = self
-                .sys
-                .write_bytes(off, &qmd.bytes)
-                .and_then(|()| self.sys.write_bytes(off + 256, &cbuf))
-        {
-            self.err = Some(e);
-        }
-        if self.chain_open && idx > 0 && self.err.is_none() {
-            let prev_off = (idx - 1) * SLOT_STRIDE;
-            if let Err(e) = self.sys.patch_qmd(prev_off, |q| q.set_dependent(qmd_va)) {
-                self.err = Some(e);
-            }
-        }
+        self.pending_qmd = Some((off, qmd));
         self.chain_open = true;
         idx
     }
 
     pub(crate) fn end_segment(&mut self) -> usize {
         assert!(self.count > 0);
+        self.flush_pending();
         self.chain_open = false;
         self.count - 1
     }
 
     pub(crate) fn param_off(&self, slot: usize, rel: usize) -> usize {
         slot * SLOT_STRIDE + 256 + 0x160 + rel
+    }
+}
+
+impl Drop for ChainBuilder<'_> {
+    fn drop(&mut self) {
+        self.flush_pending();
     }
 }
 
@@ -632,7 +702,7 @@ pub(super) fn check_compat(m: &Qwen4ExpModel<'_>) -> Option<&'static str> {
 }
 
 pub(crate) fn dense_aligned(m: Qwen4Mat<'_>, want_q4: bool) -> u64 {
-    let use_q4 = want_q4 && (m.cols % 128) == 0;
+    let use_q4 = want_q4 && m.cols.is_multiple_of(128);
     let nb = ((m.rows as u64) * (m.cols as u64)) / 32;
     let qs = if use_q4 { nb * 16 } else { nb * 32 };
     ((qs + 255) & !255) + ((nb * 2 + 255) & !255)

@@ -511,6 +511,47 @@ impl ComputeState {
         }
     }
 
+    /// Non-blocking check whether all submitted copy and compute work has completed.
+    pub fn is_gpu_idle(&mut self) -> Result<bool, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(n) => {
+                let c_seq = n.compute_ch.sem_seq;
+                let d_seq = n.copy_ch.sem_seq;
+                let c_done = c_seq == 0 || {
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+                    let cur =
+                        unsafe { core::ptr::read_volatile(n.compute_ch.sem_sys_pa as *const u32) };
+                    cur.wrapping_sub(c_seq) < 0x8000_0000
+                };
+                let d_done = d_seq == 0 || {
+                    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+                    let cur =
+                        unsafe { core::ptr::read_volatile(n.copy_ch.sem_sys_pa as *const u32) };
+                    cur.wrapping_sub(d_seq) < 0x8000_0000
+                };
+                Ok(c_done && d_done)
+            }
+            ComputeBackend::Shared(s) => s.is_gpu_idle(),
+        }
+    }
+
+    /// Starts an asynchronous shared-card `CardGive` for one VRAM slab without blocking Core 0.
+    /// Returns `Ok(true)` immediately on native or if already released, `Ok(false)` while in flight.
+    pub fn start_give_vram_slab(&mut self, card_id: u32) -> Result<bool, String> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => Ok(true),
+            ComputeBackend::Shared(s) => s.start_give_vram_slab(card_id),
+        }
+    }
+
+    /// Polls an in-flight shared [`Self::start_give_vram_slab`] without blocking Core 0.
+    pub fn poll_give_vram_slab(&mut self) -> Option<Result<(), String>> {
+        match &mut self.backend {
+            ComputeBackend::Native(_) => None,
+            ComputeBackend::Shared(s) => s.poll_give_vram_slab(),
+        }
+    }
+
     /// Allocates GPU-visible coherent sysmem abstracted behind [`GpuSysBuf`] (contiguous on native,
     /// safe `SharedMemory::enter`-guarded pages on shared GPU service).
     pub fn alloc_sys_buf(&mut self, size: u64, align: u64) -> Result<GpuSysBuf, String> {

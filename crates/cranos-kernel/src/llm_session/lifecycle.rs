@@ -124,6 +124,7 @@ impl LlmSession {
         Ok(Self {
             model,
             state: Some(state),
+            cpu_state_dirty: false,
             cpu_team: None,
             inflight_kind: None,
             inflight_gpu: None,
@@ -650,11 +651,18 @@ impl LlmSession {
             crate::nvgpu_llm::cancel_token();
         }
         if crate::nvgpu_qwen4::abort_active_batch() && had {
-            if let Some(st) = self.state.as_deref_mut() {
-                st.reset();
-            }
+            self.reset_cpu_state_if_needed();
             self.kv_tokens.clear();
             self.metrics.kv_pos = 0;
+        }
+    }
+
+    pub(super) fn reset_cpu_state_if_needed(&mut self) {
+        if self.cpu_state_dirty {
+            self.state_mut().reset();
+            self.cpu_state_dirty = false;
+        } else if self.state_pos() != 0 {
+            self.state_mut().set_pos(0);
         }
     }
 
@@ -787,7 +795,7 @@ impl LlmSession {
         self.reclaim_any_job();
         self.waiting_busy_cores = false;
         self.phase = SessionPhase::Idle;
-        self.state_mut().reset();
+        self.reset_cpu_state_if_needed();
         if self.inference.gpu_attached() {
             crate::nvgpu_llm::request_reset_state();
         }

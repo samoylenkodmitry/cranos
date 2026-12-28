@@ -25,12 +25,15 @@ pub use config::{
     BatchLogitsMode, ForwardStep, Qwen4ConfigUpdate, desired_cpu_workers, dflash_adaptive,
     effective_max_seq_len, get_config, set_config,
 };
-pub use forward::{begin_forward_batch, commit_batch, draft_tokens, step_forward_batch};
+pub use forward::{
+    CommitStep, DraftStep, begin_commit_batch, begin_draft_tokens, begin_forward_batch,
+    step_commit_batch, step_draft_tokens, step_forward_batch,
+};
 pub use state::{
     abort_active_batch, detach_active_for_async_unload, dflash_max_draft, dflash_win_cap,
-    has_dflash, has_pending_reset, is_active, prof_line, qmd_prof_json,
-    reconcile_shared_vram_budget, request_reset_state, reset_prof, status_line, step_reset_state,
-    unload_active,
+    has_dflash, has_draining_fences, has_pending_reset, is_active, poll_draining_fences, prof_line,
+    qmd_prof_json, reconcile_shared_vram_budget, request_reset_state, reset_prof, status_line,
+    step_reset_state, unload_active,
 };
 pub use upload::{Qwen4UploadJob, begin_upload};
 
@@ -57,4 +60,6 @@ pub(crate) use forward::record_patch;
     unused_imports,
     reason = "Qwen4 public API retained at crate::nvgpu_qwen4::*"
 )]
-pub use forward::{forward_batch, forward_prefill_chunked, forward_token};
+pub use forward::{
+    commit_batch, draft_tokens, forward_batch, forward_prefill_chunked, forward_token,
+};

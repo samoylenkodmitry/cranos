@@ -16,8 +16,9 @@ use alloc::vec::Vec;
 
 use cranos_llm::{GgmlType, Qwen4ExpModel};
 use cranos_runtime::expert_cache::{
-    CacheBucketState, CacheLookup, CacheSlotEntry, ExpertCacheDirectory, ExpertSlabBackend,
-    INVALID_CACHE_SLOT, MAX_CACHE_EXPERTS, MAX_CACHE_LAYERS, SHARED_CACHE_SLAB_BYTES,
+    CacheBucketState, CacheLookup, CacheSlotEntry, ExpertCacheDirectory, ExpertCacheResizePlan,
+    ExpertResizeAction, ExpertSlabBackend, INVALID_CACHE_SLOT, MAX_CACHE_EXPERTS, MAX_CACHE_LAYERS,
+    SHARED_CACHE_SLAB_BYTES,
 };
 use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::{
     InlineCopyVec, select_expert_clock_victim,
@@ -909,5 +910,161 @@ impl ExpertVramCache {
         self.promote_min_freq = min_freq.max(1);
         self.max_promote_per_layer = max_promote.min(8);
         self.max_inflight_ce = max_inflight.clamp(1, self.inflight_sems.len());
+    }
+
+    /// Starts a non-blocking shared-VRAM resize toward `limit`.
+    /// On native GSP, applies the limit immediately and returns `None`.
+    pub fn begin_resize_reclaim(
+        &mut self,
+        st: &ComputeState,
+        limit: CacheLimit,
+    ) -> Option<ExpertCacheResizeJob> {
+        if !st.is_shared_card() {
+            self.set_limit(limit);
+            return None;
+        }
+        let plan = self.dir.begin_resize(limit);
+        let (total_slots, total_mib) = self.dir.active_totals();
+        self.stats.total_slots = total_slots;
+        self.stats.total_mib = total_mib;
+        if plan.is_done() {
+            None
+        } else {
+            Some(ExpertCacheResizeJob {
+                plan,
+                waiting_give: None,
+                waiting_alloc: None,
+            })
+        }
+    }
+
+    /// Advances an active [`ExpertCacheResizeJob`] by one non-blocking GPU idle check or
+    /// asynchronous `CardGive`/`CardTake` RPC step. Returns `Ok(true)` once finished.
+    pub fn step_resize_reclaim(
+        &mut self,
+        st: &mut ComputeState,
+        job: &mut ExpertCacheResizeJob,
+    ) -> Result<bool, String> {
+        if let Some(bucket) = job.waiting_give {
+            let Some(res) = st.poll_give_vram_slab() else {
+                return Ok(false);
+            };
+            job.waiting_give = None;
+            match res {
+                Ok(()) => self.dir.finish_resize_give(&mut job.plan, bucket, true),
+                Err(err) => {
+                    kprintln!("[q4-cache] async CardGive failed ({err}); holding remaining slabs");
+                    self.dir.finish_resize_give(&mut job.plan, bucket, false);
+                }
+            }
+            let (total_slots, total_mib) = self.dir.active_totals();
+            self.stats.total_slots = total_slots;
+            self.stats.total_mib = total_mib;
+            return Ok(job.plan.is_done());
+        }
+        if let Some((bucket, chunk_slots)) = job.waiting_alloc {
+            let Some(res) = st.poll_vram_slab() else {
+                return Ok(false);
+            };
+            job.waiting_alloc = None;
+            let alloc = res.ok();
+            self.dir
+                .finish_resize_alloc(&mut job.plan, bucket, chunk_slots, alloc);
+            let (total_slots, total_mib) = self.dir.active_totals();
+            self.stats.total_slots = total_slots;
+            self.stats.total_mib = total_mib;
+            return Ok(job.plan.is_done());
+        }
+
+        match self.dir.next_resize_action(&mut job.plan) {
+            ExpertResizeAction::DrainGpu => {
+                if self.last_ce_sem != 0 && !st.poll_copy_sem(self.last_ce_sem) {
+                    if st.is_lost() {
+                        self.dir.finish_resize_drain(&mut job.plan, false);
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                match st.is_gpu_idle() {
+                    Ok(true) => {
+                        self.last_ce_sem = 0;
+                        self.inflight_len = 0;
+                        self.dir.finish_resize_drain(&mut job.plan, true);
+                        Ok(job.plan.is_done())
+                    }
+                    Ok(false) => Ok(false),
+                    Err(err) => {
+                        kprintln!(
+                            "[q4-cache] non-blocking drain failed ({err}); holding slabs until teardown"
+                        );
+                        self.dir.finish_resize_drain(&mut job.plan, false);
+                        Ok(true)
+                    }
+                }
+            }
+            ExpertResizeAction::GiveSlab { bucket, card_id } => {
+                match st.start_give_vram_slab(card_id) {
+                    Ok(true) => {
+                        self.dir.finish_resize_give(&mut job.plan, bucket, true);
+                        let (total_slots, total_mib) = self.dir.active_totals();
+                        self.stats.total_slots = total_slots;
+                        self.stats.total_mib = total_mib;
+                        Ok(job.plan.is_done())
+                    }
+                    Ok(false) => {
+                        job.waiting_give = Some(bucket);
+                        Ok(false)
+                    }
+                    Err(err) => {
+                        kprintln!(
+                            "[q4-cache] async CardGive slab {card_id} start failed ({err}); holding remaining slabs"
+                        );
+                        self.dir.finish_resize_give(&mut job.plan, bucket, false);
+                        Ok(true)
+                    }
+                }
+            }
+            ExpertResizeAction::AllocSlab {
+                bucket,
+                slab_bytes,
+                chunk_slots,
+            } => match st.start_vram_slab(slab_bytes, 2 << 20) {
+                Ok(Some(pair)) => {
+                    self.dir
+                        .finish_resize_alloc(&mut job.plan, bucket, chunk_slots, Some(pair));
+                    let (total_slots, total_mib) = self.dir.active_totals();
+                    self.stats.total_slots = total_slots;
+                    self.stats.total_mib = total_mib;
+                    Ok(job.plan.is_done())
+                }
+                Ok(None) => {
+                    job.waiting_alloc = Some((bucket, chunk_slots));
+                    Ok(false)
+                }
+                Err(_) => {
+                    self.dir
+                        .finish_resize_alloc(&mut job.plan, bucket, chunk_slots, None);
+                    let (total_slots, total_mib) = self.dir.active_totals();
+                    self.stats.total_slots = total_slots;
+                    self.stats.total_mib = total_mib;
+                    Ok(job.plan.is_done())
+                }
+            },
+            ExpertResizeAction::Done => Ok(true),
+        }
+    }
+}
+
+/// Non-blocking in-flight shared-VRAM expert cache resize job stepped across Core 0 desktop passes.
+pub struct ExpertCacheResizeJob {
+    plan: ExpertCacheResizePlan,
+    waiting_give: Option<usize>,
+    waiting_alloc: Option<(usize, usize)>,
+}
+
+impl ExpertCacheResizeJob {
+    /// True while awaiting an asynchronous `CardGive` or `CardTake` RPC reply.
+    pub fn is_waiting_card_rpc(&self) -> bool {
+        self.waiting_give.is_some() || self.waiting_alloc.is_some()
     }
 }

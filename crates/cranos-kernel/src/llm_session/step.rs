@@ -2,6 +2,7 @@ use alloc::string::String;
 
 use cranos_llm::{CANCELLED_ERR, INKLING2_MAX_BATCH, LogitsMode, ParallelRunner};
 use cranos_runtime::model_load::UploadPriority;
+use cranos_runtime::vram_layout::remaining_step_budget_ns;
 
 use crate::cpu;
 use crate::kprintln;
@@ -67,7 +68,7 @@ impl LlmSession {
             crate::nvgpu_llm::request_reset_state();
         }
         if self.kv_tokens.is_empty() {
-            self.state_mut().reset();
+            self.reset_cpu_state_if_needed();
             return Ok(());
         }
         let next = (self.phase == SessionPhase::Generating).then_some(self.next_token);
@@ -78,6 +79,7 @@ impl LlmSession {
             self.inference.current().0
         );
         self.prompt.rebuild(state, &mut self.kv_tokens, next);
+        self.cpu_state_dirty = false;
         self.metrics.kv_pos = 0;
         self.phase = SessionPhase::Prefilling {
             done: 0,
@@ -135,6 +137,8 @@ impl LlmSession {
     }
 
     pub(super) fn step_inner(&mut self, piece: &mut String) -> bool {
+        let tick_t0 = cpu::now_nanos();
+        let step_budget_ns = crate::vram_arbiter::gpu_step_budget_ns();
         self.reap_cancelling();
         if self.cancelling.is_some() {
             return false;
@@ -184,7 +188,7 @@ impl LlmSession {
                 self.inflight_gpu = Some(kind);
                 return false;
             }
-            return self.advance_inflight_gpu(kind, piece);
+            return self.advance_inflight_gpu(kind, piece, tick_t0, step_budget_ns);
         }
         // A cancelled request left its fence with the graph. Retire it
         // before repatching the graph. There is no longer a result to commit.
@@ -199,6 +203,32 @@ impl LlmSession {
                     }
                     self.stop();
                     return true;
+                }
+            }
+        }
+        if self.is_busy()
+            && self.inference.gpu_attached()
+            && crate::nvgpu_qwen4::has_draining_fences()
+        {
+            let rem =
+                remaining_step_budget_ns(cpu::now_nanos().saturating_sub(tick_t0), step_budget_ns);
+            match crate::nvgpu_qwen4::poll_draining_fences(rem) {
+                Ok(true) => {
+                    if remaining_step_budget_ns(
+                        cpu::now_nanos().saturating_sub(tick_t0),
+                        step_budget_ns,
+                    ) == 0
+                    {
+                        return false;
+                    }
+                }
+                Ok(false) => return false,
+                Err(e) => {
+                    kprintln!("[nvgpu-qwen4] draining fence error: {}", e);
+                    if crate::nvgpu_exec::is_shared_compute_lost() {
+                        let from_prefill = matches!(self.phase, SessionPhase::Prefilling { .. });
+                        return self.recover_lost_shared_gpu(piece, None, from_prefill);
+                    }
                 }
             }
         }
@@ -245,8 +275,18 @@ impl LlmSession {
             && self.inference.gpu_attached()
             && crate::nvgpu_qwen4::has_pending_reset()
         {
-            match crate::nvgpu_qwen4::step_reset_state(crate::vram_arbiter::gpu_step_budget_ns()) {
-                Ok(true) => {}
+            let rem =
+                remaining_step_budget_ns(cpu::now_nanos().saturating_sub(tick_t0), step_budget_ns);
+            match crate::nvgpu_qwen4::step_reset_state(rem) {
+                Ok(true) => {
+                    if remaining_step_budget_ns(
+                        cpu::now_nanos().saturating_sub(tick_t0),
+                        step_budget_ns,
+                    ) == 0
+                    {
+                        return false;
+                    }
+                }
                 Ok(false) => return false,
                 Err(e) => {
                     kprintln!("[nvgpu-qwen4] chunked reset_state error: {}", e);
@@ -308,7 +348,10 @@ impl LlmSession {
                     && self.model.qwen4exp().is_some()
                 {
                     let rem = total.saturating_sub(self.prompt.cursor);
-                    let plan = crate::vram_arbiter::plan_inference_chunk(rem.min(batch_limit));
+                    let plan = crate::vram_arbiter::plan_inference_chunk_for_model(
+                        rem.min(batch_limit),
+                        true,
+                    );
                     let ring3_bound = crate::ring3_core_services::plan_qwen_inference_chunk(
                         rem,
                         plan.chunk_tokens.clamp(1, rem.min(batch_limit)),
@@ -372,7 +415,7 @@ impl LlmSession {
                         greedy_only,
                         is_final_slice: gpu_is_final,
                     };
-                    return self.advance_inflight_gpu(kind, piece);
+                    return self.advance_inflight_gpu(kind, piece, tick_t0, step_budget_ns);
                 }
 
                 // CPU backend: run the prefill slice off Core 0 on the turn-scoped AP team.
@@ -380,6 +423,7 @@ impl LlmSession {
                 if !dense_gpu && let Some(team) = self.cpu_team.as_mut() {
                     let tokens = self.prompt.tokens[self.prompt.cursor..slice_end].to_vec();
                     let state = self.state.take().expect("llm state missing");
+                    self.cpu_state_dirty = true;
                     team.dispatch(state, CpuJobOp::PrefillBatch { tokens, mode });
                     self.waiting_busy_cores = false;
                     self.inflight_kind = Some(InflightCpuKind::Prefill {
@@ -407,11 +451,12 @@ impl LlmSession {
                         greedy_only: is_final_slice && self.use_greedy_sampling(),
                         is_final_slice,
                     };
-                    return self.begin_dense_token(kind, tok, piece);
+                    return self.begin_dense_token(kind, tok, piece, tick_t0, step_budget_ns);
                 }
                 let res = if dense_gpu {
                     Ok(())
                 } else {
+                    self.cpu_state_dirty = true;
                     let runner = BspFallbackRunner::new(self.active_api_conn);
                     let st = self.state.as_deref_mut().expect("llm state missing");
                     self.model
@@ -460,12 +505,11 @@ impl LlmSession {
                 // If a tool call just closed on `<|end_message|>`, forward `tok` into KV
                 // and immediately execute the native tool without speculative drafting.
                 if tool_ready {
-                    return self.run_decode_single(tok, true, piece);
+                    return self.run_decode_single(tok, true, piece, tick_t0, step_budget_ns);
                 }
 
                 // DFlash2 GPU block-diffusion or RouteCrack 2.0 draftless speculative decode.
                 self.draft_buf.clear();
-                let mut used_dflash = false;
                 if self.inference.gpu_attached()
                     && crate::nvgpu_qwen4::has_dflash()
                     && let Some(q4) = self.model.qwen4exp()
@@ -482,20 +526,43 @@ impl LlmSession {
                         max_ctx_left,
                     );
                     if max_draft > 0 {
-                        match crate::nvgpu_qwen4::draft_tokens(
+                        let rem = remaining_step_budget_ns(
+                            cpu::now_nanos().saturating_sub(tick_t0),
+                            step_budget_ns,
+                        );
+                        match crate::nvgpu_qwen4::begin_draft_tokens(
                             q4,
                             tok,
                             pos,
                             max_draft,
                             &mut self.draft_buf,
+                            rem,
                         ) {
-                            Ok(()) => used_dflash = !self.draft_buf.is_empty(),
+                            Ok(crate::nvgpu_qwen4::DraftStep::Pending) => {
+                                self.inflight_gpu =
+                                    Some(InflightGpuKind::DraftTokens { anchor_tok: tok });
+                                self.waiting_busy_cores = false;
+                                return false;
+                            }
+                            Ok(crate::nvgpu_qwen4::DraftStep::Done) => {
+                                return self.continue_after_qwen4_draft(
+                                    tok,
+                                    piece,
+                                    tick_t0,
+                                    step_budget_ns,
+                                );
+                            }
                             Err(e) => {
                                 kprintln!("[nvgpu-dflash2] draft error: {}", e);
                                 self.draft_buf.clear();
+                                if crate::nvgpu_exec::is_shared_compute_lost() {
+                                    self.kv_tokens.push(tok);
+                                    return self.recover_lost_shared_gpu(piece, None, false);
+                                }
                             }
                         }
                     }
+                    return self.run_decode_single(tok, false, piece, tick_t0, step_budget_ns);
                 } else if let Some(rc) = &mut self.routecrack {
                     rc.observe_tokens(&[tok]);
                     if !matches!(
@@ -519,47 +586,7 @@ impl LlmSession {
                 }
 
                 if self.draft_buf.is_empty() {
-                    self.run_decode_single(tok, false, piece)
-                } else if used_dflash {
-                    self.verify_batch.clear();
-                    self.verify_batch.push(tok);
-                    self.verify_batch.extend_from_slice(&self.draft_buf);
-                    let base_pos = self.state_pos();
-                    let b_tok = self.verify_batch.len();
-                    let greedy_only = self.use_greedy_sampling();
-                    let vocab = self.model.config.vocab_size;
-                    let bmode = if greedy_only {
-                        crate::nvgpu_qwen4::BatchLogitsMode::AllGreedy
-                    } else {
-                        crate::nvgpu_qwen4::BatchLogitsMode::AllLogits
-                    };
-                    if !greedy_only && self.qwen4_spec_logits.len() < b_tok * vocab {
-                        self.qwen4_spec_logits.resize(b_tok * vocab, 0.0);
-                    }
-                    let q4 = self.model.qwen4exp().unwrap();
-                    if let Err(e) = crate::nvgpu_qwen4::begin_forward_batch(
-                        q4,
-                        &self.verify_batch,
-                        base_pos,
-                        bmode,
-                        false,
-                        0,
-                    ) {
-                        kprintln!("[nvgpu-qwen4] verify begin_forward_batch error: {}", e);
-                        if crate::nvgpu_exec::is_shared_compute_lost() {
-                            self.kv_tokens.push(tok);
-                            return self.recover_lost_shared_gpu(piece, None, false);
-                        }
-                        self.finish_generation();
-                        return true;
-                    }
-                    self.advance_inflight_gpu(
-                        InflightGpuKind::DecodeSpecVerify {
-                            base_pos,
-                            greedy_only,
-                        },
-                        piece,
-                    )
+                    self.run_decode_single(tok, false, piece, tick_t0, step_budget_ns)
                 } else {
                     self.verify_batch.clear();
                     self.verify_batch.push(tok);
@@ -568,12 +595,14 @@ impl LlmSession {
                     if let Some(team) = self.cpu_team.as_mut() {
                         let tokens = self.verify_batch.clone();
                         let state = self.state.take().expect("llm state missing");
+                        self.cpu_state_dirty = true;
                         team.dispatch(state, CpuJobOp::VerifyBatch { tokens });
                         self.waiting_busy_cores = false;
                         self.inflight_kind = Some(InflightCpuKind::DecodeSpecVerify { base_pos });
                         return false;
                     }
                     self.waiting_busy_cores = true;
+                    self.cpu_state_dirty = true;
                     let runner = BspFallbackRunner::new(self.active_api_conn);
                     let st = self.state.as_deref_mut().expect("llm state missing");
                     let res = self.model.forward_batch(
@@ -643,11 +672,70 @@ impl LlmSession {
         false
     }
 
+    pub(super) fn continue_after_qwen4_draft(
+        &mut self,
+        anchor_tok: u32,
+        piece: &mut String,
+        tick_t0: u64,
+        step_budget_ns: u64,
+    ) -> bool {
+        if self.draft_buf.is_empty() {
+            return self.run_decode_single(anchor_tok, false, piece, tick_t0, step_budget_ns);
+        }
+        self.verify_batch.clear();
+        self.verify_batch.push(anchor_tok);
+        self.verify_batch.extend_from_slice(&self.draft_buf);
+        let base_pos = self.state_pos();
+        let b_tok = self.verify_batch.len();
+        let greedy_only = self.use_greedy_sampling();
+        let vocab = self.model.config.vocab_size;
+        let bmode = if greedy_only {
+            crate::nvgpu_qwen4::BatchLogitsMode::AllGreedy
+        } else {
+            crate::nvgpu_qwen4::BatchLogitsMode::AllLogits
+        };
+        if !greedy_only && self.qwen4_spec_logits.len() < b_tok * vocab {
+            self.qwen4_spec_logits.resize(b_tok * vocab, 0.0);
+        }
+        let Some(q4) = self.model.qwen4exp() else {
+            self.finish_generation();
+            return true;
+        };
+        if let Err(e) = crate::nvgpu_qwen4::begin_forward_batch(
+            q4,
+            &self.verify_batch,
+            base_pos,
+            bmode,
+            false,
+            0,
+        ) {
+            kprintln!("[nvgpu-qwen4] verify begin_forward_batch error: {}", e);
+            if crate::nvgpu_exec::is_shared_compute_lost() {
+                self.kv_tokens.push(anchor_tok);
+                return self.recover_lost_shared_gpu(piece, None, false);
+            }
+            self.finish_generation();
+            return true;
+        }
+        let kind = InflightGpuKind::DecodeSpecVerify {
+            base_pos,
+            greedy_only,
+        };
+        if remaining_step_budget_ns(cpu::now_nanos().saturating_sub(tick_t0), step_budget_ns) == 0 {
+            self.inflight_gpu = Some(kind);
+            self.waiting_busy_cores = false;
+            return false;
+        }
+        self.advance_inflight_gpu(kind, piece, tick_t0, step_budget_ns)
+    }
+
     pub(super) fn begin_dense_token(
         &mut self,
         kind: InflightGpuKind,
         tok: u32,
         piece: &mut String,
+        tick_t0: u64,
+        step_budget_ns: u64,
     ) -> bool {
         use crate::nvgpu_llm::Output;
         let output = match &kind {
@@ -666,13 +754,15 @@ impl LlmSession {
         self.gpu_greedy_tok = None;
         let step = crate::nvgpu_llm::begin_token(tok, self.state_pos(), output)
             .map(|()| crate::nvgpu_qwen4::ForwardStep::Pending);
-        self.apply_gpu_step(kind, piece, step)
+        self.apply_gpu_step(kind, piece, step, tick_t0, step_budget_ns)
     }
 
     pub(super) fn advance_inflight_gpu(
         &mut self,
         kind: InflightGpuKind,
         piece: &mut String,
+        tick_t0: u64,
+        step_budget_ns: u64,
     ) -> bool {
         if crate::nvgpu_llm::token_pending() {
             use crate::nvgpu_qwen4::ForwardStep;
@@ -686,14 +776,106 @@ impl LlmSession {
                     ForwardStep::Done(tokens)
                 }
             });
-            return self.apply_gpu_step(kind, piece, step);
+            return self.apply_gpu_step(kind, piece, step, tick_t0, step_budget_ns);
+        }
+        let budget_ns =
+            remaining_step_budget_ns(cpu::now_nanos().saturating_sub(tick_t0), step_budget_ns);
+        if budget_ns == 0 {
+            self.inflight_gpu = Some(kind);
+            self.waiting_busy_cores = false;
+            return false;
+        }
+        match kind {
+            InflightGpuKind::DraftTokens { anchor_tok } => {
+                match crate::nvgpu_qwen4::step_draft_tokens(&mut self.draft_buf, budget_ns) {
+                    Ok(crate::nvgpu_qwen4::DraftStep::Pending) => {
+                        self.inflight_gpu = Some(InflightGpuKind::DraftTokens { anchor_tok });
+                        self.waiting_busy_cores = false;
+                        return false;
+                    }
+                    Ok(crate::nvgpu_qwen4::DraftStep::Done) => {
+                        return self.continue_after_qwen4_draft(
+                            anchor_tok,
+                            piece,
+                            tick_t0,
+                            step_budget_ns,
+                        );
+                    }
+                    Err(e) => {
+                        kprintln!("[nvgpu-dflash2] step_draft_tokens error: {}", e);
+                        self.draft_buf.clear();
+                        self.waiting_busy_cores = false;
+                        if crate::nvgpu_exec::is_shared_compute_lost() {
+                            self.kv_tokens.push(anchor_tok);
+                            return self.recover_lost_shared_gpu(piece, None, false);
+                        }
+                        return self.run_decode_single(
+                            anchor_tok,
+                            false,
+                            piece,
+                            tick_t0,
+                            step_budget_ns,
+                        );
+                    }
+                }
+            }
+            InflightGpuKind::CommitSpec {
+                base_pos,
+                draft_len,
+                accepted,
+                final_next,
+                hit_stop,
+                hit_tool,
+                greedy_only,
+                greedy_out,
+            } => match crate::nvgpu_qwen4::step_commit_batch(budget_ns) {
+                Ok(crate::nvgpu_qwen4::CommitStep::Pending) => {
+                    self.inflight_gpu = Some(InflightGpuKind::CommitSpec {
+                        base_pos,
+                        draft_len,
+                        accepted,
+                        final_next,
+                        hit_stop,
+                        hit_tool,
+                        greedy_only,
+                        greedy_out,
+                    });
+                    self.waiting_busy_cores = false;
+                    return false;
+                }
+                Ok(crate::nvgpu_qwen4::CommitStep::Done) => {
+                    return self.finish_qwen4_spec_commit(
+                        base_pos,
+                        draft_len,
+                        accepted,
+                        final_next,
+                        hit_stop,
+                        hit_tool,
+                        greedy_only,
+                        greedy_out,
+                        piece,
+                    );
+                }
+                Err(e) => {
+                    kprintln!("[nvgpu-qwen4] step_commit_batch error: {}", e);
+                    self.waiting_busy_cores = false;
+                    if crate::nvgpu_exec::is_shared_compute_lost() {
+                        self.kv_tokens
+                            .extend_from_slice(&self.verify_batch[..accepted + 1]);
+                        let preserve = (!hit_stop && !hit_tool).then_some(final_next);
+                        return self.recover_lost_shared_gpu(piece, preserve, false);
+                    }
+                    self.finish_generation();
+                    return true;
+                }
+            },
+            _ => {}
         }
         let Some(q4) = self.model.qwen4exp() else {
             self.abort_inflight_gpu();
             self.waiting_busy_cores = false;
             return false;
         };
-        let budget_ns = crate::vram_arbiter::gpu_step_budget_ns();
         let vocab = self.model.config.vocab_size;
         let b_tok_spec = self.verify_batch.len();
         let step_res = match &kind {
@@ -727,9 +909,12 @@ impl LlmSession {
                 };
                 crate::nvgpu_qwen4::step_forward_batch(q4, logits_dst, budget_ns)
             }
+            InflightGpuKind::DraftTokens { .. } | InflightGpuKind::CommitSpec { .. } => {
+                unreachable!()
+            }
         };
 
-        self.apply_gpu_step(kind, piece, step_res)
+        self.apply_gpu_step(kind, piece, step_res, tick_t0, step_budget_ns)
     }
 
     pub(super) fn apply_gpu_step(
@@ -737,6 +922,8 @@ impl LlmSession {
         kind: InflightGpuKind,
         piece: &mut String,
         step_res: Result<crate::nvgpu_qwen4::ForwardStep, String>,
+        tick_t0: u64,
+        step_budget_ns: u64,
     ) -> bool {
         match step_res {
             Ok(crate::nvgpu_qwen4::ForwardStep::Pending) => {
@@ -778,7 +965,17 @@ impl LlmSession {
                     InflightGpuKind::DecodeSpecVerify {
                         base_pos,
                         greedy_only,
-                    } => self.finish_qwen4_spec_verify(base_pos, greedy_only, greedy_out, piece),
+                    } => self.finish_qwen4_spec_verify(
+                        base_pos,
+                        greedy_only,
+                        greedy_out,
+                        piece,
+                        tick_t0,
+                        step_budget_ns,
+                    ),
+                    InflightGpuKind::DraftTokens { .. } | InflightGpuKind::CommitSpec { .. } => {
+                        unreachable!()
+                    }
                 }
             }
             Err(e) => {
@@ -825,6 +1022,9 @@ impl LlmSession {
                         self.finish_generation();
                         true
                     }
+                    InflightGpuKind::DraftTokens { .. } | InflightGpuKind::CommitSpec { .. } => {
+                        unreachable!()
+                    }
                 }
             }
         }
@@ -836,6 +1036,8 @@ impl LlmSession {
         greedy_only: bool,
         greedy_out: [u32; 8],
         piece: &mut String,
+        tick_t0: u64,
+        step_budget_ns: u64,
     ) -> bool {
         let vocab = self.model.config.vocab_size;
         let use_greedy = self.use_greedy_sampling();
@@ -892,17 +1094,62 @@ impl LlmSession {
             };
         }
 
-        if let Err(e) = crate::nvgpu_qwen4::commit_batch(accepted + 1) {
-            kprintln!("[nvgpu-qwen4] commit_batch error: {}", e);
-            if crate::nvgpu_exec::is_shared_compute_lost() {
-                self.kv_tokens
-                    .extend_from_slice(&self.verify_batch[..accepted + 1]);
-                let preserve = (!hit_stop && !hit_tool).then_some(final_next);
-                return self.recover_lost_shared_gpu(piece, preserve, false);
+        let rem =
+            remaining_step_budget_ns(cpu::now_nanos().saturating_sub(tick_t0), step_budget_ns);
+        match crate::nvgpu_qwen4::begin_commit_batch(accepted + 1, rem) {
+            Ok(crate::nvgpu_qwen4::CommitStep::Pending) => {
+                self.inflight_gpu = Some(InflightGpuKind::CommitSpec {
+                    base_pos,
+                    draft_len,
+                    accepted,
+                    final_next,
+                    hit_stop,
+                    hit_tool,
+                    greedy_only,
+                    greedy_out,
+                });
+                self.waiting_busy_cores = false;
+                false
             }
-            self.finish_generation();
-            return true;
+            Ok(crate::nvgpu_qwen4::CommitStep::Done) => self.finish_qwen4_spec_commit(
+                base_pos,
+                draft_len,
+                accepted,
+                final_next,
+                hit_stop,
+                hit_tool,
+                greedy_only,
+                greedy_out,
+                piece,
+            ),
+            Err(e) => {
+                kprintln!("[nvgpu-qwen4] commit_batch error: {}", e);
+                if crate::nvgpu_exec::is_shared_compute_lost() {
+                    self.kv_tokens
+                        .extend_from_slice(&self.verify_batch[..accepted + 1]);
+                    let preserve = (!hit_stop && !hit_tool).then_some(final_next);
+                    return self.recover_lost_shared_gpu(piece, preserve, false);
+                }
+                self.finish_generation();
+                true
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_qwen4_spec_commit(
+        &mut self,
+        base_pos: usize,
+        draft_len: usize,
+        accepted: usize,
+        mut final_next: u32,
+        hit_stop: bool,
+        hit_tool: bool,
+        greedy_only: bool,
+        greedy_out: [u32; 8],
+        piece: &mut String,
+    ) -> bool {
+        let vocab = self.model.config.vocab_size;
         self.state_mut().set_pos(base_pos + accepted + 1);
         self.kv_tokens
             .extend_from_slice(&self.verify_batch[..accepted + 1]);
@@ -967,6 +1214,8 @@ impl LlmSession {
         tok: u32,
         tool_ready: bool,
         piece: &mut String,
+        tick_t0: u64,
+        step_budget_ns: u64,
     ) -> bool {
         if !self.use_cpu_backend() {
             if self.inference.gpu_attached()
@@ -1006,6 +1255,8 @@ impl LlmSession {
                         greedy_only,
                     },
                     piece,
+                    tick_t0,
+                    step_budget_ns,
                 );
             }
             let kind = InflightGpuKind::DecodeSingle {
@@ -1014,11 +1265,12 @@ impl LlmSession {
                 tool_ready,
                 greedy_only: self.use_greedy_sampling(),
             };
-            return self.begin_dense_token(kind, tok, piece);
+            return self.begin_dense_token(kind, tok, piece, tick_t0, step_budget_ns);
         }
         self.gpu_greedy_tok = None;
         if let Some(team) = self.cpu_team.as_mut() {
             let state = self.state.take().expect("llm state missing");
+            self.cpu_state_dirty = true;
             team.dispatch(
                 state,
                 CpuJobOp::ForwardToken {
@@ -1031,6 +1283,7 @@ impl LlmSession {
             return false;
         }
         self.waiting_busy_cores = true;
+        self.cpu_state_dirty = true;
         let runner = BspFallbackRunner::new(self.active_api_conn);
         let st = self.state.as_deref_mut().expect("llm state missing");
         let res = self.model.forward_token(tok, st, &runner, true);

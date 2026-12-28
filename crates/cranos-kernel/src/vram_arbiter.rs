@@ -40,7 +40,7 @@ use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
 use cranos_runtime::vram_layout::{
     ACTIVE_COMPOSITOR_DEADLINE_US, InferenceChunkBudget, KvCachePlan, UiVramBudget, UiVramPool,
     VramAllocHandle, VramAllocation, VramBudgetDetailView, append_vram_budget_detail_json_into,
-    plan_prefill_chunk_tokens, responsive_ui_vram_budget, run_vram_budget_selftest,
+    plan_first_prompt_chunk, responsive_ui_vram_budget, run_vram_budget_selftest,
     write_vram_budget_selftest_json_into,
 };
 
@@ -207,11 +207,21 @@ pub fn gpu_step_budget_ns() -> u64 {
 
 /// Plans bounded prefill/inference tokens for one uninterrupted GPU dispatch chunk.
 pub fn plan_inference_chunk(max_batch_tokens: usize) -> InferenceChunkBudget {
-    let plan = plan_prefill_chunk_tokens(
+    plan_inference_chunk_for_model(max_batch_tokens, false)
+}
+
+/// Plans bounded prefill/inference tokens for one uninterrupted GPU dispatch chunk, capping the
+/// first unmeasured chunk on hybrid GPU+CPU MoE models so cold expert cache misses stay smooth.
+pub fn plan_inference_chunk_for_model(
+    max_batch_tokens: usize,
+    is_hybrid_moe: bool,
+) -> InferenceChunkBudget {
+    let plan = plan_first_prompt_chunk(
         chunk_deadline_us(),
         measured_ms_per_token(),
         max_batch_tokens,
         compositor_active(),
+        is_hybrid_moe,
     );
     if plan.chunk_tokens > 0 {
         CHUNKS_PLANNED.fetch_add(1, Ordering::Relaxed);
@@ -316,10 +326,13 @@ pub fn reset_persistent_ui_pool() {
 }
 
 pub fn set_llm_loaded(loaded: bool) {
-    LLM_MODEL_LOADED.store(loaded, Ordering::Release);
+    let prev = LLM_MODEL_LOADED.swap(loaded, Ordering::AcqRel);
     if !loaded {
         ARENA_UI_USED_BYTES.store(0, Ordering::Release);
+        MEASURED_US_PER_TOKEN.store(0, Ordering::Release);
         set_active_kv_plan(None);
+    } else if !prev {
+        MEASURED_US_PER_TOKEN.store(0, Ordering::Release);
     }
 }
 

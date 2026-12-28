@@ -2,7 +2,7 @@ use crate::nvgpu_card::GpuSysBuf;
 use crate::nvgpu_dflash2::{DFlash2DiskLoader, DFlash2UploadJob, NvGpuDFlash2};
 use crate::nvgpu_exec::{self, ComputeState};
 use crate::nvgpu_llm::UploadStep;
-use crate::nvgpu_qwen4_cache::{ExpertCacheBuildJob, ExpertVramCache};
+use crate::nvgpu_qwen4_cache::{ExpertCacheBuildJob, ExpertCacheResizeJob, ExpertVramCache};
 use crate::{cpu, kprintln, mem};
 use alloc::string::String;
 use alloc::vec;
@@ -21,7 +21,7 @@ use cranos_runtime::vram_layout::{
 };
 
 use super::config::{HeadMode, Qwen4ConfigSnapshot, get_config};
-use super::graph::CachedGraph;
+use super::graph::{CachedGraph, GraphBuildJob, GraphSelectOutcome};
 use super::kernels::{
     DenseMat, GRAPH_CACHE_SLOTS, HC_COUNT, MAX_BATCH, MAX_UNIQ_EXP, Q4Kernels, SLOT_STRIDE,
 };
@@ -106,7 +106,13 @@ enum Q4UploadStage {
     DFlash2Upload(Box<DFlash2UploadJob>),
     CacheStart,
     CacheBuild(Box<ExpertCacheBuildJob>),
+    CacheResize(ExpertCacheResizeJob),
     Finish,
+    PrewarmGraphs {
+        eng: Box<NvGpuQwen4>,
+        plan_idx: u8,
+        active: Option<Box<GraphBuildJob>>,
+    },
     Done,
 }
 
@@ -223,8 +229,10 @@ impl Qwen4UploadJob {
             Q4UploadStage::DFlash2Disk(_)
             | Q4UploadStage::DFlash2Start
             | Q4UploadStage::DFlash2Upload(_) => self.n_layers + 3,
-            Q4UploadStage::CacheStart | Q4UploadStage::CacheBuild(_) => self.n_layers + 4,
-            Q4UploadStage::Finish => self.n_layers + 5,
+            Q4UploadStage::CacheStart
+            | Q4UploadStage::CacheBuild(_)
+            | Q4UploadStage::CacheResize(_) => self.n_layers + 4,
+            Q4UploadStage::Finish | Q4UploadStage::PrewarmGraphs { .. } => self.n_layers + 5,
             Q4UploadStage::Done => total,
         };
         (done, total)
@@ -716,22 +724,96 @@ impl Qwen4UploadJob {
                                 } else {
                                     CacheLimit::from_config_mib(manual_mib)
                                 };
-                                cache.set_limit_reclaim(st, limit);
-                                cache.last_ce_sem = 0;
-                                for (il, lg) in self.lgpus.iter_mut().enumerate() {
-                                    lg.has_gpu_cache = cache.has_layer(il);
+                                if let Some(resize_job) = cache.begin_resize_reclaim(st, limit) {
+                                    self.cache = Some(cache);
+                                    self.stage = Q4UploadStage::CacheResize(resize_job);
+                                } else {
+                                    cache.last_ce_sem = 0;
+                                    for (il, lg) in self.lgpus.iter_mut().enumerate() {
+                                        lg.has_gpu_cache = cache.has_layer(il);
+                                    }
+                                    self.cache = Some(cache);
+                                    self.stage = Q4UploadStage::Finish;
                                 }
-                                self.cache = Some(cache);
-                                self.stage = Q4UploadStage::Finish;
                             }
+                        }
+                    }
+                    Q4UploadStage::CacheResize(ref mut resize_job) => {
+                        let cache = self
+                            .cache
+                            .as_mut()
+                            .ok_or_else(|| String::from("q4 cache missing during resize"))?;
+                        if cache.step_resize_reclaim(st, resize_job)? {
+                            cache.last_ce_sem = 0;
+                            for (il, lg) in self.lgpus.iter_mut().enumerate() {
+                                lg.has_gpu_cache = cache.has_layer(il);
+                            }
+                            self.stage = Q4UploadStage::Finish;
+                        } else if resize_job.is_waiting_card_rpc() {
+                            self.waiting_card_rpc = true;
+                            return Ok(None);
                         }
                     }
                     Q4UploadStage::Finish => {
                         let eng = self.finish_engine(st, m)?;
-                        st.set_perf_boost(false);
-                        self.boosted = false;
-                        self.stage = Q4UploadStage::Done;
-                        return Ok(Some(eng));
+                        self.stage = Q4UploadStage::PrewarmGraphs {
+                            eng,
+                            plan_idx: 0,
+                            active: None,
+                        };
+                    }
+                    Q4UploadStage::PrewarmGraphs {
+                        ref mut eng,
+                        ref mut plan_idx,
+                        ref mut active,
+                    } => {
+                        const PREWARM_SPECS: [(usize, bool, HeadMode); 3] = [
+                            (1, true, HeadMode::All),
+                            (2, true, HeadMode::None),
+                            (1, true, HeadMode::Last),
+                        ];
+                        let step_t0 = cpu::now_nanos();
+                        let rem_budget = deadline.saturating_sub(step_t0).max(500_000);
+                        if active.is_none() {
+                            if (*plan_idx as usize) >= PREWARM_SPECS.len() {
+                                let Q4UploadStage::PrewarmGraphs { mut eng, .. } =
+                                    core::mem::replace(&mut self.stage, Q4UploadStage::Done)
+                                else {
+                                    unreachable!();
+                                };
+                                eng.prof.rebuilds = 0;
+                                eng.upload_ms = (cpu::now_nanos() - self.t0) / 1_000_000;
+                                kprintln!(
+                                    "[nvgpu-qwen4] READY in {}ms: dense={} {} cached exp slots ({} MiB) dflash2={} ctx={} {}MiB VRAM used ({}MiB free)",
+                                    eng.upload_ms,
+                                    if self.cfg.dense_q4 { "Q4_0" } else { "Q8_0" },
+                                    eng.cache.stats.total_slots,
+                                    eng.cache.stats.total_mib,
+                                    eng.dflash.is_some(),
+                                    eng.max_seq_len,
+                                    eng.vram_used_mib,
+                                    st.vram_free_mib()
+                                );
+                                st.set_perf_boost(false);
+                                self.boosted = false;
+                                return Ok(Some(eng));
+                            }
+                            let (bt, cm, hm) = PREWARM_SPECS[*plan_idx as usize];
+                            match eng.begin_select_graph(bt, cm, hm, false) {
+                                GraphSelectOutcome::Ready(_) => {
+                                    *plan_idx += 1;
+                                }
+                                GraphSelectOutcome::Building(gb) => {
+                                    *active = Some(gb);
+                                }
+                            }
+                        }
+                        if let Some(gb) = active.as_mut()
+                            && eng.step_graph_build(st, gb, step_t0, rem_budget)?.is_some()
+                        {
+                            *active = None;
+                            *plan_idx += 1;
+                        }
                     }
                 }
                 if cpu::now_nanos() >= deadline {
@@ -1331,7 +1413,7 @@ impl Qwen4UploadJob {
         let q4k = self.q4k.expect("q4k missing in finish");
         let cache = self.cache.take().expect("q4 cache missing in finish");
         let sem_va = st.compute_sem_va();
-        let mut eng = Box::new(NvGpuQwen4 {
+        let eng = Box::new(NvGpuQwen4 {
             n_layers: c.n_layers,
             dense_q4: self.cfg.dense_q4,
             embed_dim: dim,
@@ -1400,23 +1482,15 @@ impl Qwen4UploadJob {
             cur_host: vec![0.0; MAX_BATCH * dim],
             moe_host: vec![0.0; MAX_BATCH * dim],
             active_batch: None,
+            active_draft: None,
+            active_commit: None,
+            pending_vram_resize: None,
             pending_reset: None,
+            draining_compute_sem: None,
+            draining_copy_sem: None,
+            state_dirty: false,
             logged_cpu_workers: false,
         });
-        eng.select_graph(st, 1, true, HeadMode::All, false)?;
-        eng.prof.rebuilds = 0;
-        eng.upload_ms = (cpu::now_nanos() - self.t0) / 1_000_000;
-        kprintln!(
-            "[nvgpu-qwen4] READY in {}ms: dense={} {} cached exp slots ({} MiB) dflash2={} ctx={} {}MiB VRAM used ({}MiB free)",
-            eng.upload_ms,
-            if self.cfg.dense_q4 { "Q4_0" } else { "Q8_0" },
-            eng.cache.stats.total_slots,
-            eng.cache.stats.total_mib,
-            eng.dflash.is_some(),
-            max_seq,
-            eng.vram_used_mib,
-            st.vram_free_mib()
-        );
         Ok(eng)
     }
 }

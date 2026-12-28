@@ -17,16 +17,38 @@ use crate::windows_disk::WindowsDisk;
 pub const MIN_UI_HOME_VOLUME_MIB: u64 = 2048;
 
 /// Plain-language explanation of what keeping a container home on Windows NTFS means.
-pub const NTFS_HOME_EXPLANATION: &str = "A home on Windows NTFS stays writable only when Windows was shut down completely. Fast Startup, sleep, or a crash opens NTFS read-only until Windows checks the disk and shuts down. An ext4 Linux disk keeps a journal that repairs itself automatically.";
+pub const NTFS_HOME_EXPLANATION: &str = "A home on Windows NTFS has no Linux crash journal. After a power cut, crash, or Windows Fast Startup, NTFS opens read-only until Windows checks the disk, so a program there will not start. Files can still copy the home to an ext4 disk without Windows; ext4 repairs itself.";
+
+/// Plain-language explanation for a writable NTFS home when a writable ext4 disk is also available.
+pub const NTFS_HOME_WITH_EXT4_EXPLANATION: &str = "A home on Windows NTFS has no Linux crash journal. After a power cut, crash, or Windows Fast Startup, NTFS opens read-only until Windows checks the disk, so a program there will not start. Files can still copy it to an ext4 disk without Windows. Choose an ext4 disk above to avoid this.";
 
 /// Plain-language explanation shown before the storage service probes Windows Fast Startup state.
-pub const NTFS_UNCHECKED_EXPLANATION: &str = "CranOS checks Windows NTFS disks for Fast Startup or an unclean log when opening storage. A home on NTFS cannot save changes while Windows sleeps or after a crash until Windows checks the disk and shuts down completely.";
+pub const NTFS_UNCHECKED_EXPLANATION: &str = "CranOS checks Windows NTFS disks for Fast Startup or a dirty log when opening storage. A home on NTFS has no Linux crash journal and will not start while Windows sleeps or after a power cut until Windows checks the disk. Files can still copy it to an ext4 disk without Windows.";
+
+/// Plain-language explanation for an unchecked NTFS home when a writable ext4 disk is also available.
+pub const NTFS_UNCHECKED_WITH_EXT4_EXPLANATION: &str = "CranOS checks Windows NTFS disks for Fast Startup or a dirty log when opening storage. A home on NTFS has no Linux crash journal and will not start while Windows sleeps or after a power cut until Windows checks the disk. Files can still copy it to an ext4 disk without Windows. Choose an ext4 disk above to avoid this.";
 
 /// Plain-language notice when no writable ext4 disk exists and CranOS falls back to clean NTFS.
-pub const NO_EXT4_FALLBACK_NOTICE: &str = "No writable ext4 disk was found; using a clean Windows NTFS disk instead. Homes on NTFS stay writable only when Windows shuts down completely (no Fast Startup) and need Windows for crash recovery.";
+pub const NO_EXT4_FALLBACK_NOTICE: &str = "No writable ext4 disk was found; using a clean Windows NTFS disk instead. Homes on NTFS stay writable only when Windows shuts down completely (no Fast Startup) and need Windows for crash recovery after a power cut; Files can still copy them to an ext4 disk.";
 
 /// Plain-language error when neither a writable ext4 disk nor a clean NTFS fallback exists.
 pub const NO_WRITABLE_HOME_VOLUME: &str = "No writable ext4 or clean NTFS volume was found for a saved home. Attach a Linux ext4 disk, shut Windows down completely, or use a temporary session.";
+
+/// Severity of a plain-language home volume notice shown in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeNoticeSeverity {
+    /// Informational guidance explaining NTFS behavior or ext4 fallback.
+    Info,
+    /// Actionable warning when a home volume is read-only or no writable home volume exists.
+    Warning,
+}
+
+/// Borrowed plain-language notice explaining a home location or volume policy in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HomeVolumeNotice<'a> {
+    pub severity: HomeNoticeSeverity,
+    pub text: &'a str,
+}
 
 /// Preference tier for container home filesystems (`Ext4` < `OtherLinux` < `Ntfs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -140,27 +162,84 @@ impl HomeVolumePlan {
         out
     }
 
-    /// Borrowed plain-language status or explanation for a configured `+home=dir:<path>` location
-    /// with zero heap allocations.
-    pub fn explain_home_dir_str(&self, home_dir: &str) -> Option<&str> {
+    /// Borrowed structured notice for a configured `+home=dir:<path>` location with zero heap
+    /// allocations. Returns `None` for writable non-NTFS homes (such as `ext4`).
+    pub fn home_dir_notice(&self, home_dir: &str) -> Option<HomeVolumeNotice<'_>> {
         let vol = volume_of_home_dir_str(home_dir)?;
-        if let Some(entry) = self.ranked.iter().find(|v| v.vol == vol) {
+        if let Some(entry) = self.ranked.iter().find(|v| v.vol.eq_ignore_ascii_case(vol)) {
             if !entry.writable {
-                return entry.read_only_reason.as_deref();
+                return entry
+                    .read_only_reason
+                    .as_deref()
+                    .map(|text| HomeVolumeNotice {
+                        severity: HomeNoticeSeverity::Warning,
+                        text,
+                    });
             }
             if entry.fs == FsKind::Ntfs {
-                return Some(if entry.ntfs_unchecked {
-                    NTFS_UNCHECKED_EXPLANATION
-                } else {
-                    NTFS_HOME_EXPLANATION
+                let text = match (entry.ntfs_unchecked, self.has_writable_ext4) {
+                    (true, true) => NTFS_UNCHECKED_WITH_EXT4_EXPLANATION,
+                    (true, false) => NTFS_UNCHECKED_EXPLANATION,
+                    (false, true) => NTFS_HOME_WITH_EXT4_EXPLANATION,
+                    (false, false) => NTFS_HOME_EXPLANATION,
+                };
+                return Some(HomeVolumeNotice {
+                    severity: HomeNoticeSeverity::Info,
+                    text,
                 });
             }
             return None;
         }
-        if vol.starts_with("ntfs") {
-            return Some(NTFS_HOME_EXPLANATION);
+        if starts_with_ascii_ci(vol, "ntfs") {
+            return Some(HomeVolumeNotice {
+                severity: HomeNoticeSeverity::Info,
+                text: if self.has_writable_ext4 {
+                    NTFS_HOME_WITH_EXT4_EXPLANATION
+                } else {
+                    NTFS_HOME_EXPLANATION
+                },
+            });
         }
         None
+    }
+
+    /// Borrowed plain-language status or explanation for a configured `+home=dir:<path>` location
+    /// with zero heap allocations.
+    pub fn explain_home_dir_str(&self, home_dir: &str) -> Option<&str> {
+        self.home_dir_notice(home_dir).map(|notice| notice.text)
+    }
+
+    /// Borrowed notice for the Home section of Container Settings with zero heap allocations.
+    ///
+    /// Explains the selected home path directly when it is read-only or on NTFS, avoids showing a
+    /// read-only NTFS disk error when the container already lives on `ext4`, and still explains
+    /// what choosing an NTFS volume means whenever NTFS volumes are present in the picker.
+    pub fn settings_notice(&self, home_dir: Option<&str>) -> Option<HomeVolumeNotice<'_>> {
+        if let Some(dir) = home_dir {
+            if let Some(notice) = self.home_dir_notice(dir) {
+                return Some(notice);
+            }
+            return self.has_ntfs.then_some(HomeVolumeNotice {
+                severity: HomeNoticeSeverity::Info,
+                text: NTFS_HOME_EXPLANATION,
+            });
+        }
+        if !self.has_writable_ext4
+            && let Some(text) = self.fallback_notice.as_deref()
+        {
+            return Some(HomeVolumeNotice {
+                severity: if self.preferred.is_none() {
+                    HomeNoticeSeverity::Warning
+                } else {
+                    HomeNoticeSeverity::Info
+                },
+                text,
+            });
+        }
+        self.has_ntfs.then_some(HomeVolumeNotice {
+            severity: HomeNoticeSeverity::Info,
+            text: NTFS_HOME_EXPLANATION,
+        })
     }
 
     /// Writes the explanation for `home_dir` into `out` (returns `false` when no notice applies)
@@ -182,7 +261,76 @@ impl HomeVolumePlan {
 
     /// Returns `true` when `vol` is currently recorded as read-only or Windows-closed.
     pub fn is_read_only_vol(&self, vol: &str) -> bool {
-        self.ranked.iter().any(|v| v.vol == vol && !v.writable)
+        self.ranked
+            .iter()
+            .any(|v| v.vol.eq_ignore_ascii_case(vol) && !v.writable)
+    }
+
+    /// Returns the filesystem kind for `vol` from the ranked plan (ASCII case-insensitive), or
+    /// infers it from canonical CranOS storage-service mount prefixes.
+    pub fn fs_of_vol(&self, vol: &str) -> Option<FsKind> {
+        if let Some(entry) = self.ranked.iter().find(|v| v.vol.eq_ignore_ascii_case(vol)) {
+            return Some(entry.fs);
+        }
+        if strip_ascii_prefix_ci(vol, "vol").is_some_and(is_ascii_vol_digits) {
+            Some(FsKind::Ext4)
+        } else if strip_ascii_prefix_ci(vol, "ntfs").is_some_and(is_ascii_vol_digits) {
+            Some(FsKind::Ntfs)
+        } else if strip_ascii_prefix_ci(vol, "btrfs").is_some_and(is_ascii_vol_digits) {
+            Some(FsKind::Btrfs)
+        } else if strip_ascii_prefix_ci(vol, "xfs").is_some_and(is_ascii_vol_digits) {
+            Some(FsKind::Xfs)
+        } else if strip_ascii_prefix_ci(vol, "f2fs").is_some_and(is_ascii_vol_digits) {
+            Some(FsKind::F2fs)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when `home_dir` resolves to a Windows NTFS volume (ASCII case-insensitive).
+    pub fn is_ntfs_home_dir(&self, home_dir: &str) -> bool {
+        volume_of_home_dir_str(home_dir)
+            .and_then(|vol| self.fs_of_vol(vol))
+            .is_some_and(|fs| fs == FsKind::Ntfs)
+    }
+
+    /// Returns the picker filesystem tag for `vol`, adding a `recommended` cue on writable `ext4`
+    /// volumes whenever non-`ext4` volumes are also present in the plan.
+    pub fn picker_fs_tag(&self, vol: &RankedHomeVolume) -> &'static str {
+        let has_non_ext4 = self.ranked.iter().any(|r| r.fs != FsKind::Ext4);
+        match vol.fs {
+            FsKind::Ext4 if vol.writable && has_non_ext4 => "ext4, recommended",
+            FsKind::Ext4 => "ext4",
+            FsKind::Ntfs => "NTFS",
+            other => other.label(),
+        }
+    }
+
+    /// Writes `"/{vol}/cranos/homes/{program}"` into `out` when a writable `ext4` volume is the
+    /// preferred home target and `program` is a valid single path segment (zero heap allocations
+    /// once `out` has capacity). Returns `false` and clears `out` otherwise.
+    pub fn default_ext4_home_dir_into(&self, program: &str, out: &mut String) -> bool {
+        out.clear();
+        let Some(pref) = self.preferred.as_ref() else {
+            return false;
+        };
+        if !pref.writable || pref.fs != FsKind::Ext4 || !is_valid_home_program_segment(program) {
+            return false;
+        }
+        out.reserve(15 + pref.vol.len() + program.len());
+        out.push('/');
+        out.push_str(&pref.vol);
+        out.push_str("/cranos/homes/");
+        out.push_str(program);
+        true
+    }
+
+    /// Returns the default `ext4` home directory path `"/{vol}/cranos/homes/{program}"` when a
+    /// writable `ext4` volume is preferred, or `None` when no writable `ext4` volume is available.
+    pub fn default_ext4_home_dir(&self, program: &str) -> Option<String> {
+        let mut out = String::new();
+        self.default_ext4_home_dir_into(program, &mut out)
+            .then_some(out)
     }
 
     /// Writes the App Installer notice into `out` (returns `false` when none applies) with zero
@@ -279,8 +427,32 @@ fn is_ascii_vol_digits(s: &str) -> bool {
     !s.is_empty() && s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn strip_ascii_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let pbytes = prefix.as_bytes();
+    if bytes.len() >= pbytes.len() && bytes[..pbytes.len()].eq_ignore_ascii_case(pbytes) {
+        Some(&s[pbytes.len()..])
+    } else {
+        None
+    }
+}
+
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    strip_ascii_prefix_ci(s, prefix).is_some()
+}
+
+fn is_valid_home_program_segment(program: &str) -> bool {
+    !program.is_empty()
+        && program != "."
+        && program != ".."
+        && !program
+            .bytes()
+            .any(|b| b == b'/' || b == b'\\' || b == b':' || b == 0)
+}
+
 fn is_service_mount(mount: &str) -> bool {
-    let valid_prefix = |prefix: &str| mount.strip_prefix(prefix).is_some_and(is_ascii_vol_digits);
+    let valid_prefix =
+        |prefix: &str| strip_ascii_prefix_ci(mount, prefix).is_some_and(is_ascii_vol_digits);
     valid_prefix("vol")
         || valid_prefix("ntfs")
         || valid_prefix("btrfs")
@@ -330,13 +502,15 @@ pub fn volume_of_home_dir_str(home_dir: &str) -> Option<&str> {
         if trimmed.len() > MAX_VFS_PATH_BYTES {
             return None;
         }
-        if let Some(rest) = trimmed.strip_prefix("/ntfs/")
-            && rest.starts_with("ntfs")
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, "/ntfs/")
+            && starts_with_ascii_ci(rest, "ntfs")
         {
             if !push_clean_home_segments(rest, &mut segs) {
                 return None;
             }
-        } else if trimmed == "/esp" || trimmed.starts_with("/esp/") {
+        } else if trimmed.eq_ignore_ascii_case("/esp")
+            || strip_ascii_prefix_ci(trimmed, "/esp/").is_some()
+        {
             // ESP has no storage-service volume root.
             return None;
         } else if !trimmed.starts_with('/') || !push_clean_home_segments(trimmed, &mut segs) {
@@ -362,16 +536,16 @@ pub fn volume_of_home_dir(home_dir: &str) -> Option<String> {
 pub const fn ntfs_read_only_reason(state: WindowsDisk) -> &'static str {
     match state {
         WindowsDisk::Asleep => {
-            "Windows Fast Startup or sleep was detected on this NTFS disk, so it is open for reading only. Start Windows and shut it down completely to write here, or copy the home folder in Files to an ext4 disk."
+            "Windows Fast Startup or sleep was detected on this NTFS disk, so it is open for reading only and a program with its home here will not start. Start Windows and shut it down completely to write here, or copy the home folder in Files to an ext4 disk without Windows."
         }
         WindowsDisk::NotClosed => {
-            "Windows left a dirty log on this NTFS disk (not closed cleanly), so it is open for reading only. Crash recovery needs Windows: start Windows, let it check the disk and shut it down, or copy the home folder in Files to an ext4 disk."
+            "Windows left a dirty log on this NTFS disk (not closed cleanly), so it is open for reading only and a program with its home here will not start. Crash recovery needs Windows: start Windows, let it check the disk and shut it down, or copy the home folder in Files to an ext4 disk without Windows."
         }
         WindowsDisk::CutOff => {
-            "CranOS or Linux stopped during a write on this NTFS disk, leaving a dirty log. Crash recovery needs Windows: start Windows, let it check the disk and shut it down, or copy the home folder in Files to an ext4 disk."
+            "A power cut or stop left a dirty log on this NTFS disk, so it is open for reading only and a program with its home here will not start. Crash recovery needs Windows: start Windows, let it check the disk and shut it down, or copy the home folder in Files to an ext4 disk without Windows."
         }
         WindowsDisk::Unknown => {
-            "CranOS could not verify that Windows closed this NTFS disk cleanly, so it is open for reading only. Crash recovery needs Windows: start Windows to check the disk and shut it down, or copy the home folder in Files to an ext4 disk."
+            "CranOS could not verify that Windows closed this NTFS disk cleanly, so it is open for reading only and a program with its home here will not start. Crash recovery needs Windows: start Windows to check the disk and shut it down, or copy the home folder in Files to an ext4 disk without Windows."
         }
         WindowsDisk::Closed => NTFS_HOME_EXPLANATION,
     }

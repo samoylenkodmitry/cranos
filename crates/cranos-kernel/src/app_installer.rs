@@ -907,7 +907,18 @@ pub fn snapshot() -> InstallerSnapshot {
         &catalog,
         probe_epoch,
     );
-    let home_notice = if persistent_home || home_plan.preferred.is_none() {
+    let target_home_dir = target_container
+        .as_deref()
+        .and_then(|wanted| crate::app_registry::install_target_profile(wanted).ok())
+        .and_then(|profile| profile.home_dir);
+    let home_notice = if let Some(ref dir) = target_home_dir {
+        home_plan.explain_home_dir(dir).or_else(|| {
+            home_plan
+                .preferred
+                .is_none()
+                .then(|| home_plan.unavailable_reason())
+        })
+    } else if persistent_home || home_plan.preferred.is_none() {
         home_plan.installer_notice()
     } else {
         None

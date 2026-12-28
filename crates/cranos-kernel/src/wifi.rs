@@ -8,10 +8,11 @@ mod rings;
 mod service;
 mod store;
 
+pub(crate) use service::wants_immediate_poll;
 pub use service::{
     WifiInterfaceInfo, WifiSavedProfileSummary, WifiScanEntry, begin_init, connect_open,
     connect_saved, connect_wpa2, disconnect, forget_profile, poll_tick, request_scan,
-    saved_profiles, scan_results, shutdown_for_reboot, status_info, status_json, step_init,
-    ui_revision,
+    resume_after_s3, saved_profiles, scan_results, shutdown_for_reboot, status_info, status_json,
+    step_init, suspend_for_s3, ui_revision,
 };
 pub use store::{is_restricted_secret_path, is_restricted_secret_write_path};

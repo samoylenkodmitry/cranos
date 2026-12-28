@@ -516,7 +516,7 @@ impl NetDevice for NicHw {
         }
         match self.kind {
             NicKind::Rtl8168 => {
-                rtl_ensure_pci_d0(bus, dev, func);
+                ensure_pci_d0(bus, dev, func);
                 restore_pci_bars_and_enable(bus, dev, func, &self.pci_bars);
                 cpu::set_identity_range_cache_attr(
                     pml4_phys,
@@ -535,6 +535,7 @@ impl NetDevice for NicHw {
                 }
             }
             NicKind::E1000 => {
+                ensure_pci_d0(bus, dev, func);
                 restore_pci_bars_and_enable(bus, dev, func, &self.pci_bars);
                 cpu::set_identity_range_cache_attr(
                     pml4_phys,
@@ -682,7 +683,7 @@ fn rtl_wait_ll_share_fifo_ready(mmio: u64) {
     }
 }
 
-fn rtl_ensure_pci_d0(bus: u8, dev: u8, func: u8) {
+fn ensure_pci_d0(bus: u8, dev: u8, func: u8) {
     let status = (pci_read32(bus, dev, func, 0x04) >> 16) as u16;
     if (status & (1 << 4)) == 0 {
         return;
@@ -904,7 +905,7 @@ fn configure_rtl8168_hw(mmio: u64, rx_ring: u64, tx_ring: u64, rx_bufs: u64, tx_
 }
 
 fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
-    rtl_ensure_pci_d0(d.bus, d.dev, d.func);
+    ensure_pci_d0(d.bus, d.dev, d.func);
 
     // Realtek RTL8168 puts I/O in BAR0 (0x10) and 4 KiB MMIO registers in BAR2 (0x18).
     let mut mmio = 0u64;
@@ -1099,6 +1100,7 @@ fn configure_e1000_hw(
 }
 
 fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
+    ensure_pci_d0(d.bus, d.dev, d.func);
     let mmio = read_mmio_bar(d.bus, d.dev, d.func, 0x10);
     if !is_device_range(mmio, 128 * 1024) {
         return None;

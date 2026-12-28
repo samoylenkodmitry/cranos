@@ -34,7 +34,6 @@ pub use cranos_net::device::{
 pub(crate) use cranos_net::http::dev_http_status;
 pub use cranos_net::wire::parse_ipv4;
 pub use cranos_runtime::net_iface::{IfaceId, LinkKind, UdpDatagram, UdpSubId};
-pub(crate) use stack::register_device;
 pub use stack::{
     alloc_ephemeral_port, arm_rx_irq_for_idle, claimed_pci_bdfs, desktop_link, dhcp_ntp_server,
     drain_udp, has_pending_tx, init, interface_summaries, interfaces_revision, ip_string,
@@ -42,6 +41,7 @@ pub use stack::{
     primary_ipv4, resume_after_s3, set_watchdog_left_s, shutdown_for_reboot, subscribe_udp,
     summary_line, suspend_for_s3, udp_send_batch, unsubscribe_udp,
 };
+pub(crate) use stack::{refresh_irq_capable, register_device};
 pub use telemetry::{
     format_models_list_json, inference_json, record_boot_gguf_scan_us, record_boot_gsp_init_us,
     record_boot_recovery, record_boot_zim_scan_us, record_desktop_interactive, record_first_token,

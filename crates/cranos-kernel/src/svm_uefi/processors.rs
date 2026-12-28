@@ -457,7 +457,7 @@ impl<'a> PooledRun<'a> {
         self.start
             .ran(self.ns_since(began), cpu::cycles_since(cycles));
         if matches!(slice, Slice::Rest { .. }) {
-            self.start.sleeps(id as u8, cpu::now_nanos);
+            self.start.sleeps(id as u8, || false, cpu::now_nanos);
         }
         slice
     }

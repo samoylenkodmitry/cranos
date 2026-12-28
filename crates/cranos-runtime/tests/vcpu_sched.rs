@@ -1059,3 +1059,424 @@ fn an_event_never_gets_lost_between_the_last_look_and_the_sleep() {
     assert_eq!(sched.wake_sleeper(UEFI_SLOT, 0, 400), Some(10));
     assert!(runs(&mut sched, 450));
 }
+
+#[test]
+fn uncontended_multi_ap_sleeper_keeps_wake_priority_across_periods() {
+    // Scenario A: 4 APs running 4 CPU-bound hogs (slots 0..4) plus 1 periodic audio sleeper
+    // (slot 4: 100 us run, 5_000 us sleep). On every period, audio wakes BEFORE any hog preempts
+    // so `turns_slept == 0` at wake time; uninterrupted peer progress must still replenish tokens
+    // and clear phantom lag so audio retains Tier-0 priority when more hogs arrive.
+    let mut sched = PoolScheduler::new(1024);
+    sched.set_default_slice_tsc(2_000);
+    for apic in 0..4u32 {
+        sched.add_worker(10 + apic).unwrap();
+    }
+    for slot in 0..4 {
+        sched.register_vm(slot, 1).unwrap();
+    }
+    sched
+        .register_vm_with_states(4, &[InitialVcpuState::Halted])
+        .unwrap();
+    let audio = VcpuKey::new(4, 0);
+
+    let mut now = 0u64;
+    for ap in 0..4 {
+        assert!(
+            matches!(sched.pick_next(ap, now), PickDecision::Run { key, .. } if key.slot == ap as u16)
+        );
+    }
+
+    // 15 periodic 5 ms audio wakeups while AP 1..3 run hogs 1..3 uninterrupted.
+    for _ in 0..15 {
+        now += 5_000;
+        let _ = sched.wake_vcpu_at(4, 0, now);
+        // AP 0 preempts hog 0 to serve the waking audio vCPU.
+        sched.yield_vcpu_at(0, VcpuKey::new(0, 0), YieldOutcome::Preempted, now);
+        let PickDecision::Run { key, .. } = sched.pick_next(0, now) else {
+            panic!("expected audio on AP 0");
+        };
+        assert_eq!(key, audio);
+        now += 100;
+        sched.yield_vcpu_at(0, audio, YieldOutcome::Halted { deadline_tsc: None }, now);
+        let PickDecision::Run { key: back, .. } = sched.pick_next(0, now) else {
+            panic!("expected hog 0 back on AP 0");
+        };
+        assert_eq!(back, VcpuKey::new(0, 0));
+    }
+
+    // Now contend Tier 1 with 3 additional CPU-bound hogs queued ahead of AP 0's next pick.
+    for slot in 5..8 {
+        sched.register_vm(slot, 1).unwrap();
+    }
+    for _ in 0..5 {
+        now += 5_000;
+        let _ = sched.wake_vcpu_at(4, 0, now);
+        sched.yield_vcpu_at(0, VcpuKey::new(0, 0), YieldOutcome::Preempted, now);
+        let PickDecision::Run { key, .. } = sched.pick_next(0, now) else {
+            panic!("expected boosted audio ahead of queued hogs");
+        };
+        assert_eq!(
+            key, audio,
+            "periodic audio sleeper lost Tier-0 priority after uncontended periods"
+        );
+        now += 100;
+        sched.yield_vcpu_at(0, audio, YieldOutcome::Halted { deadline_tsc: None }, now);
+        // Re-park AP 0 on hog 0 by cycling the queued hog.
+        let PickDecision::Run { key: hog, .. } = sched.pick_next(0, now) else {
+            panic!("expected queued hog");
+        };
+        assert_ne!(hog, audio);
+        now += 2_000;
+        sched.yield_vcpu_at(0, hog, YieldOutcome::Preempted, now);
+        // Pick hog 0 or another hog to keep AP 0 busy until next period.
+        let PickDecision::Run { key: next_hog, .. } = sched.pick_next(0, now) else {
+            panic!("expected hog");
+        };
+        // Swap slot tracking for next yield by running `next_hog` until next period:
+        // yield it back right away at next wake by using `next_hog` directly.
+        now += 5_000;
+        let _ = sched.wake_vcpu_at(4, 0, now);
+        sched.yield_vcpu_at(0, next_hog, YieldOutcome::Preempted, now);
+        let PickDecision::Run { key: audio2, .. } = sched.pick_next(0, now) else {
+            panic!("expected audio2");
+        };
+        assert_eq!(audio2, audio);
+        now += 100;
+        sched.yield_vcpu_at(0, audio, YieldOutcome::Halted { deadline_tsc: None }, now);
+        // Restore hog 0 on AP 0 for the outer loop.
+        loop {
+            let PickDecision::Run { key: k, .. } = sched.pick_next(0, now) else {
+                panic!("expected hog");
+            };
+            if k == VcpuKey::new(0, 0) {
+                break;
+            }
+            now += 2_000;
+            sched.yield_vcpu_at(0, k, YieldOutcome::Preempted, now);
+        }
+    }
+
+    // Scenario B: 4 APs with 3 uninterrupted CPU hogs (AP 0..2) and 2 staggered periodic sleepers
+    // sharing AP 3 (each 100 us / 5_000 us, offset 2_500 us). Neither sleeper may drift into
+    // negative lag and lose wake priority when 4 new hogs start.
+    let mut sched = PoolScheduler::new(1024);
+    sched.set_default_slice_tsc(2_000);
+    for apic in 0..4u32 {
+        sched.add_worker(20 + apic).unwrap();
+    }
+    for slot in 0..3 {
+        sched.register_vm(slot, 1).unwrap();
+    }
+    for slot in 3..5 {
+        sched
+            .register_vm_with_states(slot, &[InitialVcpuState::Halted])
+            .unwrap();
+    }
+    let mut now = 0u64;
+    for ap in 0..3 {
+        assert!(
+            matches!(sched.pick_next(ap, now), PickDecision::Run { key, .. } if key.slot == ap as u16)
+        );
+    }
+    assert_eq!(sched.pick_next(3, now), PickDecision::Sleep { alarm: None });
+
+    for _ in 0..12 {
+        for slot in [3usize, 4] {
+            now += 2_500;
+            assert_eq!(sched.wake_vcpu_at(slot, 0, now), Some(23));
+            let PickDecision::Run { key, .. } = sched.pick_next(3, now) else {
+                panic!("expected staggered sleeper");
+            };
+            assert_eq!(key, VcpuKey::new(slot, 0));
+            now += 100;
+            sched.yield_vcpu_at(3, key, YieldOutcome::Halted { deadline_tsc: None }, now);
+            assert_eq!(sched.pick_next(3, now), PickDecision::Sleep { alarm: None });
+        }
+    }
+
+    // Saturate Tier 1 with 4 new hogs; both sleepers must still beat the queued hogs immediately.
+    for slot in 5..9 {
+        sched.register_vm(slot, 1).unwrap();
+    }
+    let PickDecision::Run { key: ap3_hog, .. } = sched.pick_next(3, now) else {
+        panic!("expected new hog on AP 3");
+    };
+    for slot in [3usize, 4] {
+        now += 2_500;
+        let _ = sched.wake_vcpu_at(slot, 0, now);
+        sched.yield_vcpu_at(3, ap3_hog, YieldOutcome::Preempted, now);
+        let PickDecision::Run { key, .. } = sched.pick_next(3, now) else {
+            panic!("expected boosted sleeper {slot}");
+        };
+        assert_eq!(
+            key,
+            VcpuKey::new(slot, 0),
+            "staggered sleeper slot {slot} drifted out of wake boost while hogs ran uncontended"
+        );
+        now += 100;
+        sched.yield_vcpu_at(3, key, YieldOutcome::Halted { deadline_tsc: None }, now);
+        // Re-occupy AP 3 with `ap3_hog` if needed.
+        if slot == 3 {
+            loop {
+                let PickDecision::Run { key: k, .. } = sched.pick_next(3, now) else {
+                    panic!("expected hog");
+                };
+                if k == ap3_hog {
+                    break;
+                }
+                now += 2_000;
+                sched.yield_vcpu_at(3, k, YieldOutcome::Preempted, now);
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_ap_immediate_wake_cannot_bypass_unsettled_burn_cost() {
+    // Part 1: Single-step cross-AP race proof. AP 1 lets attacker (slot 1) burn 97.5% of a slice
+    // (1_950 us) and calls legacy `yield_vcpu(Halted)` (leaving an unsettled `PendingSlice`).
+    // Before AP 1 calls `pick_next`, another core wakes slot 1 via `wake_vcpu_at(1, 0, 1_950)`.
+    // `wake_vcpu_at` must settle the pending burn cost immediately so slot 1 cannot jump ahead of
+    // queued normal vCPU (slot 2).
+    let mut sched = PoolScheduler::new(1024);
+    sched.set_default_slice_tsc(2_000);
+    let ap0 = sched.add_worker(10).unwrap();
+    let ap1 = sched.add_worker(11).unwrap();
+    sched.register_vm(0, 1).unwrap();
+    sched.register_vm(1, 1).unwrap();
+    sched.register_vm(2, 1).unwrap();
+    let peer = VcpuKey::new(0, 0);
+    let burner = VcpuKey::new(1, 0);
+    let normal = VcpuKey::new(2, 0);
+
+    assert!(matches!(sched.pick_next(ap0, 0), PickDecision::Run { key, .. } if key == peer));
+    assert!(matches!(sched.pick_next(ap1, 0), PickDecision::Run { key, .. } if key == burner));
+
+    // Burner burns 1_950 us on AP 1 then calls legacy `yield_vcpu` (leaving PendingSlice).
+    sched.yield_vcpu(ap1, burner, YieldOutcome::Halted { deadline_tsc: None });
+    // Before AP 1 calls `pick_next`, another core immediately calls `wake_vcpu_at` at 1_950 us.
+    let _ = sched.wake_vcpu_at(1, 0, 1_950);
+    // A fresh worker picking next must pick `normal` (Tier 1 head), NOT `burner` (which would
+    // have stolen Tier-0 boost if `PendingSlice` remained unsettled).
+    let ap2 = sched.add_worker(12).unwrap();
+    let PickDecision::Run { key: picked, .. } = sched.pick_next(ap2, 1_950) else {
+        panic!("expected normal vCPU");
+    };
+    assert_eq!(
+        picked, normal,
+        "cross-AP wake_vcpu_at let an unsettled 1_950 us burner steal Tier-0 boost"
+    );
+
+    // Part 2: Direct `yield_vcpu_at` with concurrent `wake_pending` latch on a 1_950 us burner
+    // against 4 CPU-bound hogs must also enforce fair share (<= 25% CPU for burner, >= 18% each hog).
+    let mut sched = PoolScheduler::new(1024);
+    sched.set_default_slice_tsc(2_000);
+    let ap = sched.add_worker(10).unwrap();
+    for slot in 0..5 {
+        sched.register_vm(slot, 1).unwrap();
+    }
+    let attacker = VcpuKey::new(4, 0);
+    let mut now = 0u64;
+    let mut cpu_us = [0u64; 5];
+    for _ in 0..200 {
+        let PickDecision::Run { key, .. } = sched.pick_next(ap, now) else {
+            panic!("expected runnable vCPU");
+        };
+        if key == attacker {
+            now += 1_950;
+            cpu_us[4] += 1_950;
+            // Concurrent wake arriving right before halt transition.
+            let _ = sched.wake_vcpu_at(4, 0, now);
+            sched.yield_vcpu_at(ap, key, YieldOutcome::Halted { deadline_tsc: None }, now);
+        } else {
+            now += 2_000;
+            cpu_us[key.slot as usize] += 2_000;
+            sched.yield_vcpu_at(ap, key, YieldOutcome::Preempted, now);
+        }
+    }
+    let total_us: u64 = cpu_us.iter().sum();
+    assert!(
+        cpu_us[4] * 100 <= total_us * 25,
+        "yield_vcpu_at burn-then-halt attacker exceeded fair share: {cpu_us:?}"
+    );
+    for (slot, &us) in cpu_us[..4].iter().enumerate() {
+        assert!(
+            us * 100 >= total_us * 18,
+            "CPU-bound slot {slot} starved by burn-then-halt attacker: {cpu_us:?}"
+        );
+    }
+}
+
+#[test]
+fn tier0_wakeups_do_not_clobber_tier1_passed_over_fairness() {
+    let mut sched = PoolScheduler::new(1024);
+    sched.set_default_slice_tsc(2_000);
+    let ap0 = sched.add_worker(10).unwrap();
+    let ap1 = sched.add_worker(11).unwrap();
+
+    // Register `warm` (slot 0) on AP 0, `cold` (slot 1) on AP 1, and `audio` (slot 2) halted.
+    sched.register_vm(0, 1).unwrap();
+    sched.register_vm(1, 1).unwrap();
+    sched
+        .register_vm_with_states(2, &[InitialVcpuState::Halted])
+        .unwrap();
+    let warm = VcpuKey::new(0, 0);
+    let cold = VcpuKey::new(1, 0);
+    let audio = VcpuKey::new(2, 0);
+
+    assert!(matches!(sched.pick_next(ap0, 0), PickDecision::Run { key, .. } if key == warm));
+    assert!(matches!(sched.pick_next(ap1, 0), PickDecision::Run { key, .. } if key == cold));
+    // Drain AP 1 so only AP 0 serves Tier 1 `[cold (last_ap=1), warm (last_ap=0)]`.
+    assert_eq!(sched.request_drain_workers(1), vec![(ap1, 11)]);
+    sched.yield_vcpu_at(ap1, cold, YieldOutcome::Preempted, 2_000);
+    assert_eq!(sched.pick_next(ap1, 2_000), PickDecision::ExitWorker);
+    sched.remove_worker(ap1);
+    sched.yield_vcpu_at(ap0, warm, YieldOutcome::Preempted, 2_000);
+
+    // Pick #1 on AP 0: `cold` is head of Tier 1, `warm` is warm for AP 0 -> `warm` passes `cold` once.
+    let PickDecision::Run { key: first, .. } = sched.pick_next(ap0, 2_000) else {
+        panic!("expected warm");
+    };
+    assert_eq!(first, warm);
+    sched.yield_vcpu_at(ap0, warm, YieldOutcome::Preempted, 4_000);
+
+    // Audio wakes into Tier 0 BEFORE AP 0's next pick!
+    let _ = sched.wake_vcpu_at(2, 0, 4_000);
+    let PickDecision::Run { key: second, .. } = sched.pick_next(ap0, 4_000) else {
+        panic!("expected boosted audio");
+    };
+    assert_eq!(second, audio);
+    sched.yield_vcpu_at(
+        ap0,
+        audio,
+        YieldOutcome::Halted { deadline_tsc: None },
+        4_080,
+    );
+
+    // Pick #3 on AP 0: Tier 1's `passed_over[1]` MUST still remember `cold`, so `cold` MUST run now!
+    let PickDecision::Run { key: third, .. } = sched.pick_next(ap0, 4_080) else {
+        panic!("expected cold");
+    };
+    assert_eq!(
+        third, cold,
+        "Tier-0 audio wakeup clobbered Tier-1 passed_over guard and starved cold head"
+    );
+}
+
+#[test]
+fn one_ap_four_hog_sub_half_slice_attacker_cannot_double_count_credit() {
+    // 1 AP with 4 CPU hogs (slots 0..4) + 1 attacker (slot 4) that runs 950 us (< 50% of 2 ms slice)
+    // and sleeps exactly 2_000 us (1 full slice), attempting a 32% duty cycle on a 20% fair share.
+    // Because hogs on 1 AP preempt at 2_000 us, `uncharged_peer_progress` must add zero extra
+    // vruntime credit and keep the attacker strictly bounded near its 20% fair share.
+    let mut sched = PoolScheduler::new(1024);
+    sched.set_default_slice_tsc(2_000);
+    let ap = sched.add_worker(10).unwrap();
+    for slot in 0..5 {
+        sched.register_vm(slot, 1).unwrap();
+    }
+    let attacker = VcpuKey::new(4, 0);
+    let mut now = 0u64;
+    let mut cpu_us = [0u64; 5];
+    for _ in 0..240 {
+        let PickDecision::Run { key, .. } = sched.pick_next(ap, now) else {
+            panic!("expected runnable vCPU");
+        };
+        if key == attacker {
+            now += 950;
+            cpu_us[4] += 950;
+            sched.yield_vcpu_at(
+                ap,
+                key,
+                YieldOutcome::Halted {
+                    deadline_tsc: Some(now + 2_000),
+                },
+                now,
+            );
+        } else {
+            now += 2_000;
+            cpu_us[key.slot as usize] += 2_000;
+            sched.yield_vcpu_at(ap, key, YieldOutcome::Preempted, now);
+        }
+    }
+    let total_us: u64 = cpu_us.iter().sum();
+    assert!(
+        cpu_us[4] * 100 <= total_us * 25,
+        "950us/2000us attacker exceeded fair share via double-counted credit: {cpu_us:?}"
+    );
+    for (slot, &us) in cpu_us[..4].iter().enumerate() {
+        assert!(
+            us * 100 >= total_us * 18,
+            "CPU-bound slot {slot} starved by 950us/2000us attacker: {cpu_us:?}"
+        );
+    }
+}
+
+#[test]
+fn tiered_runqueues_handle_background_toggle_freeze_stop_and_high_slots() {
+    let mut sched = PoolScheduler::new(32_768);
+    sched.set_default_slice_tsc(2_000);
+    let ap0 = sched.add_worker(10).unwrap();
+    let ap1 = sched.add_worker(11).unwrap();
+
+    // Register VMs on high dynamic slots (> 32) plus UEFI_SLOT.
+    let s_bg = 40usize;
+    let s_norm = 72usize;
+    let s_boost = UEFI_SLOT;
+    sched.register_vm(s_bg, 2).unwrap();
+    sched.register_vm(s_norm, 1).unwrap();
+    sched
+        .register_vm_with_states(s_boost, &[InitialVcpuState::Halted])
+        .unwrap();
+
+    // Move `s_bg` (already queued in Tier 1) to background -> must relocate into Tier 2,
+    // and secondary vCPU brought up via `deliver_sipi` must also land in Tier 2.
+    sched.set_vm_background(s_bg, true);
+    let _ = sched.deliver_sipi(s_bg, 1);
+    assert_eq!(sched.runnable_count(), 3); // s_bg(0,1) in Tier 2 + s_norm(0) in Tier 1
+
+    // Wake `s_boost` into Tier 0 -> runnable_count == 4; Tier 0 must run first, then Tier 1, then Tier 2.
+    let _ = sched.wake_vcpu_at(s_boost, 0, 100);
+    assert_eq!(sched.runnable_count(), 4);
+    assert!(sched.has_work());
+
+    // Now demote the already-queued boosted `s_boost` to background while it sits in Tier 0!
+    // It must move cleanly out of Tier 0 into Tier 2 so `s_norm` (Tier 1) runs first.
+    sched.set_vm_background(s_boost, true);
+    assert_eq!(sched.runnable_count(), 4);
+    let PickDecision::Run { key: p0, .. } = sched.pick_next(ap0, 200) else {
+        panic!("expected normal vCPU");
+    };
+    assert_eq!(p0, VcpuKey::new(s_norm, 0));
+
+    // Promote `s_bg` back to foreground while its vCPUs are queued in Tier 2 -> moves to Tier 1
+    // and beats `s_boost` (still in Tier 2).
+    sched.set_vm_background(s_bg, false);
+    let PickDecision::Run { key: p1, .. } = sched.pick_next(ap1, 200) else {
+        panic!("expected promoted s_bg vCPU");
+    };
+    assert_eq!(p1.slot as usize, s_bg);
+    assert_eq!(sched.runnable_count(), 2);
+
+    // Freeze `s_bg` -> removes its queued vCPU from Tier 1 and returns running ap1.
+    let frozen_apics = sched.set_vm_frozen(s_bg, true);
+    assert_eq!(frozen_apics, vec![11]);
+    assert_eq!(sched.runnable_count(), 1); // only s_boost(0) in Tier 2
+
+    // Unfreeze `s_bg` -> re-queues its runnable vCPU without duplicates.
+    let _ = sched.set_vm_frozen(s_bg, false);
+    assert_eq!(sched.runnable_count(), 2);
+
+    // Stop and unregister all slots cleanly -> queues and work counters drain to exact 0.
+    let _ = sched.stop_vm(s_bg);
+    let _ = sched.stop_vm(s_norm);
+    let _ = sched.stop_vm(s_boost);
+    sched.yield_vcpu_at(ap0, p0, YieldOutcome::Exited, 300);
+    sched.yield_vcpu_at(ap1, p1, YieldOutcome::Exited, 300);
+    assert!(sched.unregister_vm(s_bg));
+    assert!(sched.unregister_vm(s_norm));
+    assert!(sched.unregister_vm(s_boost));
+    assert_eq!(sched.runnable_count(), 0);
+    assert!(!sched.has_work());
+    assert_eq!(sched.worker_to_wake(), None);
+}

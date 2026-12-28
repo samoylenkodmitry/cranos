@@ -44,13 +44,10 @@ pub(crate) struct Turn {
     pub(crate) host_vmcb_pa: u64,
     pub(crate) asid: u32,
     pub(crate) flush: bool,
-    /// The clock that this core has, see [`Turn::sync_clock`].
     pub(crate) policy_epoch: u64,
 }
 
 impl Turn {
-    /// Takes over a new clock. The pool does it only between two turns, and a busy processor keeps its turn for
-    /// seconds.
     #[inline]
     pub(crate) fn sync_clock(&mut self) {
         crate::power::sync_current_core_policy(&mut self.policy_epoch);
@@ -204,9 +201,12 @@ fn init_pool_inner(slot: &mut Option<PoolInner>) -> &mut PoolInner {
     if caps.nasid >= 2 {
         inner.sched.set_nasid(caps.nasid);
     }
+    let tsc_hz = crate::cpu::tsc_hz();
     // 250 ms bucket -> 250..500 ms sliding peak hysteresis window.
-    let win_tsc = (crate::cpu::tsc_hz() / 4).max(1);
+    let win_tsc = (tsc_hz / 4).max(1);
     inner.sched.set_demand_window_tsc(win_tsc);
+    let slice_tsc = ((u128::from(tsc_hz) * u128::from(DEFAULT_SLICE_US)) / 1_000_000).max(1) as u64;
+    inner.sched.set_default_slice_tsc(slice_tsc);
     slot.insert(inner)
 }
 
@@ -1165,7 +1165,7 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                         (*shared).start.ran(ns, crate::cpu::cycles_since(cycles));
                     }
                     let (wake_other, wake_bsp_quiesced) = with_pool(|inner| {
-                        let w = inner.sched.yield_vcpu(ap_idx, key, outcome);
+                        let w = inner.sched.yield_vcpu_at(ap_idx, key, outcome, awake_since);
                         inner.publish_demand();
                         let frozen = match guest {
                             PooledVm::Linux { shared, .. } => (*shared).is_snapshot_frozen(),

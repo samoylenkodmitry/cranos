@@ -395,21 +395,46 @@ pub fn tick_gpu_service_once() {
     }
 }
 
+static GPU_SERVICE_SLOT_BUSY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` while the GPU-service VM task slot is still running or finishing FLR teardown.
+#[inline]
+pub fn is_gpu_service_slot_busy() -> bool {
+    GPU_SERVICE_SLOT_BUSY.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Spawns the single on-demand Linux GPU-service micro-VM in the reserved 4th arena slot.
-pub fn start_gpu_service_vm() -> Result<(), String> {
-    let mut slot = gpu_service_slot();
-    if slot.busy() {
-        return Ok(());
+pub fn start_gpu_service_vm(instance_id: u64) -> Result<(), String> {
+    struct SlotBusyGuard;
+    impl Drop for SlotBusyGuard {
+        fn drop(&mut self) {
+            GPU_SERVICE_SLOT_BUSY.store(false, core::sync::atomic::Ordering::Release);
+        }
     }
+
+    let mut slot = gpu_service_slot();
+    if slot.busy() || GPU_SERVICE_SLOT_BUSY.load(core::sync::atomic::Ordering::Acquire) {
+        return Err(String::from(
+            "GPU-service VM slot is still finishing teardown",
+        ));
+    }
+    GPU_SERVICE_SLOT_BUSY.store(true, core::sync::atomic::Ordering::Release);
     let id = cranos_runtime::lifecycle::allocate_id();
-    slot.start(|| {
-        (id, async move {
-            let res = crate::svm::run_gpu_service_vm().await;
-            crate::gpu_bridge::notify_service_vm_exited(res.err());
+    let res = slot
+        .start(|| {
+            (id, async move {
+                let _busy_guard = SlotBusyGuard;
+                let res = crate::svm::run_gpu_service_vm(instance_id).await;
+                crate::gpu_bridge::notify_service_vm_exited_for(instance_id, res.err());
+            })
         })
-    })
-    .map(|_| ())
-    .map_err(String::from)
+        .map(|_| ())
+        .map_err(String::from);
+    if res.is_err() {
+        GPU_SERVICE_SLOT_BUSY.store(false, core::sync::atomic::Ordering::Release);
+    }
+    res
 }
 
 // Poll one runnable job per desktop pass. An idle X11 client cannot suppress
@@ -3486,12 +3511,8 @@ fn start_with_shared_home(
         Some(OpenHandoff::Link(address)) => Some(address.clone()),
         _ => None,
     };
-    let (_, app_id) = crate::zygote_bridge::enqueue_first_spawn(
-        binding,
-        index,
-        &target,
-        open_file.as_deref(),
-    )?;
+    let (_, app_id) =
+        crate::zygote_bridge::enqueue_first_spawn(binding, index, &target, open_file.as_deref())?;
     if wakes {
         crate::zygote_bridge::wake_with(binding, app_id);
     }
@@ -3892,13 +3913,12 @@ fn start_guest_as(
         crate::prepare::note_opened(&target);
     }
     if crate::app_registry::shares_home(&target) {
-        return start_with_shared_home(target, Some(index), handoff, profile_id, wakes).unwrap_or_else(
-            |reason| {
+        return start_with_shared_home(target, Some(index), handoff, profile_id, wakes)
+            .unwrap_or_else(|reason| {
                 let mut msg = String::with_capacity(8 + reason.len());
                 write_error_prefixed_into(&mut msg, &reason);
                 msg
-            },
-        );
+            });
     }
     if let Some(ref group) = target.share_group
         && let Some(host_binding) = crate::zygote_bridge::find_ready_group_matching(

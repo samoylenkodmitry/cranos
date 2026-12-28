@@ -248,6 +248,8 @@ impl TelemetryState {
 }
 
 struct ActiveService {
+    instance_id: u64,
+    bar1_generation: Option<u64>,
     bridge: Option<VenusBridge>,
     nvenc: NvencBridge,
     host_nvenc: HostNvencPool,
@@ -282,9 +284,18 @@ struct ActiveService {
     failed: Option<String>,
 }
 
+static NEXT_SERVICE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_service_instance_id() -> u64 {
+    NEXT_SERVICE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 impl ActiveService {
     fn new() -> Self {
         Self {
+            instance_id: next_service_instance_id(),
+            bar1_generation: None,
             bridge: None,
             nvenc: NvencBridge::new(false),
             host_nvenc: HostNvencPool::new(),
@@ -647,11 +658,18 @@ pub async fn leave_direct_gpu() {
 /// Acquires exclusive ownership of the physical GPU for a `render=direct` guest app.
 pub fn acquire_direct_gpu(binding: Binding) -> Result<DirectGpuLease, String> {
     let svc_guard = lock_state_ro();
-    if matches!(&*svc_guard, ServiceState::Active(svc) if svc.service_vm_alive) {
+    if matches!(&*svc_guard, ServiceState::Active(svc) if svc.service_vm_alive)
+        || crate::tools::is_gpu_service_slot_busy()
+    {
         drop(svc_guard);
         return Err(crate::kept_cards::text().unwrap_or_else(|| {
             String::from("physical GPU is in use by shared Venus apps; close them first")
         }));
+    }
+    if crate::fb::is_bar1_teardown_suspended() {
+        return Err(String::from(
+            "display BAR1 remains suspended after prior GPU teardown",
+        ));
     }
     let mut owner = DIRECT_GPU_OWNER.lock();
     if owner.is_some() {
@@ -762,6 +780,29 @@ pub fn wake_smp_client_vcpu() {
     notify_smp_client_reply_ready();
 }
 
+/// Returns `true` if `instance_id` is no longer the active, live, non-stopping service instance.
+pub fn is_service_stopping_for(instance_id: u64) -> bool {
+    !matches!(
+        &*lock_state_ro(),
+        ServiceState::Active(svc)
+            if svc.instance_id == instance_id && svc.service_vm_alive && !svc.stopping
+    )
+}
+
+/// Associates a newly acquired display BAR1 probe `generation` with the active non-stopping
+/// GPU-service instance. Returns `false` if the service was already cancelled/stopping so the
+/// caller immediately cancels the BAR1 probe without touching IOMMU or PCIe FLR.
+pub fn record_active_service_bar1_generation(generation: u64) -> bool {
+    let mut guard = lock_state();
+    match &mut *guard {
+        ServiceState::Active(svc) if svc.service_vm_alive && !svc.stopping => {
+            svc.bar1_generation = Some(generation);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Pre-warms the on-demand GPU-service micro-VM when idle (e.g. while Ethernet DHCP finishes for
 /// a `Boot on start` Venus container), overlapping NVIDIA + virglrenderer boot with DHCP.
 pub fn prewarm_service_if_idle() -> bool {
@@ -769,23 +810,30 @@ pub fn prewarm_service_if_idle() -> bool {
         || !crate::smp::lapic_timer_ready()
         || crate::iommu::probe_ivrs().is_err()
         || crate::ext4::OpenFile::open(crate::svm::GRAPHICS_IMAGE).is_err()
+        || crate::tools::is_gpu_service_slot_busy()
+        || crate::fb::is_bar1_teardown_suspended()
     {
         return false;
     }
-    {
+    let instance_id = {
         let mut guard = lock_state();
-        if DIRECT_GPU_OWNER.lock().is_some() {
+        if DIRECT_GPU_OWNER.lock().is_some()
+            || crate::tools::is_gpu_service_slot_busy()
+            || crate::fb::is_bar1_teardown_suspended()
+        {
             return false;
         }
         if !matches!(&*guard, ServiceState::Idle) {
             return false;
         }
         let mut svc = ActiveService::new();
+        let id = svc.instance_id;
         svc.refcount = 0;
         *guard = ServiceState::Active(Box::new(svc));
-    }
-    if let Err(err) = crate::tools::start_gpu_service_vm() {
-        notify_service_vm_exited(Some(err));
+        id
+    };
+    if let Err(err) = crate::tools::start_gpu_service_vm(instance_id) {
+        notify_service_vm_exited_for(instance_id, Some(err));
         return false;
     }
     crate::kprintln!(
@@ -999,6 +1047,7 @@ pub fn drain_pending_fb_updates() {
 /// before [`VenusClientLease::drop`] closes the client and decrements the service refcount.
 pub struct VenusClientLease {
     grant: ClientGrant,
+    instance_id: u64,
     shm: ShmWindow,
     nvenc: bool,
     vrbus: bool,
@@ -1062,7 +1111,7 @@ impl VenusClientLease {
             }
         }
         if !stays {
-            release_client_ref();
+            release_client_ref_for(self.instance_id);
         }
     }
 }
@@ -1081,13 +1130,14 @@ impl Drop for VenusClientLease {
             }
         }
         if !stays {
-            release_client_ref();
+            release_client_ref_for(self.instance_id);
         }
     }
 }
 
 struct AcquireGuard {
     active: bool,
+    instance_id: u64,
     grant: Option<ClientGrant>,
 }
 
@@ -1111,7 +1161,7 @@ impl Drop for AcquireGuard {
                 }
             }
         }
-        release_client_ref();
+        release_client_ref_for(self.instance_id);
     }
 }
 
@@ -1120,32 +1170,37 @@ fn has_all_clients() -> bool {
         if svc.bridge.as_ref().is_some_and(|b| b.active_client_count() >= MAX_VENUS_CLIENTS))
 }
 
-/// The names of the containers that had a card since the power-on. The place of a name is its number in the
-/// graphics service, so the service never sees a name and no name can stand for another container. A container that
-/// is gone leaves an empty name, and a new one with this name gets another number.
 static CONTAINERS: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
-/// The sets that arrived. The service can end before CranOS stores them.
 static READY_SHADERS: SpinMutex<Vec<(NonZeroU64, Vec<u8>)>> = SpinMutex::new(Vec::new());
 
 fn container_number(name: &str) -> Option<NonZeroU64> {
     let mut names = CONTAINERS.lock();
-    let place = names.iter().position(|known| known == name).unwrap_or_else(|| {
-        names.push(String::from(name));
-        names.len() - 1
-    });
+    let place = names
+        .iter()
+        .position(|known| known == name)
+        .unwrap_or_else(|| {
+            names.push(String::from(name));
+            names.len() - 1
+        });
     NonZeroU64::new(place as u64 + 1)
 }
 
 /// Forgets the numbers of all other containers.
 pub fn retain_containers(keeps: impl Fn(&str) -> bool) {
-    CONTAINERS.lock().iter_mut().filter(|name| !keeps(name)).for_each(String::clear);
+    CONTAINERS
+        .lock()
+        .iter_mut()
+        .filter(|name| !keeps(name))
+        .for_each(String::clear);
 }
 
 /// The compiled shaders that a container left in the service.
 pub fn take_ready_shaders() -> Option<(String, Vec<u8>)> {
     let (number, set) = READY_SHADERS.lock().pop()?;
     let names = CONTAINERS.lock();
-    let name = usize::try_from(number.get() - 1).ok().and_then(|place| names.get(place));
+    let name = usize::try_from(number.get() - 1)
+        .ok()
+        .and_then(|place| names.get(place));
     // A container that is gone has an empty name.
     Some((name.cloned().unwrap_or_default(), set))
 }
@@ -1172,10 +1227,11 @@ pub async fn acquire_venus_client(
 ) -> Result<VenusClientLease, String> {
     let shm = ShmWindow::new(VENUS_SHM_GUEST_BASE, VENUS_SHM_BYTES)?;
 
-    // Wait cooperatively if a prior GPU-service instance is finishing its FLR teardown, then
-    // reserve a client refcount under the SAME write lock so no concurrent `release_client_ref()`
-    // can transition the service to `stopping` + `TeardownSuspended` in between.
-    let need_spawn = loop {
+    // Wait cooperatively if a prior GPU-service instance is finishing its FLR teardown or slot
+    // exit, then reserve a client refcount under the SAME write lock so no concurrent
+    // `release_client_ref_for()` can transition the service to `stopping` + `TeardownSuspended`
+    // in between and no spawn can race with `BAR1` still in `TeardownSuspended`.
+    let (need_spawn, instance_id) = loop {
         let decision = {
             let mut guard = lock_state();
             if DIRECT_GPU_OWNER.lock().is_some() {
@@ -1185,34 +1241,44 @@ pub async fn acquire_venus_client(
             }
             match &mut *guard {
                 ServiceState::Active(svc) if svc.stopping && svc.service_vm_alive => None,
-                ServiceState::Idle => {
-                    *guard = ServiceState::Active(Box::new(ActiveService::new()));
-                    Some(true)
-                }
-                ServiceState::Active(svc) => {
-                    if !svc.service_vm_alive {
-                        *guard = ServiceState::Active(Box::new(ActiveService::new()));
-                        Some(true)
+                ServiceState::Active(svc) if svc.service_vm_alive => {
+                    if crate::fb::is_bar1_teardown_suspended() {
+                        None
                     } else {
                         svc.refcount += 1;
-                        Some(false)
+                        Some((false, svc.instance_id))
+                    }
+                }
+                _ => {
+                    if crate::tools::is_gpu_service_slot_busy() {
+                        None
+                    } else if crate::fb::is_bar1_teardown_suspended() {
+                        return Err(String::from(
+                            "display BAR1 remains suspended after prior GPU teardown",
+                        ));
+                    } else {
+                        let fresh = ActiveService::new();
+                        let id = fresh.instance_id;
+                        *guard = ServiceState::Active(Box::new(fresh));
+                        Some((true, id))
                     }
                 }
             }
         };
-        if let Some(spawn) = decision {
-            break spawn;
+        if let Some(res) = decision {
+            break res;
         }
         cranos_runtime::checkpoint().await;
     };
 
     let mut rollback = AcquireGuard {
         active: true,
+        instance_id,
         grant: None,
     };
 
-    if need_spawn && let Err(err) = crate::tools::start_gpu_service_vm() {
-        notify_service_vm_exited(Some(err.clone()));
+    if need_spawn && let Err(err) = crate::tools::start_gpu_service_vm(instance_id) {
+        notify_service_vm_exited_for(instance_id, Some(err.clone()));
         return Err(err);
     }
 
@@ -1222,6 +1288,11 @@ pub async fn acquire_venus_client(
             let guard = lock_state_ro();
             match &*guard {
                 ServiceState::Active(svc) => {
+                    if svc.instance_id != instance_id {
+                        return Err(String::from(
+                            "GPU-service micro-VM instance replaced during startup",
+                        ));
+                    }
                     if let Some(err) = &svc.failed {
                         return Err(err.clone());
                     }
@@ -1246,7 +1317,10 @@ pub async fn acquire_venus_client(
     }
     crate::kept_cards::make_place(has_all_clients).await;
     let (number, shaders) = match container {
-        Some(name) => (container_number(name), crate::compiled_shaders::of(name).await),
+        Some(name) => (
+            container_number(name),
+            crate::compiled_shaders::of(name).await,
+        ),
         None => (None, None),
     };
 
@@ -1262,14 +1336,20 @@ pub async fn acquire_venus_client(
                 if let (Some(name), Some(number), Some(set)) = (container, number, &shaders)
                     && !bridge.knows_container(number)
                 {
-                    crate::kprintln!("[shaders] '{name}' gets back {} KiB of compiled shaders", set.len() >> 10);
+                    crate::kprintln!(
+                        "[shaders] '{name}' gets back {} KiB of compiled shaders",
+                        set.len() >> 10
+                    );
                 }
                 let grant = bridge.register_container(
                     shm,
                     VENUS_CLIENT_QUOTA_BYTES,
                     scanout_w,
                     scanout_h,
-                    number.map(|number| Container { number, shaders: shaders.as_deref() }),
+                    number.map(|number| Container {
+                        number,
+                        shaders: shaders.as_deref(),
+                    }),
                 )?;
                 if nvenc && let Err(err) = svc.nvenc.register_client(grant) {
                     let _ = bridge.close_client(grant);
@@ -1336,6 +1416,7 @@ pub async fn acquire_venus_client(
     rollback.disarm();
     Ok(VenusClientLease {
         grant,
+        instance_id,
         shm,
         nvenc,
         vrbus,
@@ -1348,6 +1429,7 @@ pub async fn acquire_venus_client(
 /// encoding even when zero Linux app guests are running.
 pub struct HostVrServiceLease {
     active: bool,
+    instance_id: u64,
 }
 
 impl Drop for HostVrServiceLease {
@@ -1356,17 +1438,17 @@ impl Drop for HostVrServiceLease {
             return;
         }
         self.active = false;
-        release_host_vr_ref();
+        release_host_vr_ref_for(self.instance_id);
     }
 }
 
 /// Acquires a host-only VR lease on the stateless GPU-service NVENC co-processor, booting the
 /// on-demand GPU-service micro-VM if idle and waiting until `OP_HELLO` confirms NVENC is ready.
 pub async fn acquire_host_vr_service() -> Result<HostVrServiceLease, String> {
-    // Wait for any stopping service or draining host-NVENC session and acquire the lease under
-    // the SAME write lock so CranVR can never re-attach to a stopping service whose BAR1 is
-    // already `TeardownSuspended`.
-    let need_spawn = loop {
+    // Wait for any stopping service, draining host-NVENC session, or finishing VM slot / BAR1
+    // teardown and acquire the lease under the SAME write lock so CranVR can never re-attach to
+    // a stopping service whose BAR1 is `TeardownSuspended`.
+    let (need_spawn, instance_id) = loop {
         let decision = {
             let mut guard = lock_state();
             if DIRECT_GPU_OWNER.lock().is_some() {
@@ -1377,54 +1459,65 @@ pub async fn acquire_host_vr_service() -> Result<HostVrServiceLease, String> {
             match &mut *guard {
                 ServiceState::Active(svc)
                     if (svc.stopping && svc.service_vm_alive)
-                        || (svc.host_nvenc.is_draining()
+                        || (svc.service_vm_alive
+                            && svc.host_nvenc.is_draining()
                             && svc.host_nvenc.has_any_live_state()) =>
                 {
                     None
                 }
-                ServiceState::Idle => {
-                    let mut svc = ActiveService::new();
-                    svc.host_vr_refs = 1;
-                    *guard = ServiceState::Active(Box::new(svc));
-                    Some(true)
-                }
-                ServiceState::Active(svc) => {
-                    if !svc.service_vm_alive {
-                        let mut fresh = ActiveService::new();
-                        fresh.host_vr_refs = 1;
-                        *guard = ServiceState::Active(Box::new(fresh));
-                        Some(true)
+                ServiceState::Active(svc) if svc.service_vm_alive => {
+                    if crate::fb::is_bar1_teardown_suspended() {
+                        None
                     } else {
                         if svc.host_nvenc.is_draining() {
                             svc.host_nvenc.resume_after_idle_teardown()?;
                         }
                         svc.refcount += 1;
                         svc.host_vr_refs += 1;
-                        Some(false)
+                        Some((false, svc.instance_id))
+                    }
+                }
+                _ => {
+                    if crate::tools::is_gpu_service_slot_busy() {
+                        None
+                    } else if crate::fb::is_bar1_teardown_suspended() {
+                        return Err(String::from(
+                            "display BAR1 remains suspended after prior GPU teardown",
+                        ));
+                    } else {
+                        let mut fresh = ActiveService::new();
+                        let id = fresh.instance_id;
+                        fresh.host_vr_refs = 1;
+                        *guard = ServiceState::Active(Box::new(fresh));
+                        Some((true, id))
                     }
                 }
             }
         };
-        if let Some(spawn) = decision {
-            break spawn;
+        if let Some(res) = decision {
+            break res;
         }
         cranos_runtime::checkpoint().await;
     };
 
     struct HostAcquireRollback {
         active: bool,
+        instance_id: u64,
     }
     impl Drop for HostAcquireRollback {
         fn drop(&mut self) {
             if self.active {
-                release_host_vr_ref();
+                release_host_vr_ref_for(self.instance_id);
             }
         }
     }
-    let mut rollback = HostAcquireRollback { active: true };
+    let mut rollback = HostAcquireRollback {
+        active: true,
+        instance_id,
+    };
 
-    if need_spawn && let Err(err) = crate::tools::start_gpu_service_vm() {
-        notify_service_vm_exited(Some(err.clone()));
+    if need_spawn && let Err(err) = crate::tools::start_gpu_service_vm(instance_id) {
+        notify_service_vm_exited_for(instance_id, Some(err.clone()));
         return Err(err);
     }
 
@@ -1433,6 +1526,11 @@ pub async fn acquire_host_vr_service() -> Result<HostVrServiceLease, String> {
             let guard = lock_state_ro();
             match &*guard {
                 ServiceState::Active(svc) => {
+                    if svc.instance_id != instance_id {
+                        return Err(String::from(
+                            "GPU-service micro-VM instance replaced during startup",
+                        ));
+                    }
                     if let Some(err) = &svc.failed {
                         return Err(err.clone());
                     }
@@ -1468,7 +1566,10 @@ pub async fn acquire_host_vr_service() -> Result<HostVrServiceLease, String> {
     }
 
     rollback.active = false;
-    Ok(HostVrServiceLease { active: true })
+    Ok(HostVrServiceLease {
+        active: true,
+        instance_id,
+    })
 }
 
 /// Initializes one of the 4 independent host-only NVENC channels (`0..4`).
@@ -1796,18 +1897,24 @@ pub fn update_service_bar1(gpu_bar1: Option<(Range<u64>, u64)>) {
     }
 }
 
-/// Called when the GPU-service micro-VM exits (clean shutdown or fault).
-pub fn notify_service_vm_exited(error: Option<String>) {
+/// Called when the GPU-service micro-VM `instance_id` exits (clean shutdown or fault).
+/// Ignores stale exit notifications from an earlier instance and suspends BAR1 atomically
+/// inside `GPU_SERVICE -> BAR1_CONSOLE` lock order.
+pub fn notify_service_vm_exited_for(instance_id: u64, error: Option<String>) {
     let mut detached_vr_game = false;
-    let mut suspend_gen = None;
     {
         let mut guard = lock_state();
         let should_reset = match &mut *guard {
-            ServiceState::Active(svc) => {
-                if svc.service_vm_alive {
-                    suspend_gen = crate::fb::active_service_bar1_generation();
+            ServiceState::Active(svc) if svc.instance_id == instance_id => {
+                if svc.service_vm_alive
+                    && let Some(generation) = svc
+                        .bar1_generation
+                        .or_else(crate::fb::active_service_bar1_generation)
+                {
+                    crate::fb::suspend_bar1_for_teardown_generation(generation);
                 }
                 svc.service_vm_alive = false;
+                svc.stopping = true;
                 svc.raw_bar1 = None;
                 if let Some(err) = error {
                     svc.failed = Some(err);
@@ -1844,7 +1951,7 @@ pub fn notify_service_vm_exited(error: Option<String>) {
                 svc.invalidated_scratch.clear();
                 svc.refcount == 0
             }
-            ServiceState::Idle => false,
+            _ => false,
         };
         if should_reset {
             reset_drm_scanout_state();
@@ -1854,9 +1961,6 @@ pub fn notify_service_vm_exited(error: Option<String>) {
     crate::nvgpu_card::clear_shared_card_unsupported();
     if detached_vr_game {
         vr_runtime::on_game_detached();
-    }
-    if let Some(generation) = suspend_gen {
-        crate::fb::suspend_bar1_for_teardown_generation(generation);
     }
 }
 
@@ -3781,6 +3885,41 @@ pub fn status_json() -> String {
     out
 }
 
+/// Runs the in-kernel `GpuServiceBar1Coordinator` teardown/re-attach race selftest and verifies
+/// live host framebuffer BAR1 scanout parity for `POST /gpu/service/bar1_race_selftest`.
+pub fn bar1_race_selftest_json() -> String {
+    use core::fmt::Write as _;
+
+    let report = cranos_runtime::bar1_console::run_bar1_teardown_race_selftest();
+    let bar1 = crate::fb::bar1_console_diag();
+    let teardown_suspended = crate::fb::is_bar1_teardown_suspended();
+    let slot_busy = crate::tools::is_gpu_service_slot_busy();
+    let pixels_match = bar1.writes_allowed
+        && bar1.top_shadow.is_some()
+        && bar1.top_pixel == bar1.top_shadow
+        && bar1.mid_shadow.is_some()
+        && bar1.mid_pixel == bar1.mid_shadow;
+    let ok = report.ok && !teardown_suspended && !slot_busy && bar1.writes_allowed && pixels_match;
+    let mut out = String::with_capacity(384);
+    let _ = write!(
+        out,
+        "{{\"ok\":{},\"selftest_ok\":{},\"directed_cases_passed\":{},\"interleaving_steps\":{},\"spawn_cycles\":{},\"stale_releases_ignored\":{},\"wait_yields_enforced\":{},\"stranded_teardown_count\":{},\"bar1_writes_allowed\":{},\"bar1_teardown_suspended\":{},\"slot_busy\":{},\"pixels_match\":{}}}",
+        ok,
+        report.ok,
+        report.directed_cases_passed,
+        report.interleaving_steps,
+        report.spawn_cycles,
+        report.stale_releases_ignored,
+        report.wait_yields_enforced,
+        report.stranded_teardown_count,
+        bar1.writes_allowed,
+        teardown_suspended,
+        slot_busy,
+        pixels_match,
+    );
+    out
+}
+
 fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
     let mut detached_vr_game = false;
     let actions = match &mut *lock_state() {
@@ -3819,37 +3958,54 @@ fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {
     actions
 }
 
-fn release_host_vr_ref() {
+fn release_host_vr_ref_for(instance_id: u64) {
     let mut wake_tx = false;
+    let mut started_stopping = false;
     {
         let mut guard = lock_state();
-        if let ServiceState::Active(svc) = &mut *guard {
-            svc.host_vr_refs = svc.host_vr_refs.saturating_sub(1);
-            if svc.host_vr_refs == 0 && svc.service_vm_alive && svc.host_nvenc.has_any_live_state()
-            {
-                let before = svc.host_nvenc.service_tx_count();
-                svc.host_nvenc.begin_teardown_all();
-                if svc.host_nvenc.service_tx_count() > before {
-                    svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
-                    wake_tx = true;
+        let should_reset = match &mut *guard {
+            ServiceState::Active(svc) if svc.instance_id == instance_id => {
+                svc.host_vr_refs = svc.host_vr_refs.saturating_sub(1);
+                if svc.host_vr_refs == 0
+                    && svc.service_vm_alive
+                    && svc.host_nvenc.has_any_live_state()
+                {
+                    let before = svc.host_nvenc.service_tx_count();
+                    svc.host_nvenc.begin_teardown_all();
+                    if svc.host_nvenc.service_tx_count() > before {
+                        svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
+                        wake_tx = true;
+                    }
                 }
+                let (started, reset) = release_ref_locked(svc);
+                started_stopping = started;
+                reset
             }
+            _ => false,
+        };
+        if should_reset {
+            reset_drm_scanout_state();
+            *guard = ServiceState::Idle;
         }
     }
-    if wake_tx {
+    if wake_tx || started_stopping {
         notify_service_tx_ready();
     }
-    release_client_ref();
 }
 
-fn begin_service_stop(svc: &mut ActiveService) -> (bool, Option<u64>) {
+fn begin_service_stop(svc: &mut ActiveService) -> bool {
     if svc.stopping {
-        return (false, None);
+        return false;
     }
     let now_ns = crate::cpu::now_nanos();
     svc.host_teardown_start_ns = Some(now_ns);
-    let suspend_gen = if svc.service_vm_alive {
-        let generation = crate::fb::active_service_bar1_generation();
+    if svc.service_vm_alive {
+        if let Some(generation) = svc
+            .bar1_generation
+            .or_else(crate::fb::active_service_bar1_generation)
+        {
+            crate::fb::suspend_bar1_for_teardown_generation(generation);
+        }
         if svc.host_nvenc.has_any_live_state() || !svc.card_link.is_closed() {
             if svc.host_nvenc.has_any_live_state() {
                 svc.host_nvenc.begin_teardown_all();
@@ -3863,12 +4019,29 @@ fn begin_service_stop(svc: &mut ActiveService) -> (bool, Option<u64>) {
             bridge.begin_renderer_drain(now_ns);
             svc.service_tx_epoch = svc.service_tx_epoch.wrapping_add(1);
         }
-        generation
-    } else {
-        None
-    };
+    }
     svc.stopping = true;
-    (true, suspend_gen)
+    true
+}
+
+pub(super) fn release_ref_locked(svc: &mut ActiveService) -> (bool, bool) {
+    svc.refcount = svc.refcount.saturating_sub(1);
+    let mut started_stopping = false;
+    if svc.refcount == 0 {
+        // Keep a healthy GPU-service VM resident whenever it owns the host's physical
+        // display GPU — including during `ProbingSuspended` before `OP_HELLO` or BSP
+        // BAR1 verification completes! Stopping and running PCIe FLR on Turing resets
+        // PDISP (eDP/HDMI scanout) and leaves the physical panel permanently dark even
+        // after GFW devinit restores CPU BAR1 writes. Keeping it resident lets startup
+        // finish cleanly, restores live BAR1 scanout, and eliminates cold GPU start.
+        let keep_resident = svc.service_vm_alive
+            && svc.failed.is_none()
+            && crate::fb::service_owns_physical_display();
+        if !keep_resident {
+            started_stopping = begin_service_stop(svc);
+        }
+    }
+    (started_stopping, svc.refcount == 0 && !svc.service_vm_alive)
 }
 
 /// Explicitly stops an idle resident GPU-service micro-VM when zero clients remain attached.
@@ -3877,9 +4050,9 @@ fn begin_service_stop(svc: &mut ActiveService) -> (bool, Option<u64>) {
 /// With `force` the closed programs lose the card that they keep, so they start new.
 pub fn stop_idle_service(force: bool) -> Result<bool, String> {
     crate::kept_cards::end_prepared();
-    let (started_stopping, suspend_gen) = {
+    let started_stopping = {
         let mut guard = lock_state();
-        let (started, gen_opt, should_reset) = match &mut *guard {
+        let (started, should_reset) = match &mut *guard {
             ServiceState::Idle => return Ok(false),
             ServiceState::Active(svc) => {
                 let kept = svc.bridge.as_ref().map_or(0, VenusBridge::parked_count);
@@ -3902,52 +4075,33 @@ pub fn stop_idle_service(force: bool) -> Result<bool, String> {
                         "refusing to stop display-owning GPU-service (PCIe FLR blanks physical panel); pass force=true to override",
                     ));
                 }
-                let (started, gen_opt) = begin_service_stop(svc);
-                (started, gen_opt, !svc.service_vm_alive)
+                let started = begin_service_stop(svc);
+                (started, !svc.service_vm_alive)
             }
         };
         if should_reset {
             reset_drm_scanout_state();
             *guard = ServiceState::Idle;
         }
-        (started, gen_opt)
+        started
     };
     if started_stopping {
         notify_service_tx_ready();
-        if let Some(generation) = suspend_gen {
-            crate::fb::suspend_bar1_for_teardown_generation(generation);
-        }
     }
     Ok(started_stopping)
 }
 
-fn release_client_ref() {
+fn release_client_ref_for(instance_id: u64) {
     let mut started_stopping = false;
-    let mut suspend_gen = None;
     {
         let mut guard = lock_state();
         let should_reset = match &mut *guard {
-            ServiceState::Active(svc) => {
-                svc.refcount = svc.refcount.saturating_sub(1);
-                if svc.refcount == 0 {
-                    // Keep a healthy GPU-service VM resident whenever it owns the host's physical
-                    // display GPU — including during `ProbingSuspended` before `OP_HELLO` or BSP
-                    // BAR1 verification completes! Stopping and running PCIe FLR on Turing resets
-                    // PDISP (eDP/HDMI scanout) and leaves the physical panel permanently dark even
-                    // after GFW devinit restores CPU BAR1 writes. Keeping it resident lets startup
-                    // finish cleanly, restores live BAR1 scanout, and eliminates cold GPU start.
-                    let keep_resident = svc.service_vm_alive
-                        && svc.failed.is_none()
-                        && crate::fb::service_owns_physical_display();
-                    if !keep_resident {
-                        let (started, gen_opt) = begin_service_stop(svc);
-                        started_stopping = started;
-                        suspend_gen = gen_opt;
-                    }
-                }
-                svc.refcount == 0 && !svc.service_vm_alive
+            ServiceState::Active(svc) if svc.instance_id == instance_id => {
+                let (started, reset) = release_ref_locked(svc);
+                started_stopping = started;
+                reset
             }
-            ServiceState::Idle => false,
+            _ => false,
         };
         if should_reset {
             reset_drm_scanout_state();
@@ -3956,9 +4110,6 @@ fn release_client_ref() {
     }
     if started_stopping {
         notify_service_tx_ready();
-        if let Some(generation) = suspend_gen {
-            crate::fb::suspend_bar1_for_teardown_generation(generation);
-        }
     }
 }
 
@@ -4060,6 +4211,7 @@ pub fn card_open_start() -> Result<(), CardError> {
         };
         if !svc.service_vm_alive
             || svc.stopping
+            || crate::fb::is_bar1_teardown_suspended()
             || !svc
                 .bridge
                 .as_ref()
@@ -4209,19 +4361,25 @@ pub fn card_leave_poll(deadline_ns: u64) -> cranos_runtime::model_arena_reclaim:
     } else {
         return CardLeavePoll::Pending;
     };
-    let release_ref = {
+    let (released, started_stopping) = {
         let mut guard = lock_state();
-        if let ServiceState::Active(svc) = &mut *guard
-            && svc.card_ref_held
-        {
-            svc.card_ref_held = false;
-            true
-        } else {
-            false
+        match &mut *guard {
+            ServiceState::Active(svc) if svc.card_ref_held => {
+                svc.card_ref_held = false;
+                let (started, should_reset) = release_ref_locked(svc);
+                if should_reset {
+                    reset_drm_scanout_state();
+                    *guard = ServiceState::Idle;
+                }
+                (true, started)
+            }
+            _ => (false, false),
         }
     };
-    if release_ref {
-        release_client_ref();
+    if started_stopping {
+        notify_service_tx_ready();
+    }
+    if released {
         crate::prepare::look_again();
     }
     outcome

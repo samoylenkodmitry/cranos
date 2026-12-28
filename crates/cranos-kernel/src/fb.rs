@@ -17,7 +17,6 @@ use core::ops::Range;
 #[cfg(feature = "avx2")]
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
 
 use cranos_boot_info::{FramebufferInfo, PixelFormat};
 #[cfg(feature = "avx2")]
@@ -68,6 +67,7 @@ static BAR1_WRITES_ALLOWED: AtomicBool = AtomicBool::new(true);
 static BAR1_VRAM_SHIFT_BYTES: AtomicU64 = AtomicU64::new(0);
 static SERVICE_BAR1_GEN: AtomicU64 = AtomicU64::new(0);
 static SERVICE_OWNS_DISPLAY: AtomicBool = AtomicBool::new(false);
+static BAR1_TEARDOWN_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 static DESKTOP_CONTENT_SEQ: AtomicU64 = AtomicU64::new(1);
 static DESKTOP_CURSOR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -207,14 +207,18 @@ struct Bar1ConsoleRuntime {
     snapshot: Option<PanelSnapshot>,
 }
 
-static BAR1_CONSOLE: Mutex<Bar1ConsoleRuntime> = Mutex::new(Bar1ConsoleRuntime {
-    lifecycle: Bar1ConsoleLifecycle::new(),
-    next_generation: 0,
-    active_generation: 0,
-    advertised_lfb_base: None,
-    reserved_bytes: 0,
-    snapshot: None,
-});
+// Leaf spinlock (never acquires another lock, never logs or performs I/O while held) so
+// `gpu_bridge` can transition service `stopping` and `Bar1AccessState::TeardownSuspended`
+// atomically under `GPU_SERVICE -> BAR1_CONSOLE` lock order without any out-of-order window.
+static BAR1_CONSOLE: crate::sync::SpinMutex<Bar1ConsoleRuntime> =
+    crate::sync::SpinMutex::new(Bar1ConsoleRuntime {
+        lifecycle: Bar1ConsoleLifecycle::new(),
+        next_generation: 0,
+        active_generation: 0,
+        advertised_lfb_base: None,
+        reserved_bytes: 0,
+        snapshot: None,
+    });
 
 #[inline]
 pub(crate) fn bar1_writes_allowed() -> bool {
@@ -245,6 +249,7 @@ fn sync_bar1_atomics(lifecycle: &Bar1ConsoleLifecycle) {
         Ordering::Release,
     );
     SERVICE_OWNS_DISPLAY.store(lifecycle.service_owns_physical_display(), Ordering::Release);
+    BAR1_TEARDOWN_SUSPENDED.store(lifecycle.is_teardown_suspended(), Ordering::Release);
 }
 
 pub(crate) struct Bar1ConsoleDiag {
@@ -314,7 +319,7 @@ pub(crate) fn bar1_console_diag() -> Bar1ConsoleDiag {
 
 pub(crate) fn begin_service_bar1_probe() -> Option<u64> {
     let was_host_owned = {
-        let st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = BAR1_CONSOLE.lock();
         matches!(st.lifecycle.state(), Bar1AccessState::HostOwned)
     };
     if !was_host_owned {
@@ -330,7 +335,7 @@ pub(crate) fn begin_service_bar1_probe() -> Option<u64> {
     }
 
     let generation = {
-        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = BAR1_CONSOLE.lock();
         let next_gen = st.next_generation.wrapping_add(1).max(1);
         if !st.lifecycle.begin_probe(next_gen) {
             return None;
@@ -388,7 +393,7 @@ pub(crate) fn begin_service_bar1_probe() -> Option<u64> {
         }
     }
 
-    let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = BAR1_CONSOLE.lock();
     if st.active_generation == generation {
         st.reserved_bytes = reserved_bytes;
         st.snapshot = snapshot;
@@ -398,7 +403,7 @@ pub(crate) fn begin_service_bar1_probe() -> Option<u64> {
 
 pub(crate) fn cancel_disjoint_bar1_probe(generation: u64) {
     let cancelled = {
-        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = BAR1_CONSOLE.lock();
         let ok = st.lifecycle.cancel_disjoint_probe(generation);
         if ok {
             st.advertised_lfb_base = None;
@@ -417,7 +422,7 @@ pub(crate) fn record_advertised_screen_info(
     guest_bar1_base: u64,
     reserved_bytes: u64,
 ) {
-    let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = BAR1_CONSOLE.lock();
     if st.active_generation == generation {
         st.advertised_lfb_base = Some(guest_bar1_base);
         st.reserved_bytes = reserved_bytes;
@@ -429,7 +434,7 @@ pub(crate) fn try_verify_service_bar1_console(raw_bar1: Option<(Range<u64>, u64)
         return;
     };
     let (generation, advertised_lfb_base, reserved_bytes, snapshot) = {
-        let st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = BAR1_CONSOLE.lock();
         let Bar1AccessState::ProbingSuspended { generation } = st.lifecycle.state() else {
             return;
         };
@@ -486,7 +491,7 @@ pub(crate) fn try_verify_service_bar1_console(raw_bar1: Option<(Range<u64>, u64)
 
     let check = snap.evaluate(&exact_readback, &shifted_minus_64k);
     let verified_mapping = {
-        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = BAR1_CONSOLE.lock();
         let mapping = st.lifecycle.verify_service(
             generation,
             advertised_lfb_base,
@@ -634,7 +639,7 @@ unsafe fn copy_packed_rows_to_bar1(
 
 pub(crate) fn on_service_bar1_changed(raw_bar1: Option<(Range<u64>, u64)>) {
     let revoked = {
-        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = BAR1_CONSOLE.lock();
         let r = st.lifecycle.on_service_bar1_change(raw_bar1);
         if r {
             sync_bar1_atomics(&st.lifecycle);
@@ -663,9 +668,14 @@ pub(crate) fn service_owns_physical_display() -> bool {
     SERVICE_OWNS_DISPLAY.load(Ordering::Acquire)
 }
 
+#[inline]
+pub(crate) fn is_bar1_teardown_suspended() -> bool {
+    BAR1_TEARDOWN_SUSPENDED.load(Ordering::Acquire)
+}
+
 pub(crate) fn suspend_bar1_for_teardown() {
     let suspended = {
-        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = BAR1_CONSOLE.lock();
         let changed = st.lifecycle.begin_teardown();
         if changed {
             sync_bar1_atomics(&st.lifecycle);
@@ -682,7 +692,7 @@ pub(crate) fn suspend_bar1_for_teardown() {
 
 pub(crate) fn suspend_bar1_for_teardown_generation(generation: u64) {
     let suspended = {
-        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = BAR1_CONSOLE.lock();
         let changed = st.lifecycle.begin_teardown_for(generation);
         if changed {
             sync_bar1_atomics(&st.lifecycle);
@@ -705,7 +715,7 @@ pub(crate) fn restore_host_bar1_and_redraw(
     restored_from: Option<u32>,
 ) {
     let restored = {
-        let mut st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = BAR1_CONSOLE.lock();
         let ok = st
             .lifecycle
             .restore_host(flr_ok, quarantined, bar1_aperture_ok);

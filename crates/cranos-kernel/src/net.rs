@@ -4824,6 +4824,9 @@ impl NetStack {
         } else if method == "GET" && path_base == "/gpu/service/status" {
             let status = crate::gpu_bridge::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);
+        } else if method == "POST" && path_base == "/gpu/service/bar1_race_selftest" {
+            let body = crate::gpu_bridge::bar1_race_selftest_json();
+            self.send_api_json_line(conn_idx, "200 OK", &body);
         } else if method == "POST" && path_base == "/gpu/service/stop" {
             let force = query_param_cow(path, "force")
                 .is_some_and(|v| matches!(v.as_ref(), "1" | "true" | "yes"))

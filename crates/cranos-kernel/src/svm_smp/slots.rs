@@ -1,8 +1,11 @@
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::ops::Index;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_runtime::close_wait::{Order, SaveOrder};
+use cranos_runtime::guest_memory::{MAX_DYNAMIC_SLOTS, MAX_SLOT_CHUNKS, SLOT_CHUNK_SIZE};
 use cranos_runtime::kernel_svm_smp_uefi_hotpath::{PageWaitsSnap, SmpExitStatsSnap};
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 
@@ -31,9 +34,91 @@ pub(super) struct VcpuDmaPages {
     pub(super) host_vmcb_pa: u64,
 }
 
-/// Maximum concurrent multi-vCPU Linux application VMs running simultaneously across the
-/// shared preemptive AP vCPU pool (matching `APP_SLOTS`).
-pub const MAX_SMP_APP_SLOTS: usize = cranos_runtime::vcpu_sched::MAX_APP_SLOTS;
+/// Maximum concurrent multi-vCPU Linux application VMs supported across dynamically allocated
+/// lock-free 32-slot slab chunks (`16 * 32 = 512`, zero extra RAM allocated past Chunk 0 for
+/// `1..=32` concurrent programs).
+pub const MAX_SMP_APP_SLOTS: usize = MAX_DYNAMIC_SLOTS;
+
+// Lock-free, non-relocating chunked slot slab backed by lazily initialized `OnceLock<Box<[T]>>`
+// chunks. Hot-path lookups perform a single acquire load with zero allocation; chunks beyond
+// Chunk 0 remain unallocated until higher slot indices are actually claimed.
+pub(crate) struct ChunkedSlab<T, const CHUNK: usize, const MAX_CHUNKS: usize> {
+    chunks: [std::sync::OnceLock<Box<[T]>>; MAX_CHUNKS],
+    allocated_chunks: AtomicUsize,
+}
+
+impl<T, const CHUNK: usize, const MAX_CHUNKS: usize> ChunkedSlab<T, CHUNK, MAX_CHUNKS> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            chunks: [const { std::sync::OnceLock::new() }; MAX_CHUNKS],
+            allocated_chunks: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> Option<&T> {
+        let chunk = idx / CHUNK;
+        let offset = idx % CHUNK;
+        self.chunks.get(chunk)?.get()?.get(offset)
+    }
+
+    #[inline]
+    pub(crate) fn get_or_init(&self, idx: usize, mut make: impl FnMut() -> T) -> Option<&T> {
+        let chunk = idx / CHUNK;
+        let offset = idx % CHUNK;
+        let cell = self.chunks.get(chunk)?;
+        if let Some(slice) = cell.get() {
+            return slice.get(offset);
+        }
+        let slice = cell.get_or_init(|| {
+            let mut entries = Vec::with_capacity(CHUNK);
+            for _ in 0..CHUNK {
+                entries.push(make());
+            }
+            entries.into_boxed_slice()
+        });
+        self.allocated_chunks.fetch_max(chunk + 1, Ordering::AcqRel);
+        slice.get(offset)
+    }
+
+    #[inline]
+    pub(crate) fn for_each_allocated(&self, mut f: impl FnMut(usize, &T)) {
+        let count = self
+            .allocated_chunks
+            .load(Ordering::Acquire)
+            .min(MAX_CHUNKS);
+        for (chunk_idx, cell) in self.chunks.iter().enumerate().take(count) {
+            if let Some(slice) = cell.get() {
+                let base = chunk_idx * CHUNK;
+                for (off, item) in slice.iter().enumerate() {
+                    f(base + off, item);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn find_allocated(
+        &self,
+        mut pred: impl FnMut(usize, &T) -> bool,
+    ) -> Option<(usize, &T)> {
+        let count = self
+            .allocated_chunks
+            .load(Ordering::Acquire)
+            .min(MAX_CHUNKS);
+        for (chunk_idx, cell) in self.chunks.iter().enumerate().take(count) {
+            if let Some(slice) = cell.get() {
+                let base = chunk_idx * CHUNK;
+                for (off, item) in slice.iter().enumerate() {
+                    if pred(base + off, item) {
+                        return Some((base + off, item));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SmpSlot {
@@ -41,34 +126,105 @@ pub(crate) enum SmpSlot {
     GpuService,
 }
 
-pub(super) static SMP_APP_PAGES: [SpinMutex<Option<[VcpuDmaPages; MAX_VM_VCPUS]>>;
-    MAX_SMP_APP_SLOTS] = [const { SpinMutex::new(None) }; MAX_SMP_APP_SLOTS];
+pub(super) struct SmpAppSlot {
+    pub(super) pages: SpinMutex<Option<[VcpuDmaPages; MAX_VM_VCPUS]>>,
+    pub(super) active: AtomicBool,
+    pub(super) instance: AtomicU64,
+    pub(super) surface: AtomicU64,
+    pub(super) save_order: SaveOrder,
+    pub(super) waits_memory: AtomicBool,
+    pub(super) external_still: AtomicBool,
+    pub(super) proxy_pending: AtomicBool,
+    pub(super) vfs_pending: AtomicBool,
+    pub(super) blk_channel: ApBlkChannel,
+    pub(super) vol_channel: ApBlkChannel,
+}
+
+impl SmpAppSlot {
+    fn new() -> Self {
+        Self {
+            pages: SpinMutex::new(None),
+            active: AtomicBool::new(false),
+            instance: AtomicU64::new(0),
+            surface: AtomicU64::new(0),
+            save_order: SaveOrder::new(),
+            waits_memory: AtomicBool::new(false),
+            external_still: AtomicBool::new(false),
+            proxy_pending: AtomicBool::new(false),
+            vfs_pending: AtomicBool::new(false),
+            blk_channel: ApBlkChannel::new(),
+            vol_channel: ApBlkChannel::new(),
+        }
+    }
+}
+
+static SMP_APP_SLOTS: ChunkedSlab<SmpAppSlot, SLOT_CHUNK_SIZE, MAX_SLOT_CHUNKS> =
+    ChunkedSlab::new();
 pub(super) static SMP_SVC_PAGES: SpinMutex<Option<[VcpuDmaPages; GPU_SERVICE_MAX_VCPUS]>> =
     SpinMutex::new(None);
-pub(super) static SMP_APP_ACTIVE: [AtomicBool; MAX_SMP_APP_SLOTS] =
-    [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
 pub(super) static SMP_SVC_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(super) static SMP_SVC_DONE: AtomicBool = AtomicBool::new(true);
 pub(super) static SMP_SVC_STATS_READY: AtomicBool = AtomicBool::new(false);
-pub(super) static SMP_APP_INSTANCES: [AtomicU64; MAX_SMP_APP_SLOTS] =
-    [const { AtomicU64::new(0) }; MAX_SMP_APP_SLOTS];
-pub(super) static SMP_APP_SURFACES: [AtomicU64; MAX_SMP_APP_SLOTS] =
-    [const { AtomicU64::new(0) }; MAX_SMP_APP_SLOTS];
-pub(super) static SMP_APP_SAVE_ORDER: [SaveOrder; MAX_SMP_APP_SLOTS] =
-    [const { SaveOrder::new() }; MAX_SMP_APP_SLOTS];
-pub(super) static SMP_APP_WAITS_MEMORY: [AtomicBool; MAX_SMP_APP_SLOTS] =
-    [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
-pub(super) static SMP_APP_EXTERNAL_STILL: [AtomicBool; MAX_SMP_APP_SLOTS] =
-    [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
-pub static SMP_APP_BLK_CHANNELS: [ApBlkChannel; MAX_SMP_APP_SLOTS] =
-    [const { ApBlkChannel::new() }; MAX_SMP_APP_SLOTS];
+
+#[inline]
+pub(super) fn try_app_slot_entry(slot: usize) -> Option<&'static SmpAppSlot> {
+    SMP_APP_SLOTS.get(slot)
+}
+
+#[inline]
+pub(super) fn app_slot_entry(slot: usize) -> &'static SmpAppSlot {
+    SMP_APP_SLOTS
+        .get_or_init(slot, SmpAppSlot::new)
+        .expect("SMP app slot index within MAX_SMP_APP_SLOTS")
+}
+
+/// Lock-free indexable view of per-app block-image proxy channels backed by chunked slabs.
+pub struct SmpAppBlkChannels;
+
+impl Index<usize> for SmpAppBlkChannels {
+    type Output = ApBlkChannel;
+
+    #[inline]
+    fn index(&self, slot: usize) -> &Self::Output {
+        &app_slot_entry(slot).blk_channel
+    }
+}
+
+/// Lock-free indexable view of per-app writable volume proxy channels backed by chunked slabs.
+pub struct SmpAppVolChannels;
+
+impl Index<usize> for SmpAppVolChannels {
+    type Output = ApBlkChannel;
+
+    #[inline]
+    fn index(&self, slot: usize) -> &Self::Output {
+        &app_slot_entry(slot).vol_channel
+    }
+}
+
+pub(super) struct SmpVfsPendingFlags;
+
+impl Index<usize> for SmpVfsPendingFlags {
+    type Output = AtomicBool;
+
+    #[inline]
+    fn index(&self, slot: usize) -> &Self::Output {
+        &app_slot_entry(slot).vfs_pending
+    }
+}
+
+/// Per-app block-image proxy channels (dynamically grown in 32-slot chunks).
+pub static SMP_APP_BLK_CHANNELS: SmpAppBlkChannels = SmpAppBlkChannels;
+/// Per-app writable volume proxy channels (dynamically grown in 32-slot chunks).
+pub static SMP_APP_VOL_CHANNELS: SmpAppVolChannels = SmpAppVolChannels;
+pub(super) static SMP_VFS_PENDING: SmpVfsPendingFlags = SmpVfsPendingFlags;
 
 /// Gives an order to the supervisor of the pooled SMP app that owns `surface_id`.
 pub fn give_order(surface_id: u64, order: Order) -> bool {
-    let Some(slot) = app_slot(surface_id) else {
+    let Some((slot, entry)) = app_slot_with_entry(surface_id) else {
         return false;
     };
-    SMP_APP_SAVE_ORDER[slot].give(order);
+    entry.save_order.give(order);
     let _ = pool::wake_vm_vcpu(slot, 0);
     true
 }
@@ -76,10 +232,10 @@ pub fn give_order(surface_id: u64, order: Order) -> bool {
 /// Lets all processors of a guest stand still, or lets them go on. Returns false before its first
 /// instruction.
 pub fn set_still(surface_id: u64, still: bool) -> bool {
-    app_slot(surface_id)
-        .inspect(|&slot| {
-            SMP_APP_EXTERNAL_STILL[slot].store(still, Ordering::Release);
-            let effective = still || SMP_APP_WAITS_MEMORY[slot].load(Ordering::Acquire);
+    app_slot_with_entry(surface_id)
+        .inspect(|&(slot, entry)| {
+            entry.external_still.store(still, Ordering::Release);
+            let effective = still || entry.waits_memory.load(Ordering::Acquire);
             pool::set_still(slot, effective);
         })
         .is_some()
@@ -87,7 +243,8 @@ pub fn set_still(surface_id: u64, still: bool) -> bool {
 
 /// True when the Linux guest owning `surface_id` is paused waiting for free memory.
 pub fn waits_for_memory(surface_id: u64) -> bool {
-    app_slot(surface_id).is_some_and(|slot| SMP_APP_WAITS_MEMORY[slot].load(Ordering::Acquire))
+    app_slot_with_entry(surface_id)
+        .is_some_and(|(_, entry)| entry.waits_memory.load(Ordering::Acquire))
 }
 
 /// A processor of this guest runs now.
@@ -102,23 +259,32 @@ pub fn set_background(surface_id: u64, background: bool) {
     }
 }
 
-fn app_slot(surface_id: u64) -> Option<usize> {
-    (0..MAX_SMP_APP_SLOTS).find(|&i| {
-        SMP_APP_ACTIVE[i].load(Ordering::Acquire)
-            && SMP_APP_SURFACES[i].load(Ordering::Acquire) == surface_id
+fn app_slot_with_entry(surface_id: u64) -> Option<(usize, &'static SmpAppSlot)> {
+    SMP_APP_SLOTS.find_allocated(|_, entry| {
+        entry.active.load(Ordering::Acquire) && entry.surface.load(Ordering::Acquire) == surface_id
     })
 }
 
+fn app_slot(surface_id: u64) -> Option<usize> {
+    app_slot_with_entry(surface_id).map(|(slot, _)| slot)
+}
+
 pub fn save_order(surface_id: u64) -> Option<&'static SaveOrder> {
-    app_slot(surface_id).map(|slot| &SMP_APP_SAVE_ORDER[slot])
+    app_slot_with_entry(surface_id).map(|(_, entry)| &entry.save_order)
 }
 
 /// Returns the surface of the first active pooled SMP app slot (used by `POST /vm/snapshot/app`).
 pub fn active_app_surface() -> Option<u64> {
-    (0..MAX_SMP_APP_SLOTS)
-        .filter(|&i| SMP_APP_ACTIVE[i].load(Ordering::Acquire))
-        .map(|i| SMP_APP_SURFACES[i].load(Ordering::Acquire))
-        .find(|sid| *sid != 0)
+    let mut found = None;
+    SMP_APP_SLOTS.for_each_allocated(|_, entry| {
+        if found.is_none() && entry.active.load(Ordering::Acquire) {
+            let sid = entry.surface.load(Ordering::Acquire);
+            if sid != 0 {
+                found = Some(sid);
+            }
+        }
+    });
+    found
 }
 
 #[derive(Clone, Copy)]
@@ -270,61 +436,68 @@ pub(crate) fn is_smp_service_active() -> bool {
 pub(crate) fn is_smp_service_done() -> bool {
     SMP_SVC_DONE.load(Ordering::Acquire)
 }
-pub static SMP_APP_VOL_CHANNELS: [ApBlkChannel; MAX_SMP_APP_SLOTS] =
-    [const { ApBlkChannel::new() }; MAX_SMP_APP_SLOTS];
-pub(super) static SMP_PROXY_PENDING: [AtomicBool; MAX_SMP_APP_SLOTS] =
-    [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
-pub(super) static SMP_VFS_PENDING: [AtomicBool; MAX_SMP_APP_SLOTS] =
-    [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
+#[inline]
+fn slot_has_disk_request(entry: &SmpAppSlot) -> bool {
+    entry.blk_channel.has_pending()
+        || entry.vol_channel.has_pending()
+        || entry.vfs_pending.load(Ordering::Acquire)
+}
 
 pub(super) fn has_disk_request(slot: usize) -> bool {
-    SMP_APP_BLK_CHANNELS[slot].has_pending()
-        || SMP_APP_VOL_CHANNELS[slot].has_pending()
-        || SMP_VFS_PENDING[slot].load(Ordering::Acquire)
+    try_app_slot_entry(slot).is_some_and(slot_has_disk_request)
 }
 
 /// A guest that waits for a slow disk can be silent for a long time. It is not dead. Each request ends
 /// after a limit, also without an answer of the disk.
 pub fn waits_for_disk(surface_id: u64) -> bool {
-    app_slot(surface_id).is_some_and(has_disk_request)
+    app_slot_with_entry(surface_id).is_some_and(|(_, entry)| slot_has_disk_request(entry))
 }
 
 #[inline]
 pub(super) fn any_other_smp_app_pending(self_slot: usize) -> bool {
-    for i in 0..MAX_SMP_APP_SLOTS {
-        if i == self_slot || !SMP_APP_ACTIVE[i].load(Ordering::Relaxed) {
-            continue;
-        }
-        if has_disk_request(i) || SMP_PROXY_PENDING[i].load(Ordering::Acquire) {
-            return true;
-        }
-    }
-    false
+    SMP_APP_SLOTS
+        .find_allocated(|i, entry| {
+            i != self_slot
+                && entry.active.load(Ordering::Relaxed)
+                && (slot_has_disk_request(entry) || entry.proxy_pending.load(Ordering::Acquire))
+        })
+        .is_some()
 }
 
-/// Returns all active SMP AP app instance IDs that need an immediate BSP tick.
-pub fn smp_app_pending_instances() -> ([u64; MAX_SMP_APP_SLOTS], usize) {
-    let mut out = [0u64; MAX_SMP_APP_SLOTS];
-    let mut count = 0usize;
-    for i in 0..MAX_SMP_APP_SLOTS {
-        if !SMP_APP_ACTIVE[i].load(Ordering::Acquire) {
-            continue;
+/// Returns `true` if any active SMP AP app slot currently needs an immediate BSP tick.
+#[inline]
+pub fn any_smp_app_pending() -> bool {
+    SMP_APP_SLOTS
+        .find_allocated(|_, entry| {
+            entry.active.load(Ordering::Acquire)
+                && (slot_has_disk_request(entry) || entry.proxy_pending.load(Ordering::Acquire))
+                && entry.instance.load(Ordering::Acquire) != 0
+        })
+        .is_some()
+}
+
+/// Invokes `f` with each active SMP AP app instance ID that needs an immediate BSP tick, without
+/// stack array limits or heap allocation.
+pub fn for_each_pending_smp_app_instance(mut f: impl FnMut(u64)) {
+    SMP_APP_SLOTS.for_each_allocated(|_, entry| {
+        if !entry.active.load(Ordering::Acquire) {
+            return;
         }
-        if has_disk_request(i) || SMP_PROXY_PENDING[i].load(Ordering::Acquire) {
-            let id = SMP_APP_INSTANCES[i].load(Ordering::Acquire);
+        if slot_has_disk_request(entry) || entry.proxy_pending.load(Ordering::Acquire) {
+            let id = entry.instance.load(Ordering::Acquire);
             if id != 0 {
-                out[count] = id;
-                count += 1;
+                f(id);
             }
         }
-    }
-    (out, count)
+    });
 }
 
 pub(crate) fn try_acquire_smp_slot_for(slot: SmpSlot) -> bool {
     let flag = match slot {
-        SmpSlot::App(i) if i < MAX_SMP_APP_SLOTS => &SMP_APP_ACTIVE[i],
-        SmpSlot::App(_) => return false,
+        SmpSlot::App(i) => match SMP_APP_SLOTS.get_or_init(i, SmpAppSlot::new) {
+            Some(entry) => &entry.active,
+            None => return false,
+        },
         SmpSlot::GpuService => &SMP_SVC_ACTIVE,
     };
     flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -333,21 +506,22 @@ pub(crate) fn try_acquire_smp_slot_for(slot: SmpSlot) -> bool {
 
 pub(crate) fn release_smp_slot_for(slot: SmpSlot) {
     match slot {
-        SmpSlot::App(i) if i < MAX_SMP_APP_SLOTS => {
-            SMP_APP_INSTANCES[i].store(0, Ordering::Release);
-            let sid = SMP_APP_SURFACES[i].swap(0, Ordering::AcqRel);
-            if sid != 0 {
-                #[cfg(feature = "wgpu-custom")]
-                crate::wgpu_custom::revoke_surface_shaders(sid);
+        SmpSlot::App(i) => {
+            if let Some(entry) = try_app_slot_entry(i) {
+                entry.instance.store(0, Ordering::Release);
+                let sid = entry.surface.swap(0, Ordering::AcqRel);
+                if sid != 0 {
+                    #[cfg(feature = "wgpu-custom")]
+                    crate::wgpu_custom::revoke_surface_shaders(sid);
+                }
+                entry.save_order.clear();
+                entry.waits_memory.store(false, Ordering::Release);
+                entry.external_still.store(false, Ordering::Release);
+                entry.proxy_pending.store(false, Ordering::Release);
+                entry.vfs_pending.store(false, Ordering::Release);
+                entry.active.store(false, Ordering::Release);
             }
-            SMP_APP_SAVE_ORDER[i].clear();
-            SMP_APP_WAITS_MEMORY[i].store(false, Ordering::Release);
-            SMP_APP_EXTERNAL_STILL[i].store(false, Ordering::Release);
-            SMP_PROXY_PENDING[i].store(false, Ordering::Release);
-            SMP_VFS_PENDING[i].store(false, Ordering::Release);
-            SMP_APP_ACTIVE[i].store(false, Ordering::Release);
         }
-        SmpSlot::App(_) => {}
         SmpSlot::GpuService => {
             SMP_SVC_DONE.store(true, Ordering::Release);
             SMP_SVC_ACTIVE.store(false, Ordering::Release);
@@ -355,7 +529,8 @@ pub(crate) fn release_smp_slot_for(slot: SmpSlot) {
     }
 }
 
-/// Acquires any free multi-vCPU AP app slot (`0..MAX_SMP_APP_SLOTS`).
+/// Acquires the lowest free multi-vCPU AP app slot (`0..MAX_SMP_APP_SLOTS`), allocating a new
+/// 32-slot chunk only when all lower chunks are full.
 pub fn try_acquire_smp_app_slot() -> Option<usize> {
     (0..MAX_SMP_APP_SLOTS).find(|&i| try_acquire_smp_slot_for(SmpSlot::App(i)))
 }
@@ -472,8 +647,10 @@ fn alloc_vcpu_dma_array<const N: usize>(
 
 pub(super) fn ensure_vcpu_dma_pages(slot: SmpSlot) -> Result<[VcpuDmaPages; MAX_VM_VCPUS], String> {
     match slot {
-        SmpSlot::App(i) if i < MAX_SMP_APP_SLOTS => alloc_vcpu_dma_array(&SMP_APP_PAGES[i]),
-        SmpSlot::App(_) => Err(String::from("invalid SMP app slot index")),
+        SmpSlot::App(i) => match SMP_APP_SLOTS.get_or_init(i, SmpAppSlot::new) {
+            Some(entry) => alloc_vcpu_dma_array(&entry.pages),
+            None => Err(String::from("invalid SMP app slot index")),
+        },
         SmpSlot::GpuService => {
             let mut pages = [VcpuDmaPages {
                 vmcb_pa: 0,

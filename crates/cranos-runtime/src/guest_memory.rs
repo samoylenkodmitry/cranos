@@ -1,10 +1,29 @@
 //! The model grows upwards. Guests occupy disjoint huge pages from the top.
 //! Slots also identify private SVM control pages. All offsets are arena-relative.
+use alloc::vec::Vec;
 use core::ops::Range;
 
-/// Guests that can run at the same time: programs, the services of CranOS and one guest for each open
-/// USB stick.
+/// Guests that can run at the same time in legacy fixed-width tables (such as per-slot NAT port
+/// ranges): programs, the services of CranOS and one guest for each open USB stick.
 pub const SLOTS: usize = 34 + crate::sticks::OPEN;
+/// Growth chunk size for dynamically growable guest/app slot tables (keeps 1..=32 workloads on
+/// Chunk 0 with zero extra RAM overhead).
+pub const SLOT_CHUNK_SIZE: usize = 32;
+/// Maximum chunks in a dynamically growable chunked slot table (`16 * 32 = 512` concurrent slots).
+pub const MAX_SLOT_CHUNKS: usize = 16;
+/// Maximum concurrent dynamically growable guest/app slots across chunked slab tables.
+pub const MAX_DYNAMIC_SLOTS: usize = SLOT_CHUNK_SIZE * MAX_SLOT_CHUNKS;
+
+/// Maps a dynamic slot index into `(chunk_index, slot_offset_in_chunk)`, returning `None` when
+/// `slot >= MAX_DYNAMIC_SLOTS`.
+#[inline]
+pub const fn slot_chunk_index(slot: usize) -> Option<(usize, usize)> {
+    if slot >= MAX_DYNAMIC_SLOTS {
+        None
+    } else {
+        Some((slot / SLOT_CHUNK_SIZE, slot % SLOT_CHUNK_SIZE))
+    }
+}
 const PAGE: usize = 2 << 20;
 /// Initial guest RAM mapped & zeroed upfront for non-IOMMU demand-paged VMs (128 MiB).
 /// Covers Linux bzImage, initramfs, boot params, MP table, early page tables, and early slab
@@ -178,10 +197,16 @@ impl Lease {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ArenaSlot {
+    lease: Option<Lease>,
+    quarantined: bool,
+}
+
 pub struct Arena {
-    slots: [Option<Lease>; SLOTS],
+    slots: Vec<ArenaSlot>,
+    occupied_scratch: Vec<(usize, usize)>,
     generation: u64,
-    quarantined: [bool; SLOTS],
     used_bytes: usize,
 }
 
@@ -194,11 +219,19 @@ impl Default for Arena {
 impl Arena {
     pub const fn new() -> Self {
         Self {
-            slots: [None; SLOTS],
+            slots: Vec::new(),
+            occupied_scratch: Vec::new(),
             generation: 0,
-            quarantined: [false; SLOTS],
             used_bytes: 0,
         }
+    }
+
+    pub fn slot_capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.lease.is_some()).count()
     }
 
     pub fn reserve(
@@ -207,32 +240,33 @@ impl Arena {
         model: usize,
         bytes: usize,
     ) -> Result<Lease, &'static str> {
-        let index = self
+        let existing_free = self
             .slots
             .iter()
-            .position(Option::is_none)
-            .ok_or("no free guest slot")?;
+            .position(|s| !s.quarantined && s.lease.is_none());
+        if existing_free.is_none() && self.slots.len() >= MAX_DYNAMIC_SLOTS {
+            return Err("no free guest slot");
+        }
         let short = "insufficient contiguous arena RAM for micro-VM";
         let len = bytes.max(1).div_ceil(PAGE).checked_mul(PAGE).ok_or(short)?;
-        let mut occupied = [(0usize, 0usize); SLOTS];
-        let mut count = 0usize;
-        for s in self.slots.iter().flatten() {
-            occupied[count] = (s.start, s.start + s.len);
-            count += 1;
+        self.occupied_scratch.clear();
+        for s in self.slots.iter().filter_map(|slot| slot.lease) {
+            self.occupied_scratch.push((s.start, s.start + s.len));
         }
         // Sort occupied disjoint leases descending by start address so a single top-down
-        // scan finds the highest conflict-free `[start, end)` window without rescanning SLOTS.
+        // scan finds the highest conflict-free `[start, end)` window without rescanning slots.
+        let count = self.occupied_scratch.len();
         for i in 1..count {
-            let cur = occupied[i];
+            let cur = self.occupied_scratch[i];
             let mut j = i;
-            while j > 0 && occupied[j - 1].0 < cur.0 {
-                occupied[j] = occupied[j - 1];
+            while j > 0 && self.occupied_scratch[j - 1].0 < cur.0 {
+                self.occupied_scratch[j] = self.occupied_scratch[j - 1];
                 j -= 1;
             }
-            occupied[j] = cur;
+            self.occupied_scratch[j] = cur;
         }
         let mut end = capacity & !(PAGE - 1);
-        for &(s_start, s_end) in &occupied[..count] {
+        for &(s_start, s_end) in &self.occupied_scratch {
             let start = end.checked_sub(len).filter(|&s| s >= model).ok_or(short)?;
             if s_end <= start {
                 break;
@@ -242,6 +276,19 @@ impl Arena {
             }
         }
         let start = end.checked_sub(len).filter(|&s| s >= model).ok_or(short)?;
+        let index = match existing_free {
+            Some(idx) => idx,
+            None => {
+                let idx = self.slots.len();
+                let new_len = (idx + SLOT_CHUNK_SIZE).min(MAX_DYNAMIC_SLOTS);
+                self.slots.resize(new_len, ArenaSlot::default());
+                if self.occupied_scratch.capacity() < new_len {
+                    self.occupied_scratch
+                        .reserve(new_len - self.occupied_scratch.len());
+                }
+                idx
+            }
+        };
         self.generation = self
             .generation
             .checked_add(1)
@@ -252,13 +299,15 @@ impl Arena {
             start,
             len,
         };
-        self.slots[index] = Some(lease);
+        self.slots[index].lease = Some(lease);
         self.used_bytes = self.used_bytes.saturating_add(len);
         Ok(lease)
     }
 
     pub fn contains(&self, lease: Lease) -> bool {
-        self.slots[lease.index] == Some(lease)
+        self.slots
+            .get(lease.index)
+            .is_some_and(|slot| slot.lease == Some(lease))
     }
 
     /// A failed DMA detach permanently withholds the pages and their control slot.
@@ -266,19 +315,21 @@ impl Arena {
         if !self.contains(lease) {
             return false;
         }
-        self.quarantined[lease.index] = true;
+        self.slots[lease.index].quarantined = true;
         true
     }
 
     pub fn accessible(&self, lease: Lease) -> bool {
-        self.contains(lease) && !self.quarantined[lease.index]
+        self.slots
+            .get(lease.index)
+            .is_some_and(|slot| slot.lease == Some(lease) && !slot.quarantined)
     }
 
     pub fn release(&mut self, lease: Lease) -> bool {
         if !self.accessible(lease) {
             return false;
         }
-        self.slots[lease.index] = None;
+        self.slots[lease.index].lease = None;
         self.used_bytes = self.used_bytes.saturating_sub(lease.len);
         true
     }
@@ -291,7 +342,7 @@ impl Arena {
     pub fn model_limit(&self, capacity: usize) -> usize {
         self.slots
             .iter()
-            .flatten()
+            .filter_map(|slot| slot.lease)
             .fold(capacity, |limit, s| limit.min(s.start))
     }
 }

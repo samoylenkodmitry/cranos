@@ -21,10 +21,9 @@ use super::channels::{BspPendingVfs, BspVmProxy, VcpuNotify, poll_pooled_vfs, wa
 use super::pool;
 use super::shared::{DedicatedApGroupGuard, PooledVmGuard, SmpDevices, SmpShared, VcpuRunner};
 use super::slots::{
-    PAGE_WAITS, ReservationMode, SMP_APP_BLK_CHANNELS, SMP_APP_EXTERNAL_STILL, SMP_APP_INSTANCES,
-    SMP_APP_SAVE_ORDER, SMP_APP_SURFACES, SMP_APP_VOL_CHANNELS, SMP_APP_WAITS_MEMORY,
-    SMP_EXIT_STATS, SMP_SVC_DONE, SMP_SVC_EXIT_STATS, SMP_SVC_STATS_READY, SmpSlot,
-    SmpVcpuReservation, any_other_smp_app_pending, ensure_vcpu_dma_pages, release_smp_slot_for,
+    PAGE_WAITS, ReservationMode, SMP_APP_BLK_CHANNELS, SMP_APP_VOL_CHANNELS, SMP_EXIT_STATS,
+    SMP_SVC_DONE, SMP_SVC_EXIT_STATS, SMP_SVC_STATS_READY, SmpSlot, SmpVcpuReservation,
+    any_other_smp_app_pending, app_slot_entry, ensure_vcpu_dma_pages, release_smp_slot_for,
 };
 use super::snapshot::{
     PooledCaptureArgs, SmpSnapshotCaptureCfg, freeze_and_drain_pooled_vfs,
@@ -100,11 +99,16 @@ fn step_linux_memory_wait(
     if mem_wait.poll(now_ns, mem::free_guest_ram_bytes(), can_grow) == MemoryWaitAction::Resume {
         let had_question = memory_question.take().is_some();
         if let SmpSlot::App(slot_idx) = shared.slot {
-            SMP_APP_WAITS_MEMORY[slot_idx].store(false, Ordering::Release);
+            app_slot_entry(slot_idx)
+                .waits_memory
+                .store(false, Ordering::Release);
         }
         shared.memory_wait.store(false, Ordering::SeqCst);
         if let Some(slot_idx) = shared.pooled_slot {
-            if !SMP_APP_EXTERNAL_STILL[slot_idx].load(Ordering::Acquire) {
+            if !app_slot_entry(slot_idx)
+                .external_still
+                .load(Ordering::Acquire)
+            {
                 pool::set_still(slot_idx, false);
             }
             let parked = shared.memory_wait_parked.take_all();
@@ -282,8 +286,9 @@ pub(crate) async fn run_smp_guest<'a>(
 
     if let Some(slot_idx) = pooled_slot {
         if let Some(id) = args.surface {
-            SMP_APP_INSTANCES[slot_idx].store(id.instance, Ordering::Release);
-            SMP_APP_SURFACES[slot_idx].store(id.surface, Ordering::Release);
+            let entry = app_slot_entry(slot_idx);
+            entry.instance.store(id.instance, Ordering::Release);
+            entry.surface.store(id.surface, Ordering::Release);
         }
         let mut memory = crate::guest_room::Watch::of(args.surface, args.sparse_vm_id);
         pool::set_background(
@@ -291,7 +296,9 @@ pub(crate) async fn run_smp_guest<'a>(
             args.surface
                 .is_some_and(|id| crate::live_window::is_hidden(id.surface)),
         );
-        SMP_APP_SAVE_ORDER[slot_idx].open(capture_cfg.as_ref().is_some_and(|cfg| cfg.copies));
+        app_slot_entry(slot_idx)
+            .save_order
+            .open(capture_cfg.as_ref().is_some_and(|cfg| cfg.copies));
         if let Some(vg) = args.venus_grant {
             // Non-sentinel value marks slot active so `gpu_bridge` dispatches to `wake_app_vcpu0`.
             crate::gpu_bridge::set_smp_client_wake_target(
@@ -435,7 +442,7 @@ pub(crate) async fn run_smp_guest<'a>(
                 // The end of a session can end a guest without a copy of its memory.
                 let copy =
                     shared.snapshot_req_flags.load(Ordering::Acquire) & SNAP_FLAG_LIVE_SESSION == 0
-                        || SMP_APP_SAVE_ORDER[slot_idx].wants_copy();
+                        || app_slot_entry(slot_idx).save_order.wants_copy();
                 let (vfs_action, saved_home) = freeze_and_drain_pooled_vfs(
                     slot_idx,
                     &shared,
@@ -525,7 +532,9 @@ pub(crate) async fn run_smp_guest<'a>(
     match slot {
         SmpSlot::App(i) => {
             if let Some(id) = args.surface {
-                SMP_APP_INSTANCES[i].store(id.instance, Ordering::Release);
+                app_slot_entry(i)
+                    .instance
+                    .store(id.instance, Ordering::Release);
             }
             if let Some(vg) = args.venus_grant {
                 crate::gpu_bridge::set_smp_client_wake_target(

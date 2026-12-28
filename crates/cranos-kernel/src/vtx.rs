@@ -6577,11 +6577,26 @@ fn filter_linux_cpuid(leaf: u32, subleaf: u32) -> (u64, u64, u64, u64) {
         eax = 0;
         ebx = cranos_runtime::svm_xstate::filter_cpuid_leaf7_ebx(ebx, false, true)
             & !((1 << 2) | (1 << 10) | (1 << 14));
-        // Hide PKU/OSPKE, WAITPKG (TPAUSE/UMWAIT/UMONITOR #UD without secondary
-        // VMX enable), CET_SS, VAES/VPCLMULQDQ (require AVX), and SGX_LC.
-        ecx &= !((1 << 3) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 30));
-        // Hide unemulated speculation MSRs, HYBRID, and CET_IBT.
-        edx = cranos_runtime::svm_xstate::filter_cpuid_leaf7_edx(edx) & !((1 << 15) | (1 << 20));
+        // Hide AVX-512 ECX extensions (VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ), LA57 (5-level
+        // paging incompatible with 4-level GVA walker), PKU/OSPKE, WAITPKG (TPAUSE/UMWAIT/
+        // UMONITOR #UD without secondary VMX enable), CET_SS, VAES/VPCLMULQDQ (require AVX),
+        // and SGX_LC.
+        ecx &= !((1 << 1)
+            | (1 << 3)
+            | (1 << 4)
+            | (1 << 5)
+            | (1 << 6)
+            | (1 << 7)
+            | (1 << 9)
+            | (1 << 10)
+            | (1 << 11)
+            | (1 << 12)
+            | (1 << 14)
+            | (1 << 16)
+            | (1 << 30));
+        // Hide unemulated speculation MSRs, HYBRID, CET_IBT, and AVX512_FP16.
+        edx = cranos_runtime::svm_xstate::filter_cpuid_leaf7_edx(edx)
+            & !((1 << 15) | (1 << 20) | (1 << 23));
     } else if leaf == 7 {
         (eax, ebx, ecx, edx) = (0, 0, 0, 0);
     } else if leaf == 0x8000_0001 {

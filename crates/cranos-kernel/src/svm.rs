@@ -2882,6 +2882,7 @@ impl VmExecState<'_> {
                         self.host_xsave.is_some(),
                         false,
                     );
+                    c &= !((1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14) | (1 << 16));
                     d = cranos_runtime::svm_xstate::filter_cpuid_leaf7_edx(d);
                 } else if leaf == 0x8000_0001 {
                     c &= !(1 << 2); // Hide nested SVM

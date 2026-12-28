@@ -1424,7 +1424,7 @@ class TestPackageBuilder(unittest.TestCase):
         self.assertEqual(len(markers), 3)
         for marker in markers:
             self.assertIn(f'img.write("{marker}"', (HERE / "build_pkgbuilder.py").read_text(encoding="utf-8"))
-        kernel = (HERE.parents[1] / "crates/cranos-kernel/src/tools.rs").read_text(encoding="utf-8")
+        kernel = (HERE.parents[1] / "crates/cranos-kernel/src/tools/guest.rs").read_text(encoding="utf-8")
         marker, = re.findall(r'const GROUP_HOME_MARKER: &str = "([^"]+)"', kernel)
         self.assertIn(f'self.write("{marker}"', (HERE / "build.py").read_text(encoding="utf-8"))
         self.assertIn(f'"{marker}"', (HERE / "cranos_zygote.c").read_text(encoding="utf-8"))

@@ -70,7 +70,7 @@ fn active() -> SpinMutexGuard<'static, Routers> {
     ACTIVE.lock()
 }
 fn link_for(st: &NetStack, iface: IfaceId) -> Option<Link> {
-    let state = st.router.interface(iface)?;
+    let state = st.engine.router.interface(iface)?;
     if !state.link_up {
         return None;
     }
@@ -92,17 +92,20 @@ fn select_egress_link(
     vr_grant: Option<VrPeerGrant>,
 ) -> Option<(IfaceId, Link)> {
     let selected_iface = if let Some(grant) = vr_grant {
-        st.router
+        st.engine
+            .router
             .select_egress(None, grant.peer)
             .map(|r| r.iface)
             .or_else(|| {
-                st.router
+                st.engine
+                    .router
                     .primary_interface()
                     .filter(|i| i.is_routable())
                     .map(|i| i.id)
             })
     } else if web {
-        st.router
+        st.engine
+            .router
             .interfaces()
             .iter()
             .filter(|i| {
@@ -111,7 +114,8 @@ fn select_egress_link(
             .min_by_key(|i| (i.priority, i.id))
             .map(|i| i.id)
     } else {
-        st.router
+        st.engine
+            .router
             .primary_interface()
             .filter(|i| i.is_routable())
             .map(|i| i.id)
@@ -132,10 +136,15 @@ fn bind_slot(
     index: usize,
 ) -> Option<GuestNetSlot> {
     let (selected_iface, cur_link) = select_egress_link(st, web, vr_grant)?;
-    let lease = st.router.interface(selected_iface).and_then(|i| i.ipv4)?;
+    let lease = st
+        .engine
+        .router
+        .interface(selected_iface)
+        .and_then(|i| i.ipv4)?;
     if web {
         for hop in [cur_link.gateway, lease.next_hop(cur_link.dns)] {
             let known = st
+                .engine
                 .router
                 .interface(selected_iface)
                 .and_then(|i| i.neighbors.lookup(hop))
@@ -148,6 +157,7 @@ fn bind_slot(
     if let Some(grant) = vr_grant {
         let hop = lease.next_hop(grant.peer);
         let known = st
+            .engine
             .router
             .interface(selected_iface)
             .and_then(|i| i.neighbors.lookup(hop))
@@ -185,7 +195,7 @@ pub fn can_open(web: bool, vr_grant: Option<VrPeerGrant>) -> bool {
         return false;
     };
     select_egress_link(st, web, vr_grant).is_some()
-        || st.router.interfaces().iter().any(|i| i.link_up)
+        || st.engine.router.interfaces().iter().any(|i| i.link_up)
 }
 
 pub struct Lease(Binding);
@@ -225,7 +235,7 @@ impl Lease {
         }
         // Physical link is already up while DHCP is completing: admit a pending lease so
         // Chrome / autostart VMs boot in parallel with DHCP and bind on the first packet.
-        if hidden || st.router.interfaces().iter().any(|i| i.link_up) {
+        if hidden || st.engine.router.interfaces().iter().any(|i| i.link_up) {
             set_slot(
                 &mut routers[index],
                 Some(GuestNetSlot::Pending {
@@ -469,7 +479,7 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
         return Some(0);
     };
     talk.packet(now_ns);
-    if let Some(route) = st.router.select_egress(Some(bound_iface), dst) {
+    if let Some(route) = st.engine.router.select_egress(Some(bound_iface), dst) {
         if let Some(mac) = route.next_hop_mac {
             if st.send_eth_on(bound_iface, mac, ETH_TYPE_IPV4, page) {
                 return Some(page.len());

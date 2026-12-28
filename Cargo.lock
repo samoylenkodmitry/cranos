@@ -700,6 +700,7 @@ dependencies = [
  "cranos-boot-info",
  "cranos-fs",
  "cranos-llm",
+ "cranos-net",
  "cranos-nv",
  "cranos-runtime",
  "cranos-shell",
@@ -747,6 +748,13 @@ dependencies = [
 [[package]]
 name = "cranos-llm"
 version = "0.22.0"
+
+[[package]]
+name = "cranos-net"
+version = "0.22.0"
+dependencies = [
+ "cranos-runtime",
+]
 
 [[package]]
 name = "cranos-nv"

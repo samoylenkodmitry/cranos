@@ -347,6 +347,7 @@ pub async fn resolve_route_and_mac_async(
         let guard = NET_STATE.lock();
         let st = guard.as_ref().ok_or("NIC missing")?;
         let route = st
+            .engine
             .router
             .select_egress(pinned_iface, dst_ip)
             .ok_or("no route to host")?;
@@ -362,6 +363,7 @@ pub async fn resolve_route_and_mac_async(
             let mut guard = NET_STATE.lock();
             let st = guard.as_mut().ok_or("NIC missing")?;
             if let Some(mac) = st
+                .engine
                 .router
                 .interface(route.iface)
                 .and_then(|i| i.neighbors.lookup(route.next_hop))
@@ -377,6 +379,7 @@ pub async fn resolve_route_and_mac_async(
                 let guard = NET_STATE.lock();
                 let st = guard.as_ref().ok_or("NIC missing")?;
                 if let Some(mac) = st
+                    .engine
                     .router
                     .interface(route.iface)
                     .and_then(|i| i.neighbors.lookup(route.next_hop))
@@ -419,7 +422,8 @@ pub async fn dns_resolve_async(host: &str) -> Result<[u8; 4], &'static str> {
     let (dns_iface, dns_ip) = {
         let guard = NET_STATE.lock();
         let st = guard.as_ref().ok_or("NIC missing")?;
-        st.router
+        st.engine
+            .router
             .interfaces()
             .iter()
             .filter(|i| i.is_routable() && i.ipv4.is_some_and(|l| l.dns != [0; 4]))
@@ -443,8 +447,7 @@ pub async fn dns_resolve_async(host: &str) -> Result<[u8; 4], &'static str> {
             return Err("too many concurrent DNS queries");
         }
         let id = st.client.alloc_id();
-        let sport = st.ephemeral_port;
-        st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
+        let sport = st.engine.alloc_ephemeral_port();
         let txid = (0x5A00u16 ^ (cpu::now_nanos() as u16)).wrapping_add(id as u16);
         q[0..2].copy_from_slice(&txid.to_be_bytes());
         let _ = st.client.dns.push(ClientDnsSlot {
@@ -522,8 +525,7 @@ pub async fn sntp_query_async(
             return Err("too many concurrent SNTP queries");
         }
         let id = st.client.alloc_id();
-        let sport = st.ephemeral_port;
-        st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
+        let sport = st.engine.alloc_ephemeral_port();
         let t1 = cpu::now_nanos();
         let seed = t1.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ id.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         let orig_secs = ((seed >> 32) as u32) | 1;
@@ -570,6 +572,7 @@ pub async fn sntp_query_async(
             let mut guard = NET_STATE.lock();
             let st = guard.as_mut().ok_or("NIC missing")?;
             if !st
+                .engine
                 .router
                 .interface(route.iface)
                 .is_some_and(|i| i.is_routable())
@@ -643,8 +646,7 @@ impl AsyncTcpStream {
                 return Err(String::from("too many concurrent outbound TCP connections"));
             }
             let id = st.client.alloc_id();
-            let sport = st.ephemeral_port;
-            st.ephemeral_port = st.ephemeral_port.wrapping_add(1).max(49152);
+            let sport = st.engine.alloc_ephemeral_port();
             let isn = 0x3900_0000u32
                 .wrapping_add((cpu::now_nanos() as u32) & 0x00FF_FFFF)
                 .wrapping_add((id as u32).wrapping_mul(65537));
@@ -746,7 +748,12 @@ impl AsyncTcpStream {
                     .position(|s| s.id == self.id)
                     .ok_or_else(|| String::from("TCP stream closed"))?;
                 let iface = st.client.tcp[pos].tuple.iface;
-                if !st.router.interface(iface).is_some_and(|i| i.is_routable()) {
+                if !st
+                    .engine
+                    .router
+                    .interface(iface)
+                    .is_some_and(|i| i.is_routable())
+                {
                     return Err(String::from("network interface link down"));
                 }
                 let slot = &mut st.client.tcp[pos];
@@ -793,6 +800,7 @@ impl AsyncTcpStream {
                             return Err(String::from("TCP stream closed"));
                         };
                         if !st
+                            .engine
                             .router
                             .interface(slot.tuple.iface)
                             .is_some_and(|i| i.is_routable())
@@ -843,7 +851,12 @@ impl AsyncTcpStream {
                     return Ok(0);
                 }
                 let iface = st.client.tcp[pos].tuple.iface;
-                if !st.router.interface(iface).is_some_and(|i| i.is_routable()) {
+                if !st
+                    .engine
+                    .router
+                    .interface(iface)
+                    .is_some_and(|i| i.is_routable())
+                {
                     return Err(String::from("network interface link down"));
                 }
             }
@@ -867,7 +880,12 @@ impl AsyncTcpStream {
                 return Err(TcpNonblockErr::Closed);
             };
             let iface = st.client.tcp[pos].tuple.iface;
-            if !st.router.interface(iface).is_some_and(|i| i.is_routable()) {
+            if !st
+                .engine
+                .router
+                .interface(iface)
+                .is_some_and(|i| i.is_routable())
+            {
                 return Err(TcpNonblockErr::Io("network interface link down"));
             }
             if let Some(mut inflight) = self.inflight {
@@ -981,7 +999,12 @@ impl AsyncTcpStream {
             return Ok(Some(0));
         }
         let iface = st.client.tcp[pos].tuple.iface;
-        if !st.router.interface(iface).is_some_and(|i| i.is_routable()) {
+        if !st
+            .engine
+            .router
+            .interface(iface)
+            .is_some_and(|i| i.is_routable())
+        {
             return Err("network interface link down");
         }
         Ok(None)

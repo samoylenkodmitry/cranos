@@ -14,7 +14,7 @@ use crate::ext4::OpenFile;
 use crate::npt::NptTable;
 use crate::nvme::{OpenDisk, Work};
 use crate::read_later::read_later;
-use crate::start_reads::{Answer, StartReads};
+use crate::start_reads::{Answer, Bytes, StartReads};
 use crate::storage_bridge::Service;
 use crate::svm::GuestRegs;
 use crate::sync::SpinMutex;
@@ -195,17 +195,17 @@ async fn read_image(
     start: Option<Arc<StartReads>>,
     offset: u64,
     len: usize,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Bytes, &'static str> {
     if let Some(start) = start {
         loop {
             match start.read(offset, len) {
-                Answer::Data(data) => return Ok(data.into_vec()),
+                Answer::Data(data) => return Ok(data),
                 Answer::Soon => cranos_runtime::checkpoint().await,
                 Answer::None => break,
             }
         }
     }
-    source.read(offset, len).await
+    source.read(offset, len).await.map(Bytes::from)
 }
 
 /// The right of one install to replace an image. No guest opens the image while this value lives.
@@ -496,7 +496,7 @@ impl GuestDiskFile {
     }
 
     /// Reads for a guest while the desktop goes on. The data ends at the end of the image.
-    pub fn read_later(&self, offset: u64, len: usize) -> Work<Result<Vec<u8>, &'static str>> {
+    pub fn read_later(&self, offset: u64, len: usize) -> Work<Result<Bytes, &'static str>> {
         if let Some(start) = &self.start {
             start.note(offset, len);
         }

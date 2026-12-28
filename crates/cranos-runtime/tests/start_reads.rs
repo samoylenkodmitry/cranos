@@ -1,4 +1,4 @@
-use cranos_runtime::start_reads::{Ahead, Answer, Lists, PIECE, Reads, end_of_start};
+use cranos_runtime::start_reads::{Ahead, Answer, LEAST_ROOM, Lists, PIECE, Reads, end_of_start};
 
 const KIB: u64 = 1 << 10;
 
@@ -291,19 +291,60 @@ fn a_start_ends_also_without_a_picture() {
 }
 
 #[test]
-fn a_copy_of_the_data_has_only_the_asked_part() {
-    let list = reads(&[(0, 16 << 10)]);
-    let mut ahead = Ahead::new(&list, PIECE);
-    assert!(answer(&mut ahead));
-    let mut part = |at: u64, len: usize| match ahead.read(at, len) {
-        Answer::Data(data) => data,
-        other => panic!("{other:?}"),
+fn a_read_takes_its_data_from_several_pieces() {
+    // A long read of the last start has pieces of 1 MiB. The next start can cut its reads at other places.
+    let list = reads(&(0..4).map(|n| (n * PIECE, PIECE as usize)).collect::<Vec<_>>());
+    assert_eq!(list.parts().len(), 4);
+    let mut ahead = Ahead::new(&list, 5 * PIECE);
+    assert!(answer(&mut ahead) && answer(&mut ahead));
+    let (half, whole) = (PIECE / 2, PIECE as usize);
+    let Answer::Data(data) = ahead.read(half, whole) else {
+        panic!("both pieces are in the memory");
     };
-    // The memory still holds the piece.
-    assert_eq!(part(4096, 4096).into_vec(), disk(4096, 4096));
-    // The last reader owns the piece.
-    let (middle, rest) = (part(8192, 4096), part(0, 8192));
-    assert_eq!(&*middle, disk(8192, 4096));
-    assert_eq!(middle.into_vec(), disk(8192, 4096));
-    assert_eq!(rest.into_vec(), disk(0, 8192));
+    assert_eq!(data.slices().map(<[u8]>::len).collect::<Vec<_>>(), [whole / 2; 2]);
+    assert_eq!(data, disk(half, whole).into());
+    assert_ne!(data, disk(half + 4096, whole).into());
+    assert_eq!(ahead.given(), (1, PIECE));
+    // The next read needs a piece on its way or a later one.
+    assert_eq!(ahead.next(), Some((2 * PIECE, whole)));
+    assert_eq!(ahead.read(PIECE + half, whole), Answer::Soon);
+    ahead.came(2 * PIECE, Some(disk(2 * PIECE, whole)));
+    assert_eq!(ahead.read(PIECE + half, whole), Answer::Data(disk(PIECE + half, whole).into()));
+    assert_eq!(ahead.read(2 * PIECE + half, whole), Answer::Soon);
+    assert!(answer(&mut ahead));
+    assert_eq!(ahead.read(2 * PIECE + half, whole), Answer::Data(disk(2 * PIECE + half, whole).into()));
+    // The list ends in the middle of this read, so the program reads it itself.
+    assert_eq!(ahead.read(3 * PIECE + half, whole), Answer::None);
+    // The middle pieces left the memory after their last byte.
+    assert_eq!(ahead.read(PIECE, 4096), Answer::None);
+    assert_eq!(ahead.read(2 * PIECE, 4096), Answer::None);
+    assert_eq!(ahead.read(0, 4096), Answer::Data(disk(0, 4096).into()));
+}
+
+#[test]
+fn a_read_of_two_later_pieces_brings_both_forward() {
+    let mut parts: Vec<_> = (0..6).map(|n| (4 * n * PIECE, 4096)).collect();
+    parts.extend([(40 * PIECE, PIECE as usize), (41 * PIECE, PIECE as usize)]);
+    let mut ahead = Ahead::new(&reads(&parts), 50 * PIECE);
+    assert_eq!(ahead.next(), Some((0, 4096)));
+    assert_eq!(ahead.read(41 * PIECE - 4096, 8192), Answer::Soon);
+    assert_eq!(ahead.next(), Some((40 * PIECE, PIECE as usize)));
+    assert_eq!(ahead.next(), Some((41 * PIECE, PIECE as usize)));
+    assert_eq!(ahead.next(), Some((4 * PIECE, 4096)));
+    // A read with unknown bytes changes nothing.
+    assert_eq!(ahead.read(20 * PIECE, 8192), Answer::None);
+    ahead.came(0, Some(disk(0, 4096)));
+    assert_eq!(ahead.next(), Some((8 * PIECE, 4096)));
+}
+
+#[test]
+fn a_computer_with_free_memory_holds_the_whole_list() {
+    let list = reads(&(0..100).map(|n| (2 * n * PIECE, PIECE as usize)).collect::<Vec<_>>());
+    let count = |room: usize| {
+        let mut ahead = Ahead::new(&list, 1000 * PIECE).with_room(room);
+        core::iter::from_fn(|| answer(&mut ahead).then_some(())).count()
+    };
+    assert_eq!(count(0), LEAST_ROOM / PIECE as usize);
+    assert_eq!(count(90 * PIECE as usize), 90);
+    assert_eq!(count(usize::MAX), 100);
 }

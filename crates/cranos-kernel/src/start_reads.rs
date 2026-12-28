@@ -22,6 +22,8 @@ use crate::svm_mmio::ImageSource;
 use crate::sync::SpinMutex;
 
 const MOST_IMAGES: usize = 32;
+/// One start can hold this part of the free memory until its first picture.
+const FREE_PART: usize = 8;
 
 struct Known {
     image: String,
@@ -107,11 +109,16 @@ async fn lists_on_disk(image: &str) -> Option<Lists> {
     Some(lists.unwrap_or_default())
 }
 
+/// All cores use it. Nobody works with the disk under its lock.
 struct State {
     ahead: Ahead,
+    seen: Option<Reads>,
+}
+
+/// The work of the desktop core.
+struct Desk {
     /// The pieces on their way and their places in the image.
     pieces: VecDeque<(u64, Work<Result<Vec<u8>, &'static str>>)>,
-    seen: Option<Reads>,
     save: Option<Work<()>>,
 }
 
@@ -124,6 +131,7 @@ pub struct StartReads {
     recording: AtomicBool,
     active: AtomicBool,
     state: SpinMutex<State>,
+    desk: SpinMutex<Desk>,
 }
 
 impl StartReads {
@@ -160,35 +168,41 @@ impl StartReads {
             recording: AtomicBool::new(true),
             active: AtomicBool::new(true),
             state: SpinMutex::new(State {
-                ahead,
-                pieces: VecDeque::new(),
+                ahead: ahead.with_room(crate::mem::heap_free_bytes() / FREE_PART),
                 seen: Some(Reads::default()),
+            }),
+            desk: SpinMutex::new(Desk {
+                pieces: VecDeque::new(),
                 save: None,
             }),
         };
-        start.advance(&mut start.state.lock());
+        start.advance(&mut start.desk.lock());
         Some(start)
     }
 
-    fn advance(&self, state: &mut State) -> bool {
+    fn next(&self) -> Option<(u64, usize)> {
+        self.state.lock().ahead.next()
+    }
+
+    fn advance(&self, desk: &mut Desk) -> bool {
         let mut came = false;
         loop {
             let mut index = 0;
-            while let Some((at, piece)) = state.pieces.get_mut(index) {
+            while let Some((at, piece)) = desk.pieces.get_mut(index) {
                 let (at, Some(data)) = (*at, piece.poll()) else {
                     index += 1;
                     continue;
                 };
-                state.pieces.remove(index);
-                state.ahead.came(at, data.ok());
+                desk.pieces.remove(index);
+                self.state.lock().ahead.came(at, data.ok());
                 came = true;
             }
-            let on_their_way = state.pieces.len();
-            while let Some((at, len)) = state.ahead.next() {
+            let on_their_way = desk.pieces.len();
+            while let Some((at, len)) = self.next() {
                 let read = self.source.clone().read(at, len);
-                state.pieces.push_back((at, Work::new(read).without_wait()));
+                desk.pieces.push_back((at, Work::new(read).without_wait()));
             }
-            if state.pieces.len() == on_their_way {
+            if desk.pieces.len() == on_their_way {
                 return came;
             }
         }
@@ -205,12 +219,12 @@ impl StartReads {
     }
 
     /// The data for a read of the program, if it is in the memory now. Any core can call this. It never waits for
-    /// the desktop core or for the disk. The desktop core wakes for the next pieces.
+    /// the disk. The desktop core wakes for the next pieces.
     pub fn look(&self, at: u64, len: usize) -> Option<Bytes> {
         if !self.recording.load(Ordering::Acquire) {
             return None;
         }
-        let mut state = self.state.try_lock()?;
+        let mut state = self.state.lock();
         let Answer::Data(data) = state.ahead.read(at, len) else {
             return None;
         };
@@ -228,9 +242,8 @@ impl StartReads {
         if !self.recording.load(Ordering::Acquire) {
             return Answer::None;
         }
-        let mut state = self.state.lock();
-        self.advance(&mut state);
-        state.ahead.read(at, len)
+        self.advance(&mut self.desk.lock());
+        self.state.lock().ahead.read(at, len)
     }
 
     /// One step of the desktop core. `picture` is the time of the first picture. Returns true after a piece.
@@ -238,30 +251,34 @@ impl StartReads {
         if !self.active.load(Ordering::Acquire) {
             return false;
         }
-        let mut state = self.state.lock();
-        if state
+        let mut desk = self.desk.lock();
+        if desk
             .save
             .as_mut()
             .is_some_and(|save| save.poll().is_some())
         {
-            state.save = None;
+            desk.save = None;
         }
-        if state.seen.is_none() {
-            if state.save.is_none() {
+        if !self.recording.load(Ordering::Acquire) {
+            if desk.save.is_none() {
                 self.active.store(false, Ordering::Release);
             }
             return false;
         }
         if crate::cpu::now_nanos() < end_of_start(self.began, picture) {
-            return self.advance(&mut state);
+            return self.advance(&mut desk);
         }
-        let (reads, bytes) = state.ahead.given();
-        state.ahead = Ahead::default();
-        state.pieces.clear();
-        let Some(seen) = state.seen.take() else {
+        desk.pieces.clear();
+        let (ahead, seen) = {
+            let mut state = self.state.lock();
+            self.recording.store(false, Ordering::Release);
+            (core::mem::take(&mut state.ahead), state.seen.take())
+        };
+        let (reads, bytes) = ahead.given();
+        drop(ahead);
+        let Some(seen) = seen else {
             return false;
         };
-        self.recording.store(false, Ordering::Release);
         crate::kprintln!(
             "[start] {reads} reads with {} KiB came from the memory. The start used {} KiB in {} parts of its image.",
             bytes >> 10,
@@ -272,7 +289,7 @@ impl StartReads {
             && let Some(text) = update(&self.image, self.program, seen)
         {
             let image = self.image.clone();
-            state.save = Some(
+            desk.save = Some(
                 Work::new(async move {
                     // A list that only the memory has still helps. The next start writes it again.
                     match write_in_place(volume_of(&image), &file_of(&image), &text).await {
@@ -286,7 +303,7 @@ impl StartReads {
                 })
                 .without_wait(),
             );
-        } else if state.save.is_none() {
+        } else if desk.save.is_none() {
             self.active.store(false, Ordering::Release);
         }
         false

@@ -1,4 +1,5 @@
 use super::*;
+use crate::start_reads::Bytes;
 
 pub(super) const OPENS: u8 = 0;
 pub(super) const OPEN: u8 = 1;
@@ -134,14 +135,14 @@ impl StoragePartBlkChannel {
                 if let Some(reply) = &*usb {
                     let data = reply.take()?;
                     *usb = None;
-                    return Some(data.map_err(|_| ()));
+                    return Some(data.map(Bytes::from).map_err(|_| ()));
                 }
                 let Some(job) = job else {
                     return Some(Err(()));
                 };
                 let (opened, result) = job.poll()?;
                 *disk = Some(opened);
-                Some(result.map_err(|_| ()))
+                Some(result.map(Bytes::from).map_err(|_| ()))
             });
         }
         ended
@@ -183,10 +184,10 @@ pub(super) fn start(
             Request::Read(..) => {
                 let mut data = vec![0; len];
                 let result = crate::block::read_bytes(index, offset, &mut data);
-                result.map(|_| data).map_err(|_| ())
+                result.map(|_| data.into()).map_err(|_| ())
             }
             Request::Write(..) => Err(()),
-            Request::Flush => Ok(Vec::new()),
+            Request::Flush => Ok(Bytes::new()),
         });
     };
     Ok(Started::Nvme(match request {

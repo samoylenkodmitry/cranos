@@ -8,15 +8,19 @@
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
-use core::ops::{Deref, Range};
+use core::ops::Range;
 
 /// CranOS asks for at most so many bytes at one time. The largest request of a guest has this size too.
 pub const PIECE: u64 = 1 << 20;
 const GAP: u64 = 32 << 10;
 const MOST_PARTS: usize = 4096;
 const MOST_BYTES: u64 = 1 << 30;
-const MOST_HELD: usize = 64 << 20;
+/// A computer with little free memory holds so many bytes at one time.
+pub const LEAST_ROOM: usize = 64 << 20;
+/// More room is of no use, because no list is longer.
+pub const MOST_ROOM: usize = MOST_BYTES as usize;
 const MOST_PROGRAMS: usize = 8;
 /// So many pieces are on their way at one time. The disk then has work between two steps of the desktop.
 const MOST_ASKED: usize = 4;
@@ -228,6 +232,10 @@ struct Held {
 }
 
 impl Held {
+    fn end(&self) -> u64 {
+        self.at + self.data.len() as u64
+    }
+
     fn is_used(&self) -> bool {
         self.unread < self.data.len()
     }
@@ -237,46 +245,39 @@ impl Held {
     }
 }
 
-/// A part of a piece in the memory. Nobody copies it before the program gets it.
-#[derive(Debug)]
-pub struct Bytes {
-    piece: Arc<Vec<u8>>,
-    range: Range<usize>,
-}
+/// The data of one read. It can lie in several pieces of the memory. Nobody copies it before the program gets it.
+#[derive(Debug, Default)]
+pub struct Bytes(Vec<(Arc<Vec<u8>>, Range<usize>)>);
 
 impl Bytes {
-    pub fn into_vec(self) -> Vec<u8> {
-        match Arc::try_unwrap(self.piece) {
-            Ok(mut data) => {
-                data.truncate(self.range.end);
-                data.drain(..self.range.start);
-                data
-            }
-            Err(piece) => piece[self.range].to_vec(),
-        }
+    pub const fn new() -> Self {
+        Self(Vec::new())
     }
-}
 
-impl Deref for Bytes {
-    type Target = [u8];
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|(_, range)| range.len()).sum()
+    }
 
-    fn deref(&self) -> &[u8] {
-        &self.piece[self.range.clone()]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The data in its order.
+    pub fn slices(&self) -> impl Iterator<Item = &[u8]> + Clone {
+        self.0.iter().map(|(piece, range)| &piece[range.clone()])
     }
 }
 
 impl From<Vec<u8>> for Bytes {
     fn from(data: Vec<u8>) -> Self {
-        Self {
-            range: 0..data.len(),
-            piece: Arc::new(data),
-        }
+        let range = 0..data.len();
+        Self(vec![(Arc::new(data), range)])
     }
 }
 
 impl PartialEq for Bytes {
     fn eq(&self, other: &Self) -> bool {
-        **self == **other
+        self.slices().flatten().eq(other.slices().flatten())
     }
 }
 
@@ -301,6 +302,8 @@ pub struct Ahead {
     held: VecDeque<Held>,
     /// The bytes in the memory and the ones on their way.
     held_bytes: usize,
+    /// The limit of `held_bytes`.
+    room: usize,
     given: (u32, u64),
 }
 
@@ -315,7 +318,16 @@ impl Ahead {
         }
         Self {
             left,
+            room: LEAST_ROOM,
             ..Self::default()
+        }
+    }
+
+    /// The computer has memory for more bytes. The pieces then stay until the program read them.
+    pub fn with_room(self, bytes: usize) -> Self {
+        Self {
+            room: bytes.clamp(LEAST_ROOM, MOST_ROOM),
+            ..self
         }
     }
 
@@ -338,7 +350,7 @@ impl Ahead {
     }
 
     fn make_room(&mut self, len: usize) -> bool {
-        while self.held_bytes + len > MOST_HELD {
+        while self.held_bytes + len > self.room {
             let mut old = self.held.iter().position(Held::is_finished);
             if old.is_none() && self.is_wanted {
                 old = self.held.iter().position(Held::is_used).or(Some(0));
@@ -370,49 +382,59 @@ impl Ahead {
         });
     }
 
-    /// The program reads `len` bytes at `at`.
+    /// The program reads `len` bytes at `at`. The bytes can lie in several pieces.
     pub fn read(&mut self, at: u64, len: usize) -> Answer {
-        let Some(end) = at.checked_add(len as u64) else {
+        let Some(end) = at.checked_add(len as u64).filter(|&end| end != at) else {
             return Answer::None;
         };
-        let want = at..end;
-        let found = self
-            .held
-            .iter()
-            .position(|held| holds(&(held.at..held.at + held.data.len() as u64), &want));
-        if let Some(index) = found {
-            let held = &mut self.held[index];
-            held.unread = held.unread.saturating_sub(len);
-            let from = (at - held.at) as usize;
-            let data = Bytes {
-                piece: held.data.clone(),
-                range: from..from + len,
-            };
-            self.given = (self.given.0 + 1, self.given.1 + len as u64);
-            if held.unread == 0
-                && let Some(held) = self.held.remove(index)
-            {
-                self.held_bytes -= held.data.len();
+        let mut found = Vec::new();
+        let mut later = Vec::new();
+        let mut is_here = true;
+        let mut next = at;
+        while next < end {
+            if let Some(index) = self.held.iter().position(|held| (held.at..held.end()).contains(&next)) {
+                let held = &self.held[index];
+                let until = held.end().min(end);
+                found.push((index, (next - held.at) as usize..(until - held.at) as usize));
+                next = until;
+                continue;
             }
-            return Answer::Data(data);
+            is_here = false;
+            if let Some(part) = self.asked.iter().find(|part| part.contains(&next)) {
+                next = part.end;
+            } else if let Some(part) = self.left.iter().find(|part| part.contains(&next)) {
+                later.push(part.start);
+                next = part.end;
+            } else {
+                return Answer::None;
+            }
         }
-        if self.asked.iter().any(|part| holds(part, &want)) {
+        if !is_here {
+            // The program goes another way than the last time. Its parts are the next ones.
+            for start in later.into_iter().rev() {
+                let index = self.left.iter().position(|part| part.start == start);
+                if let Some(part) = index.and_then(|index| self.left.remove(index)) {
+                    self.left.push_front(part);
+                    self.is_wanted = true;
+                }
+            }
             return Answer::Soon;
         }
-        // The program goes another way than the last time. Its part is the next one.
-        match self
-            .left
-            .iter()
-            .position(|part| holds(part, &want))
-            .and_then(|index| self.left.remove(index))
-        {
-            Some(part) => {
-                self.left.push_front(part);
-                self.is_wanted = true;
-                Answer::Soon
+        let data = found.into_iter().map(|(index, range)| {
+            let held = &mut self.held[index];
+            held.unread = held.unread.saturating_sub(range.len());
+            (held.data.clone(), range)
+        });
+        let data = Bytes(data.collect());
+        self.given = (self.given.0 + 1, self.given.1 + len as u64);
+        let held_bytes = &mut self.held_bytes;
+        self.held.retain(|held| {
+            if held.unread == 0 {
+                *held_bytes -= held.data.len();
             }
-            None => Answer::None,
-        }
+            held.unread != 0
+        });
+        Answer::Data(data)
     }
 
     /// No piece is left and none is on its way.

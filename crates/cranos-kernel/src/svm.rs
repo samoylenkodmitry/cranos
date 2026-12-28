@@ -206,7 +206,6 @@ const MAX_BZIMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GUEST_TSC_CYCLES: u64 = 120_000_000_000;
 const VIRTIO_BLK_PIC_IRQ: u8 = 5;
 const VIRTIO_BLK_RW_PIC_IRQ: u8 = 6;
-const WORKSPACE_MAGIC: &[u8; 8] = b"CRWS0001";
 const WORKSPACE_LINUX_CMDLINE: &str = "earlyprintk=serial,ttyS0,115200 console=ttyS0,115200 nokaslr acpi=off noapic nolapic pci=off io_delay=none reboot=t lpj=2000000 tsc=reliable no_timer_check panic=-1 printk.devkmsg=on";
 
 pub(crate) unsafe fn handle_gpu_svc_send(
@@ -4154,6 +4153,8 @@ struct RunGuestExtras {
         Arc<crate::vm_snapshot_host::LiveVmSnapshot>,
         cranos_runtime::vm_snapshot::SnapshotCookie,
     )>,
+    builder_cache: Option<crate::builder_volumes::BuilderScratchDisk>,
+    builder_toolchain: Option<crate::svm_mmio::GuestDiskFile>,
 }
 
 async unsafe fn run_guest_sliced(
@@ -4200,6 +4201,8 @@ async unsafe fn run_guest_sliced_ex(
     let snapshot_capture = extras.snapshot_capture;
     let smp_snapshot_capture = extras.smp_snapshot_capture;
     let mut snapshot_restore = extras.snapshot_restore;
+    let builder_cache = extras.builder_cache;
+    let builder_toolchain = extras.builder_toolchain;
     let surface = window.map(Window::binding);
     let GuestLaunch {
         mem_mib,
@@ -4573,6 +4576,13 @@ async unsafe fn run_guest_sliced_ex(
             } else {
                 mmio_bus.attach_volume(vol);
             }
+        }
+    } else if window.is_none() {
+        if let Some(cache) = builder_cache {
+            mmio_bus.attach_builder_cache(cache);
+        }
+        if let Some(tc) = builder_toolchain {
+            mmio_bus.attach_builder_toolchain(tc);
         }
     }
     if let (Some((ap_apic_id, _)), Some(pci)) = (dedicated_ap.as_ref(), pci_rt.as_mut()) {
@@ -5792,38 +5802,48 @@ pub fn boot_linux_bzimage_from_ext4(
 }
 
 fn pack_crws_disk(files: &[(&str, &[u8])], disk: &mut [u8]) -> Result<(), String> {
-    if disk.len() < 12 {
-        return Err(String::from("workspace disk too small"));
-    }
-    disk[..8].copy_from_slice(WORKSPACE_MAGIC);
-    if files.len() > 128 {
-        return Err(String::from("workspace exceeds 128 input files"));
-    }
-    let count = files.len() as u32;
-    disk[8..12].copy_from_slice(&count.to_le_bytes());
-    let mut pos = 12usize;
-    for &(rel, data) in files.iter().take(count as usize) {
-        let pb = rel.as_bytes();
-        let need = 8usize
-            .checked_add(pb.len())
-            .and_then(|n| n.checked_add(data.len()))
-            .ok_or("workspace size overflow")?;
-        if pos + need > disk.len() {
-            return Err(format_mib_limit_err(
-                "workspace exceeds ",
-                disk.len() >> 20,
-                " MiB disk capacity",
-            ));
-        }
-        disk[pos..pos + 4].copy_from_slice(&(pb.len() as u32).to_le_bytes());
-        disk[pos + 4..pos + 8].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        pos += 8;
-        disk[pos..pos + pb.len()].copy_from_slice(pb);
-        pos += pb.len();
-        disk[pos..pos + data.len()].copy_from_slice(data);
-        pos += data.len();
-    }
-    Ok(())
+    cranos_runtime::builder::pack_workspace_into(files, disk)
+        .map(|_| ())
+        .map_err(String::from)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "wgpu-custom")]
+pub fn exec_workspace_in_linux_vm_with_volumes(
+    kernel_path: &str,
+    initrd_path: &str,
+    blk_ro_path: Option<&str>,
+    mem_mib: usize,
+    disk_mib: usize,
+    max_exits: u32,
+    files: &[(&str, &[u8])],
+    builder_cache: Option<crate::builder_volumes::BuilderScratchDisk>,
+    builder_toolchain: Option<crate::svm_mmio::GuestDiskFile>,
+) -> Result<VmExecOutput, String> {
+    crate::input::clear_live_cancel();
+    cranos_runtime::drive(
+        workspace_job_with_volumes(
+            kernel_path,
+            initrd_path,
+            blk_ro_path,
+            mem_mib,
+            disk_mib,
+            max_exits,
+            files,
+            None,
+            builder_cache,
+            builder_toolchain,
+        ),
+        || {
+            crate::fb::pump_live_without_net();
+            crate::input::poll_serial();
+            if crate::input::take_live_cancel() {
+                Err(Err(String::from("workspace cancelled")))
+            } else {
+                Ok(())
+            }
+        },
+    )
 }
 
 /// Boots a disposable AMD `SVM` Linux micro-VM with a read-write `CRWS0001` workspace block disk
@@ -6377,6 +6397,7 @@ pub async fn run_installed_with_handoff_mode(
                             }
                         }),
                         snapshot_restore: Some((snap, cookie)),
+                        ..Default::default()
                     },
                 )
                 .await
@@ -6954,6 +6975,42 @@ pub async fn run_gpu_service_vm(instance_id: u64) -> Result<(), String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn workspace_job_with_volumes(
+    kernel_path: &str,
+    initrd_path: &str,
+    blk_ro_path: Option<&str>,
+    mem_mib: usize,
+    disk_mib: usize,
+    max_exits: u32,
+    files: &[(&str, &[u8])],
+    window: Option<Window>,
+    builder_cache: Option<crate::builder_volumes::BuilderScratchDisk>,
+    builder_toolchain: Option<crate::svm_mmio::GuestDiskFile>,
+) -> Result<VmExecOutput, String> {
+    workspace_job_with_blk_and_volumes(
+        kernel_path,
+        initrd_path,
+        blk_ro_path,
+        None,
+        mem_mib,
+        disk_mib,
+        max_exits,
+        files,
+        window,
+        None,
+        None,
+        1,
+        None,
+        None,
+        None,
+        None,
+        builder_cache,
+        builder_toolchain,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn workspace_job(
     kernel_path: &str,
     initrd_path: &str,
@@ -7080,9 +7137,53 @@ async fn workspace_job_with_blk(
     direct_gpu_hw: Option<(crate::iommu::IommuInfo, Vec<crate::iommu::PciFuncInfo>)>,
     requested_vcpus: u8,
     linux_affinity: Option<u8>,
+    smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
+    capture_command: Option<&str>,
+    label: Option<&str>,
+) -> Result<VmExecOutput, String> {
+    workspace_job_with_blk_and_volumes(
+        kernel_path,
+        initrd_path,
+        blk_ro_path,
+        preopened_blk_ro,
+        mem_mib,
+        disk_mib,
+        max_exits,
+        files,
+        window,
+        venus_lease,
+        direct_gpu_hw,
+        requested_vcpus,
+        linux_affinity,
+        smp_snapshot_capture,
+        capture_command,
+        label,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn workspace_job_with_blk_and_volumes(
+    kernel_path: &str,
+    initrd_path: &str,
+    blk_ro_path: Option<&str>,
+    preopened_blk_ro: Option<crate::svm_mmio::GuestDiskFile>,
+    mem_mib: usize,
+    disk_mib: usize,
+    max_exits: u32,
+    files: &[(&str, &[u8])],
+    window: Option<Window>,
+    venus_lease: Option<crate::gpu_bridge::VenusClientLease>,
+    direct_gpu_hw: Option<(crate::iommu::IommuInfo, Vec<crate::iommu::PciFuncInfo>)>,
+    requested_vcpus: u8,
+    linux_affinity: Option<u8>,
     mut smp_snapshot_capture: Option<crate::svm_smp::SmpSnapshotCaptureCfg>,
     capture_command: Option<&str>,
     label: Option<&str>,
+    builder_cache: Option<crate::builder_volumes::BuilderScratchDisk>,
+    builder_toolchain: Option<crate::svm_mmio::GuestDiskFile>,
 ) -> Result<VmExecOutput, String> {
     let _caps = require_svm_caps()?;
     let assets_start_ns = crate::cpu::now_nanos();
@@ -7182,7 +7283,7 @@ async fn workspace_job_with_blk(
     let min_mib = ((0x0400_0000usize + initrd.len()) >> 20).max(128);
     let mem_mib = mem_mib.clamp(min_mib, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB);
     let max_exits = max_exits.clamp(10_000, 20_000_000);
-    let disk_bytes = disk_mib.clamp(2, 72) << 20;
+    let disk_bytes = cranos_runtime::builder::required_workspace_disk_mib(files, disk_mib) << 20;
     let mut ws_disk = alloc::vec![0u8; disk_bytes];
     // Only start the guest snapshot supervisor if the host can capture this image.
     if smp_snapshot_capture.is_some()
@@ -7431,6 +7532,8 @@ async fn workspace_job_with_blk(
                 snapshot_capture: None,
                 smp_snapshot_capture,
                 snapshot_restore: linux_restore,
+                builder_cache,
+                builder_toolchain,
             },
         )
         .await?
@@ -8749,6 +8852,7 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
                 snapshot_capture: None,
                 smp_snapshot_capture: None,
                 snapshot_restore: None,
+                ..Default::default()
             },
         )
         .await?
@@ -8939,6 +9043,7 @@ pub async fn capture_linux_snapshot_http(
                 snapshot_capture: Some(String::from(name)),
                 smp_snapshot_capture: None,
                 snapshot_restore: None,
+                ..Default::default()
             },
         )
         .await?
@@ -9056,6 +9161,7 @@ pub async fn restore_linux_snapshot_http(
                 snapshot_capture: None,
                 smp_snapshot_capture: None,
                 snapshot_restore: Some((Arc::clone(&active_snap), cookie.clone())),
+                ..Default::default()
             },
         )
         .await?

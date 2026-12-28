@@ -2,7 +2,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 
-use cranos_runtime::builder::{decode_output, pack_workspace_into};
+use cranos_runtime::builder::{decode_output, pack_workspace_into, required_workspace_disk_mib};
+use cranos_runtime::builder_volumes::{
+    BUILDER_CACHE_MMIO_GPA, BUILDER_CACHE_SERIAL, BUILDER_TOOLCHAIN_MMIO_GPA,
+    BUILDER_TOOLCHAIN_SERIAL,
+};
 use cranos_runtime::guest_kernel;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::vtx_devices::VtxDeviceBus;
@@ -13,6 +17,7 @@ use cranos_runtime::vtx_ept::{
 };
 use cranos_runtime::vtx_virtio::{VtxBlkStorage, VtxMemDisk, VtxVirtioBlk};
 
+use crate::builder_volumes::BuilderScratchDisk;
 use crate::svm::VmExecOutput;
 use crate::svm_mmio::GuestDiskFile;
 use crate::{cpu, mem};
@@ -29,6 +34,8 @@ const VTX_WS_BLK_RO_GPA: u64 = 0xD000_1000;
 const VTX_WS_BLK_RO_GSI: u8 = 5;
 const VTX_WS_BLK_RW_GPA: u64 = 0xD000_2000;
 const VTX_WS_BLK_RW_GSI: u8 = 6;
+const VTX_WS_BLK_CACHE_GSI: u8 = 3;
+const VTX_WS_BLK_TOOLCHAIN_GSI: u8 = 7;
 const VTX_WS_VIRTIO_WINDOW_BASE: u64 = 0xD000_0000;
 const VTX_WS_VIRTIO_WINDOW_END: u64 = 0xD000_8000;
 const VTX_WS_MAX_WALL_NS: u64 = 60_000_000_000;
@@ -102,6 +109,55 @@ impl RoDiskBacking {
             }),
             _ => Ok(Self::Empty { device_id }),
         }
+    }
+
+    fn from_file_with_serial(image: GuestDiskFile, serial: &str) -> Self {
+        let mut device_id = [0u8; 20];
+        let raw = serial.as_bytes();
+        let n = raw.len().min(device_id.len());
+        device_id[..n].copy_from_slice(&raw[..n]);
+        Self::Image { image, device_id }
+    }
+}
+
+struct CacheDiskBacking {
+    disk: BuilderScratchDisk,
+    device_id: [u8; 20],
+}
+
+impl CacheDiskBacking {
+    fn new(disk: BuilderScratchDisk) -> Self {
+        let mut device_id = [0u8; 20];
+        let raw = BUILDER_CACHE_SERIAL.as_bytes();
+        let n = raw.len().min(device_id.len());
+        device_id[..n].copy_from_slice(&raw[..n]);
+        Self { disk, device_id }
+    }
+}
+
+impl VtxBlkStorage for CacheDiskBacking {
+    fn byte_len(&self) -> u64 {
+        self.disk.byte_len() & !511u64
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn device_id(&self) -> &[u8; 20] {
+        &self.device_id
+    }
+
+    fn read_range(&mut self, offset: u64, dst: &mut [u8]) -> bool {
+        self.disk.read(offset, dst)
+    }
+
+    fn write_range(&mut self, offset: u64, src: &[u8]) -> bool {
+        self.disk.write(offset, src)
+    }
+
+    fn flush(&mut self) -> bool {
+        self.disk.flush()
     }
 }
 
@@ -182,6 +238,8 @@ fn run_vtx_workspace_loop(
     vcpu: &mut VtxVcpu,
     blk_ro: &mut VtxVirtioBlk<RoDiskBacking>,
     blk_rw: &mut VtxVirtioBlk<VtxMemDisk>,
+    blk_cache: &mut Option<VtxVirtioBlk<CacheDiskBacking>>,
+    blk_toolchain: &mut Option<VtxVirtioBlk<RoDiskBacking>>,
     max_exits: u32,
 ) -> WorkspaceRunStats {
     let irq_guard = IrqDisableGuard::acquire();
@@ -372,6 +430,26 @@ fn run_vtx_workspace_loop(
                         break;
                     }
                 }
+                if let Some(cache_dev) = blk_cache.as_mut() {
+                    match vcpu.dispatch_virtio_mmio(cache_dev, &mut bus, gpa, guest_rip) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if let Some(tc_dev) = blk_toolchain.as_mut() {
+                    match vcpu.dispatch_virtio_mmio(tc_dev, &mut bus, gpa, guest_rip) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            error = Some(err);
+                            break;
+                        }
+                    }
+                }
                 match handle_absent_virtio_mmio(vcpu, gpa, guest_rip) {
                     Ok(true) => continue,
                     Ok(false) => {}
@@ -435,6 +513,8 @@ fn run_vtx_workspace_loop(
         .stats()
         .requests_ok
         .saturating_add(blk_rw.stats().requests_ok)
+        .saturating_add(blk_cache.as_ref().map_or(0, |d| d.stats().requests_ok))
+        .saturating_add(blk_toolchain.as_ref().map_or(0, |d| d.stats().requests_ok))
         .min(u64::from(u32::MAX)) as u32;
     WorkspaceRunStats {
         shutdown_code,
@@ -446,9 +526,11 @@ fn run_vtx_workspace_loop(
 }
 
 // Boots a disposable Intel VT-x + EPT Linux micro-VM with a read-only image at `0xD000_1000`
-// (GSI 5) and a read-write `CRWS0001` workspace block disk at `0xD000_2000` (GSI 6), executes
-// `/work/.cmd.sh`, collects `/work/out`, and reclaims 100% of guest RAM before returning.
-pub fn exec_workspace_in_linux_vm(
+// (GSI 5), a read-write `CRWS0001` workspace block disk at `0xD000_2000` (GSI 6), an optional
+// persistent writable scratch/cache disk at `0xD000_4000` (GSI 3), and an optional read-only
+// offline toolchain image at `0xD000_5000` (GSI 7), reclaiming 100% of guest RAM on return.
+#[allow(clippy::too_many_arguments)]
+pub fn exec_workspace_in_linux_vm_with_volumes(
     kernel_path: &str,
     initrd_path: &str,
     blk_ro_path: Option<&str>,
@@ -456,6 +538,8 @@ pub fn exec_workspace_in_linux_vm(
     disk_mib: usize,
     max_exits: u32,
     files: &[(&str, &[u8])],
+    cache_disk: Option<BuilderScratchDisk>,
+    toolchain_disk: Option<GuestDiskFile>,
 ) -> Result<VmExecOutput, String> {
     let p = probe();
     let Some(caps) = p.caps else {
@@ -482,7 +566,7 @@ pub fn exec_workspace_in_linux_vm(
     };
 
     let ro_backing = RoDiskBacking::from_path(blk_ro_path)?;
-    let disk_bytes = disk_mib.clamp(2, 72) << 20;
+    let disk_bytes = required_workspace_disk_mib(files, disk_mib) << 20;
     let mut ws_disk = vec![0u8; disk_bytes];
     pack_workspace_into(files, &mut ws_disk).map_err(String::from)?;
 
@@ -492,12 +576,32 @@ pub fn exec_workspace_in_linux_vm(
         VTX_WS_BLK_RW_GSI,
         VtxMemDisk::from_bytes(ws_disk, false).with_device_id("cranos-blk-rw"),
     );
+    let mut blk_cache = cache_disk.map(|disk| {
+        VtxVirtioBlk::with_storage(
+            BUILDER_CACHE_MMIO_GPA,
+            VTX_WS_BLK_CACHE_GSI,
+            CacheDiskBacking::new(disk),
+        )
+    });
+    let mut blk_toolchain = toolchain_disk.map(|file| {
+        VtxVirtioBlk::with_storage(
+            BUILDER_TOOLCHAIN_MMIO_GPA,
+            VTX_WS_BLK_TOOLCHAIN_GSI,
+            RoDiskBacking::from_file_with_serial(file, BUILDER_TOOLCHAIN_SERIAL),
+        )
+    });
 
-    let mut base_cmd = String::with_capacity(DEFAULT_VTX_LINUX_CMDLINE.len() + 96);
+    let mut base_cmd = String::with_capacity(DEFAULT_VTX_LINUX_CMDLINE.len() + 192);
     base_cmd.push_str(DEFAULT_VTX_LINUX_CMDLINE);
     base_cmd.push_str(
         " printk.devkmsg=on virtio_mmio.device=4K@0xd0001000:5 virtio_mmio.device=4K@0xd0002000:6",
     );
+    if blk_cache.is_some() {
+        base_cmd.push_str(" virtio_mmio.device=4K@0xd0004000:3");
+    }
+    if blk_toolchain.is_some() {
+        base_cmd.push_str(" virtio_mmio.device=4K@0xd0005000:7");
+    }
     let cmdline = guest_kernel::command_line(kernel_path, &base_cmd)?;
 
     let requested_bytes = mem_mib
@@ -530,8 +634,20 @@ pub fn exec_workspace_in_linux_vm(
 
         let mut vcpu = VtxVcpu::new_linux(caps, ept, arena, &plan)?;
         let clamped_exits = max_exits.clamp(10_000, 20_000_000);
-        run_vtx_workspace_loop(&mut vcpu, &mut blk_ro, &mut blk_rw, clamped_exits)
+        run_vtx_workspace_loop(
+            &mut vcpu,
+            &mut blk_ro,
+            &mut blk_rw,
+            &mut blk_cache,
+            &mut blk_toolchain,
+            clamped_exits,
+        )
     };
+    if let Some(cache_dev) = blk_cache.as_mut() {
+        let _ = cache_dev.storage_mut().flush();
+    }
+    drop(blk_cache);
+    drop(blk_toolchain);
     // `vcpu`, `ept`, and `VmArenaGuard` are dropped before sampling arena usage or decoding output.
     let arena_bytes_after = mem::vm_arena_used_bytes();
     if let Some(err) = stats.error {
@@ -551,4 +667,27 @@ pub fn exec_workspace_in_linux_vm(
         serial_out: stats.serial_out,
         out_files,
     })
+}
+
+#[allow(dead_code)]
+pub fn exec_workspace_in_linux_vm(
+    kernel_path: &str,
+    initrd_path: &str,
+    blk_ro_path: Option<&str>,
+    mem_mib: usize,
+    disk_mib: usize,
+    max_exits: u32,
+    files: &[(&str, &[u8])],
+) -> Result<VmExecOutput, String> {
+    exec_workspace_in_linux_vm_with_volumes(
+        kernel_path,
+        initrd_path,
+        blk_ro_path,
+        mem_mib,
+        disk_mib,
+        max_exits,
+        files,
+        None,
+        None,
+    )
 }

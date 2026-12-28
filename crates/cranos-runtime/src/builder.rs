@@ -453,6 +453,16 @@ pub fn prepare_build_outputs_into(
     let mut line_idx = 0usize;
     let mut ram_idx = 0usize;
     let mut saw_status = false;
+    let mut small_text_count = 0usize;
+    for (rel, data) in files {
+        if !is_control_output(rel)
+            && data.len() <= RAM_MAX_FILE_BYTES
+            && classify_output(rel, data, kernel_output) == OutputKind::Text
+        {
+            small_text_count += 1;
+        }
+    }
+    let mirror_text_to_ram = small_text_count <= RAM_MAX_FILES;
 
     for (rel, data) in files {
         if rel == ".vm_log.txt" {
@@ -494,7 +504,10 @@ pub fn prepare_build_outputs_into(
             continue;
         }
         let kind = classify_output(rel, data, kernel_output);
-        let ram_note = if kind == OutputKind::Text
+        let ram_note = if mirror_text_to_ram
+            && kind == OutputKind::Text
+            && data.len() <= RAM_MAX_FILE_BYTES
+            && ram_idx < RAM_MAX_FILES
             && let Ok(txt) = core::str::from_utf8(data)
         {
             if let Some((path_dst, body_dst)) = out.pending_ram_writes.get_mut(ram_idx) {
@@ -562,6 +575,41 @@ pub const MAX_PINNED_BYTES: usize = 512 * 1024 * 1024;
 pub const RAM_MAX_FILES: usize = 128;
 /// Maximum size in bytes of a single `/ram` file.
 pub const RAM_MAX_FILE_BYTES: usize = 256 * 1024;
+/// Maximum number of files permitted in a `CRWS0001` disposable builder workspace exchange.
+pub const WORKSPACE_MAX_FILES: usize = 4096;
+/// Maximum nested subdirectory depth permitted in a `CRWS0001` workspace exchange (`a/b/...`).
+pub const WORKSPACE_MAX_DEPTH: usize = 16;
+/// Maximum byte length of a single artifact packed into a `CRWS0001` workspace exchange (256 MiB).
+pub const WORKSPACE_MAX_FILE_BYTES: usize = 256 << 20;
+/// Minimum `CRWS0001` workspace transport disk size in MiB.
+pub const WORKSPACE_MIN_DISK_MIB: usize = 2;
+/// Maximum `CRWS0001` workspace transport disk size in MiB.
+pub const WORKSPACE_MAX_DISK_MIB: usize = 256;
+/// Maximum relative path byte length permitted inside `CRWS0001`.
+pub const WORKSPACE_MAX_PATH_BYTES: usize = 240;
+
+/// Returns the subdirectory nesting depth of a normalized relative path (`"a.txt"` -> `0`,
+/// `"a/b/c.txt"` -> `2`).
+#[inline]
+pub fn workspace_path_depth(path: &str) -> usize {
+    path.as_bytes().iter().filter(|&&b| b == b'/').count()
+}
+
+/// Computes a safe `CRWS0001` transport disk size in MiB that fits `files` with headroom while
+/// respecting `[WORKSPACE_MIN_DISK_MIB, WORKSPACE_MAX_DISK_MIB]`.
+pub fn required_workspace_disk_mib(files: &[(&str, &[u8])], requested_mib: usize) -> usize {
+    let mut input_bytes = 12usize;
+    for &(path, data) in files {
+        input_bytes = input_bytes
+            .saturating_add(8)
+            .saturating_add(path.len())
+            .saturating_add(data.len());
+    }
+    let min_for_inputs = input_bytes.div_ceil(1 << 20).saturating_add(2);
+    requested_mib
+        .max(min_for_inputs)
+        .clamp(WORKSPACE_MIN_DISK_MIB, WORKSPACE_MAX_DISK_MIB)
+}
 
 /// Classification of one workspace output artifact returned by a builder VM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -630,7 +678,8 @@ pub fn classify_output(name: &str, data: &[u8], declared_kernel: Option<&str>) -
 /// reserved control/output slots (`out`, `.cmd.sh`, or their descendants).
 pub fn is_safe_workspace_path(path: &str) -> bool {
     !path.is_empty()
-        && path.len() <= 240
+        && path.len() <= WORKSPACE_MAX_PATH_BYTES
+        && workspace_path_depth(path) <= WORKSPACE_MAX_DEPTH
         && is_control_free_path(path)
         && !path.split('/').any(|s| matches!(s, "" | "." | ".."))
         && !paths_collide(path, ".cmd.sh")
@@ -1283,7 +1332,11 @@ pub fn select_named_output<'a>(files: &'a [File], name: &str) -> Result<&'a [u8]
 }
 
 fn is_safe_crws_entry_path(path: &str) -> bool {
-    if path.is_empty() || path.len() >= 232 || path.starts_with('/') || path.as_bytes().contains(&0)
+    if path.is_empty()
+        || path.len() > WORKSPACE_MAX_PATH_BYTES
+        || path.starts_with('/')
+        || !is_control_free_path(path)
+        || workspace_path_depth(path) > WORKSPACE_MAX_DEPTH
     {
         return false;
     }
@@ -1304,8 +1357,8 @@ pub fn pack_workspace_into(
     if disk.len() < 12 {
         return Err("workspace disk too small");
     }
-    if files.len() > 128 {
-        return Err("workspace exceeds 128 input files");
+    if files.len() > WORKSPACE_MAX_FILES {
+        return Err("workspace exceeds maximum input file limit");
     }
     disk[..8].copy_from_slice(b"CRWS0001");
     disk[8..12].copy_from_slice(&(files.len() as u32).to_le_bytes());
@@ -1313,6 +1366,9 @@ pub fn pack_workspace_into(
     for &(rel, data) in files {
         if !is_safe_crws_entry_path(rel) {
             return Err("unsafe workspace input path");
+        }
+        if data.len() > WORKSPACE_MAX_FILE_BYTES {
+            return Err("workspace entry exceeds maximum file size");
         }
         let pb = rel.as_bytes();
         let need = 8usize
@@ -1358,21 +1414,31 @@ where
         Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize)
     }
     let count = word(&mut bytes)?;
-    if count > 128 {
+    if count > WORKSPACE_MAX_FILES {
         return Err("invalid workspace count");
     }
-    let mut seen_paths = [""; 128];
-    let mut seen_slots = [StrHashSlot::EMPTY; 256];
+    let mut stack_paths = [""; 128];
+    let mut stack_slots = [StrHashSlot::EMPTY; 256];
+    let mut heap_paths: Vec<&'a str> = Vec::new();
+    let mut heap_slots: Vec<StrHashSlot> = Vec::new();
+    let (seen_paths, seen_slots): (&mut [&'a str], &mut [StrHashSlot]) = if count <= 128 {
+        (&mut stack_paths[..count], &mut stack_slots[..])
+    } else {
+        heap_paths.resize(count, "");
+        let slot_cap = count.saturating_mul(2).next_power_of_two();
+        heap_slots.resize(slot_cap, StrHashSlot::EMPTY);
+        (&mut heap_paths[..], &mut heap_slots[..])
+    };
     let mask = seen_slots.len() - 1;
     for idx in 0..count {
         let len = word(&mut bytes)?;
         let size = word(&mut bytes)?;
+        if size > WORKSPACE_MAX_FILE_BYTES {
+            return Err("workspace entry exceeds maximum file size");
+        }
         let path =
             core::str::from_utf8(take(&mut bytes, len)?).map_err(|_| "invalid workspace path")?;
-        if len > 240
-            || !is_control_free_path(path)
-            || path.split('/').any(|s| matches!(s, "" | "." | ".."))
-        {
+        if !is_safe_crws_entry_path(path) {
             return Err("invalid or duplicate workspace path");
         }
         let h = fnv1a_32_str(path);

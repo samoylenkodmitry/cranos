@@ -37,6 +37,7 @@ use cranos_runtime::builder::{
     BackendStatus, BuildBackend, BuildExecution, Builds, NativeBuildSpec, NativeLayout,
     NativeToolRole, format_backends_report,
 };
+use cranos_runtime::builder_volumes::{BuilderStatusView, write_builder_status_json_into};
 use cranos_runtime::guest::Window;
 use cranos_runtime::source_store::frozen::{
     BuildScriptKind, Plan, StageBudgetTracker, TargetSpec, decode_macro_reply,
@@ -104,6 +105,8 @@ pub struct LinuxGuestConfig<'a> {
     pub kernel: &'a str,
     pub initrd: &'a str,
     pub blk: Option<&'a str>,
+    pub cache_blk: Option<&'a str>,
+    pub toolchain_blk: Option<&'a str>,
     pub mem_mib: usize,
     pub disk_mib: usize,
     pub max_exits: u32,
@@ -115,11 +118,33 @@ impl Default for LinuxGuestConfig<'static> {
             kernel: DEFAULT_LINUX_KERNEL,
             initrd: DEFAULT_LINUX_INITRD,
             blk: Some(DEFAULT_LINUX_BLK),
+            cache_blk: None,
+            toolchain_blk: None,
             mem_mib: DEFAULT_LINUX_MEM_MIB,
             disk_mib: DEFAULT_LINUX_DISK_MIB,
             max_exits: DEFAULT_LINUX_MAX_EXITS,
         }
     }
+}
+
+pub fn status_json() -> String {
+    let cache = crate::builder_volumes::probe_scratch_cache_status();
+    let toolchain = crate::builder_volumes::probe_offline_toolchain_status();
+    let mut out = String::with_capacity(640);
+    write_builder_status_json_into(
+        &mut out,
+        &BuilderStatusView {
+            default_backend: default_backend().as_str(),
+            hardware_virt_backend: active_linux_guest_backend().unwrap_or("none"),
+            base_iso_independent: true,
+            active_builders: active_linux_builders(),
+            linux_guest_boots: linux_guest_boots(),
+            vm_arena_used_bytes: mem::vm_arena_used_bytes(),
+            scratch_cache: cache.as_view(),
+            offline_toolchain: toolchain.as_view(),
+        },
+    );
+    out
 }
 
 pub struct WorkspaceRequest<'a> {
@@ -969,8 +994,18 @@ pub async fn run_workspace(req: WorkspaceRequest<'_>) -> Result<BuildExecution, 
     match req.backend {
         BuildBackend::LinuxGuest => {
             let _guard = ActiveLinuxBuilderGuard::enter();
+            let (cache_disk, toolchain_disk) = if req.surface.is_none() {
+                let att = crate::builder_volumes::open_attachments_async(
+                    req.linux.cache_blk,
+                    req.linux.toolchain_blk,
+                )
+                .await?;
+                (att.cache, att.toolchain)
+            } else {
+                (None, None)
+            };
             if svm::is_supported() {
-                svm::workspace_job(
+                svm::workspace_job_with_volumes(
                     req.linux.kernel,
                     req.linux.initrd,
                     req.linux.blk,
@@ -979,11 +1014,13 @@ pub async fn run_workspace(req: WorkspaceRequest<'_>) -> Result<BuildExecution, 
                     req.linux.max_exits,
                     req.files,
                     req.surface,
+                    cache_disk,
+                    toolchain_disk,
                 )
                 .await
                 .map(from_linux_vm)
             } else if crate::vtx::is_supported() && req.surface.is_none() {
-                crate::vtx::exec_workspace_in_linux_vm(
+                crate::vtx::exec_workspace_in_linux_vm_with_volumes(
                     req.linux.kernel,
                     req.linux.initrd,
                     req.linux.blk,
@@ -991,6 +1028,8 @@ pub async fn run_workspace(req: WorkspaceRequest<'_>) -> Result<BuildExecution, 
                     req.linux.disk_mib,
                     req.linux.max_exits,
                     req.files,
+                    cache_disk,
+                    toolchain_disk,
                 )
                 .map(from_linux_vm)
             } else {
@@ -1009,8 +1048,17 @@ pub fn run_workspace_sync(req: WorkspaceRequest<'_>) -> Result<BuildExecution, S
     match req.backend {
         BuildBackend::LinuxGuest => {
             let _guard = ActiveLinuxBuilderGuard::enter();
+            let (cache_disk, toolchain_disk) = if req.surface.is_none() {
+                let att = crate::builder_volumes::open_attachments_sync(
+                    req.linux.cache_blk,
+                    req.linux.toolchain_blk,
+                )?;
+                (att.cache, att.toolchain)
+            } else {
+                (None, None)
+            };
             if svm::is_supported() {
-                svm::exec_workspace_in_linux_vm(
+                svm::exec_workspace_in_linux_vm_with_volumes(
                     req.linux.kernel,
                     req.linux.initrd,
                     req.linux.blk,
@@ -1018,10 +1066,12 @@ pub fn run_workspace_sync(req: WorkspaceRequest<'_>) -> Result<BuildExecution, S
                     req.linux.disk_mib,
                     req.linux.max_exits,
                     req.files,
+                    cache_disk,
+                    toolchain_disk,
                 )
                 .map(from_linux_vm)
             } else if crate::vtx::is_supported() {
-                crate::vtx::exec_workspace_in_linux_vm(
+                crate::vtx::exec_workspace_in_linux_vm_with_volumes(
                     req.linux.kernel,
                     req.linux.initrd,
                     req.linux.blk,
@@ -1029,6 +1079,8 @@ pub fn run_workspace_sync(req: WorkspaceRequest<'_>) -> Result<BuildExecution, S
                     req.linux.disk_mib,
                     req.linux.max_exits,
                     req.files,
+                    cache_disk,
+                    toolchain_disk,
                 )
                 .map(from_linux_vm)
             } else {

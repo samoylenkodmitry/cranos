@@ -398,7 +398,7 @@ use crate::{core_tls, cpu, idt, mem, ring0, svm};
 #[path = "vtx_workspace.rs"]
 mod workspace;
 
-pub use workspace::exec_workspace_in_linux_vm;
+pub use workspace::exec_workspace_in_linux_vm_with_volumes;
 
 const MAX_EPT_TABLE_PAGES: usize = 4096;
 const VTX_PROBE_MAX_EXITS: u32 = 64;

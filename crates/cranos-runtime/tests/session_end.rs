@@ -940,3 +940,42 @@ fn windows_without_acpi_offers_force_quit_immediately_and_upgrades_when_acpi_ena
     desk.end.anyway(desk.now);
     assert_eq!(desk.wait(1, 0), [Step::Stop(1)]);
 }
+
+#[test]
+fn a_program_closed_while_starting_is_asked_again_when_its_first_window_opens() {
+    // Quit requested while a restoring/starting shared-container program has no window yet.
+    let mut desk = quit(ASKS);
+    desk.program(1).open = false;
+    assert_eq!(desk.begin(Goal::Quit, Origin::Person), [Step::Ask(1)]);
+    // The first window appears before CLOSED_NS elapses: the close request must be delivered to it.
+    desk.now += S / 2;
+    desk.program(1).open = true;
+    assert_eq!(desk.pass(), [Step::Ask(1)]);
+    // Once delivered to an open window, a later window replacement (e.g., confirmation dialog)
+    // must not trigger another close request.
+    desk.program(1).open = false;
+    desk.now += S / 2;
+    assert_eq!(desk.pass(), []);
+    desk.program(1).open = true;
+    assert_eq!(desk.wait(10, 0), []);
+    // Closing the window then ends the guest cleanly.
+    desk.program(1).open = false;
+    assert_eq!(desk.wait(1, 0), [Step::End(1)]);
+}
+
+#[test]
+fn a_shared_program_that_transitions_through_signal_before_window_asks_still_gets_asked() {
+    // Restart while a shared guest is starting: !open -> Way::Request, then open with
+    // asks_windows=false -> Way::Signal, then asks_windows=true -> Way::Request.
+    let mut desk = Desk::new(&[(1, "SharedApp", ASKS)]);
+    desk.program(1).open = false;
+    assert_eq!(desk.begin(RESTART, Origin::Person), [Step::Ask(1)]);
+    desk.now += S / 4;
+    desk.program(1).open = true;
+    desk.program(1).way = Way::Signal;
+    assert_eq!(desk.pass(), []);
+    desk.now += S / 4;
+    desk.program(1).way = ASKS;
+    assert_eq!(desk.pass(), [Step::Ask(1)]);
+    assert_eq!(desk.wait(10, 0), []);
+}

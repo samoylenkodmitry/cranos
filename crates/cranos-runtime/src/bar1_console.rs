@@ -1857,3 +1857,64 @@ pub fn run_bar1_teardown_race_selftest() -> Bar1RaceSelftestReport {
 
     report
 }
+
+/// Live host framebuffer and GPU-service slot snapshot evaluated by `/gpu/service/bar1_race_selftest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bar1SelftestLiveProbe {
+    pub selftest_ok: bool,
+    pub writes_allowed: bool,
+    pub teardown_suspended: bool,
+    pub slot_busy: bool,
+    pub service_resident_alive: bool,
+    pub shift_bytes: u64,
+    pub top_shadow: Option<u32>,
+    pub top_pixel: Option<u32>,
+    pub mid_shadow: Option<u32>,
+    pub mid_pixel: Option<u32>,
+}
+
+/// Result of evaluating live BAR1 parity and GPU-service slot health on both unshifted (QEMU) and
+/// GSP-shifted resident-service bare-metal NVIDIA displays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bar1SelftestLiveVerdict {
+    pub pixels_match: bool,
+    pub slot_healthy: bool,
+    pub ok: bool,
+}
+
+/// Evaluates `/gpu/service/bar1_race_selftest` live health fail-closed across both unshifted
+/// framebuffers (`shift_bytes == 0`, idle slot) and NVIDIA GSP-shifted BAR1 displays where the
+/// top probe scanline lies below `shift_bytes` (`top_pixel == None`) and a healthy display-owning
+/// service stays resident (`slot_busy == true && service_resident_alive == true`).
+pub const fn evaluate_bar1_selftest_live_health(
+    probe: &Bar1SelftestLiveProbe,
+) -> Bar1SelftestLiveVerdict {
+    let mid_ok = match (probe.mid_shadow, probe.mid_pixel) {
+        (Some(s), Some(p)) => s == p,
+        _ => false,
+    };
+    let top_ok = if probe.shift_bytes == 0 {
+        match (probe.top_shadow, probe.top_pixel) {
+            (Some(s), Some(p)) => s == p,
+            _ => false,
+        }
+    } else {
+        match (probe.top_shadow, probe.top_pixel) {
+            (_, None) => true,
+            (Some(s), Some(p)) => s == p,
+            (None, Some(_)) => false,
+        }
+    };
+    let pixels_match = probe.writes_allowed && mid_ok && top_ok;
+    let slot_healthy = !probe.slot_busy || probe.service_resident_alive;
+    let ok = probe.selftest_ok
+        && !probe.teardown_suspended
+        && slot_healthy
+        && probe.writes_allowed
+        && pixels_match;
+    Bar1SelftestLiveVerdict {
+        pixels_match,
+        slot_healthy,
+        ok,
+    }
+}

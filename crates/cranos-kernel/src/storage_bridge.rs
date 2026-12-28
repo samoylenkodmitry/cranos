@@ -20,6 +20,7 @@ use core::task::Poll;
 
 use cranos_runtime::disk_look::{self, Look};
 use cranos_runtime::document;
+use cranos_runtime::frame_pool::{FRAME_2M, SparseVmId};
 use cranos_runtime::guest_bell::{GuestBell, NextRequest};
 use cranos_runtime::guest_user::PageFault;
 use cranos_runtime::kernel_dock_native_vr_storage_pass2_hotpath::{
@@ -124,6 +125,8 @@ pub struct Service {
     only_reads: AtomicBool,
     user_eject: SpinMutex<Option<PendingEject<crate::net::HttpClient>>>,
     last_eject: SpinMutex<Option<LastEject>>,
+    /// The memory of the guest that runs this service, see [`guest_ram_bytes`]. No guest has the number 0.
+    ram: AtomicU64,
 }
 
 static SERVICES: [Service; 1 + sticks::OPEN] = [
@@ -152,6 +155,14 @@ fn service_for_volume(vol: &str) -> Option<&'static Service> {
     } else {
         Some(main_service())
     }
+}
+
+/// The memory of all storage guests. It grows with the files that they keep in their cache.
+pub fn guest_ram_bytes() -> usize {
+    let frames = |service: &Service| {
+        crate::mem::guest_frames(SparseVmId(service.ram.load(Ordering::Acquire))).now
+    };
+    SERVICES.iter().map(frames).sum::<usize>() * FRAME_2M
 }
 
 /// Returns true when the service of this volume takes requests.
@@ -413,7 +424,12 @@ impl Service {
             only_reads: AtomicBool::new(false),
             user_eject: SpinMutex::new(None),
             last_eject: SpinMutex::new(None),
+            ram: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn uses_ram(&self, id: SparseVmId) {
+        self.ram.store(id.0, Ordering::Release);
     }
 
     fn generation(&self) -> u64 {

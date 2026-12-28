@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
+pub use cranos_nv::arch::{GpuAllocation, GpuLaunchDesc, GpuTelemetry};
 use cranos_runtime::gpu_hal_arch::{
     ConstantBufferDesc, GSP_RM_VERSION, NVIDIA_VENDOR_ID, QmdV03_00, QmdV03_00Spec,
     VIRTIO_GPU_DEVICE_ID, VIRTIO_VENDOR_ID, all_arch_dispatch_plans, self_check as hal_self_check,
@@ -25,7 +26,6 @@ use cranos_runtime::kernel_fb_comp_vram_dbridge_hotpath::{
 
 use crate::nvgpu;
 use crate::nvgpu_exec;
-use crate::nvgpu_kernels::NvKernelBlob;
 use crate::ring0;
 
 #[allow(dead_code)]
@@ -39,32 +39,6 @@ pub struct GpuDeviceProbe {
     pub arch: GpuArch,
     pub classes: Option<GpuClassIds>,
     pub compute_driver_ready: bool,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug)]
-pub struct GpuAllocation {
-    pub gpu_va: u64,
-    pub phys_or_offset: u64,
-    pub size: u64,
-}
-
-#[derive(Clone, Copy)]
-pub struct GpuLaunchDesc<'a> {
-    pub kernel: &'a NvKernelBlob,
-    pub prog_va: u64,
-    pub cbuf0_va: u64,
-    pub grid: [u32; 3],
-    pub block: [u32; 3],
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct GpuTelemetry {
-    pub ready: bool,
-    pub vram_used_mib: u64,
-    pub vram_free_mib: u64,
-    pub temp_c: i32,
-    pub copy_idle: bool,
 }
 
 /// Narrow bare-metal GPU compute/DMA interface decoupling higher-level callers

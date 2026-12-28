@@ -143,6 +143,7 @@ pub mod ld_userdrv_zygote_hotpath;
 pub mod nvenc_bridge;
 pub mod nvgpu_host_hotpath;
 pub mod openai_sse;
+pub mod pv_vulkan_vsock;
 pub mod tool_json_hotpath;
 pub mod uefi_mmio;
 pub mod ui_frame_hotpath;

@@ -3,7 +3,7 @@ use alloc::string::String;
 use cranos_runtime::session_end::Goal;
 
 use crate::cranpose_host::Modifiers;
-#[cfg(feature = "desktop-demo")]
+#[cfg(all(feature = "desktop-demo", feature = "wgpu-custom"))]
 use crate::demo_host;
 use crate::desktop_host::*;
 use crate::desktop_nav::*;

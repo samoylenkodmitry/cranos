@@ -2,7 +2,8 @@
 //!
 //! The graphics service keeps them in its memory for the next start of a container. CranOS takes them after the
 //! end of a worker and stores the sets of all containers as one record beside the started systems. After a power-off
-//! the first worker of a container gets its set back. CranOS never reads the files in a set.
+//! the first worker of a container gets its set back. Each worker also gets the sets from the clean starts of all its
+//! programs. The service does not mix them with the files of the container. CranOS never reads the files in a set.
 #![forbid(unsafe_code)]
 
 use alloc::collections::VecDeque;
@@ -30,8 +31,11 @@ const SIZE: usize = 8;
 
 const CLEAN: &str = "clean:";
 
+/// Stands before each set from a clean start: a file without a name and without bytes, see `shader_files.h`.
+const CLEAN_SET: [u8; 6] = [0; 6];
+
 /// The name of the set from a clean start: CranOS started this version of the image by itself, with an empty home
-/// and without the network. The set has nothing of a person, so each container without a set starts with it.
+/// and without the network. The set has nothing of a person, so each container with the program starts with it.
 /// `program` is the key of the program in the catalog.
 pub fn clean_name(program: &str, version: u64) -> String {
     format!("{CLEAN}{program}@{version:016x}")
@@ -41,6 +45,15 @@ pub fn clean_name(program: &str, version: u64) -> String {
 pub fn clean_program(name: &str) -> Option<&str> {
     let (program, _) = name.strip_prefix(CLEAN)?.rsplit_once('@')?;
     Some(program)
+}
+
+/// The stored files for one start.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StartFiles {
+    /// The files that the container made itself.
+    pub own: Option<Arc<[u8]>>,
+    /// The names and the sets from the clean starts of its programs. The program that starts first is the first one.
+    pub clean: Vec<(String, Arc<[u8]>)>,
 }
 
 /// The sets of all containers. The container that started last is at the end.
@@ -65,6 +78,18 @@ impl ShaderSets {
         let at = self.place(container)?;
         self.0[at..].rotate_left(1);
         self.0.last().map(|(_, set)| Arc::clone(set))
+    }
+
+    /// The files for a start with the sets of these clean starts. The service takes at most [`MOST_IN_SET`] bytes.
+    pub fn for_start(&mut self, container: Option<&str>, clean: &[String]) -> StartFiles {
+        let own = container.and_then(|name| self.start(name));
+        let mut left = MOST_IN_SET - own.as_ref().map_or(0, |set| set.len());
+        let clean = clean.iter().filter_map(|name| {
+            let set = self.start(name)?;
+            left = left.checked_sub(CLEAN_SET.len() + set.len())?;
+            Some((name.clone(), set))
+        });
+        StartFiles { clean: clean.collect(), own }
     }
 
     /// Takes the set after the end of a container. Returns true for another set than before.
@@ -231,9 +256,19 @@ fn place(container: impl Into<Option<NonZeroU64>>, at: usize) -> [u8; PLACE] {
     bytes
 }
 
-/// The messages that give a set to the service: the place and the bytes of each part. A temporary start has no
-/// number. The service removes its files after its end.
-pub fn parts(container: Option<NonZeroU64>, set: &[u8]) -> impl Iterator<Item = ([u8; PLACE], &[u8])> {
-    let part = MAX_PAYLOAD - PLACE;
-    set.chunks(part).enumerate().map(move |(number, bytes)| (place(container, number * part), bytes))
+/// The messages that give the files to the service: the place and the bytes of each part. A temporary start has no
+/// number. The service removes its files after its end. `is_new`: the service has no files of this container.
+pub fn parts(
+    container: Option<NonZeroU64>,
+    files: &StartFiles,
+    is_new: bool,
+) -> impl Iterator<Item = ([u8; PLACE], &[u8])> {
+    let own = files.own.as_deref().filter(|_| is_new);
+    let clean = files.clean.iter().flat_map(|(_, set)| [&CLEAN_SET[..], set]);
+    let mut at = 0;
+    own.into_iter().chain(clean).flat_map(|piece| piece.chunks(MAX_PAYLOAD - PLACE)).map(move |bytes| {
+        let place = place(container, at);
+        at += bytes.len();
+        (place, bytes)
+    })
 }

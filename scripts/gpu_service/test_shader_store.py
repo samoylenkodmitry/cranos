@@ -20,6 +20,7 @@ OP_SHADERS_GIVE, OP_SHADERS_TAKE = 41, 42
 MESSAGE = 1 << 20
 STORES, FIRST_USER = 32, 51000
 SHADER, LAYOUT, PIPELINE = 901, 902, 903
+DRIVER, HEAD, MOST_CLEAN = "nvidia/GLCache/a/b/", bytes(range(32)), 16
 
 
 def compute_shader(size):
@@ -234,8 +235,67 @@ def after_power_off(exe, env, store, saved):
     service.ask(OP_SHADERS_TAKE, 0, u64(0, 0), expected=ERR_INVALID)
     after.close()
     print("PASS a temporary start gets the files of a clean start and leaves nothing")
+    several_programs(service, store, number)
     other.close()
     service.close()
+
+
+def pair(name, data):
+    """Two files of the NVIDIA driver. A pair without a shader has only its first 32 bytes."""
+    return ((f"{DRIVER}{name}.bin".encode(), HEAD + data), (f"{DRIVER}{name}.toc".encode(), HEAD + data))
+
+
+def several_programs(service, store, number):
+    """The container gets the sets from the clean starts of all its programs beside its own files."""
+    end, device = packed((b"", b"")), (b"virgl-device-0",)
+    first = end + packed(*pair("container0", b"one"), *pair("container1", b""), (*device, b"first"))
+    second = end + packed(*pair("2c2dd5bd0998eb73", b"two"), (*device, b"second"), (b"other/file", b"x"))
+
+    def of_driver(folder):
+        return {path.name: path.read_bytes()[len(HEAD):] for path in (folder / DRIVER).iterdir()}
+
+    def start(container, *sets):
+        give(service, container, b"".join(sets))
+        worker = Container(service, next(number), container)
+        folder = store / str(worker.user() - FIRST_USER)
+        return worker, folder
+
+    def both(name, data):
+        return {name + ".bin": data, name + ".toc": data}
+
+    worker, folder = start(40, first, second)
+    assert of_driver(folder) == both("clean0", b"one") | both("clean1", b"two"), of_driver(folder)
+    assert (folder / "virgl-device-0").read_bytes() == b"first" and (folder / "other/file").exists()
+    # The driver writes the pair of the container and leaves the other ones alone.
+    for name, data in pair("container0", b"own"):
+        path = folder / name.decode()
+        path.write_bytes(data)
+        os.chown(path, worker.user(), worker.user())
+    worker.close()
+    own = take(service, 40)
+    assert HEAD + b"own" in own and b"clean0" not in own and HEAD + b"one" not in own, own
+    print("PASS a container gets the files from the clean starts of all its programs and returns only its own")
+
+    worker, folder = start(40, second)
+    assert of_driver(folder) == both("container0", b"own") | both("clean0", b"two"), of_driver(folder)
+    worker.close()
+    assert take(service, 40) == own
+    print("PASS another set of programs replaces them, and the files of the container stay")
+
+    # After a power-off all of them come from CranOS. An older service gave its pairs other names.
+    old = packed(*pair("2c2dd5bd0998eb73", b"old"), (*device, b"own"))
+    worker, folder = start(41, old, first)
+    assert of_driver(folder) == both("clean0", b"one") and (folder / "virgl-device-0").read_bytes() == b"own"
+    worker.close()
+    many = [end + packed(*pair("container0", b"%d" % at)) for at in range(MOST_CLEAN + 3)]
+    worker, folder = start(42, own, *many)
+    names = [f"clean{at}" for at in range(MOST_CLEAN)] + ["container0"]
+    assert sorted(of_driver(folder)) == sorted(name + part for name in names for part in (".bin", ".toc"))
+    worker.close()
+    worker, folder = start(43)
+    assert not (folder / DRIVER).exists(), "a container without a set got one"
+    worker.close()
+    print("PASS the own files come first, and the list of sets has an end")
 
 
 if __name__ == "__main__":

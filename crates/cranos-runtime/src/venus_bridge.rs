@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroU64;
 use core::ops::Range;
 
-use crate::container_shaders::{self, ShaderLink};
+use crate::container_shaders::{self, ShaderLink, StartFiles};
 use crate::gpu_protocol::displays::{self, DisplayInventory};
 use crate::gpu_protocol::{
     AllocHostSlotResp, CLIENT_FLAG_EVENT_FIRST, CLIENT_FLAG_FENCE_READY,
@@ -539,8 +539,8 @@ struct ClientState {
 pub struct Container<'a> {
     /// A start that must leave nothing has no number.
     pub number: Option<NonZeroU64>,
-    /// The stored files. The service takes them only for the first worker of a container with a number.
-    pub shaders: Option<&'a [u8]>,
+    /// The stored files. The own files go only to the first worker of a container with a number.
+    pub files: Option<&'a StartFiles>,
 }
 
 impl ClientState {
@@ -1269,7 +1269,7 @@ impl VenusBridge {
         quota_bytes: u64,
         scanout_w: u32,
         scanout_h: u32,
-        Container { number, shaders }: Container<'_>,
+        Container { number, files }: Container<'_>,
     ) -> Result<ClientGrant, String> {
         if !matches!(
             self.renderer_drain,
@@ -1306,10 +1306,9 @@ impl VenusBridge {
         };
         let open_flags =
             CLIENT_FLAG_FENCE_READY | CLIENT_FLAG_SUBMIT_FENCED | CLIENT_FLAG_EVENT_FIRST;
-        if number.is_none_or(|number| self.shaders.opens(number))
-            && let Some(shaders) = shaders
-        {
-            for (place, bytes) in container_shaders::parts(number, shaders) {
+        let is_new = number.is_none_or(|number| self.shaders.opens(number));
+        if let Some(files) = files {
+            for (place, bytes) in container_shaders::parts(number, files, is_new) {
                 let seq = self.alloc_seq();
                 self.tx_queue.write_request(Opcode::ShadersGive, 0, seq, &[&place, bytes])?;
             }

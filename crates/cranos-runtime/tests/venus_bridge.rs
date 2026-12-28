@@ -1,3 +1,4 @@
+use cranos_runtime::container_shaders::StartFiles;
 use cranos_runtime::gpu_protocol::{CLIENT_FLAG_FENCE_READY, CLIENT_FLAG_RENDERER_DRAIN};
 use cranos_runtime::gpu_protocol::{
     Frame, FrameDecoder, FrameHeader, Opcode, ServiceBackingRegions, WireStatus,
@@ -378,13 +379,18 @@ fn a_guest_names_its_container_only_when_the_container_stays() {
         all
     };
     let seven = 7u64.to_le_bytes();
-    let stored = Container { number: core::num::NonZeroU64::new(7), shaders: Some(b"files") };
+    let clean = vec![(String::from("clean:program@1"), b"files"[..].into())];
+    let files = StartFiles { own: Some(b"own"[..].into()), clean };
+    let stored = Container { number: core::num::NonZeroU64::new(7), files: Some(&files) };
+    let clean_part = |container: &[u8], at: u64| [container, &at.to_le_bytes(), &[0; 6]].concat();
 
-    // The stored files go before the first worker of the container and never again.
+    // The own files go before the first worker of the container and never again.
     let kept = open(&mut bridge, stored);
     let frames = sent(&mut bridge);
-    assert_eq!((frames[0].0, &frames[0].2[..]), (Opcode::ShadersGive, &[&seven[..], &[0; 8], b"files"].concat()[..]));
-    assert_eq!((frames[1].0, &frames[1].2[..]), (Opcode::ClientOpen, &seven[..]));
+    assert_eq!((frames[0].0, &frames[0].2[..]), (Opcode::ShadersGive, &[&seven[..], &[0; 8], b"own"].concat()[..]));
+    assert_eq!((frames[1].0, &frames[1].2), (Opcode::ShadersGive, &clean_part(&seven, 3)));
+    assert_eq!((frames[2].0, frames[2].2.ends_with(b"files")), (Opcode::ShadersGive, true));
+    assert_eq!((frames[3].0, &frames[3].2[..]), (Opcode::ClientOpen, &seven[..]));
     let temporary = open(&mut bridge, Container::default());
     assert_eq!(sent(&mut bridge).iter().map(|frame| (frame.0, frame.2.len())).collect::<Vec<_>>(), [(Opcode::ClientOpen, 0)]);
 
@@ -400,15 +406,19 @@ fn a_guest_names_its_container_only_when_the_container_stays() {
     assert_eq!(bridge.take_ready_shaders(), Some((stored.number.unwrap(), b"new".to_vec())));
     assert!(!bridge.waits_for_shaders());
 
+    // The next start gets the files of the clean starts again.
     open(&mut bridge, stored);
-    assert_eq!(sent(&mut bridge).iter().map(|frame| frame.0).collect::<Vec<_>>(), [Opcode::ClientOpen]);
+    let frames = sent(&mut bridge);
+    assert_eq!((frames[0].0, &frames[0].2), (Opcode::ShadersGive, &clean_part(&seven, 0)));
+    assert_eq!((frames[2].0, frames.len()), (Opcode::ClientOpen, 3));
 
     // Each temporary start gets the files of a clean start and leaves none.
+    let files = StartFiles { own: None, clean: files.clean.clone() };
     for _ in 0..2 {
-        let temporary = open(&mut bridge, Container { number: None, ..stored });
+        let temporary = open(&mut bridge, Container { number: None, files: Some(&files) });
         let frames = sent(&mut bridge);
-        assert_eq!((frames[0].0, &frames[0].2[..]), (Opcode::ShadersGive, &[&[0; 16][..], b"files"].concat()[..]));
-        assert_eq!((frames[1].0, frames[1].2.len(), frames.len()), (Opcode::ClientOpen, 0, 2));
+        assert_eq!((frames[0].0, &frames[0].2), (Opcode::ShadersGive, &clean_part(&[0; 8], 0)));
+        assert_eq!((frames[2].0, frames[2].2.len(), frames.len()), (Opcode::ClientOpen, 0, 3));
         // An older service takes no files for such a start. The start goes on.
         let refused = reply_frame(Opcode::ShadersGive, WireStatus::Invalid, 0, frames[0].1, Vec::new());
         bridge.push_service_rx(&refused).unwrap();

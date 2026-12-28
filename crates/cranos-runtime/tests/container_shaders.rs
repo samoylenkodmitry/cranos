@@ -2,7 +2,7 @@
 use core::num::NonZeroU64;
 
 use cranos_runtime::container_shaders::{
-    MOST_IN_ALL, MOST_IN_SET, ShaderLink, ShaderSets, clean_name, clean_program, parts,
+    MOST_IN_ALL, MOST_IN_SET, ShaderLink, ShaderSets, StartFiles, clean_name, clean_program, parts,
 };
 use cranos_runtime::gpu_protocol::MAX_PAYLOAD;
 
@@ -109,11 +109,38 @@ fn a_wrong_answer_ends_only_its_set() {
 #[test]
 fn a_large_set_goes_in_parts() {
     let set: Vec<u8> = (0..2 * MAX_PAYLOAD + 5).map(|at| at as u8).collect();
-    let mut back = Vec::new();
-    for (place, bytes) in parts(Some(number(7)), &set) {
-        assert_eq!(place, *[7u64.to_le_bytes(), (back.len() as u64).to_le_bytes()].concat());
-        assert!(place.len() + bytes.len() <= MAX_PAYLOAD);
-        back.extend_from_slice(bytes);
-    }
-    assert_eq!(back, set);
+    let clean = |byte| (clean_name("image/program", 1), vec![byte; 3].into());
+    let files = StartFiles { own: Some(set.clone().into()), clean: vec![clean(1), clean(2)] };
+    let sent = |is_new| {
+        let mut all = Vec::new();
+        for (place, bytes) in parts(Some(number(7)), &files, is_new) {
+            assert_eq!(place, *[7u64.to_le_bytes(), (all.len() as u64).to_le_bytes()].concat());
+            assert!(place.len() + bytes.len() <= MAX_PAYLOAD);
+            all.extend_from_slice(bytes);
+        }
+        all
+    };
+    // An empty file stands before each set of a clean start.
+    let clean = [0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 2, 2, 2];
+    assert_eq!(sent(true), [&set[..], &clean].concat());
+    assert_eq!(sent(false), clean, "the service has newer files of the container");
+}
+
+#[test]
+fn a_start_gets_the_sets_of_all_its_programs() {
+    let names = ["a", "b", "c"].map(|program| clean_name(program, 1));
+    let mut sets = ShaderSets::new();
+    sets.put("shared", vec![9; 5]);
+    sets.put(&names[2], vec![3; 5]);
+    sets.put(&names[0], vec![1; 5]);
+    let files = sets.for_start(Some("shared"), &names);
+    assert_eq!(files.own.as_deref(), Some(&[9; 5][..]));
+    assert_eq!(files.clean, [(names[0].clone(), vec![1; 5].into()), (names[2].clone(), vec![3; 5].into())]);
+    // A temporary start names no container, so it gets nothing of one.
+    assert_eq!(sets.for_start(None, &names), StartFiles { own: None, ..files });
+    assert_eq!(sets.for_start(Some("other"), &[]), StartFiles::default());
+    // The own files have the first place in one message to the service.
+    sets.put("shared", vec![9; MOST_IN_SET - 20]);
+    let files = sets.for_start(Some("shared"), &names);
+    assert_eq!((files.own.unwrap().len(), files.clean.len()), (MOST_IN_SET - 20, 1));
 }

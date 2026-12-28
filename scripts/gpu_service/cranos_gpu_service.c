@@ -623,17 +623,27 @@ static enum cranos_gpu_status give_shaders(const uint8_t *payload, size_t len) {
     return CRANOS_GPU_OK;
 }
 
-/* The worker writes the files as the user of the folder. The files of an earlier start in this service are newer. */
+/* The worker writes the files as the user of the folder. The files of an earlier start in this service are newer than
+ * the stored ones of the container. */
 static void write_shaders(const struct shader_store *shaders, struct moved_shaders *files) {
     char path[256];
-    if (files->len && shader_store_path(shaders, path, sizeof(path)) && shader_folder_is_empty(path)) {
+    if (shader_store_path(shaders, path, sizeof(path)) && shader_files_drop_clean(path) && files->len) {
         void *data = mmap(NULL, files->len, PROT_READ, MAP_PRIVATE, files->fd, 0);
         if (data != MAP_FAILED) {
-            shader_files_write(path, data, files->len);
+            shader_files_write(path, data, files->len, !shader_folder_is_empty(path));
             munmap(data, files->len);
         }
     }
     drop_shaders(files);
+}
+
+/* Puts the files from CranOS behind the ones of the service. */
+static void add_shaders(struct moved_shaders *files, const struct moved_shaders *more) {
+    void *data = mmap(NULL, more->len, PROT_READ, MAP_PRIVATE, more->fd, 0);
+    if (data == MAP_FAILED) return;
+    if (lseek(files->fd, (off_t)files->len, SEEK_SET) >= 0 && shader_file_copy(files->fd, data, more->len))
+        files->len += more->len;
+    munmap(data, more->len);
 }
 
 /* Reads the folder of a container without a worker. The user of the folder does this. */
@@ -697,7 +707,8 @@ static void run_client_worker(int sock_fd, uint32_t client_gen, int notify, uint
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     signal(SIGPIPE, SIG_IGN);
 
-    if (client_gen && shaders && shaders->container == g_given.container) write_shaders(shaders, &g_given);
+    struct moved_shaders none = {.fd = -1};
+    if (client_gen && shaders) write_shaders(shaders, shaders->container == g_given.container ? &g_given : &none);
     drop_shaders(&g_given);
 
     // The window server of a guest makes a context. A small program makes another one, and a large program makes
@@ -1753,8 +1764,9 @@ static bool end_ready_worker(void) {
     return true;
 }
 
-/* Gives a program to the ready worker. Its folder gets the files of the last start of the container. A start without
- * a container gets only the files from CranOS. `named` tells that the container keeps the folder. */
+/* Gives a program to the ready worker. Its folder gets the files of the last start of the container and the ones from
+ * CranOS. A start without a container gets only the files from CranOS. `named` tells that the container keeps the
+ * folder. */
 static bool take_ready_worker(struct worker *worker, uint32_t gen, uint32_t offered, uint64_t container, bool *named) {
     if (g_ready.sock_fd < 0 || !(offered & CRANOS_GPU_CLIENT_FLAG_FENCE_READY)
         || (scanout.fd >= 0 && scanout.generation == gen)) return false;
@@ -1762,8 +1774,11 @@ static bool take_ready_worker(struct worker *worker, uint32_t gen, uint32_t offe
     struct moved_shaders files = {.fd = -1};
     *named = container && !(last && shader_store_in_use(last));
     if (*named && last) read_shaders(container, &files);
-    const struct moved_shaders *from = files.len ? &files : &g_given;
-    if ((container && !*named) || from->container != container) from = NULL;
+    const struct moved_shaders *from = files.len ? &files : NULL;
+    if (g_given.len && g_given.container == container && (!container || *named)) {
+        if (from) add_shaders(&files, &g_given);
+        else from = &g_given;
+    }
     uint64_t len = from ? from->len : 0;
     bool sent = send_msg_with_fd_deadline(g_ready.sock_fd, CRANOS_GPU_OP_CLIENT_OPEN, offered, gen, 0, &len, sizeof(len),
                                           len ? from->fd : -1, deadline_after_ms(g_worker_init_timeout_ms));

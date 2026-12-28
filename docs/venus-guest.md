@@ -592,19 +592,59 @@ only the files of the driver. One set belongs to one program and one version
 of its image. An update of the image makes the next clean start and removes
 the old set. A clean start that ends early leaves nothing.
 
-A start without files of its own gets this set. A container keeps what the
-driver adds. For a start without a number the kernel gives the files with
-the number 0. The service puts them into the folder of this start and
-empties the folder after its end. An older service refuses these files, and
-the start goes on without them.
+Each start gets this set. A container keeps only what the driver adds. For a
+start without a number the kernel gives the files with the number 0. The
+service puts them into the folder of this start and empties the folder after
+its end. An older service refuses these files, and the start goes on without
+them.
 
 CranOS makes a clean start for a program that a person used or that starts
 Temporary by default. It makes none while the graphics service is off or has
-less than two free places. A shared container gets the set of its first
-program. The set goes away with the entry of the program and with all saved
-memory.
+less than two free places. The set goes away with the entry of the program
+and with all saved memory.
 [This test](../scripts/test_clean_start_boot.py) checks the files, an early
 end, the home and a power-off in an emulator.
+
+### The files of several programs
+
+A shared container gets the sets of all its programs at its start, because
+another program can join at any time. The set of the program that starts
+first comes first, and the container gets the device of this set.
+
+The sets need names of their own. The NVIDIA driver locks one pair of files
+for each process, and it reads only this pair. The next process takes the
+next number. So a program that joined did not find its shaders in the pair
+of the first program. A program that started again in a running container
+compiled its shaders again too.
+
+The driver also reads a list of pairs. It neither locks nor changes them. The
+service names the pairs in two variables before the driver starts
+([shader_files.h](../scripts/gpu_service/shader_files.h)):
+
+* `__GL_SHADER_DISK_CACHE_APP_NAME` is `container`. The driver writes its
+  pairs with this name and a number.
+* `__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME` has `clean0` to `clean15` for
+  the sets of clean starts and `container0` to `container7` for the pairs of
+  this container.
+
+NVIDIA does not document the second variable. A driver without it compiles
+the shaders as before. Other drivers find all files by their contents.
+
+The service writes the sets again at each start, because the programs of the
+container can change. It never gives them back to the kernel. So a set has
+nothing of a container, and a container gets nothing of another one.
+
+Measured under Linux on an RTX 2070, through one renderer with a running
+browser engine. Each number is the median of three starts:
+
+| | GTK 4 program joins | Second browser joins |
+| --- | --- | --- |
+| One pair for each process | 1,567 ms | 1,317 ms |
+| The pairs of this container in the list | 1,567 ms | 866 ms |
+| The sets of both programs in the list | 415 ms | 916 ms |
+
+[The test of the service](../scripts/gpu_service/test_shader_store.py) checks
+the names, the order and the limits of the sets with any Vulkan driver.
 
 ### Users in the service
 

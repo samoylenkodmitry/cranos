@@ -293,6 +293,15 @@ impl CatalogItem {
         (surface != 0).then_some(Binding { instance, surface })
     }
 
+    /// Returns the `LINUX.CFG` catalog index encoded in a container item ID (`"linux:<idx>"`).
+    pub fn container_index(&self) -> Option<usize> {
+        Self::parse_container_index(&self.id)
+    }
+
+    fn parse_container_index(subject: &str) -> Option<usize> {
+        subject.strip_prefix("linux:")?.parse::<usize>().ok()
+    }
+
     /// Validates a VR lobby container action against live catalog state:
     /// - `cranos.open` (`linux:<idx>`) only launches a saved session when its saved home is free;
     ///   it never silently downgrades to Temporary and never acts as Focus.
@@ -306,12 +315,7 @@ impl CatalogItem {
     ) -> Result<ContainerCommand, BridgeStatus> {
         match action {
             "cranos.open" => {
-                let idx_str = subject
-                    .strip_prefix("linux:")
-                    .ok_or(BridgeStatus::Invalid)?;
-                let idx = idx_str
-                    .parse::<usize>()
-                    .map_err(|_| BridgeStatus::Invalid)?;
+                let idx = Self::parse_container_index(subject).ok_or(BridgeStatus::Invalid)?;
                 let mut found = false;
                 let mut saved_available = false;
                 for item in catalog {
@@ -333,12 +337,7 @@ impl CatalogItem {
                 Ok(ContainerCommand::LaunchSaved(idx))
             }
             "cranos.open_temp" => {
-                let idx_str = subject
-                    .strip_prefix("linux:")
-                    .ok_or(BridgeStatus::Invalid)?;
-                let idx = idx_str
-                    .parse::<usize>()
-                    .map_err(|_| BridgeStatus::Invalid)?;
+                let idx = Self::parse_container_index(subject).ok_or(BridgeStatus::Invalid)?;
                 let exists = catalog.iter().any(|item| {
                     item.id == subject && matches!(item.kind, CatalogKind::Container { .. })
                 });
@@ -396,6 +395,44 @@ impl CatalogItem {
             } if r.binding == owner => Some((item, owner)),
             _ => None,
         })
+    }
+
+    /// Resolves a running VR-capable container strictly by its catalog entry properties
+    /// (`entry.vrbus`), never by keywords in `item.title`.
+    ///
+    /// Prefers `preferred_vr_entry` when that VR entry is currently running, then falls back
+    /// to any running container whose catalog entry declares `vrbus`.
+    pub fn running_vr_container<'a>(
+        catalog: &'a [CatalogItem],
+        entries: &[crate::linux_app::Entry],
+        preferred_vr_entry: Option<usize>,
+    ) -> Option<(&'a CatalogItem, Binding)> {
+        let mut fallback = None;
+        for item in catalog {
+            let CatalogKind::Container {
+                running: Some(live),
+                ..
+            } = item.kind
+            else {
+                continue;
+            };
+            let Some(idx) = item.container_index() else {
+                continue;
+            };
+            let Some(entry) = entries.get(idx) else {
+                continue;
+            };
+            if !entry.vrbus {
+                continue;
+            }
+            if preferred_vr_entry == Some(idx) {
+                return Some((item, live.binding));
+            }
+            if fallback.is_none() {
+                fallback = Some((item, live.binding));
+            }
+        }
+        fallback
     }
 }
 

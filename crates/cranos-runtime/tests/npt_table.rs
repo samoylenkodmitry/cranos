@@ -1,7 +1,7 @@
 extern crate alloc;
 
-#[allow(dead_code)]
-#[path = "../../cranos-kernel/src/npt.rs"]
+#[allow(dead_code, unused_imports)]
+#[path = "../../cranos-kernel/src/npt/mod.rs"]
 mod npt;
 
 use std::alloc::{GlobalAlloc, Layout, System};

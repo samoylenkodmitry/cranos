@@ -64,8 +64,10 @@ def make_program(tmp, name):
         image.calculator()
         color = "#%02x%02x%02x" % COLORS[NAMES.index(name)]
         last_cpu = 5 if name == "first" else 1
+        mem_max = "max" if name == "first" else str(1024 << 20)
         write_xcalc_app(root, name, color, "540x580+285+60",
                         f"[[ $(</proc/self/status) =~ Cpus_allowed_list:[[:space:]]+0-{last_cpu}[[:space:]] ]]\n"
+                        f"[[ $(</sys/fs/cgroup/container/memory.max) == {mem_max} ]]\n"
                         "[[ $(</sys/kernel/rcu_expedited) == 1 ]]\n"
                         f"test ! -e /tmp/clone-owner\necho {name} >/tmp/clone-owner")
     if name == "second":

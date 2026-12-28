@@ -211,14 +211,53 @@ static void fill_etc(void) {
     name_machine();
 }
 
-/* The first program of the guest mounts /tmp with half of the memory. A stored Linux had less memory then. */
-static void grow_tmp(void) {
+/* Parses CRANOS_MEMORY_MIB (64..=8192 MiB) into bytes, or returns 0 when unset or invalid. */
+static unsigned long long configured_memory_bytes(void) {
+    const char *raw = getenv("CRANOS_MEMORY_MIB");
+    if (!raw || *raw < '0' || *raw > '9') return 0;
+    for (const char *p = raw; *p; p++)
+        if (*p < '0' || *p > '9') return 0;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long mib = strtoull(raw, &end, 10);
+    if (errno || !end || *end != '\0' || mib < 64ULL || mib > 8192ULL) return 0;
+    return mib * 1024ULL * 1024ULL;
+}
+
+/* The first program of the guest mounts /tmp with half of the memory. A stored Linux had less memory then,
+ * or a container may carry an explicit CRANOS_MEMORY_MIB ceiling smaller than the common Linux. */
+static void grow_tmp(unsigned long long limit_bytes) {
     struct statfs now;
     struct sysinfo memory;
     if (statfs("/tmp", &now) || now.f_type != TMPFS || !now.f_blocks || sysinfo(&memory)) return;
-    unsigned long long half = (unsigned long long)memory.totalram * memory.mem_unit / 2;
-    if (half > (unsigned long long)now.f_blocks * (unsigned long long)now.f_bsize)
+    unsigned long long total = (unsigned long long)memory.totalram * memory.mem_unit;
+    unsigned long long current = (unsigned long long)now.f_blocks * (unsigned long long)now.f_bsize;
+    if (limit_bytes > 0 && limit_bytes < total) {
+        unsigned long long half_mib = (limit_bytes / 2) >> 20;
+        if (half_mib < 32ULL) half_mib = 32ULL;
+        char opts[48];
+        snprintf(opts, sizeof(opts), "size=%llum", half_mib);
+        check(mount(NULL, "/tmp", NULL, MS_REMOUNT, opts), "resize", "/tmp");
+        return;
+    }
+    unsigned long long half = total / 2;
+    if (half > current)
         check(mount(NULL, "/tmp", NULL, MS_REMOUNT, "size=50%"), "grow", "/tmp");
+}
+
+/* Places a dedicated container in /sys/fs/cgroup/container and applies memory.max when configured.
+ * Leaves "zygote" (which creates per-app /sys/fs/cgroup/app-<id> children) and "base" untouched. */
+static void setup_container_cgroup(const char *program, unsigned long long limit_bytes) {
+    char buf[64];
+    if (!strcmp(program, "zygote") || !strcmp(program, "base")) return;
+    if (make_folders("/sys/fs/cgroup/container")) return;
+    (void)!write_text("/sys/fs/cgroup/container/cgroup.procs", "0\n");
+    if (access("/sys/fs/cgroup/container/memory.max", W_OK) != 0)
+        (void)!write_text("/sys/fs/cgroup/cgroup.subtree_control", "+memory +pids\n");
+    if (limit_bytes > 0) {
+        snprintf(buf, sizeof(buf), "%llu\n", limit_bytes);
+        (void)!write_text("/sys/fs/cgroup/container/memory.max", buf);
+    }
 }
 
 static void set_up_devices(void) {
@@ -259,7 +298,7 @@ static void own_folder(const char *path) {
     check(chown(path, PERSON, PERSON) || chmod(path, 0700), "owner", path);
 }
 
-static void set_up_folders(void) {
+static void set_up_folders(const char *program, unsigned long long limit_bytes) {
     folder("/var/tmp");
     folder("/var/cache");
     folder("/run");
@@ -267,14 +306,16 @@ static void set_up_folders(void) {
     folder("/tmp/.X11-unix");
     make_link("/mnt/opt", "/opt");
     check(mount("sysfs", "/sys", "sysfs", 0, NULL), "mount", "/sys");
-    grow_tmp();
+    grow_tmp(limit_bytes);
     check(chmod("/var/tmp", 01777) || chmod("/tmp", 01777) || chmod("/tmp/.X11-unix", 01777), "rights", "/tmp");
     /* The private data of an overlay stays outside of the folders that a program can write. */
     check(mkdir("/tmp/volume", 0700), "folder", "/tmp/volume");
     own_folder("/tmp/home");
     own_folder("/tmp/run");
-    if (!make_folders("/sys/fs/cgroup") && !mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, NULL))
+    if (!make_folders("/sys/fs/cgroup") && !mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, NULL)) {
         (void)!write_text("/sys/fs/cgroup/cgroup.subtree_control", "+memory +pids\n");
+        setup_container_cgroup(program, limit_bytes);
+    }
 }
 
 /* Writes `before`, the value of a variable or its usual value, and `after` into the variable. */
@@ -311,9 +352,10 @@ static void set_environment(void) {
 
 int main(int argc, char **argv) {
     if (argc != 3) return 64;
+    unsigned long long limit_bytes = configured_memory_bytes();
     move_root();
     fill_etc();
-    set_up_folders();
+    set_up_folders(argv[1], limit_bytes);
     set_up_devices();
     start_loopback();
     set_environment();

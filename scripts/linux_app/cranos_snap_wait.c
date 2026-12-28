@@ -259,6 +259,49 @@ static void apply_clone_clock(const struct cranos_snap_cookie *c) {
     }
 }
 
+#ifndef CRANOS_CGROUP_MEM_MAX_PATH
+#define CRANOS_CGROUP_MEM_MAX_PATH "/sys/fs/cgroup/container/memory.max"
+#endif
+
+static void write_existing_cgroup_text(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (fd < 0) return;
+    size_t len = strlen(text);
+    ssize_t wr = write(fd, text, len);
+    (void)wr;
+    close(fd);
+}
+
+/* Updates /sys/fs/cgroup/container/memory.max on kept-session wake when launch_flags carries
+ * `mem=<64..=8192>` or `mem=max`. Absent or invalid tokens fail closed without touching the limit. */
+static void apply_memory_limit_from_cookie(const struct cranos_snap_cookie *c) {
+    size_t n = strnlen(c->launch_flags, sizeof(c->launch_flags));
+    if (n == 0) return;
+    char buf[SNAPSHOT_COOKIE_SHORT_LEN + 1];
+    memcpy(buf, c->launch_flags, n);
+    buf[n] = '\0';
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, ",", &save); tok != NULL; tok = strtok_r(NULL, ",", &save)) {
+        if (strncmp(tok, "mem=", 4) != 0) continue;
+        const char *val = tok + 4;
+        if (strcmp(val, "max") == 0) {
+            write_existing_cgroup_text(CRANOS_CGROUP_MEM_MAX_PATH, "max\n");
+            return;
+        }
+        if (*val < '0' || *val > '9') return;
+        for (const char *p = val; *p; p++)
+            if (*p < '0' || *p > '9') return;
+        errno = 0;
+        char *end = NULL;
+        unsigned long long mib = strtoull(val, &end, 10);
+        if (errno || !end || *end != '\0' || mib < 64ULL || mib > 8192ULL) return;
+        char out[64];
+        snprintf(out, sizeof(out), "%llu\n", mib * 1024ULL * 1024ULL);
+        write_existing_cgroup_text(CRANOS_CGROUP_MEM_MAX_PATH, out);
+        return;
+    }
+}
+
 static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_machine_id,
                                int before_launch) {
     apply_clone_clock(c);
@@ -278,6 +321,9 @@ static void apply_clone_cookie(const struct cranos_snap_cookie *c, int preserve_
         }
     }
     apply_zone(c, before_launch);
+    if (!before_launch) {
+        apply_memory_limit_from_cookie(c);
+    }
     char gen_buf[32];
     snprintf(gen_buf, sizeof(gen_buf), "%llu", (unsigned long long)c->restore_gen);
     setenv("CRANOS_RESTORE_GEN", gen_buf, 1);

@@ -418,6 +418,8 @@ for path in /* /etc/* /etc/.[!.]* /etc/fonts/* /etc/glib-2.0/settings/* /dev/* /
 done
 stat -fc 'size:%n=%T %b %S' /tmp /dev/shm /sys /sys/fs/cgroup /dev/pts
 echo "lo=$(( $(< /sys/class/net/lo/flags) & 1 ))"
+echo "cgroup=$(cat /proc/self/cgroup 2>/dev/null || true)"
+echo "memory_max=$(cat /sys/fs/cgroup/container/memory.max 2>/dev/null || true)"
 while read -r _ _ _ _ at _; do [[ $at != / ]] || echo root; done </proc/self/mountinfo
 """
 OLD_FONTS = "<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/fonts</cachedir></fontconfig>\n"
@@ -509,6 +511,66 @@ class TestFirstImage(ToolsTest):
         self.assertEqual(self.start(tmp="size=1m")[1]["size:/tmp"], half)
         larger = self.start(tmp="size=80%")[1]["size:/tmp"]
         self.assertGreater(int(larger.split()[1]), int(half.split()[1]))
+
+    def test_the_memory_limit_caps_tmp_and_cgroup(self) -> None:
+        half = self.start("CRANOS_LINUX_FORK=1", program="calc")[1]["size:/tmp"]
+        half_bytes = int(half.split()[1]) * int(half.split()[2])
+        # A valid CRANOS_MEMORY_MIB smaller than host RAM caps /tmp to half of that limit.
+        run, capped = self.start("CRANOS_LINUX_FORK=1", "CRANOS_MEMORY_MIB=256", program="calc")
+        self.assertEqual((run.returncode, run.stderr), (0, ""))
+        capped_bytes = int(capped["size:/tmp"].split()[1]) * int(capped["size:/tmp"].split()[2])
+        if half_bytes > 128 << 20:
+            self.assertEqual(capped_bytes, 128 << 20)
+        # Invalid or out-of-range values fail closed and leave /tmp uncapped.
+        for bad in ("0", "63", "8193", "bad", "-256"):
+            run, found = self.start("CRANOS_LINUX_FORK=1", f"CRANOS_MEMORY_MIB={bad}", program="calc")
+            self.assertEqual((run.returncode, run.stderr), (0, ""), bad)
+            self.assertEqual(found["size:/tmp"], half, bad)
+        # When host cgroup v2 exposes the memory controller, verify real kernel memory.max enforcement
+        # inside an isolated cgroup namespace for dedicated containers (and no /container for base).
+        controllers = Path("/sys/fs/cgroup/cgroup.controllers")
+        if not controllers.is_file() or "memory" not in controllers.read_text().split():
+            return
+        cg_path = f"/sys/fs/cgroup/cranos-test-{os.getpid()}"
+
+        def run_in_cg(*env_vars, program):
+            without = ("cranos_snap_wait ", "cranos_init ", "session.sh ")
+            lines = [line for line in self.list.splitlines(True) if not line.startswith(without)]
+            (self.temp / "tools/list").write_text("".join(lines))
+            with tempfile.TemporaryDirectory() as directory:
+                outer = (
+                    'set -e; cg=$1; shift; '
+                    'mkdir -p "$cg"; '
+                    'trap \'rmdir "$cg/work/container" "$cg/work" "$cg" 2>/dev/null || true\' EXIT; '
+                    'if ! printf "+memory +pids\\n" >"$cg/cgroup.subtree_control" 2>/dev/null; then '
+                    'echo "cgroup_skip=1"; exit 0; fi; '
+                    'mkdir -p "$cg/work"; '
+                    'unshare --mount --net --pid --fork bash -c '
+                    '\'echo 0 >"$1/cgroup.procs" && shift && exec unshare --cgroup bash -c "$1" bash "$2" "$3" "$4" "$5" "${@:6}"\' '
+                    'bash "$cg/work" "$@"'
+                )
+                res = subprocess.run(
+                    [*ROOT, "bash", "-c", outer, "bash", cg_path, GUEST, directory, str(self.temp),
+                     "size=50%", program, *env_vars],
+                    capture_output=True, text=True, timeout=30,
+                )
+            return res, dict(line.replace("'", "").partition("=")[::2] for line in res.stdout.splitlines())
+
+        res, found = run_in_cg("CRANOS_LINUX_FORK=1", "CRANOS_MEMORY_MIB=256", program="calc")
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        if found.get("cgroup_skip") == "1":
+            return
+        self.assertTrue(found.get("cgroup", "").endswith("/container"), found)
+        self.assertEqual(found.get("memory_max"), str(256 << 20), found)
+
+        res, found = run_in_cg("CRANOS_LINUX_FORK=1", program="calc")
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        self.assertTrue(found.get("cgroup", "").endswith("/container"), found)
+        self.assertEqual(found.get("memory_max"), "max", found)
+
+        res, found = run_in_cg("CRANOS_MEMORY_MIB=256", program="base")
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        self.assertFalse(found.get("cgroup", "").endswith("/container"), found)
 
     def test_an_older_image_gets_the_font_rules(self) -> None:
         for text, without, new in ((OLD_FONTS, (), True), (OLD_FONTS, ("cranos/fonts.conf ",), False), ("own\n", (), False)):

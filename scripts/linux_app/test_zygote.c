@@ -192,6 +192,70 @@ int main(int argc, char **argv) {
     (void)unlink(bad_open);
     (void)rmdir(bad_tmp);
 
+    /* Verify apply_child_cgroup_in_root writes hard memory.max for 64..=8192 MiB and leaves
+     * out-of-range limits untouched (mimicking kernel cgroup2 pseudo-files). */
+    char cg_root[256];
+    snprintf(cg_root, sizeof(cg_root), "%s/cg", td);
+    assert(mkdir(cg_root, 0755) == 0);
+    struct {
+        uint32_t app_id;
+        uint32_t limit_mib;
+        const char *expect_max;
+    } cg_cases[] = {
+        {77U, 1024U, "1073741824\n"},
+        {78U, 64U, "67108864\n"},
+        {79U, 8192U, "8589934592\n"},
+        {80U, 0U, "max\n"},
+        {81U, 63U, "max\n"},
+        {82U, 8193U, "max\n"},
+    };
+    char cg_dir[300], cg_out[300], cg_file[340], cg_buf[64];
+    for (size_t i = 0; i < sizeof(cg_cases) / sizeof(cg_cases[0]); i++) {
+        uint32_t aid = cg_cases[i].app_id;
+        snprintf(cg_dir, sizeof(cg_dir), "%s/app-%u", cg_root, aid);
+        assert(mkdir(cg_dir, 0755) == 0);
+        const char *stubs[][2] = {
+            {"memory.max", "max\n"},
+            {"pids.max", "max\n"},
+            {"cgroup.procs", ""},
+        };
+        for (size_t j = 0; j < 3; j++) {
+            snprintf(cg_file, sizeof(cg_file), "%s/%s", cg_dir, stubs[j][0]);
+            int sfd = open(cg_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            assert(sfd >= 0);
+            size_t slen = strlen(stubs[j][1]);
+            assert(slen == 0 || write(sfd, stubs[j][1], slen) == (ssize_t)slen);
+            assert(close(sfd) == 0);
+        }
+        apply_child_cgroup_in_root(cg_root, aid, cg_cases[i].limit_mib, cg_out, sizeof(cg_out));
+        assert(strcmp(cg_out, cg_dir) == 0);
+
+        snprintf(cg_file, sizeof(cg_file), "%s/memory.max", cg_dir);
+        int rfd = open(cg_file, O_RDONLY);
+        assert(rfd >= 0);
+        ssize_t rn = read(rfd, cg_buf, sizeof(cg_buf) - 1);
+        close(rfd);
+        assert(rn > 0);
+        cg_buf[rn] = '\0';
+        assert(strcmp(cg_buf, cg_cases[i].expect_max) == 0);
+
+        snprintf(cg_file, sizeof(cg_file), "%s/pids.max", cg_dir);
+        rfd = open(cg_file, O_RDONLY);
+        assert(rfd >= 0);
+        rn = read(rfd, cg_buf, sizeof(cg_buf) - 1);
+        close(rfd);
+        assert(rn > 0);
+        cg_buf[rn] = '\0';
+        assert(strcmp(cg_buf, "512\n") == 0);
+
+        for (size_t j = 0; j < 3; j++) {
+            snprintf(cg_file, sizeof(cg_file), "%s/%s", cg_dir, stubs[j][0]);
+            (void)unlink(cg_file);
+        }
+        (void)rmdir(cg_dir);
+    }
+    (void)rmdir(cg_root);
+
     /* Clean up temporary fixture directory */
     char open_dir[320];
     snprintf(open_dir, sizeof(open_dir), "%s/open", tmpdir);

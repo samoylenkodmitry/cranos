@@ -686,8 +686,21 @@ pub(super) fn container_page(
             );
         });
         rows.value("Program", join3(&dr.program, " in ", &dr.image));
-        let (sh2, now) = (Rc::clone(&sh), dr.memory_mib);
-        rows.row("Memory", "", move || {
+        let (sh2, now, direct_gpu) = (
+            Rc::clone(&sh),
+            dr.memory_mib,
+            dr.render == Some(Backend::DirectGpu),
+        );
+        let layout = crate::tools::template_size();
+        let common_mem = (!direct_gpu && !crate::svm::GUEST_TOOLS.is_empty() && layout.1 >= 2)
+            .then_some(layout.0);
+        let mut mem_detail = String::with_capacity(64);
+        cranos_runtime::linux_base::write_memory_setting_detail_into(
+            now,
+            common_mem,
+            &mut mem_detail,
+        );
+        rows.row("Memory", mem_detail, move || {
             let choices = [0usize, 512, 1344, 2048, 4096, 6144, 8192].map(|mib| {
                 let label = if mib == 0 {
                     String::from("Automatic")

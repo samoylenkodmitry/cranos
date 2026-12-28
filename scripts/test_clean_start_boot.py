@@ -8,11 +8,13 @@ test says nothing about the driver or the speed of a card.
 1. CranOS makes a clean start of a used program while its card waits. A program without a user gets none. CranOS
    starts no program by itself while the graphics service is off, so a program with a card waits in both boots.
 2. A change of the program ends the clean start early. CranOS keeps none of its files and starts it again. A clean start shows nothing on the screen, leaves the home alone and leaves only the files of the driver.
-3. Each temporary start gets these files and leaves nothing.
-4. The first start of the container gets them too. The next one has the files of the container.
-5. A shared container gets the files of its first program.
-6. All of it stays after a power-off, and CranOS makes no second clean start.
-7. The files go with the last container of the program.
+3. A program that starts Temporary by default also has a prepared copy with its card for one start. The next start is
+   a new one.
+4. Each new temporary start gets the files of the clean start and leaves nothing.
+5. The first start of the container gets them too. The next one has the files of the container.
+6. A shared container gets the files of its first program.
+7. All of it stays after a power-off, and CranOS makes no second clean start.
+8. The files go with the last container of the program.
 
 The host needs the same things as for test_kept_card_boot.py.
 """
@@ -28,6 +30,7 @@ from test_kept_card_boot import HOME, PAIR_HOME, boot, build_disks, options
 CLEAN = r"clean:cards/gears\+venus@[0-9a-f]{16}"
 OWN = r"cards/gears\+venus[^']*"
 STARTS = "'Gears' starts without a window and with an empty home"
+USES_COPY = "a Temporary start uses the copy 'cards/gears+venus~"
 
 
 def kept(session, name):
@@ -92,17 +95,32 @@ def first_boot(session):
     print("PASS an early end of a clean start leaves no files", flush=True)
     wait_for("files of the clean start", complete, 120)
     assert "the clean start of 'Gears' is complete" in session.text()
-    copies = d.get("/vm/snapshots")
-    assert not files(session) and "gears" not in str(copies["snapshots"]) + str(copies["store"]["slots"]), copies
+
+    def copies():
+        state = d.get("/vm/snapshots")
+        names = {copy["name"].removeprefix("app:") for copy in state["snapshots"]}
+        names |= {slot["app_key"] for slot in state["store"]["slots"]}
+        return {name for name in names if "gears" in name}
+
+    assert not files(session) and len(copies()) <= 1, copies()
     print(f"PASS a clean start leaves only the files of the driver, {kept(session, CLEAN)[0]} KiB", flush=True)
 
+    wait_for("copy for a Temporary start", copies, 120)
+    time.sleep(3)
+    assert start(session, "gears", True) is None and session.text().count(USES_COPY) == 1, session.text()[-3000:]
+    who, _, source = start(session, "gears", True)
+    assert who == "a temporary start" and re.fullmatch(CLEAN, source), (who, source)
+    assert session.text().count(USES_COPY) == 1 and not files(session), files(session)
+    print("PASS a prepared copy with its card serves one Temporary start", flush=True)
+
+    usual(session, "gears", "saved")
+    wait_for("end of the copy", lambda: not copies(), 90)
     for _ in range(2):
         who, _, source = start(session, "gears", True)
         assert who == "a temporary start" and re.fullmatch(CLEAN, source), (who, source)
     assert not kept(session, OWN) and not files(session), files(session)
     print("PASS each temporary start gets the files and leaves nothing", flush=True)
 
-    usual(session, "gears", "saved")
     who, _, source = start(session, "gears", False)
     assert re.fullmatch(OWN, who) and re.fullmatch(CLEAN, source), (who, source)
     wait_for("files of the container", lambda: kept(session, OWN), 30)

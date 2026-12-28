@@ -4,8 +4,12 @@
 Nobody installed the programs of this test with CranOS, so none starts before somebody opened it once. Then
 CranOS prepares all of them, and nothing of it is on the screen, in the sound or in the network. After a power off the first click continues each program. An older CranOS starts
 it from the common Linux.
+
+A program that starts Temporary by default gets a copy with a new home. The last two boots cut the power during the
+session from this copy. The copy never serves a second start.
 """
 import argparse
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -29,6 +33,15 @@ TALKS, HOME, WINE = "talks", "home", "wine"
 COLORS = {TALKS: (255, 0, 135), HOME: (0, 224, 118)}
 ROWS = [f"{TALKS} {TALKS}+web+vcpus=2 Talks", f"{HOME} {HOME}+home=dir:/vol0/homes/{HOME}+vcpus=2 With a home"]
 WINE_ROW = f"{WINE} {WINE} Wine Notepad"
+
+
+def slot(program, home):
+    """The name of a copy, see `app_slot` in crates/cranos-runtime/src/vm_snapshot.rs."""
+    key = f"{program}/{program}"
+    return f"{key}~{hashlib.sha256(len(key).to_bytes(8, 'little') + (key + home).encode()).hexdigest()[:16]}"
+
+
+NEXT_TEMPORARY = slot(HOME, "temporary")
 
 
 class Record:
@@ -79,7 +92,31 @@ class Session:
         """The prepared programs and those that a person closed, on the disk."""
         state = self.d.get("/vm/snapshots")
         slots = state["store"].get("slots", []) if not state["saving"] else []
-        return {slot["app_key"].partition("/")[0]: slot.get("prepared", False) for slot in slots}
+        return {slot["app_key"].partition("/")[0]: slot.get("prepared", False) for slot in slots
+                if slot["app_key"] != NEXT_TEMPORARY}
+
+    def has_temporary(self):
+        """CranOS prepared the next Temporary start, and the copy is on the disk."""
+        self.nobody_sees()
+        state = self.d.get("/vm/snapshots")
+        return not state["saving"] and any(slot["app_key"] == NEXT_TEMPORARY and slot["prepared"]
+                                           for slot in state["store"].get("slots", []))
+
+    def uses_temporary(self, limit):
+        """A Temporary start goes on with the copy. The copy leaves the disk before the program runs."""
+        surface, ms, lines = self.click(HOME, temporary=True)
+        assert f"forked 'app:{NEXT_TEMPORARY}'" in lines and "forked 'base:" not in lines, lines[-3000:]
+        slots = [slot["app_key"] for slot in self.d.get("/vm/snapshots")["store"]["slots"]]
+        assert NEXT_TEMPORARY not in slots, slots
+        assert ms < limit, f"{HOME}: {ms:.0f} ms"
+        print(f"PASS a Temporary start uses its prepared copy up, picture after {ms:.0f} ms", flush=True)
+        return surface
+
+    def new_temporary(self):
+        surface, ms, lines = self.click(HOME, temporary=True)
+        assert "forked 'base:" in lines and "forked 'app:" not in lines, lines[-3000:]
+        print(f"PASS a Temporary start without a copy is new, picture after {ms:.0f} ms", flush=True)
+        return surface
 
     def nobody_sees(self):
         window = self.d.get("/vm/window")
@@ -230,13 +267,20 @@ def second_boot(s, record, names, limit):
     s.end(surface, "quit")
     wait_for("preparation", lambda: (preparation() or {}).get("step") == "starts", 90)
     usual("temporary")
-    wait_for("end of the preparation", lambda: preparation() is None, 30)
-    starts = s.text().count("'With a home' starts")
-    time.sleep(25)
-    assert s.text().count("'With a home' starts") == starts and not s.copies().get(HOME), s.copies()
+    ends = "'With a home' ends. CranOS needs its place."
+    wait_for("end of the preparation", lambda: ends in s.text(), 30)
+    for _ in range(2):
+        wait_for("copy for a Temporary start", s.has_temporary, 120, 0.3)
+        assert not s.copies().get(HOME), s.copies()
+        # The second start comes before CranOS makes the next copy.
+        surface, other = s.uses_temporary(limit), s.new_temporary()
+        s.end(surface, "quit")
+        s.end(other, "quit")
+    wait_for("copy for a Temporary start", s.has_temporary, 120, 0.3)
     usual("saved")
     s.prepared([HOME], 120)
-    print("PASS a preparation ends when the program starts Temporary by default", flush=True)
+    wait_for("end of the copy for a Temporary start", lambda: not s.has_temporary(), 60)
+    print("PASS the copies of a program follow its usual mode", flush=True)
 
     # A Temporary start beside the saved home.
     for how in ("quit", "close"):
@@ -272,8 +316,31 @@ def second_boot(s, record, names, limit):
     s.end(surface, "quit")
     keeps(True)
     s.prepared([HOME], 120)
-    s.instant(HOME, limit)
+    surface = s.instant(HOME, limit)
     print("PASS CranOS prepares no program with the switch for saved memory off", flush=True)
+
+    s.end(surface, "quit")
+    usual("temporary")
+    wait_for("copy for a Temporary start", s.has_temporary, 180, 0.3)
+    keeps(False)
+    wait_for("end of the copy for a Temporary start", lambda: not s.has_temporary(), 30)
+    keeps(True)
+    wait_for("copy for a Temporary start", s.has_temporary, 180, 0.3)
+    print("PASS the switch for saved memory counts for the copy of a Temporary start", flush=True)
+
+
+def third_boot(s, limit):
+    wait_for("copy for a Temporary start", s.has_temporary, 60)
+    wait_for("loaded copy", lambda: NEXT_TEMPORARY in str(s.d.get("/vm/snapshots")["snapshots"]), 90)
+    s.uses_temporary(limit)
+    # The power goes now.
+
+
+def fourth_boot(s):
+    wait_for("open store", lambda: s.copies(), 60)
+    assert not s.has_temporary(), s.d.get("/vm/snapshots")
+    s.end(s.new_temporary(), "quit")
+    print("PASS a copy never serves a second start, also after a loss of power", flush=True)
 
 
 def main():
@@ -304,7 +371,8 @@ def main():
                 out.write(b"\1" * (1 << 20))
         build_multi_image_disk(images + [store], tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel)
         for number, boot in enumerate([lambda s: first_boot(s, record, names),
-                                       lambda s: second_boot(s, record, names, args.limit)]):
+                                       lambda s: second_boot(s, record, names, args.limit),
+                                       lambda s: third_boot(s, args.limit), fourth_boot]):
             proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8, memory_mib=16384, network=True,
                                          more=record.option)
             try:

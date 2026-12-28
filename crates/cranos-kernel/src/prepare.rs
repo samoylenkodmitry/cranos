@@ -7,6 +7,10 @@
 //! cannot keep gets one try for each version of its image. Nothing of the person is in such a guest, so CranOS can end
 //! it at any time.
 //!
+//! A program that starts Temporary by default gets a copy with a new home. Each copy serves one start. It leaves the
+//! RAM and the disk before the program goes on, so two sessions never share random numbers or a sign-in. CranOS makes
+//! the next copy in the next quiet moment.
+//!
 //! A clean start is a preparation with an empty home. CranOS makes one for each version of a program that uses the
 //! graphics card. It keeps only the files of the graphics driver. A temporary start, a new container and a program
 //! that keeps no memory start with these files, see [`crate::compiled_shaders`].
@@ -14,7 +18,7 @@
 use crate::cpu::now_nanos;
 use crate::home_mark;
 use crate::live_window::{self, catalog};
-use crate::session_end::{memory_name, own_name};
+use crate::session_end::{memory_name, own_name, temporary_name};
 use crate::svm::Session;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_host as copies;
@@ -35,7 +39,7 @@ use cranos_runtime::kernel_zim_config_hotpath::{
     write_prepare_tried_suffix,
 };
 use cranos_runtime::linux_app::Entry;
-use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs, can_start_clean, clean_entry};
+use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs, can_start_clean, clean_entry, temporary_entry};
 use cranos_runtime::program_note::{ProgramNote, change, use_now};
 use cranos_runtime::render::Backend;
 use cranos_runtime::system_config::container_key;
@@ -64,8 +68,7 @@ struct Job {
     instance: u64,
     surface: u64,
     began_ns: u64,
-    /// This start is a clean one, and its files get this name.
-    clean: Option<String>,
+    kind: Kind,
     pictures: Pictures,
     wanted: bool,
     still: bool,
@@ -78,7 +81,17 @@ struct Candidate {
     key: String,
     own: String,
     version: u64,
-    clean: Option<String>,
+    kind: Kind,
+}
+
+#[derive(Clone)]
+enum Kind {
+    /// A copy of the program with its own home.
+    Saved,
+    /// A copy for the next Temporary start.
+    Temporary,
+    /// A start for the files of the graphics driver. They get this name.
+    Clean(String),
 }
 
 type Search = Pin<Box<dyn Future<Output = Option<Candidate>> + Send>>;
@@ -114,6 +127,8 @@ pub fn try_again(key: &str) {
     for entry in catalog().iter().filter(|entry| memory_name(entry) == key) {
         forget_try(&own_name(entry));
     }
+    // The copy for a Temporary start has one name.
+    forget_try(key);
 }
 
 fn note_card(job: &Job, holds_card: bool) {
@@ -181,7 +196,7 @@ pub fn click(index: usize, entry: &Entry) -> Option<u64> {
     let mut slot = JOB.lock();
     let job = slot.take_if(|job| {
         (job.entry == *entry || group.as_ref() == Some(&job.key))
-            && job.clean.is_none()
+            && matches!(job.kind, Kind::Saved)
             && matches!(job.phase, Phase::Starts)
     })?;
     JOB_ACTIVE.store(false, Ordering::Release);
@@ -218,11 +233,12 @@ fn drop_changed(key: &str) {
     if !copies::is_prepared(key) {
         return;
     }
-    let Some(now) = catalog()
-        .iter()
-        .find(|entry| memory_name(entry) == key)
-        .map(settings)
-    else {
+    let catalog = catalog();
+    let own = catalog.iter().find(|entry| memory_name(entry) == key).map(settings);
+    let Some(now) = own.or_else(|| {
+        let entry = catalog.iter().find(|entry| temporary_name(entry) == key)?;
+        Some(settings(&temporary_entry(entry)))
+    }) else {
         return;
     };
     let changed =
@@ -250,7 +266,7 @@ pub fn note_opened(entry: &Entry) {
 /// This program starts now. CranOS uses its home for nothing else.
 pub async fn make_way(target: &Entry, key: &str) {
     let same_home = |job: &Job| {
-        job.clean.is_none()
+        matches!(job.kind, Kind::Saved)
             && (job.key == key
                 || (target.home.is_some() && job.entry.home == target.home)
                 || (target.home_dir.is_some() && job.entry.home_dir == target.home_dir))
@@ -276,6 +292,43 @@ pub async fn make_way(target: &Entry, key: &str) {
     if prepared {
         started.push((key.into(), now_nanos()));
     }
+}
+
+/// A Temporary start owns the prepared copy of its program. Another one at the same time starts new.
+pub struct OneStart(String);
+
+static ONE_STARTS: SpinMutex<Vec<String>> = SpinMutex::new(Vec::new());
+
+impl OneStart {
+    pub fn claim(key: &str) -> Option<Self> {
+        drop_changed(key);
+        let mut claimed = ONE_STARTS.lock();
+        if claimed.iter().any(|other| other == key) {
+            return None;
+        }
+        claimed.push(key.into());
+        Some(Self(key.into()))
+    }
+
+    /// The copy left the RAM and the disk. CranOS makes the next one.
+    pub fn uses_copy(&self, fits: bool) {
+        let what = if fits { "uses" } else { "cannot use" };
+        crate::kprintln!("[prepare] a Temporary start {what} the copy '{}'", self.0);
+        forget_try(&self.0);
+        look_again();
+    }
+}
+
+impl Drop for OneStart {
+    fn drop(&mut self) {
+        ONE_STARTS.lock().retain(|key| *key != self.0);
+    }
+}
+
+/// A Temporary start from the copy `key` ended without a picture.
+pub fn refuse_copies(key: &str, version: u64) {
+    crate::kprintln!("[prepare] '{key}' does not go on from its prepared copy");
+    store::change_note(key, |note| (note.version, note.refused) = (version, BUILD));
 }
 
 /// A person needs the memory of a program that CranOS prepares. Returns false when nothing is prepared now.
@@ -394,7 +447,7 @@ async fn next_program() -> Option<Candidate> {
     let mut found: Vec<(usize, String, String, u64)> = Vec::new();
     let has_place = crate::kept_cards::takes_prepared();
     for (index, entry) in catalog().iter().enumerate() {
-        if !can_prepare(entry) || !gets_card(entry) || live_window::is_in_use(index) {
+        if leaves_home(entry) || !can_prepare(entry) || !gets_card(entry) || live_window::is_in_use(index) {
             continue;
         }
         let (key, own) = (memory_name(entry), own_name(entry));
@@ -425,7 +478,10 @@ async fn next_program() -> Option<Candidate> {
         )
     });
     let Some(first) = first else {
-        return next_clean_start().await;
+        return match next_temporary().await {
+            Some(candidate) => Some(candidate),
+            None => next_clean_start().await,
+        };
     };
     let (index, key, own, version) = found.swap_remove(first);
     let entry = catalog().get(index)?.clone();
@@ -435,8 +491,58 @@ async fn next_program() -> Option<Candidate> {
         key,
         own,
         version,
-        clean: None,
+        kind: Kind::Saved,
     })
+}
+
+/// A program that starts Temporary by default and has no copy for its next start. CranOS keeps no record of the use
+/// of such a program, so the order of the catalog counts.
+async fn next_temporary() -> Option<Candidate> {
+    for (index, own) in catalog().iter().enumerate() {
+        let (entry, key) = (temporary_entry(own), temporary_name(own));
+        if !leaves_home(own) || !can_prepare(&entry) || entry.share_group.is_some() {
+            // The person chose another mode for the program.
+            if copies::has_copy(&key) || crate::gpu_bridge::parking::waits_for(&key) {
+                crate::session_end::delete_memory(&key);
+                crate::gpu_bridge::parking::end(&key);
+            }
+            continue;
+        }
+        drop_changed(&key);
+        if crate::gpu_bridge::parking::waits_for(&key) {
+            if copies::is_prepared(&key) {
+                continue;
+            }
+            // The copy of this card is gone.
+            crate::gpu_bridge::parking::end(&key);
+        }
+        if !gets_card(&entry) {
+            continue;
+        }
+        let Some(image) = image_of(&entry).await else { continue };
+        let version = image.version();
+        let is_refused = store::with_notes(|notes| {
+            let has_place = crate::kept_cards::takes_prepared();
+            let mut own = notes.iter().filter(|note| note.key == key);
+            own.any(|note| note.refuses(version, BUILD) || !has_place && note.needs_card_place(version))
+        });
+        if is_refused
+            || TRIED.lock().iter().any(|(tried, of)| *tried == key && *of == version)
+            || !store::can_prepare(&key, version)
+            || has_copy(&entry, &key, image).await
+        {
+            continue;
+        }
+        return Some(Candidate {
+            entry: own.clone(),
+            index,
+            own: key.clone(),
+            key,
+            version,
+            kind: Kind::Temporary,
+        });
+    }
+    None
 }
 
 /// The last used program without files from a clean start. Programs with one image and one command have the same
@@ -476,7 +582,7 @@ async fn next_clean_start() -> Option<Candidate> {
             own: key.clone(),
             key,
             version,
-            clean: Some(clean),
+            kind: Kind::Clean(clean),
         };
         found = Some((used, candidate));
         cranos_runtime::checkpoint().await;
@@ -509,7 +615,6 @@ fn leaves_home(entry: &Entry) -> bool {
 fn can_prepare(entry: &Entry) -> bool {
     entry.keep_memory
         && entry.mounts.is_empty()
-        && !leaves_home(entry)
         && entry.program() != "zygote"
         && !entry.vrbus
         && entry.vr_grant.is_none()
@@ -564,7 +669,7 @@ fn start(
         key,
         own,
         version,
-        clean,
+        kind,
     }: Candidate,
     now: u64,
 ) {
@@ -573,14 +678,15 @@ fn start(
         return;
     }
     TRIED.lock().push((own.clone(), version));
-    let guest = match &clean {
-        Some(_) => crate::tools::prepare_guest(index, clean_entry(&entry), Session::Clean),
-        None => crate::tools::prepare_guest(index, entry.clone(), Session::Saved),
+    let (target, session, how) = match &kind {
+        Kind::Saved => (entry.clone(), Session::Saved, ""),
+        Kind::Temporary => (temporary_entry(&entry), Session::NextTemporary, " for its next Temporary start"),
+        Kind::Clean(_) => (clean_entry(&entry), Session::Clean, " and with an empty home"),
     };
+    let guest = crate::tools::prepare_guest(index, target, session);
     match guest {
         Ok((instance, surface)) => {
-            let home = if clean.is_some() { " and with an empty home" } else { "" };
-            crate::kprintln!("[prepare] '{}' starts without a window{home}", entry.label);
+            crate::kprintln!("[prepare] '{}' starts without a window{how}", entry.label);
             let mut slot = JOB.lock();
             *slot = Some(Job {
                 entry,
@@ -590,7 +696,7 @@ fn start(
                 instance,
                 surface,
                 began_ns: now,
-                clean,
+                kind,
                 pictures: Pictures::default(),
                 wanted: false,
                 still: false,
@@ -611,7 +717,11 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
     match &mut job.phase {
         Phase::Starts => {
             let needed = job.wanted
-                || job.clean.is_none() && leaves_home(&job.entry)
+                || match job.kind {
+                    Kind::Saved => leaves_home(&job.entry),
+                    Kind::Temporary => !leaves_home(&job.entry),
+                    Kind::Clean(_) => false,
+                }
                 || !catalog().contains(&job.entry)
                 || crate::session_end::is_active()
                 || crate::app_installer::is_installing()
@@ -647,13 +757,13 @@ fn watch(job: &mut Job, computer: &Computer, now: u64) -> bool {
                     crate::kprintln!("[prepare] '{label}' shows no window");
                     refuse(job);
                 }
-                Look::Complete => match job.clean.clone() {
-                    Some(clean) => {
+                Look::Complete => match job.kind.clone() {
+                    Kind::Clean(clean) => {
                         crate::kprintln!("[prepare] the clean start of '{label}' is complete");
                         crate::compiled_shaders::keep_clean(clean);
                         end(job);
                     }
-                    None => save(job, now),
+                    Kind::Saved | Kind::Temporary => save(job, now),
                 },
             }
         }
@@ -712,7 +822,11 @@ fn refuse(job: &mut Job) {
 
 fn end(job: &mut Job) {
     wake(job);
-    let ends_itself = job.clean.is_some() || job.entry.has_persistent_home();
+    let ends_itself = match job.kind {
+        Kind::Saved => job.entry.has_persistent_home(),
+        Kind::Temporary => false,
+        Kind::Clean(_) => true,
+    };
     if !ends_itself || !live_window::end_hidden(job.surface) {
         stop(job);
         return;
@@ -756,7 +870,10 @@ fn finish(job: &Job, now: u64) {
         now.saturating_sub(job.began_ns) / 1_000_000,
         snap.chunk_frames.len() * 2,
     );
-    let settings = settings(&job.entry);
+    let settings = match job.kind {
+        Kind::Temporary => settings(&temporary_entry(&job.entry)),
+        _ => settings(&job.entry),
+    };
     store::change_note(&job.key, |note| note.settings = settings);
 }
 

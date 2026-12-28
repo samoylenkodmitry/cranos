@@ -403,8 +403,10 @@ pub enum OpenHandoff {
 pub enum Session {
     /// Its home and its memory.
     Saved,
-    /// Nothing.
+    /// Nothing. The program goes on with a prepared copy when there is one. This start uses the copy up.
     Temporary,
+    /// The copy for the next [`Self::Temporary`] start. CranOS starts the program by itself, see [`crate::prepare`].
+    NextTemporary,
     /// Only the compiled shaders. CranOS starts the program by itself, see [`crate::prepare`].
     Clean,
 }
@@ -458,7 +460,10 @@ pub async fn run_installed_with_handoff_mode(
     if !crate::boot_trace::snapshot_store_recorded() && crate::vm_snapshot_store::is_open() {
         crate::boot_trace::record_snapshot_store_ready();
     }
-    let app_key = crate::session_end::memory_name(target);
+    let app_key = match session {
+        Session::Temporary | Session::NextTemporary => crate::session_end::temporary_name(target),
+        Session::Saved | Session::Clean => crate::session_end::memory_name(target),
+    };
     let hidden = crate::live_window::is_hidden(id.surface);
     let in_ram = || {
         crate::vm_snapshot_host::get_snapshot(&cranos_runtime::vm_snapshot::cache_name(&app_key))
@@ -470,7 +475,19 @@ pub async fn run_installed_with_handoff_mode(
     }
     // The guest continues with its own copy or with a clone of the common system. A copy on the disk
     // needs its place in the memory first.
-    let goes_on = !ephemeral && target.keep_memory && crate::vm_snapshot_host::has_copy(&app_key);
+    let one_start = (session == Session::Temporary && target.keep_memory && target.mounts.is_empty())
+        .then(|| crate::prepare::OneStart::claim(&app_key))
+        .flatten();
+    let goes_on = match session {
+        Session::Saved => target.keep_memory && crate::vm_snapshot_host::has_copy(&app_key),
+        // Without the key of its copy this start is a new one.
+        Session::Temporary => {
+            one_start.is_some()
+                && crate::vm_snapshot_host::is_prepared(&app_key)
+                && (in_ram() || crate::vm_snapshot_store::key_comes(&app_key).await.is_ok())
+        }
+        Session::NextTemporary | Session::Clean => false,
+    };
     let copy = if goes_on {
         app_key.as_str()
     } else {
@@ -676,8 +693,12 @@ pub async fn run_installed_with_handoff_mode(
         )
     };
     // The program can have its own card from the last time. A Temporary start leaves it to the saved one.
+    let copy_has_card = match session {
+        Session::Saved => true,
+        _ => goes_on,
+    } && crate::gpu_bridge::parking::waits_for(&app_key);
     let mut venus_lease =
-        if wants_card && (ephemeral || !crate::gpu_bridge::parking::waits_for(&app_key)) {
+        if wants_card && !copy_has_card {
             Some(new_card().await?)
         } else {
             None
@@ -751,10 +772,10 @@ pub async fn run_installed_with_handoff_mode(
     let is_zygote = target.program() == "zygote";
     let is_group = is_zygote && crate::zygote_bridge::has_own_programs(id);
     let saves = !is_zygote || is_group;
-    // Mount grants can change between launches. A Temporary start of a program with a saved home always
-    // starts new and never replaces the saved state. The memory of a program with the switch off never
+    // Mount grants can change between launches. A Temporary start of a program with a saved home never
+    // replaces the saved state and leaves no copy. The memory of a program with the switch off never
     // becomes a copy. A copy of one processor has no table of the programs of a group.
-    let allow_app_snap = !ephemeral
+    let allow_app_snap = matches!(session, Session::Saved | Session::NextTemporary)
         && target.mounts.is_empty()
         && target.keep_memory
         && (!is_zygote || is_group && requested_vcpus >= 2);
@@ -770,7 +791,11 @@ pub async fn run_installed_with_handoff_mode(
         kept((guest_mem_mib, requested_vcpus), common),
         kept(prior, false),
     );
-    let app_snap_candidate = if allow_app_snap && let Some(image) = snapshot_image {
+    let continues = match session {
+        Session::Saved => allow_app_snap,
+        _ => goes_on,
+    };
+    let app_snap_candidate = if continues && let Some(image) = snapshot_image {
         crate::vm_snapshot_host::load_or_get_app_snapshot_checked(
             &app_key,
             image,
@@ -817,10 +842,18 @@ pub async fn run_installed_with_handoff_mode(
         }
     });
     // The program changes its home without a trace in the proof. After a loss of power the same
-    // copy must not continue again. The mark does this work for a home folder.
-    let stays = app_snap_candidate.is_some()
-        && target.home.is_some()
+    // copy must not continue again. The mark does this work for a home folder. Two Temporary starts
+    // never share a copy, because it can hold random numbers and the names of a session.
+    // A copy that does not fit this start leaves too, and CranOS makes a new one.
+    let one_start = one_start.filter(|_| goes_on);
+    let stays = (one_start.is_some() || app_snap_candidate.is_some() && target.home.is_some())
         && !crate::vm_snapshot_store::forget(&app_key).await;
+    if let Some(one_start) = &one_start {
+        with_app_snap_key(&app_key, |k| {
+            let _ = crate::vm_snapshot_host::delete_snapshot(k);
+        });
+        one_start.uses_copy(app_snap_candidate.is_some());
+    }
     let mut app_snap_candidate = app_snap_candidate.filter(|_| !stays);
     let kept_card = if stays {
         kept_card.map(|_| Err(String::from("the disk did not remove the old copy")))
@@ -848,9 +881,13 @@ pub async fn run_installed_with_handoff_mode(
         }
     }
     if wants_card && venus_lease.is_none() {
-        crate::gpu_bridge::parking::end(&app_key);
+        // Another Temporary start can own the prepared copy and its card.
+        if session == Session::Saved || one_start.is_some() {
+            crate::gpu_bridge::parking::end(&app_key);
+        }
         venus_lease = Some(new_card().await?);
     }
+    drop(one_start);
     // This start deletes the saved copy.
     if let (Some(folder), Some(number)) = (&home_folder, home_number) {
         crate::home_mark::forget(number, folder);
@@ -962,6 +999,12 @@ pub async fn run_installed_with_handoff_mode(
                 .await
             };
             let total_ms = crate::cpu::now_nanos().saturating_sub(t_restore0) / 1_000_000;
+            if session == Session::Temporary
+                && !crate::live_window::has_shown(id, None)
+                && !crate::ended_programs::is_wanted(id, None)
+            {
+                crate::prepare::refuse_copies(&app_key, image.version());
+            }
             let mut retry_clean_from_cold = false;
             if let Ok(ref r) = res {
                 let serial_all = alloc::string::String::from_utf8_lossy(&r.serial_out);

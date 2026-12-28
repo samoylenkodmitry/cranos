@@ -293,6 +293,9 @@ fn two_homes_have_two_copies() {
     assert_eq!(a, app_slot(key, Some("/vol0/homes/a")));
     // The copies of programs without a home folder keep their name.
     assert_eq!(app_slot(key, None), key);
+    // The copy for a Temporary start never takes the place of the saved memory.
+    let temporary = cranos_runtime::vm_snapshot::temporary_slot(key);
+    assert!(temporary != a && temporary != key && temporary.starts_with(key));
     assert!(a.starts_with(key) && a != key);
     // The store takes 128 bytes. Two long keys with the same start stay apart.
     let long = "x".repeat(127);

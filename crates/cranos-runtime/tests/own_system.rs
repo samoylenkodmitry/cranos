@@ -22,7 +22,7 @@ const LEFT: [(&str, &str); 5] = [
     ("cranos-kernel/src/wifi/firmware.rs", "/lib/firmware"),
     ("cranos-kernel/src/hwids.rs", "/usr/share/"),
     (
-        "cranos-kernel/src/wgpu_custom.rs",
+        "cranos-kernel/src/wgpu_custom/shader_pack.rs",
         "vol0:/boot/cranpose_sm75_pack.crnp",
     ),
 ];

@@ -525,6 +525,8 @@ jobs:
           CRANOS_XRANDR_LIB="" xvfb-run -a -s "-screen 0 320x200x24 -noreset" "$RUNNER_TEMP/x11-resize"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/x11_xsettings_test.c -pthread -lX11 -lXtst -lXdamage -o "$RUNNER_TEMP/x11-xsettings"
           timeout 60 xvfb-run -a -s "-screen 0 320x200x24 -noreset" "$RUNNER_TEMP/x11-xsettings"
+          cc -O2 -Wall -Wextra -Werror scripts/venus_test/wine_registry_sync_test.c -o "$RUNNER_TEMP/wine-registry-sync"
+          "$RUNNER_TEMP/wine-registry-sync"
           cc -Wall -Wextra -Werror "${drm_cflags[@]}" scripts/linux_app/rendercheck.c -o "$RUNNER_TEMP/cranos-rendercheck"
           cc -Wall -Wextra -Werror scripts/linux_app/net.c -o "$RUNNER_TEMP/cranos-net"
           cc -O2 -Wall -Wextra -Werror scripts/venus_test/net_retry_test.c -o "$RUNNER_TEMP/net-retry-test"

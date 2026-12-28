@@ -16,6 +16,7 @@
  */
 #include <gio/gio.h>
 #include <string.h>
+#include "wine_registry_sync.h"
 
 #define OBJECT "/org/freedesktop/portal/desktop"
 #define PORTAL "org.freedesktop.portal.Settings"
@@ -264,10 +265,40 @@ static int tell_dconf(void) {
            !g_dbus_connection_flush_sync(programs, NULL, NULL);
 }
 
+static unsigned read_scale_for_wine(void) {
+    const char *test_scale = getenv("CRANOS_TEST_SCALE");
+    if (test_scale && test_scale[0]) {
+        int fd = open(test_scale, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[32];
+            ssize_t n = read(fd, buf, sizeof(buf) - 1U);
+            close(fd);
+            if (n > 0) {
+                buf[n] = '\0';
+                return wine_sync_parse_scale_text(buf);
+            }
+        }
+        return WINE_SYNC_SCALE_UNKNOWN;
+    }
+#if defined(__x86_64__) && !defined(CRANOS_TEST)
+    uint64_t answer = 0xC4A00005ULL;
+    __asm__ volatile("vmmcall" : "+a"(answer) : "b"(0ULL), "c"(3ULL) : "memory", "cc");
+    if (answer >= WINE_SYNC_SCALE_ONE && answer <= WINE_SYNC_SCALE_MAX)
+        return (unsigned)answer;
+#endif
+    return WINE_SYNC_SCALE_UNKNOWN;
+}
+
 int main(int argc, char **argv) {
     /* A guest asks a new copy of this program if it starts with the libraries of its image. */
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return 0;
     if (argc == 2 && !strcmp(argv[1], "--changed")) return tell_dconf();
+    if (argc == 2 && !strcmp(argv[1], "--sync-wine")) {
+        const char *prefix = getenv("WINEPREFIX");
+        if (!prefix || !prefix[0]) return 0;
+        (void)wine_registry_sync_prefix(prefix, (unsigned)read_look(), read_scale_for_wine());
+        return 0;
+    }
     const char *name = "org.freedesktop.portal.Desktop";
     if (argc == 2 && !strcmp(argv[1], "--backend")) {
         name = "org.freedesktop.impl.portal.desktop.cranos";

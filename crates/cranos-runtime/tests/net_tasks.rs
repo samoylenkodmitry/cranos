@@ -4,7 +4,8 @@ use std::task::Poll;
 
 use cranos_runtime::checkpoint;
 use cranos_runtime::net_tasks::{
-    BoundedTaskQueue, DesktopSearchState, NetTaskSlot, join2, parse_dns_a_record, poll_once,
+    BoundedTaskQueue, CoalescedTask, DesktopSearchState, NetTaskSlot, join2, parse_dns_a_record,
+    poll_once,
 };
 
 struct DropGuard(Rc<Cell<usize>>);
@@ -286,4 +287,123 @@ fn desktop_search_clears_results_validates_selection_and_ignores_stale_gen() {
     assert_eq!(done, vec![((0, 1), ("old", vec![Hit("old-pkg", "aur")]))]);
     assert_eq!(state.query, "editor");
     assert_eq!(state.selected, Some((String::from("editor"), "official")));
+}
+
+#[test]
+fn coalesced_task_shares_one_future_across_24_clients_and_cancels_when_all_drop() {
+    let starts = Rc::new(Cell::new(0usize));
+    let drops = Rc::new(Cell::new(0usize));
+    let mut task: CoalescedTask<(usize, u64), &'static str, 24> = CoalescedTask::new();
+
+    for i in 0..24usize {
+        let s = starts.clone();
+        let d = drops.clone();
+        assert!(
+            task.attach_or_start(
+                (i, 1),
+                |_| true,
+                || {
+                    s.set(s.get() + 1);
+                    async move {
+                        let _g = DropGuard(d);
+                        checkpoint().await;
+                        checkpoint().await;
+                        "snapshot-v1"
+                    }
+                }
+            )
+            .is_ok()
+        );
+    }
+    assert_eq!(starts.get(), 1);
+    assert_eq!(task.waiter_count(), 24);
+    assert!(task.is_busy());
+    // Capacity limit refuses a 25th live client while all 24 are still waiting.
+    assert!(
+        task.attach_or_start((24, 1), |_| true, || async { "overflow" })
+            .is_err()
+    );
+
+    // First poll advances the single shared future once without completing.
+    let mut delivered: Vec<((usize, u64), &'static str)> = Vec::new();
+    task.poll_into(|waiters, out| {
+        for &w in waiters {
+            delivered.push((w, out));
+        }
+    });
+    assert!(delivered.is_empty());
+
+    // 20 clients disconnect mid-flight; a new client attaches immediately without hitting capacity!
+    let s = starts.clone();
+    assert!(
+        task.attach_or_start(
+            (25, 2),
+            |&(idx, _)| idx >= 20,
+            || {
+                s.set(s.get() + 1);
+                async { "should-not-start" }
+            }
+        )
+        .is_ok()
+    );
+    assert_eq!(starts.get(), 1);
+    assert_eq!(task.waiter_count(), 5);
+
+    // Remaining 5 clients disconnect -> the in-flight future is cancelled and dropped immediately.
+    task.retain_waiters(|_| false);
+    assert!(!task.is_busy());
+    assert_eq!(task.waiter_count(), 0);
+    assert_eq!(drops.get(), 1);
+}
+
+#[test]
+fn coalesced_task_restart_supersedes_pre_mutation_scan_for_all_waiters() {
+    let drops = Rc::new(Cell::new(0usize));
+    let mut task: CoalescedTask<(usize, u64), &'static str, 8> = CoalescedTask::new();
+
+    let d1 = drops.clone();
+    assert!(
+        task.attach_or_start(
+            (0, 1),
+            |_| true,
+            || async move {
+                let _g = DropGuard(d1);
+                checkpoint().await;
+                "pre-mutation"
+            }
+        )
+        .is_ok()
+    );
+    task.poll_into(|_, _| panic!("must not complete on first poll"));
+    assert_eq!(drops.get(), 0);
+
+    // A mutating caller restarts the shared snapshot -> old future is dropped immediately and
+    // BOTH the earlier reader and the mutator receive the fresh post-mutation reply.
+    let d2 = drops.clone();
+    assert!(
+        task.restart_with(
+            (1, 1),
+            |_| true,
+            || async move {
+                let _g = DropGuard(d2);
+                checkpoint().await;
+                "post-mutation"
+            }
+        )
+        .is_ok()
+    );
+    assert_eq!(drops.get(), 1);
+    assert_eq!(task.waiter_count(), 2);
+
+    let mut received: Vec<((usize, u64), &'static str)> = Vec::new();
+    task.poll_into(|w, out| received.extend(w.iter().map(|&k| (k, out))));
+    assert!(received.is_empty());
+    task.poll_into(|w, out| received.extend(w.iter().map(|&k| (k, out))));
+    assert_eq!(
+        received,
+        vec![((0, 1), "post-mutation"), ((1, 1), "post-mutation")]
+    );
+    assert_eq!(drops.get(), 2);
+    assert!(!task.is_busy());
+    assert_eq!(task.waiter_count(), 0);
 }

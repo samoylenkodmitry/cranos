@@ -4138,13 +4138,13 @@ fn kernel_main(
                     }
                 }
                 net::PendingHttpAction::ConfigStatus { conn_idx } => {
-                    net_tasks.spawn_http(conn_idx, system_config::status_reply())
+                    net_tasks.spawn_config_status(conn_idx)
                 }
                 net::PendingHttpAction::SystemConfig { conn_idx, payload } => {
                     match system_config::apply_json_patch(&payload) {
                         Ok(()) => {
                             shared.borrow_mut().notify();
-                            net_tasks.spawn_http(conn_idx, system_config::status_reply());
+                            net_tasks.refresh_config_status(conn_idx);
                         }
                         Err(err) => {
                             send_json_err(
@@ -4170,7 +4170,7 @@ fn kernel_main(
                         Ok(()) => {
                             disk_look::start();
                             shared.borrow_mut().notify();
-                            net_tasks.spawn_http(conn_idx, system_config::status_reply());
+                            net_tasks.refresh_config_status(conn_idx);
                         }
                         Err(err) => {
                             send_json_err(

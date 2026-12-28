@@ -89,7 +89,7 @@ def main() -> None:
             assert st == 200 and info["ok"] is True, (st, info)
             assert info["selftest_runs"] == 0, info
             assert info["last_selftest_passed"] is None, info
-            assert info["hardware_virt_backend"] in ("amd_svm", "intel_vtx", "none"), info
+            assert info["hardware_virt_backend"] in ("svm", "vtx", "none"), info
 
             by_id = {p["id"]: p for p in info["profiles"]}
             assert set(by_id.keys()) == {

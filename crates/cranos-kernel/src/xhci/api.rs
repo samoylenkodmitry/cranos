@@ -34,6 +34,9 @@ struct ControllerSlot {
     bios_cap_off: Option<u64>,
     erst_phys: u64,
     evt_ring_phys: u64,
+    begin_ns: u64,
+    handoff_done_ns: u64,
+    running_ns: u64,
 }
 
 struct XhciInit {
@@ -76,7 +79,9 @@ struct KernelXhciInitOps<'a> {
 
 impl XhciInitOps for KernelXhciInitOps<'_> {
     fn begin_controller(&mut self, idx: usize) -> ControllerStart {
+        let now_ns = cpu::now_nanos();
         let slot = &mut self.slots[idx];
+        slot.begin_ns = now_ns;
         let pci = slot.pci;
         kprintln!(
             "[xhci] PCI {:02x}:{:02x}.{} [{:04x}:{:04x}] BAR0={:#x}",
@@ -204,6 +209,11 @@ impl XhciInitOps for KernelXhciInitOps<'_> {
         slot.bios_cap_off = bios_cap_off;
         slot.erst_phys = erst_phys;
         slot.evt_ring_phys = evt_ring_phys;
+        slot.handoff_done_ns = if start == ControllerStart::ReadyToHalt {
+            cpu::now_nanos()
+        } else {
+            0
+        };
         slot.ctrl = Some(ctrl);
         start
     }
@@ -217,7 +227,8 @@ impl XhciInitOps for KernelXhciInitOps<'_> {
     }
 
     fn finish_bios_handoff(&mut self, idx: usize) {
-        let slot = &self.slots[idx];
+        let slot = &mut self.slots[idx];
+        slot.handoff_done_ns = cpu::now_nanos();
         if let (Some(ctrl), Some(off)) = (slot.ctrl.as_ref(), slot.bios_cap_off) {
             ctrl.clear_bios_legacy_smi(off);
         }
@@ -310,7 +321,8 @@ impl XhciInitOps for KernelXhciInitOps<'_> {
     }
 
     fn on_controller_running(&mut self, idx: usize) -> u8 {
-        let slot = &self.slots[idx];
+        let slot = &mut self.slots[idx];
+        slot.running_ns = cpu::now_nanos();
         let Some(ctrl) = slot.ctrl.as_ref() else {
             return 0;
         };
@@ -361,22 +373,47 @@ impl XhciInitOps for KernelXhciInitOps<'_> {
     }
 
     fn address_port(&mut self, idx: usize, port: u8) {
-        if let Some(ctrl) = self.slots[idx].ctrl.as_mut()
-            && ctrl.probe_enabled_port(port) == ProbeOutcome::NonHid
-        {
-            ctrl.port_probe_attempts[port as usize] = 255;
+        if let Some(ctrl) = self.slots[idx].ctrl.as_mut() {
+            let t0 = cpu::now_nanos();
+            let outcome = ctrl.probe_enabled_port(port);
+            let elapsed_ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
+            if elapsed_ms >= 20 {
+                kprintln!(
+                    "[xhci] {:02x}:{:02x}.{} port {} probe took {}ms",
+                    ctrl.pci_loc.0,
+                    ctrl.pci_loc.1,
+                    ctrl.pci_loc.2,
+                    port,
+                    elapsed_ms
+                );
+            }
+            if outcome == ProbeOutcome::NonHid {
+                ctrl.port_probe_attempts[port as usize] = 255;
+            }
         }
     }
 
     fn on_controller_ready(&mut self, idx: usize, now_ns: u64) {
-        if let Some(ctrl) = self.slots[idx].ctrl.as_mut() {
+        let slot = &mut self.slots[idx];
+        let begin_ns = slot.begin_ns;
+        let handoff_ns = slot.handoff_done_ns.max(begin_ns);
+        let running_ns = slot.running_ns.max(handoff_ns);
+        if let Some(ctrl) = slot.ctrl.as_mut() {
             ctrl.last_port_scan_ns = now_ns;
+            let total_ms = now_ns.saturating_sub(begin_ns) / 1_000_000;
+            let handoff_ms = handoff_ns.saturating_sub(begin_ns) / 1_000_000;
+            let reset_ms = running_ns.saturating_sub(handoff_ns) / 1_000_000;
+            let ports_ms = now_ns.saturating_sub(running_ns) / 1_000_000;
             kprintln!(
-                "[xhci] {:02x}:{:02x}.{} bound {} HID device(s)",
+                "[xhci] {:02x}:{:02x}.{} bound {} HID device(s) (total={}ms handoff={}ms reset={}ms ports={}ms)",
                 ctrl.pci_loc.0,
                 ctrl.pci_loc.1,
                 ctrl.pci_loc.2,
-                ctrl.hid_devices.len()
+                ctrl.hid_devices.len(),
+                total_ms,
+                handoff_ms,
+                reset_ms,
+                ports_ms
             );
         }
     }
@@ -416,6 +453,9 @@ pub fn begin_init(devices: &[pci::Device]) -> bool {
             bios_cap_off: None,
             erst_phys: 0,
             evt_ring_phys: 0,
+            begin_ns: 0,
+            handoff_done_ns: 0,
+            running_ns: 0,
         });
     }
     let scheduler = ParallelXhciInit::new(slots.len());
@@ -433,44 +473,67 @@ pub fn begin_init(devices: &[pci::Device]) -> bool {
 /// root ports so desktop input stays live while hardware resets and settles.
 /// Returns `true` once all controllers have been initialized and published.
 pub fn step_init(pml4_phys: u64, blocking_settle: bool) -> bool {
+    step_init_deferred(pml4_phys, blocking_settle, true)
+}
+
+fn publish_ready_controllers(state: &mut XhciInit) {
+    // Publish ready controllers in deterministic PCI discovery order.
+    let ctrls = xhci_controllers_mut();
+    for (idx, slot) in state.slots.iter_mut().enumerate() {
+        if state.scheduler.is_controller_ready(idx)
+            && let Some(ctrl) = slot.ctrl.take()
+        {
+            ctrls.push(ctrl);
+        }
+    }
+}
+
+/// Advances parallel non-blocking xHCI hardware startup (BIOS handoff, controller
+/// reset/settle, and parallel port enumeration), deferring controller publication to
+/// `XHCI_CONTROLLERS` while `allow_publish` is `false` so early boot steps can overlap
+/// slow xHCI bringup without shifting `block` indices during core volume discovery.
+pub fn step_init_deferred(pml4_phys: u64, blocking_settle: bool, allow_publish: bool) -> bool {
     let done = {
         let Some(state) = xhci_init_mut().as_mut() else {
             return true;
         };
-        let now_ns = cpu::now_nanos();
-        let outcome = {
-            let mut ops = KernelXhciInitOps {
-                slots: &mut state.slots,
-                has_intel_ehci: state.has_intel_ehci,
-                pml4_phys,
-            };
-            state.scheduler.step(now_ns, &mut ops)
-        };
-        match outcome {
-            StepOutcome::Done => {
-                // Publish ready controllers in deterministic PCI discovery order.
-                let ctrls = xhci_controllers_mut();
-                for (idx, slot) in state.slots.iter_mut().enumerate() {
-                    if state.scheduler.is_controller_ready(idx)
-                        && let Some(ctrl) = slot.ctrl.take()
-                    {
-                        ctrls.push(ctrl);
-                    }
-                }
-                true
+        if state.scheduler.is_done() {
+            if !allow_publish {
+                return false;
             }
-            StepOutcome::Progressed => false,
-            StepOutcome::Waiting {
-                earliest_deadline_ns,
-            } => {
-                if blocking_settle {
-                    let wait_us = earliest_deadline_ns
-                        .map(|dl| dl.saturating_sub(now_ns) / 1000)
-                        .unwrap_or(500)
-                        .clamp(1, 500);
-                    cpu::busy_wait_us(wait_us);
+            publish_ready_controllers(state);
+            true
+        } else {
+            let now_ns = cpu::now_nanos();
+            let outcome = {
+                let mut ops = KernelXhciInitOps {
+                    slots: &mut state.slots,
+                    has_intel_ehci: state.has_intel_ehci,
+                    pml4_phys,
+                };
+                state.scheduler.step(now_ns, &mut ops)
+            };
+            match outcome {
+                StepOutcome::Done => {
+                    if !allow_publish {
+                        return false;
+                    }
+                    publish_ready_controllers(state);
+                    true
                 }
-                false
+                StepOutcome::Progressed => false,
+                StepOutcome::Waiting {
+                    earliest_deadline_ns,
+                } => {
+                    if blocking_settle {
+                        let wait_us = earliest_deadline_ns
+                            .map(|dl| dl.saturating_sub(now_ns) / 1000)
+                            .unwrap_or(500)
+                            .clamp(1, 500);
+                        cpu::busy_wait_us(wait_us);
+                    }
+                    false
+                }
             }
         }
     };

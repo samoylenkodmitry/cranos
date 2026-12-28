@@ -412,6 +412,7 @@ jobs:
           echo "previous-key=host-deps-v1-${{ runner.os }}-${{ runner.arch }}-$compiler-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/cranos-web-time/**') }}" >> "$GITHUB_OUTPUT"
       - run: python3 scripts/audit_sass.py
       - run: cargo +nightly test --locked --manifest-path tools/native-rustc/assembler/Cargo.toml
+      - run: cargo +nightly test --locked --manifest-path tools/cranos-shader-precompile/Cargo.toml
       - run: cargo +nightly test --locked --manifest-path tools/cranos-win-agent/Cargo.toml
       - run: cargo +nightly check --locked --target x86_64-pc-windows-gnu --all-targets --manifest-path tools/cranos-win-agent/Cargo.toml
       - name: Reuse the host test dependencies from main

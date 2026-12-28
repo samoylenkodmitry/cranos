@@ -1,0 +1,19 @@
+[package]
+name = "cranos-shader-precompile"
+version = "0.22.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+description = "CranOS offline NVIDIA NAK shader precompiler wired to cranpose-shader-precompile::external"
+
+[workspace]
+
+[dependencies]
+cranos-runtime = { path = "../../crates/cranos-runtime" }
+cranpose-shader-precompile = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "9d702a30da75e75790ae854991ca70a2aebe3a95" }
+cranpose-ui-graphics = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "9d702a30da75e75790ae854991ca70a2aebe3a95" }
+naga = { package = "cranpose-naga", git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "9d702a30da75e75790ae854991ca70a2aebe3a95", features = ["wgsl-in", "spv-out"] }
+serde_json = "1.0.149"
+
+[patch.crates-io]
+cranpose-naga = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "9d702a30da75e75790ae854991ca70a2aebe3a95" }

@@ -240,23 +240,16 @@ impl XhciController {
         }
     }
 
-    pub(super) fn address_slot(
-        &mut self,
+    pub(super) fn prepare_address_device_contexts(
+        &self,
         route: UsbRoute,
         speed: u32,
+        slot_id: u8,
         dev_ctx: u64,
         in_ctx: u64,
         ep0_phys: u64,
-    ) -> Result<(u8, TrbRing), (&'static str, u32)> {
+    ) -> TrbRing {
         let ep0_mps = initial_ep0_mps(speed);
-        let Some(ev) = self.send_command(0, TRB_TYPE_ENABLE_SLOT << 10) else {
-            return Err(("enable_slot", 0));
-        };
-        let slot_id = ((ev.control >> 24) & 0xFF) as u8;
-        if slot_id == 0 {
-            return Err(("slot_zero", 0));
-        }
-
         let ep0_ring = TrbRing {
             phys: ep0_phys,
             enq: 0,
@@ -286,6 +279,27 @@ impl XhciController {
             ep0_c.add(3).write_volatile((deq >> 32) as u32);
             ep0_c.add(4).write_volatile(8);
         }
+        ep0_ring
+    }
+
+    pub(super) fn address_slot(
+        &mut self,
+        route: UsbRoute,
+        speed: u32,
+        dev_ctx: u64,
+        in_ctx: u64,
+        ep0_phys: u64,
+    ) -> Result<(u8, TrbRing), (&'static str, u32)> {
+        let Some(ev) = self.send_command(0, TRB_TYPE_ENABLE_SLOT << 10) else {
+            return Err(("enable_slot", 0));
+        };
+        let slot_id = ((ev.control >> 24) & 0xFF) as u8;
+        if slot_id == 0 {
+            return Err(("slot_zero", 0));
+        }
+
+        let ep0_ring =
+            self.prepare_address_device_contexts(route, speed, slot_id, dev_ctx, in_ctx, ep0_phys);
 
         let address = (TRB_TYPE_ADDRESS_DEVICE << 10) | ((slot_id as u32) << 24);
         if let Err(code) = self.send_command_cc(in_ctx, address) {
@@ -297,7 +311,7 @@ impl XhciController {
         Ok((slot_id, ep0_ring))
     }
 
-    pub(super) fn update_ep0_mps(&mut self, slot_id: u8, dev_ctx: u64, in_ctx: u64, mps: u32) {
+    pub(super) fn prepare_eval_ep0_mps_context(&self, dev_ctx: u64, in_ctx: u64, mps: u32) {
         unsafe {
             core::ptr::write_bytes(in_ctx as *mut u8, 0, 33 * self.ctx_size);
             self.ctx_ptr(in_ctx, 0).add(1).write_volatile(1 << 1);
@@ -312,6 +326,10 @@ impl XhciController {
                 .add(1)
                 .write_volatile((d1 & 0x0000_FFFF) | (mps << 16));
         }
+    }
+
+    pub(super) fn update_ep0_mps(&mut self, slot_id: u8, dev_ctx: u64, in_ctx: u64, mps: u32) {
+        self.prepare_eval_ep0_mps_context(dev_ctx, in_ctx, mps);
         let _ = self.send_command(
             in_ctx,
             (TRB_TYPE_EVALUATE_CONTEXT << 10) | ((slot_id as u32) << 24),
@@ -870,6 +888,42 @@ impl XhciController {
         };
         timing.cfg_ms = cpu::now_nanos().saturating_sub(t_cfg) / 1_000_000;
 
+        self.finalize_probed_device(
+            route,
+            speed,
+            dev_ctx,
+            in_ctx,
+            slot_id,
+            ep0_ring,
+            desc_buf,
+            usb_info,
+            serial_str_idx,
+            raw_total_len,
+            fetch_len,
+            cfg_val,
+            got_cfg_len,
+            timing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finalize_probed_device(
+        &mut self,
+        route: UsbRoute,
+        speed: u32,
+        dev_ctx: u64,
+        in_ctx: u64,
+        slot_id: u8,
+        mut ep0_ring: TrbRing,
+        desc_buf: u64,
+        mut usb_info: UsbDeviceInfo,
+        serial_str_idx: u8,
+        raw_total_len: usize,
+        fetch_len: u16,
+        cfg_val: u8,
+        got_cfg_len: usize,
+        timing: &mut ProbeStageTimings,
+    ) -> ProbeOutcome {
         let cfg = unsafe {
             core::slice::from_raw_parts(desc_buf as *const u8, got_cfg_len.min(fetch_len as usize))
         };

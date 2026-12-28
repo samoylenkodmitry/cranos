@@ -741,3 +741,166 @@ fn plan_device_descriptor_followup_handles_full_speed_single_transfer_and_fallba
         );
     }
 }
+
+struct BatchMockBus {
+    inner: MockBus,
+    batches: Vec<(u64, usize, Vec<u8>)>,
+    accept_batch: bool,
+}
+
+impl XhciInitOps for BatchMockBus {
+    fn begin_controller(&mut self, idx: usize) -> ControllerStart {
+        self.inner.begin_controller(idx)
+    }
+    fn poll_bios_handoff(&mut self, idx: usize) -> bool {
+        self.inner.poll_bios_handoff(idx)
+    }
+    fn finish_bios_handoff(&mut self, idx: usize) {
+        self.inner.finish_bios_handoff(idx)
+    }
+    fn start_halt(&mut self, idx: usize) {
+        self.inner.start_halt(idx)
+    }
+    fn is_halted(&mut self, idx: usize) -> bool {
+        self.inner.is_halted(idx)
+    }
+    fn start_reset(&mut self, idx: usize) {
+        self.inner.start_reset(idx)
+    }
+    fn is_reset_done(&mut self, idx: usize) -> bool {
+        self.inner.is_reset_done(idx)
+    }
+    fn configure_and_start(&mut self, idx: usize) {
+        self.inner.configure_and_start(idx)
+    }
+    fn is_running(&mut self, idx: usize) -> bool {
+        self.inner.is_running(idx)
+    }
+    fn on_controller_running(&mut self, idx: usize) -> u8 {
+        self.inner.on_controller_running(idx)
+    }
+    fn on_controller_failed(&mut self, idx: usize, reason: ControllerFailReason) {
+        self.inner.on_controller_failed(idx, reason)
+    }
+    fn drain_events(&mut self, idx: usize) {
+        self.inner.drain_events(idx)
+    }
+    fn read_portsc(&mut self, idx: usize, port: u8) -> u32 {
+        self.inner.read_portsc(idx, port)
+    }
+    fn write_portsc(&mut self, idx: usize, port: u8, val: u32) {
+        self.inner.write_portsc(idx, port, val)
+    }
+    fn address_port(&mut self, idx: usize, port: u8) {
+        self.inner.address_port(idx, port)
+    }
+    fn address_ready_ports(&mut self, idx: usize, ports: &[u8]) -> bool {
+        if !self.accept_batch {
+            return false;
+        }
+        self.batches.push((self.inner.now_ns, idx, ports.to_vec()));
+        true
+    }
+    fn on_controller_ready(&mut self, idx: usize, now_ns: u64) {
+        self.inner.on_controller_ready(idx, now_ns)
+    }
+}
+
+#[test]
+fn simultaneously_settled_ports_batch_in_ascending_order_and_filter_csc() {
+    let ms = 1_000_000u64;
+    let usb2_port = || MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: Some(50 * ms),
+        ..MockPort::default()
+    };
+    let mut bus = BatchMockBus {
+        inner: MockBus::new(vec![
+            MockController::fast(vec![
+                usb2_port(),         // port 1 (live)
+                MockPort::default(), // port 2 (empty)
+                usb2_port(),         // port 3 (live)
+                usb2_port(),         // port 4 (will raise CSC right before addressing)
+                usb2_port(),         // port 5 (live)
+            ]),
+            MockController::fast(vec![usb2_port()]), // ctrl 1: single port -> address_port
+        ]),
+        batches: Vec::new(),
+        accept_batch: true,
+    };
+    let mut init = ParallelXhciInit::new(2);
+    let step = |bus: &mut BatchMockBus, init: &mut ParallelXhciInit, t: u64| {
+        bus.inner.now_ns = t;
+        init.step(t, bus)
+    };
+
+    assert_eq!(step(&mut bus, &mut init, 0), StepOutcome::Progressed);
+    let c_settle = CONTROLLER_SETTLE_NS;
+    assert_eq!(step(&mut bus, &mut init, c_settle), StepOutcome::Progressed);
+    let reset_done = c_settle + 50 * ms;
+    assert_eq!(
+        step(&mut bus, &mut init, reset_done),
+        StepOutcome::Progressed
+    );
+
+    // Raise CSC on ctrl 0 port 4 before settle finishes: it must be excluded from the batch
+    // and its CSC bit must stay intact for runtime hotplug.
+    bus.inner.ctrls[0].ports[3].sc |= PORTSC_CSC;
+    let ready_at = reset_done + PORT_SETTLE_NS;
+    assert_eq!(step(&mut bus, &mut init, ready_at), StepOutcome::Progressed);
+
+    // Tick 1 at ready_at: ctrl 0 receives ports [1, 3, 5] in one ascending batch, skipping port 4.
+    assert_eq!(bus.batches, vec![(ready_at, 0, vec![1, 3, 5])]);
+    assert!(bus.inner.addressed.is_empty());
+    assert_ne!(bus.inner.ctrls[0].ports[3].sc & PORTSC_CSC, 0);
+    assert!(init.is_controller_ready(0));
+    assert!(!init.is_controller_ready(1));
+
+    // Tick 2 at ready_at: ctrl 1 has only 1 ready port -> uses single-port `address_port`.
+    assert_eq!(step(&mut bus, &mut init, ready_at), StepOutcome::Done);
+    assert_eq!(bus.batches.len(), 1);
+    assert_eq!(bus.inner.addressed, vec![(ready_at, 1, 1)]);
+    assert!(init.is_controller_ready(1));
+}
+
+#[test]
+fn declined_batch_falls_back_to_bounded_single_port_addressing() {
+    let ms = 1_000_000u64;
+    let usb2_port = || MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: Some(50 * ms),
+        ..MockPort::default()
+    };
+    let mut bus = BatchMockBus {
+        inner: MockBus::new(vec![MockController::fast(vec![usb2_port(), usb2_port()])]),
+        batches: Vec::new(),
+        accept_batch: false,
+    };
+    let mut init = ParallelXhciInit::new(1);
+    let step = |bus: &mut BatchMockBus, init: &mut ParallelXhciInit, t: u64| {
+        bus.inner.now_ns = t;
+        init.step(t, bus)
+    };
+
+    assert_eq!(step(&mut bus, &mut init, 0), StepOutcome::Progressed);
+    assert_eq!(
+        step(&mut bus, &mut init, CONTROLLER_SETTLE_NS),
+        StepOutcome::Progressed
+    );
+    let reset_done = CONTROLLER_SETTLE_NS + 50 * ms;
+    assert_eq!(
+        step(&mut bus, &mut init, reset_done),
+        StepOutcome::Progressed
+    );
+    let ready_at = reset_done + PORT_SETTLE_NS;
+    assert_eq!(step(&mut bus, &mut init, ready_at), StepOutcome::Progressed);
+    assert_eq!(bus.inner.addressed, vec![(ready_at, 0, 1)]);
+    assert!(!init.is_controller_ready(0));
+
+    assert_eq!(step(&mut bus, &mut init, ready_at), StepOutcome::Done);
+    assert_eq!(
+        bus.inner.addressed,
+        vec![(ready_at, 0, 1), (ready_at, 0, 2)]
+    );
+    assert!(init.is_controller_ready(0));
+}

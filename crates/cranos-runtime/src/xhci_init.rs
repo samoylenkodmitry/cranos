@@ -208,6 +208,13 @@ pub trait XhciInitOps {
     fn write_portsc(&mut self, idx: usize, port: u8, val: u32);
     /// Addresses and probes an already-reset, settled root port on controller `idx`.
     fn address_port(&mut self, idx: usize, port: u8);
+    /// Addresses and probes a batch of simultaneously settled root ports on controller `idx`.
+    ///
+    /// Returns `true` when the implementation handled the full batch, or `false` to fall back
+    /// to bounded single-port `address_port` probing.
+    fn address_ready_ports(&mut self, _idx: usize, _ports: &[u8]) -> bool {
+        false
+    }
     /// Called once all connected ports on controller `idx` have finished probing.
     fn on_controller_ready(&mut self, idx: usize, now_ns: u64);
 }
@@ -454,31 +461,75 @@ impl ParallelXhciInit {
             });
         }
 
-        // 3. Address at most ONE ready port per tick across all controllers (PCI order).
+        // 3. Address settled ready ports on at most ONE controller per tick (PCI order).
+        // When multiple root ports on the same controller are simultaneously ready, offer the
+        // full batch to `address_ready_ports` so controllers can overlap USB enumeration across
+        // slots; otherwise fall back to addressing one ready port per tick.
         if allow_address_port {
             for idx in 0..self.stages.len() {
                 if !matches!(self.stages[idx], ControllerStage::ProbingPorts) {
                     continue;
                 }
-                let addressed_now = self.port_lists[idx].find_map_mut(|entry| {
+                let mut live_ports = [0u8; INLINE_XHCI_PORTS];
+                let mut live_len = 0usize;
+                let mut live_extra: Vec<u8> = Vec::new();
+                self.port_lists[idx].for_each_mut(|entry| {
                     if entry.stage != PortStage::Ready {
-                        return None;
+                        return;
                     }
                     let port = entry.port;
-                    entry.stage = PortStage::Done;
-                    progressed = true;
                     // Re-verify live connection/enable with no pending connect-status change
                     // before allocating a device slot; leave CSC intact for runtime hotplug.
                     let sc = ops.read_portsc(idx, port);
                     if (sc & PORTSC_CCS) != 0 && (sc & PORTSC_PED) != 0 && (sc & PORTSC_CSC) == 0 {
-                        ops.address_port(idx, port);
-                        return Some(());
+                        if live_len < live_ports.len() {
+                            live_ports[live_len] = port;
+                            live_len += 1;
+                        } else {
+                            live_extra.push(port);
+                        }
+                    } else {
+                        entry.stage = PortStage::Done;
+                        progressed = true;
                     }
-                    None
                 });
-                if addressed_now.is_some() {
+                let total_live = live_len + live_extra.len();
+                if total_live == 0 {
+                    continue;
+                }
+                let batched = if total_live >= 2 {
+                    if live_extra.is_empty() {
+                        ops.address_ready_ports(idx, &live_ports[..live_len])
+                    } else {
+                        let mut all = Vec::with_capacity(total_live);
+                        all.extend_from_slice(&live_ports[..live_len]);
+                        all.extend_from_slice(&live_extra);
+                        ops.address_ready_ports(idx, &all)
+                    }
+                } else {
+                    false
+                };
+                if batched {
+                    self.port_lists[idx].for_each_mut(|entry| {
+                        if entry.stage == PortStage::Ready {
+                            entry.stage = PortStage::Done;
+                        }
+                    });
+                    progressed = true;
                     break;
                 }
+                let first_port = live_ports[0];
+                let _ = self.port_lists[idx].find_map_mut(|entry| {
+                    if entry.stage == PortStage::Ready && entry.port == first_port {
+                        entry.stage = PortStage::Done;
+                        Some(())
+                    } else {
+                        None
+                    }
+                });
+                ops.address_port(idx, first_port);
+                progressed = true;
+                break;
             }
         }
 

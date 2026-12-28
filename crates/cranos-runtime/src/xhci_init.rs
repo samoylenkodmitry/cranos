@@ -51,6 +51,38 @@ pub const fn portsc_clear_changes_value(sc: u32) -> u32 {
     (sc & PORTSC_PRESERVE_MASK) | (sc & PORTSC_CHANGE_BITS)
 }
 
+/// Initial Default Control Endpoint (EP0) Max Packet Size per xHCI Spec §4.3.3.
+///
+/// Full-Speed (`speed == 1`) starts at 64 bytes so modern `bMaxPacketSize0 == 64`
+/// devices skip the `Evaluate Context` command while devices advertising 8, 16, or
+/// 32 bytes in their initial 8-byte device descriptor read are updated via
+/// [`full_speed_ep0_mps_update`].
+#[must_use]
+pub const fn initial_ep0_mps(speed: u32) -> u32 {
+    match speed {
+        2 => 8,
+        1 | 3 => 64,
+        4..=6 => 512,
+        _ => 64,
+    }
+}
+
+/// Returns `Some(new_mps)` when a Full-Speed (`speed == 1`) device's first 8 bytes of
+/// Device Descriptor advertise a valid `bMaxPacketSize0` that differs from
+/// [`initial_ep0_mps`].
+#[must_use]
+pub const fn full_speed_ep0_mps_update(speed: u32, desc8: &[u8]) -> Option<u32> {
+    if speed != 1 || desc8.len() < 8 || desc8[0] < 8 || desc8[1] != 1 {
+        return None;
+    }
+    let mps = desc8[7] as u32;
+    if matches!(mps, 8 | 16 | 32 | 64) && mps != initial_ep0_mps(speed) {
+        Some(mps)
+    } else {
+        None
+    }
+}
+
 /// Result of validating MMIO capability registers and initiating BIOS handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControllerStart {

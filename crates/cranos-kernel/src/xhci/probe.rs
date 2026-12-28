@@ -13,7 +13,9 @@ use cranos_runtime::usb_generic::{
     parse_generic_usb_config,
 };
 use cranos_runtime::usb_hub::{self, Port, Position, Started, Step};
-use cranos_runtime::xhci_init::{PORTSC_CCS, PORTSC_CSC, PORTSC_PED};
+use cranos_runtime::xhci_init::{
+    PORTSC_CCS, PORTSC_CSC, PORTSC_PED, full_speed_ep0_mps_update, initial_ep0_mps,
+};
 
 use crate::cpu;
 use crate::kprintln;
@@ -245,12 +247,7 @@ impl XhciController {
         in_ctx: u64,
         ep0_phys: u64,
     ) -> Result<(u8, TrbRing), (&'static str, u32)> {
-        let ep0_mps: u32 = match speed {
-            1 | 2 => 8,
-            3 => 64,
-            4..=6 => 512,
-            _ => 64,
-        };
+        let ep0_mps = initial_ep0_mps(speed);
         let Some(ev) = self.send_command(0, TRB_TYPE_ENABLE_SLOT << 10) else {
             return Err(("enable_slot", 0));
         };
@@ -750,8 +747,8 @@ impl XhciController {
             )
         {
             let dd8 = unsafe { core::slice::from_raw_parts(desc_buf as *const u8, 8) };
-            if dd8[0] >= 8 && dd8[1] == 1 && matches!(dd8[7], 16 | 32 | 64) {
-                self.update_ep0_mps(slot_id, dev_ctx, in_ctx, dd8[7] as u32);
+            if let Some(new_mps) = full_speed_ep0_mps_update(speed, dd8) {
+                self.update_ep0_mps(slot_id, dev_ctx, in_ctx, new_mps);
             }
         }
 

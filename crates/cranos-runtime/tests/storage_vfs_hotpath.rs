@@ -210,6 +210,7 @@ replace-v1\n\
 volume-sync-v1\n\
 open-volume-v1\n\
 file-claim-v1\n\
+give-cache-v1\n\
 unknown-future-flag\n\
 ";
     let mut vols = Vec::new();
@@ -233,6 +234,7 @@ unknown-future-flag\n\
             syncs_volumes: true,
             opens_volumes: true,
             protects_files: true,
+            gives_cache: true,
         }
     );
     assert!(parse_storage_hello(&[0xFF, 0xFE], |_, _| {}).is_none());

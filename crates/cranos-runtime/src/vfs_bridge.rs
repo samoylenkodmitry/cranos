@@ -72,6 +72,8 @@ pub const OP_SYNC_VOLUME: u16 = 21;
 /// Asks the storage service to mount a partition after its start, because its disk gave no answer before.
 /// The payload is the serial text of the partition. `aux0` of the answer is 1 for a writable volume.
 pub const OP_OPEN_VOLUME: u16 = 22;
+/// Only the desktop sends this request, see [`crate::storage_cache`]. The answer comes before the memory.
+pub const OP_GIVE_CACHE: u16 = 23;
 /// `OP_STAT`: the bridge in the guest can save a document. It says so in each request, because a
 /// program from kept memory can come back with an older bridge.
 pub const STAT_CAN_SAVE: u64 = 1;

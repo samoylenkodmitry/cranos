@@ -42,6 +42,7 @@ static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx);
 #define ioctl tell_blocks
 #define syscall(nr, ...) ((nr) == SYS_cachestat ? tell_pages(__VA_ARGS__) : syscall(nr, __VA_ARGS__))
 #define mount note_mount
+#define CACHE_REST_S 1
 #include "storage_svc.c"
 #undef mount
 #undef syncfs
@@ -952,6 +953,26 @@ static int opens_volume(const char *serial, uint32_t *rw) {
     return (int16_t)rd_u16(buf + 6);
 }
 
+/* CranOS asks for the file cache. The look at the cache comes at once, and more requests make no more looks. */
+static void test_give_cache(void) {
+    int left;
+    assert(sem_init(&g_look, 0, 0) == 0 && sem_init(&g_hurry, 0, 0) == 0);
+    plan_look();
+    assert(wait_for_look() == 0);
+    for (int i = 0; i < 3; i++) {
+        memset(buf, 0, VFS_HEADER_BYTES);
+        wr_u32(buf, VFS2_MAGIC);
+        wr_u16(buf + 4, OP_GIVE_CACHE);
+        assert(handle_rpc(buf) == 0 && rd_u16(buf + 6) == 0);
+        plan_look();
+    }
+    uint64_t began = now_ns();
+    assert(wait_for_look() == 1 && now_ns() - began < 500000000);
+    assert(sem_getvalue(&g_look, &left) == 0 && left == 0 && sem_getvalue(&g_hurry, &left) == 0 && left == 0);
+    plan_look();
+    assert(wait_for_look() == 0);
+}
+
 /* A disk gave no answer at the start of the service. It answers now. */
 static void test_late_volume(void) {
     uint32_t rw = 9;
@@ -1175,6 +1196,7 @@ int main(void) {
     test_sums("ext4");
     test_sums("ntfs3");
     test_claims();
+    test_give_cache();
     test_late_volume();
     test_volume_sync();
     test_rest();

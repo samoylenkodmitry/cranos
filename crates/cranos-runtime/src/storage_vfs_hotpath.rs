@@ -29,6 +29,7 @@ const REPLACE_FEATURE: &str = "replace-v1";
 const VOLUME_SYNC_FEATURE: &str = "volume-sync-v1";
 const OPEN_VOLUME_FEATURE: &str = "open-volume-v1";
 const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
+const GIVE_CACHE_FEATURE: &str = "give-cache-v1";
 
 /// Decomposes a physical-partition [`HostVfsTarget`] into borrowed `(vol_name, tail_without_leading_slash)`
 /// with zero heap allocations, matching [`HostVfsTarget::service_path`].
@@ -268,6 +269,8 @@ pub struct StorageHelloFeatures {
     pub opens_volumes: bool,
     /// Service protects claimed host files (`file-claim-v1`).
     pub protects_files: bool,
+    /// Service gives its file cache back at `OP_GIVE_CACHE` (`give-cache-v1`).
+    pub gives_cache: bool,
 }
 
 /// Parses an `HC_STORAGE_SVC_HELLO` UTF-8 report in one single forward pass with zero heap
@@ -296,6 +299,7 @@ pub fn parse_storage_hello(
             VOLUME_SYNC_FEATURE => feats.syncs_volumes = true,
             OPEN_VOLUME_FEATURE => feats.opens_volumes = true,
             FILE_CLAIM_FEATURE => feats.protects_files = true,
+            GIVE_CACHE_FEATURE => feats.gives_cache = true,
             _ => {}
         }
     }

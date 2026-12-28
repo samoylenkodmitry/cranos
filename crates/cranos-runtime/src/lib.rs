@@ -367,6 +367,7 @@ pub mod start_record;
 pub mod stbridge_vfs_iommu_hotpath;
 pub mod stick;
 pub mod sticks;
+pub mod storage_cache;
 pub mod storage_driver_sdk;
 pub mod storage_fs_hotpath;
 pub mod storage_rpc;

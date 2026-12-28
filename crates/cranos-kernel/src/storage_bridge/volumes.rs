@@ -291,6 +291,7 @@ impl Service {
             .store(feats.syncs_volumes, Ordering::Release);
         self.opens_volumes
             .store(feats.opens_volumes, Ordering::Release);
+        self.gives_cache.store(feats.gives_cache, Ordering::Release);
         self.mounted(generation, feats.protects_files, volumes);
         confirmed
     }

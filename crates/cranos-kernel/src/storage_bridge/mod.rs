@@ -48,6 +48,7 @@ use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     write_storage_text_parts_into,
 };
 use cranos_runtime::sticks;
+use cranos_runtime::storage_cache::CacheRequests;
 use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
 };
@@ -107,6 +108,7 @@ pub struct Service {
     can_replace: AtomicBool,
     syncs_volumes: AtomicBool,
     opens_volumes: AtomicBool,
+    gives_cache: AtomicBool,
     stopping: AtomicBool,
     eject_received: AtomicBool,
     slow: AtomicBool,
@@ -130,6 +132,7 @@ pub struct Service {
     last_eject: SpinMutex<Option<LastEject>>,
     /// The memory of the guest that runs this service, see [`guest_ram_bytes`]. No guest has the number 0.
     ram: AtomicU64,
+    cache: SpinMutex<CacheRequests>,
 }
 
 static SERVICES: [Service; 1 + sticks::OPEN] = [
@@ -158,14 +161,6 @@ fn service_for_volume(vol: &str) -> Option<&'static Service> {
     } else {
         Some(main_service())
     }
-}
-
-/// The memory of all storage guests. It grows with the files that they keep in their cache.
-pub fn guest_ram_bytes() -> usize {
-    let frames = |service: &Service| {
-        crate::mem::guest_frames(SparseVmId(service.ram.load(Ordering::Acquire))).now
-    };
-    SERVICES.iter().map(frames).sum::<usize>() * FRAME_2M
 }
 
 /// Returns true when the service of this volume takes requests.
@@ -199,6 +194,7 @@ pub(crate) fn serve_disks() {
 }
 
 mod blk_session;
+mod cache;
 mod client_rpc;
 mod host_fs;
 mod volumes;
@@ -210,6 +206,7 @@ pub use blk_session::{
     is_service_ready, refresh_partitions, release_legacy_range, safe_usb_exfat_start,
 };
 pub(crate) use blk_session::{begin_service_session, begin_stick_session};
+pub use cache::{ask_for_cache, ask_when_short, cache_comes_ns, guest_ram_bytes, has_cache};
 #[allow(unused_imports)]
 use client_rpc::*;
 pub(crate) use client_rpc::{VFS2_RPC_TIMEOUT_NS, leave_message};

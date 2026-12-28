@@ -5,12 +5,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_room::{Memory, Need, Reserves};
+use cranos_runtime::storage_cache::START_WAITS_NS;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::user_message::memory_is_missing;
 
 use crate::cpu::now_nanos;
 use crate::sync::SpinMutex;
-use crate::{mem, prepare, vm_snapshot_host as copies};
+use crate::{mem, prepare, storage_bridge, vm_snapshot_host as copies};
 
 static RESERVES: SpinMutex<Reserves> = SpinMutex::new(Reserves::new());
 static HELD_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -49,7 +50,9 @@ pub fn free_bytes() -> u64 {
 /// `waits` a person wants the guest: work in the background gives its memory, and a copy of a closed
 /// program gets the time for its way to the disk.
 pub async fn claim(id: u64, need: Need, own: &[&str], waits: bool) -> Result<Lease, String> {
-    let limit = now_nanos() + copies::SAVE_WAIT_NS;
+    let began = now_nanos();
+    let limit = began + copies::SAVE_WAIT_NS;
+    let mut asked = false;
     loop {
         let memory = memory(own);
         let (claimed, held) = {
@@ -74,12 +77,20 @@ pub async fn claim(id: u64, need: Need, own: &[&str], waits: bool) -> Result<Lea
             Err(missing) => missing,
         };
         let time_left = limit.saturating_sub(now_nanos());
+        // A cache that is too small only delays the answer to the person.
+        let cache_comes = waits
+            && now_nanos() < began + START_WAITS_NS
+            && missing <= storage_bridge::guest_ram_bytes() as u64
+            && {
+                asked |= storage_bridge::ask_for_cache();
+                storage_bridge::cache_comes_ns().is_some() || !asked && storage_bridge::has_cache()
+            };
         let comes = || {
             prepare::gives_memory()
                 || crate::svm_uefi::gives_memory()
                 || copies::saves_within(time_left)
         };
-        if !waits || time_left == 0 || !comes() {
+        if !cache_comes && (!waits || time_left == 0 || !comes()) {
             crate::kprintln!(
                 "[guest-room] refused: {} MiB are missing, {} MiB are free",
                 missing >> 20,

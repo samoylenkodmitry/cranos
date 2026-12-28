@@ -9,13 +9,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use cranos_runtime::desktop_host_openai_hotpath::{
-    load_limited_lines_into, parse_app_id_index, parse_snap_zone_index,
-    truncate_utf8_chars_in_place, write_editor_status_into, write_parent_dir_into,
-    write_ring3_ok_into, write_terminal_ls_entry_into,
+    load_limited_lines_into, truncate_utf8_chars_in_place, write_editor_status_into,
+    write_parent_dir_into, write_ring3_ok_into, write_terminal_ls_entry_into,
 };
 use cranos_runtime::kernel_aux_hotpath::contains_ascii_ignore_case;
 use cranos_runtime::kernel_desk_winhost_llmsess_hotpath::{
-    append_cranscript_result_into, cmp_dir_entry_meta, prepend_str_in_place, push_bounded_lines,
+    append_cranscript_result_into, cmp_dir_entry_meta, prepend_str_in_place,
     strip_prefix_repeated_in_place, trim_string_in_place,
 };
 use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
@@ -28,400 +27,19 @@ use cranos_runtime::session_end::Goal;
 use cranos_runtime::system_config::BootApp;
 use cranos_runtime::user_message::NetFailure;
 use cranos_runtime::volume_path::volume_kind;
+pub use cranos_ui_host::desktop::{
+    ALL_APPS, APP_COUNT, AppId, BarMenu, DOCK_AREA_H, EDITOR_TEMPLATES, InputTarget, LayoutMode,
+    MIN_WIN_H, MIN_WIN_W, SYSTEM_APPS, SnapZone, TITLE_BAR_H, TOOL_APPS, TOP_BAR_H,
+    TerminalUiState, WinRect, WindowState,
+};
+use cranos_ui_host::desktop::{
+    clamp_context_menu_origin, compute_visible_rects_into, default_window_rect, detect_snap_zone,
+    sync_floating_move, sync_floating_resize,
+};
 
 use crate::ext4::FsDirEntry;
 use crate::web::SearchResult;
 use crate::zim::{ZimArchiveInfo, ZimSearchHit};
-
-pub const TOP_BAR_H: f32 = 30.0;
-pub const DOCK_AREA_H: f32 = 74.0;
-pub const TITLE_BAR_H: f32 = 28.0;
-pub const MIN_WIN_W: f32 = 460.0;
-pub const MIN_WIN_H: f32 = 300.0;
-pub const TILE_GAP: f32 = 10.0;
-pub const WORKSPACE_PAD: f32 = 12.0;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum AppId {
-    Chat = 0,
-    Kiwix = 1,
-    Files = 2,
-    Editor = 3,
-    Web = 4,
-    Models = 5,
-    Triage = 6,
-    Terminal = 7,
-    ComposeApp = 8,
-    Guest = 9,
-    CranVr = 10,
-}
-
-pub const APP_COUNT: usize = 11;
-
-pub const ALL_APPS: [AppId; APP_COUNT] = [
-    AppId::Chat,
-    AppId::Kiwix,
-    AppId::Files,
-    AppId::Editor,
-    AppId::Web,
-    AppId::Models,
-    AppId::Triage,
-    AppId::Terminal,
-    AppId::ComposeApp,
-    AppId::Guest,
-    AppId::CranVr,
-];
-
-/// Core system surfaces presented in the launcher's System section.
-pub const SYSTEM_APPS: [AppId; 5] = [
-    AppId::Files,
-    AppId::Chat,
-    AppId::Models,
-    AppId::CranVr,
-    AppId::Triage,
-];
-
-/// Secondary built-in developer & utility tools presented in the launcher's Tools section.
-pub const TOOL_APPS: [AppId; 5] = [
-    AppId::Terminal,
-    AppId::Editor,
-    AppId::Kiwix,
-    AppId::Web,
-    AppId::ComposeApp,
-];
-
-impl AppId {
-    pub const fn index(self) -> usize {
-        self as usize
-    }
-
-    /// Name of the window in the log, in the API and in the tests. The screen shows [`Self::name`].
-    pub const fn title(self) -> &'static str {
-        match self {
-            Self::Chat => "AI Chat",
-            Self::Kiwix => "Kiwix Library",
-            Self::Files => "Files & Search",
-            Self::Editor => "Code Studio",
-            Self::Web => "Web Search",
-            Self::Models => "Models & GPU",
-            Self::Triage => "System & Triage",
-            Self::Terminal => "Terminal",
-            Self::ComposeApp => "Cranpose Apps",
-            Self::Guest => "Guest",
-            Self::CranVr => "CranVR",
-        }
-    }
-
-    /// The one name that a person reads, in each window, menu and page.
-    pub const fn name(self) -> &'static str {
-        match self.to_builtin_boot_app() {
-            Some(app) => app.name(),
-            None => "Containers",
-        }
-    }
-
-    pub const fn dock_label(self) -> &'static str {
-        match self {
-            Self::Chat => "Chat",
-            Self::Kiwix => "Kiwix",
-            Self::Files => "Files",
-            Self::Editor => "Code",
-            Self::Web => "Web",
-            Self::Models => "Models",
-            Self::Triage => "System",
-            Self::Terminal => "Term",
-            Self::ComposeApp => "Apps",
-            Self::Guest => "Guest",
-            Self::CranVr => "CranVR",
-        }
-    }
-
-    pub const fn dock_label_lower(self) -> &'static str {
-        match self {
-            Self::Chat => "chat",
-            Self::Kiwix => "kiwix",
-            Self::Files => "files",
-            Self::Editor => "code",
-            Self::Web => "web",
-            Self::Models => "models",
-            Self::Triage => "system",
-            Self::Terminal => "term",
-            Self::ComposeApp => "apps",
-            Self::Guest => "guest",
-            Self::CranVr => "cranvr",
-        }
-    }
-
-    pub const fn native_catalog_id(self) -> &'static str {
-        match self {
-            Self::Chat => "native:chat",
-            Self::Kiwix => "native:kiwix",
-            Self::Files => "native:files",
-            Self::Editor => "native:code",
-            Self::Web => "native:web",
-            Self::Models => "native:models",
-            Self::Triage => "native:system",
-            Self::Terminal => "native:term",
-            Self::ComposeApp => "native:apps",
-            Self::Guest => "native:guest",
-            Self::CranVr => "native:cranvr",
-        }
-    }
-
-    pub const fn summary(self) -> &'static str {
-        match self {
-            Self::Chat => "Talk to the language model on this computer",
-            Self::Kiwix => "Read Wikipedia and other archives without a network",
-            Self::Files => "Open the files on the disks of this computer",
-            Self::Editor => "Write programs and run them",
-            Self::Web => "Search the web and read pages",
-            Self::Models => "Choose the language model and its settings",
-            Self::Triage => "Change the settings of this computer",
-            Self::Terminal => "Run commands and scripts",
-            Self::Guest => "Windows of Linux and of other computers",
-            Self::ComposeApp => "Example applications of Cranpose",
-            Self::CranVr => "Show applications in a VR headset",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        parse_app_id_index(s).and_then(|idx| ALL_APPS.get(idx).copied())
-    }
-
-    pub const fn default_input(self) -> InputTarget {
-        match self {
-            Self::Chat => InputTarget::ChatDraft,
-            Self::Kiwix => InputTarget::KiwixQuery,
-            Self::Editor => InputTarget::EditorBody,
-            Self::Web => InputTarget::WebQuery,
-            Self::Terminal => InputTarget::TerminalCmd,
-            // The list of Files has the keyboard. Ctrl+F or a click starts a search.
-            Self::Files
-            | Self::Models
-            | Self::Triage
-            | Self::Guest
-            | Self::ComposeApp
-            | Self::CranVr => InputTarget::None,
-        }
-    }
-
-    pub const fn to_builtin_boot_app(
-        self,
-    ) -> Option<cranos_runtime::system_config::BuiltinBootApp> {
-        use cranos_runtime::system_config::BuiltinBootApp;
-        match self {
-            Self::Chat => Some(BuiltinBootApp::Chat),
-            Self::Kiwix => Some(BuiltinBootApp::Kiwix),
-            Self::Files => Some(BuiltinBootApp::Files),
-            Self::Editor => Some(BuiltinBootApp::Editor),
-            Self::Web => Some(BuiltinBootApp::Web),
-            Self::Models => Some(BuiltinBootApp::Models),
-            Self::Triage => Some(BuiltinBootApp::Triage),
-            Self::Terminal => Some(BuiltinBootApp::Terminal),
-            Self::ComposeApp => Some(BuiltinBootApp::ComposeApp),
-            Self::CranVr => Some(BuiltinBootApp::CranVr),
-            Self::Guest => None,
-        }
-    }
-
-    /// The program with a window of its own. App Installer is a page of System Settings.
-    pub const fn from_builtin_boot_app(
-        app: cranos_runtime::system_config::BuiltinBootApp,
-    ) -> Option<Self> {
-        use cranos_runtime::system_config::BuiltinBootApp;
-        Some(match app {
-            BuiltinBootApp::Chat => Self::Chat,
-            BuiltinBootApp::Kiwix => Self::Kiwix,
-            BuiltinBootApp::Files => Self::Files,
-            BuiltinBootApp::Editor => Self::Editor,
-            BuiltinBootApp::Web => Self::Web,
-            BuiltinBootApp::Models => Self::Models,
-            BuiltinBootApp::Triage => Self::Triage,
-            BuiltinBootApp::Terminal => Self::Terminal,
-            BuiltinBootApp::ComposeApp => Self::ComposeApp,
-            BuiltinBootApp::CranVr => Self::CranVr,
-            BuiltinBootApp::Installer => return None,
-        })
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LayoutMode {
-    Floating,
-    Tiled,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SnapZone {
-    Left,
-    Right,
-    Maximize,
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-}
-
-impl SnapZone {
-    pub fn parse(s: &str) -> Option<Self> {
-        match parse_snap_zone_index(s)? {
-            0 => Some(Self::Left),
-            1 => Some(Self::Right),
-            2 => Some(Self::Maximize),
-            3 => Some(Self::TopLeft),
-            4 => Some(Self::TopRight),
-            5 => Some(Self::BottomLeft),
-            6 => Some(Self::BottomRight),
-            _ => None,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Left => "Left Half",
-            Self::Right => "Right Half",
-            Self::Maximize => "Maximized",
-            Self::TopLeft => "Top Left",
-            Self::TopRight => "Top Right",
-            Self::BottomLeft => "Bottom Left",
-            Self::BottomRight => "Bottom Right",
-        }
-    }
-
-    pub fn rect_for(self, ws_w: f32, ws_h: f32) -> WinRect {
-        let p = WORKSPACE_PAD;
-        let g = TILE_GAP;
-        let aw = (ws_w - p * 2.0).max(MIN_WIN_W);
-        let ah = (ws_h - p * 2.0).max(MIN_WIN_H);
-        let hw = ((aw - g) * 0.5).max(MIN_WIN_W * 0.6);
-        let hh = ((ah - g) * 0.5).max(MIN_WIN_H * 0.7);
-        match self {
-            Self::Left => WinRect {
-                x: p,
-                y: p,
-                w: hw,
-                h: ah,
-            },
-            Self::Right => WinRect {
-                x: p + hw + g,
-                y: p,
-                w: aw - hw - g,
-                h: ah,
-            },
-            Self::Maximize => WinRect {
-                x: 0.0,
-                y: 0.0,
-                w: ws_w,
-                h: ws_h,
-            },
-            Self::TopLeft => WinRect {
-                x: p,
-                y: p,
-                w: hw,
-                h: hh,
-            },
-            Self::TopRight => WinRect {
-                x: p + hw + g,
-                y: p,
-                w: aw - hw - g,
-                h: hh,
-            },
-            Self::BottomLeft => WinRect {
-                x: p,
-                y: p + hh + g,
-                w: hw,
-                h: ah - hh - g,
-            },
-            Self::BottomRight => WinRect {
-                x: p + hw + g,
-                y: p + hh + g,
-                w: aw - hw - g,
-                h: ah - hh - g,
-            },
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum InputTarget {
-    None,
-    ChatDraft,
-    KiwixQuery,
-    FilesSearch,
-    FilesName,
-    EditorBody,
-    EditorName,
-    WebQuery,
-    TerminalCmd,
-    WifiSsid,
-    WifiPassphrase,
-    ContainerLabel,
-    InstallerQuery,
-}
-
-impl InputTarget {
-    /// The app with this field.
-    pub const fn app(self) -> Option<AppId> {
-        Some(match self {
-            Self::None => return None,
-            Self::ChatDraft => AppId::Chat,
-            Self::KiwixQuery => AppId::Kiwix,
-            Self::FilesSearch | Self::FilesName => AppId::Files,
-            Self::EditorBody | Self::EditorName => AppId::Editor,
-            Self::WebQuery => AppId::Web,
-            Self::TerminalCmd => AppId::Terminal,
-            Self::WifiSsid | Self::WifiPassphrase | Self::ContainerLabel | Self::InstallerQuery => {
-                AppId::Triage
-            }
-        })
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::ChatDraft => "chat_draft",
-            Self::KiwixQuery => "kiwix_query",
-            Self::FilesSearch => "files_search",
-            Self::FilesName => "files_name",
-            Self::EditorBody => "editor_body",
-            Self::EditorName => "editor_name",
-            Self::WebQuery => "web_query",
-            Self::TerminalCmd => "terminal_cmd",
-            Self::WifiSsid => "wifi_ssid",
-            Self::WifiPassphrase => "wifi_passphrase",
-            Self::ContainerLabel => "container_label",
-            Self::InstallerQuery => "installer_query",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct WinRect {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct WindowState {
-    pub open: bool,
-    pub open_gen: u64,
-    pub minimized: bool,
-    pub maximized: bool,
-    pub workspace: u8,
-    pub rect: WinRect,
-    pub saved_rect: WinRect,
-}
-
-/// Menus of the menu bar that the desktop provides itself.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BarMenu {
-    System,
-    App,
-    Window,
-    Container,
-}
 
 /// Open menu of a pop-up button.
 pub struct ChoiceMenu {
@@ -477,35 +95,7 @@ pub struct DesktopState {
 }
 
 fn default_rect(id: AppId, ws_w: f32, ws_h: f32) -> WinRect {
-    let clamp = |x: f32, y: f32, w: f32, h: f32| {
-        let rw = w.min((ws_w - 24.0).max(MIN_WIN_W));
-        let rh = h.min((ws_h - 24.0).max(MIN_WIN_H));
-        WinRect {
-            x: x.clamp(8.0, (ws_w - rw - 8.0).max(8.0)),
-            y: y.clamp(8.0, (ws_h - rh - 8.0).max(8.0)),
-            w: rw,
-            h: rh,
-        }
-    };
-    match id {
-        AppId::Chat => clamp(ws_w * 0.14, 24.0, ws_w * 0.72, ws_h - 48.0),
-        AppId::Kiwix => clamp(48.0, 26.0, ws_w * 0.68, ws_h - 56.0),
-        AppId::Files => clamp(120.0, 48.0, ws_w * 0.64, ws_h - 92.0),
-        AppId::Editor => clamp(96.0, 34.0, ws_w * 0.66, ws_h - 70.0),
-        AppId::Web => clamp(170.0, 40.0, ws_w * 0.62, ws_h - 84.0),
-        AppId::Models => clamp(ws_w * 0.16, 30.0, ws_w * 0.68, ws_h - 60.0),
-        AppId::Triage => clamp(140.0, 32.0, ws_w * 0.66, ws_h - 68.0),
-        AppId::Terminal => clamp(240.0, 74.0, ws_w * 0.56, ws_h - 138.0),
-        AppId::Guest if !crate::live_window::catalog().is_empty() => {
-            // The size of the X11 display in `scripts/linux_app/session.sh`.
-            let w = 1120.0;
-            let h = 700.0 + TITLE_BAR_H + 1.0;
-            clamp((ws_w - w) / 2.0, (ws_h - h) / 2.0, w, h)
-        }
-        AppId::Guest => clamp(100.0, 84.0, 768.0, 483.0),
-        AppId::ComposeApp => clamp(ws_w * 0.16, 34.0, ws_w * 0.68, ws_h - 68.0),
-        AppId::CranVr => clamp(ws_w * 0.18, 36.0, ws_w * 0.62, ws_h - 72.0),
-    }
+    default_window_rect(id, ws_w, ws_h, !crate::live_window::catalog().is_empty())
 }
 
 impl DesktopState {
@@ -758,9 +348,12 @@ impl DesktopState {
 
     pub fn open_context_menu(&mut self, sx: f32, sy: f32) {
         self.close_popovers();
-        let wx = sx.clamp(8.0, (self.workspace_w() - 246.0).max(8.0));
-        let wy = (sy - TOP_BAR_H).clamp(8.0, (self.workspace_h() - 320.0).max(8.0));
-        self.context_menu = Some((wx, wy));
+        self.context_menu = Some(clamp_context_menu_origin(
+            self.workspace_w(),
+            self.workspace_h(),
+            sx,
+            sy,
+        ));
     }
 
     /// Opens the window of a built-in app and brings it to the front. The last used guest can have
@@ -935,83 +528,15 @@ impl DesktopState {
     /// Computes effective workspace-local rectangles `(AppId, WinRect)` in back-to-front paint
     /// order directly into `out` with zero temporary heap allocations.
     pub fn visible_rects_into(&self, out: &mut Vec<(AppId, WinRect)>) {
-        out.clear();
-        let mut vis = [AppId::Chat; APP_COUNT];
-        let mut n = 0usize;
-        for &id in &self.z_order {
-            if self.is_visible(id) && n < APP_COUNT {
-                vis[n] = id;
-                n += 1;
-            }
-        }
-        if n == 0 {
-            return;
-        }
-        let ws_w = self.workspace_w();
-        let ws_h = self.workspace_h();
-        if self.layout == LayoutMode::Floating {
-            out.reserve(n);
-            for &id in &vis[..n] {
-                let w = self.windows[id.index()];
-                let r = if w.maximized {
-                    SnapZone::Maximize.rect_for(ws_w, ws_h)
-                } else {
-                    w.rect
-                };
-                out.push((id, r));
-            }
-            return;
-        }
-        // Tiled layout: master-left + stacked-right (stable order by AppId so clicking focus does not jump windows).
-        let ordered = &mut vis[..n];
-        ordered.sort_unstable_by_key(|id| id.index());
-        let x0 = WORKSPACE_PAD;
-        let y0 = WORKSPACE_PAD;
-        let avail_w = (ws_w - WORKSPACE_PAD * 2.0).max(MIN_WIN_W);
-        let avail_h = (ws_h - WORKSPACE_PAD * 2.0).max(MIN_WIN_H);
-        if n == 1 {
-            out.push((
-                ordered[0],
-                WinRect {
-                    x: x0,
-                    y: y0,
-                    w: avail_w,
-                    h: avail_h,
-                },
-            ));
-            return;
-        }
-        let left_w = ((avail_w - TILE_GAP) * 0.5).floor();
-        let right_w = avail_w - TILE_GAP - left_w;
-        out.reserve(n);
-        out.push((
-            ordered[0],
-            WinRect {
-                x: x0,
-                y: y0,
-                w: left_w,
-                h: avail_h,
-            },
-        ));
-        let rn = n - 1;
-        let row_h = ((avail_h - TILE_GAP * (rn.saturating_sub(1) as f32)) / rn as f32).floor();
-        for (i, &id) in ordered[1..].iter().enumerate() {
-            let ry = y0 + (i as f32) * (row_h + TILE_GAP);
-            let rh = if i + 1 == rn {
-                (y0 + avail_h - ry).max(120.0)
-            } else {
-                row_h.max(120.0)
-            };
-            out.push((
-                id,
-                WinRect {
-                    x: x0 + left_w + TILE_GAP,
-                    y: ry,
-                    w: right_w,
-                    h: rh,
-                },
-            ));
-        }
+        compute_visible_rects_into(
+            &self.windows,
+            &self.z_order,
+            self.active_ws,
+            self.layout,
+            self.workspace_w(),
+            self.workspace_h(),
+            out,
+        );
     }
 
     /// Computes effective workspace-local rectangles `(AppId, WinRect)` in back-to-front paint order.
@@ -1038,71 +563,33 @@ impl DesktopState {
     }
 
     pub fn sync_window_moved(&mut self, id: AppId, screen_x: f32, screen_y: f32) -> bool {
-        if self.layout != LayoutMode::Floating {
-            return false;
-        }
         let ws_w = self.workspace_w();
         let ws_h = self.workspace_h();
-        let win = &mut self.windows[id.index()];
-        if win.maximized {
-            return false;
-        }
-        let nx = screen_x.clamp(-win.rect.w + 120.0, ws_w - 120.0);
-        let ny = (screen_y - TOP_BAR_H).clamp(0.0, (ws_h - TITLE_BAR_H).max(0.0));
-        if (win.rect.x - nx).abs() < 0.01 && (win.rect.y - ny).abs() < 0.01 {
-            return false;
-        }
-        win.rect.x = nx;
-        win.rect.y = ny;
-        true
+        sync_floating_move(
+            &mut self.windows[id.index()],
+            self.layout,
+            ws_w,
+            ws_h,
+            screen_x,
+            screen_y,
+        )
     }
 
     pub fn sync_window_resized(&mut self, id: AppId, width: f32, height: f32) -> bool {
-        if self.layout != LayoutMode::Floating {
-            return false;
-        }
         let ws_w = self.workspace_w();
         let ws_h = self.workspace_h();
-        let win = &mut self.windows[id.index()];
-        if win.maximized {
-            return false;
-        }
-        let nw = width.clamp(MIN_WIN_W, ws_w);
-        let nh = height.clamp(MIN_WIN_H, ws_h);
-        if (win.rect.w - nw).abs() < 0.01 && (win.rect.h - nh).abs() < 0.01 {
-            return false;
-        }
-        win.rect.w = nw;
-        win.rect.h = nh;
-        true
+        sync_floating_resize(
+            &mut self.windows[id.index()],
+            self.layout,
+            ws_w,
+            ws_h,
+            width,
+            height,
+        )
     }
 
     pub fn snap_zone_for(&self, sx: f32, sy: f32) -> Option<SnapZone> {
-        let ws_w = self.workspace_w();
-        let ws_h = self.workspace_h();
-        let wy = (sy - TOP_BAR_H).clamp(0.0, ws_h);
-        const EDGE: f32 = 18.0;
-        if sx <= EDGE {
-            if wy <= 80.0 {
-                Some(SnapZone::TopLeft)
-            } else if wy >= ws_h - 80.0 {
-                Some(SnapZone::BottomLeft)
-            } else {
-                Some(SnapZone::Left)
-            }
-        } else if sx >= ws_w - EDGE {
-            if wy <= 80.0 {
-                Some(SnapZone::TopRight)
-            } else if wy >= ws_h - 80.0 {
-                Some(SnapZone::BottomRight)
-            } else {
-                Some(SnapZone::Right)
-            }
-        } else if wy <= 6.0 {
-            Some(SnapZone::Maximize)
-        } else {
-            None
-        }
+        detect_snap_zone(self.workspace_w(), self.workspace_h(), sx, sy)
     }
 }
 
@@ -1163,29 +650,6 @@ pub struct EditorUiState {
     pub last_error: String,
     pub status: String,
 }
-
-pub const EDITOR_TEMPLATES: [(&str, bool, &str); 4] = [
-    (
-        "ring3_math.asm",
-        true,
-        "; Ring-3 W^X+NX hardware-isolated x86_64 sandbox\n; Returns result in RAX (safe hardware fault trap)\nmov rax, 19\nmov rcx, 23\nadd rax, rcx\nret",
-    ),
-    (
-        "fibonacci.cs",
-        false,
-        "// CranScript bare-metal Fibonacci demo\nlet a = 0;\nlet b = 1;\nfor i in 0..12 {\n  let next = a + b;\n  a = b;\n  b = next;\n}\nprint(\"fib(12) =\", a);\nreturn a;",
-    ),
-    (
-        "ring3_mul.asm",
-        true,
-        "; Multiply and store into Ring-3 scratch memory [r8]\nmov rax, 6\nmov rcx, 7\nimul rax, rcx\nmov [r8], rax\nret",
-    ),
-    (
-        "hello.cs",
-        false,
-        "// Minimal CranScript program\nlet x = 21 * 2;\nprint(\"Hello from CranOS Code Studio:\", x);\nreturn x;",
-    ),
-];
 
 impl Default for EditorUiState {
     fn default() -> Self {
@@ -1273,63 +737,6 @@ impl Default for WebUiState {
             page_text: String::new(),
             failure: None,
         }
-    }
-}
-
-#[derive(Clone)]
-pub struct TermLine {
-    pub text: String,
-    pub kind: u8, // 0=normal, 1=cmd, 2=ok, 3=err
-}
-
-/// Interactive state for the CranScript + Ring-3 Sandbox + Tool Terminal window.
-#[derive(Clone)]
-pub struct TerminalUiState {
-    pub input: String,
-    pub input_overflow: bool,
-    pub lines: Vec<TermLine>,
-}
-
-impl Default for TerminalUiState {
-    fn default() -> Self {
-        Self {
-            input: String::new(),
-            input_overflow: false,
-            lines: alloc::vec![TermLine {
-                text: String::from(
-                    "CranOS Bare-Metal Terminal: type `help`, shell commands, `asm <x86>`, or CranScript.",
-                ),
-                kind: 2,
-            }],
-        }
-    }
-}
-
-impl TerminalUiState {
-    /// Atomically drains the buffered command and overflow state on Enter / Run so a batched
-    /// double-Enter can never submit a truncated command a second time.
-    pub fn take_submission(&mut self) -> Option<Result<String, ()>> {
-        let overflow = core::mem::replace(&mut self.input_overflow, false);
-        let cmd = core::mem::take(&mut self.input);
-        if overflow {
-            Some(Err(()))
-        } else if cmd.trim().is_empty() {
-            None
-        } else {
-            Some(Ok(cmd))
-        }
-    }
-
-    pub fn push(&mut self, kind: u8, text: String) {
-        push_bounded_lines(
-            &mut self.lines,
-            240,
-            kind,
-            text,
-            |line| &mut line.text,
-            |line| &mut line.kind,
-            |text, kind| TermLine { text, kind },
-        );
     }
 }
 

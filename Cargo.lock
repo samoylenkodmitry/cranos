@@ -704,6 +704,7 @@ dependencies = [
  "cranos-nv",
  "cranos-runtime",
  "cranos-shell",
+ "cranos-ui-host",
  "cranos-window",
  "cranos-x86",
  "cranpose",
@@ -787,6 +788,14 @@ dependencies = [
  "cranpose-render-common",
  "cranpose-render-pixels",
  "cranpose-ui",
+ "libm",
+]
+
+[[package]]
+name = "cranos-ui-host"
+version = "0.22.0"
+dependencies = [
+ "cranos-runtime",
  "libm",
 ]
 

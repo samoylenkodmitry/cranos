@@ -4557,6 +4557,9 @@ async unsafe fn run_guest_sliced_ex(
     }
     if let Some((service, ref slots)) = storage_service {
         mmio_bus.attach_storage_partitions(service, slots);
+        if let Some(vm_id) = sparse_vm_id {
+            service.uses_ram(vm_id);
+        }
     }
     let mut bsp_volume = None;
     if let Some(Window::Application(owner, render, volume)) = window {

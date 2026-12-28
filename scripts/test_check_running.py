@@ -112,17 +112,20 @@ class Fake:
         if own:
             rows.append(dict(host_id=windows["host"], commit_seq=1, focused=True))
         front = next((s for s, p in self.programs.items() if p["focused"] and self.opened(p)), OWNER)
+        # Each start reads files, and the storage service keeps them. An older CranOS does not tell this.
+        cache = 0 if "older" in self.faults else min(self.next - 2, 3) * (300 << 20)
+        lost = (self.next - 2) * (300 << 20) if "loses memory" in self.faults else 0
         return {
             "/health": lambda: dict(os="CranOS", uptime_s=60, cpu_c=70, model=self.model, loading=False,
                                     inference=dict(backend="cpu" if "no card" in self.faults else "gpu")),
             "/boot/slots": lambda: dict(active_kernel_sha256=self.version and f"{self.version:0<64}"),
             "/boot/trace": lambda: dict(milestones=dict(first_desktop_frame_us=200000, ready_us=900000)),
-            "/vm/snapshots": lambda: dict(
+            "/vm/snapshots": lambda: ({} if "older" in self.faults else dict(storage_service_bytes=cache)) | dict(
                 store=dict(slots=self.stored()), prepare=dict(
                     now=dict(app_key="tools/other", step="starts") if time.monotonic() < self.busy else
                     dict(app_key="tools/calc", step="starts") if self.used and not self.copy else None),
                 snapshots=[dict(name="app:tools/calc")] if "kept in memory" in self.faults else [],
-                vm_arena_used_bytes=len(self.programs) << 27, snapshot_bytes=0,
+                vm_arena_used_bytes=(len(self.programs) << 27) + cache + lost, snapshot_bytes=0,
                 sparse_guest_ram_bytes=0),
             "/vm/uefi/stored": lambda: dict(present=True, about="9 MiB changed on the disk vol0:/w.img 1-2") | (
                 {} if "older" in self.faults else dict(processors=1 + ("two processors" in self.faults))),
@@ -467,6 +470,7 @@ FAULTS = (
     ("stands still", ALL, "a program starts beside the model", "fail", "stood still"),
     ("panic", ["--linux", LINUX], "everything ends", "fail", "PANIC"),
     ("person closes", ["--linux", LINUX], "everything ends", "fail", "files"),
+    ("loses memory", ["--linux", LINUX], "everything ends", "fail", "MiB did not come back"),
     ("dies", ALL, "a Linux program", "fail", ""),
 )
 

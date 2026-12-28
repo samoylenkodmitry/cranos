@@ -64,6 +64,9 @@ fn a_start_names_the_times_in_which_no_processor_worked() {
                 30 ms from 140 until a step without an interrupt, 12 ms from 100 until device 5, \
                 8 ms from 200 until the picture, 5 ms from 180 until interrupt 0xfd";
     assert_eq!(start.waits().as_deref(), Some(line));
+    let ends = "these 6 waits by their end: the timer: 1 in 60.0 ms, a step without an interrupt: 1 in 30.0 ms, \
+                device 5: 2 in 13.0 ms, the picture: 1 in 8.0 ms, another processor: 1 in 5.0 ms";
+    assert_eq!(start.ends().as_deref(), Some(ends));
     start.works(0, none, || panic!("the start is over"));
     start.sleeps(0, || panic!("the start is over"));
     assert_eq!(start.waits().as_deref(), Some(line));
@@ -96,8 +99,11 @@ fn a_wait_goes_on_after_a_short_work() {
     }
     start.works(0, || Some(0xEC), || 763 * MS);
     assert!(start.mark(Step::Picture, || 800 * MS));
-    let line = "no processor worked for 193 ms: 190 ms in 50 pieces from 50 until device 2, 3 ms from 260 until the timer";
+    let line = "no processor worked for 193 ms: 190 ms in 50 pieces from 50, most until the timer, 3 ms from 260 until the timer";
     assert_eq!(start.waits().as_deref(), Some(line));
+    // Only the last piece ended with the device.
+    let ends = "these 51 waits by their end: the timer: 50 in 189.4 ms, device 2: 1 in 3.8 ms";
+    assert_eq!(start.ends().as_deref(), Some(ends));
 }
 
 #[test]

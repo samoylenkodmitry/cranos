@@ -181,6 +181,51 @@ const LONG_WAIT_US: u64 = 2_000;
 const SHORT_WORK_US: u64 = 500;
 const NO_VECTOR: u8 = 0;
 const PICTURE: u8 = 1;
+/// Linux gives its own timer this number.
+const LINUX_TIMER: u8 = 0xEC;
+/// The old interrupt controller of a Linux guest has these numbers.
+const LINUX_DEVICES: core::ops::RangeInclusive<u8> = 0x30..=0x3F;
+/// One processor of a Linux guest wakes another one with these numbers.
+const LINUX_CALLS: core::ops::RangeInclusive<u8> = 0xFB..=0xFD;
+
+/// The kinds of events that end a wait. The devices follow the first five kinds.
+const ENDS: [&str; 21] = [
+    "a step without an interrupt:",
+    "the picture:",
+    "the timer:",
+    "another processor:",
+    "other interrupts:",
+    "device 0:",
+    "device 1:",
+    "device 2:",
+    "device 3:",
+    "device 4:",
+    "device 5:",
+    "device 6:",
+    "device 7:",
+    "device 8:",
+    "device 9:",
+    "device 10:",
+    "device 11:",
+    "device 12:",
+    "device 13:",
+    "device 14:",
+    "device 15:",
+];
+
+/// The place of `end` in [`ENDS`].
+fn kind_of_end(end: u8, numbers: Numbers) -> usize {
+    match end {
+        NO_VECTOR => 0,
+        PICTURE => 1,
+        LINUX_TIMER if numbers == Numbers::Linux => 2,
+        call if numbers == Numbers::Linux && LINUX_CALLS.contains(&call) => 3,
+        line if numbers == Numbers::Linux && LINUX_DEVICES.contains(&line) => {
+            5 + usize::from(line - LINUX_DEVICES.start())
+        }
+        _ => 4,
+    }
+}
 
 #[inline]
 fn push_u64_dec(out: &mut String, mut v: u64) {
@@ -213,43 +258,39 @@ fn push_hex_u8_prefixed(out: &mut String, v: u8) {
     }
 }
 
+/// The time in us, the begin in ms, the pieces and the event that ended most of the time.
 #[derive(Clone, Copy)]
 struct Wait(u64);
 
 impl Wait {
-    fn new(from_us: u64, us: u64, pieces: u64, end: u8) -> Self {
+    fn new(from_ms: u64, us: u64, pieces: u64, end: u8) -> Self {
         Self(
             us.min(0xFF_FFFF) << 40
-                | from_us.min(0x3FF_FFFF) << 14
-                | pieces.min(0x3F) << 8
+                | from_ms.min(0xFFFF) << 24
+                | pieces.min(0xFFFF) << 8
                 | u64::from(end),
         )
     }
 
     fn write_into(self, out: &mut String, numbers: Numbers) {
-        let (ms, from) = ((self.0 >> 40) / 1000, (self.0 >> 14 & 0x3FF_FFFF) / 1000);
+        let (ms, from, pieces) = ((self.0 >> 40) / 1000, self.0 >> 24 & 0xFFFF, self.0 >> 8 & 0xFFFF);
         push_u64_dec(out, ms);
         out.push_str(" ms");
-        match self.0 >> 8 & 0x3F {
-            1 => {}
-            0x3F => out.push_str(" in 63 or more pieces"),
-            pieces => {
-                out.push_str(" in ");
-                push_u64_dec(out, pieces);
-                out.push_str(" pieces");
-            }
+        if pieces != 1 {
+            out.push_str(" in ");
+            push_u64_dec(out, pieces);
+            out.push_str(if pieces == 0xFFFF { " or more pieces" } else { " pieces" });
         }
         out.push_str(" from ");
         push_u64_dec(out, from);
-        out.push_str(" until ");
+        out.push_str(if pieces == 1 { " until " } else { ", most until " });
         match self.0 as u8 {
             NO_VECTOR => out.push_str("a step without an interrupt"),
             PICTURE => out.push_str("the picture"),
-            // Linux gives its own timer this number, and the old interrupt controller the numbers from 0x30.
-            0xEC if numbers == Numbers::Linux => out.push_str("the timer"),
-            line @ 0x30..=0x3F if numbers == Numbers::Linux => {
+            LINUX_TIMER if numbers == Numbers::Linux => out.push_str("the timer"),
+            line if numbers == Numbers::Linux && LINUX_DEVICES.contains(&line) => {
                 out.push_str("device ");
-                push_u64_dec(out, u64::from(line - 0x30));
+                push_u64_dec(out, u64::from(line - LINUX_DEVICES.start()));
             }
             other => {
                 out.push_str("interrupt ");
@@ -288,6 +329,7 @@ pub struct StartRecord {
     awake: AtomicU64,
     asleep_since: AtomicU64,
     waited_ns: AtomicU64,
+    ends: [Counts; ENDS.len()],
     waits: [AtomicU64; WAITS],
     last: LastWait,
 }
@@ -328,7 +370,16 @@ struct LastWait {
     until: AtomicU64,
     ns: AtomicU64,
     pieces: AtomicU64,
-    end: AtomicU8,
+    /// The time and the last number of each kind of event that ended a piece.
+    ends: [(AtomicU64, AtomicU8); ENDS.len()],
+}
+
+impl LastWait {
+    /// The event that ended most of the time.
+    fn end(&self) -> u8 {
+        let most = self.ends.iter().max_by_key(|(ns, _)| ns.load(Relaxed));
+        most.map_or(NO_VECTOR, |(_, end)| end.load(Relaxed))
+    }
 }
 
 impl StartRecord {
@@ -349,7 +400,9 @@ impl StartRecord {
 
     /// The whole description of a start that reached its first picture.
     pub fn lines(&self) -> impl Iterator<Item = String> {
-        [self.line(), self.stops(), self.waits(), self.clock(), self.card()].into_iter().flatten()
+        [self.line(), self.stops(), self.waits(), self.ends(), self.clock(), self.card()]
+            .into_iter()
+            .flatten()
     }
 
     /// Costs one load after the first time. Returns true at the first time.
@@ -402,6 +455,10 @@ impl StartRecord {
         }
         let (ns, last) = (now.saturating_sub(since), &self.last);
         self.waited_ns.fetch_add(ns, Relaxed);
+        let kind = kind_of_end(end, self.numbers);
+        let (count, time) = &self.ends[kind];
+        count.fetch_add(1, Relaxed);
+        time.fetch_add(ns, Relaxed);
         if since.saturating_sub(last.until.load(Relaxed)) / 1000 >= SHORT_WORK_US {
             if let (Some(wait), Some(least)) = (
                 self.last_wait(),
@@ -412,18 +469,20 @@ impl StartRecord {
             last.from.store(since, Relaxed);
             last.ns.store(0, Relaxed);
             last.pieces.store(0, Relaxed);
+            last.ends.iter().for_each(|(ns, _)| ns.store(0, Relaxed));
         }
         last.until.store(now, Relaxed);
         last.ns.fetch_add(ns, Relaxed);
         last.pieces.fetch_add(1, Relaxed);
-        last.end.store(end, Relaxed);
+        last.ends[kind].0.fetch_add(ns, Relaxed);
+        last.ends[kind].1.store(end, Relaxed);
     }
 
     fn last_wait(&self) -> Option<u64> {
         let (last, us) = (&self.last, self.last.ns.load(Relaxed) / 1000);
-        let from = last.from.load(Relaxed).saturating_sub(self.asked) / 1000;
+        let from = last.from.load(Relaxed).saturating_sub(self.asked) / 1_000_000;
         (us >= LONG_WAIT_US)
-            .then(|| Wait::new(from, us, last.pieces.load(Relaxed), last.end.load(Relaxed)).0)
+            .then(|| Wait::new(from, us, last.pieces.load(Relaxed), last.end()).0)
     }
 
     /// Describes the times in which no processor of the guest worked. The longest one comes first.
@@ -443,6 +502,23 @@ impl StartRecord {
             line.push_str(if nr == 0 { ": " } else { ", " });
             Wait(wait).write_into(&mut line, self.numbers);
         }
+        Some(line)
+    }
+
+    /// Sums all waits of [`Self::waits`] by the event that ended them, also the short ones. An event from another
+    /// processor means that this processor went to sleep before the woken one ran, so nobody worked on the way. The
+    /// numbers of another system have no known meaning, so it has no such line.
+    pub fn ends(&self) -> Option<String> {
+        self.at(Step::Picture).filter(|_| self.asked != 0)?;
+        let count: u64 = self.ends.iter().map(|(count, _)| count.load(Relaxed)).sum();
+        if count == 0 || self.numbers == Numbers::Unknown {
+            return None;
+        }
+        let mut line = String::with_capacity(192);
+        line.push_str("these ");
+        push_u64_dec(&mut line, count);
+        line.push_str(" waits by their end:");
+        push_counts(&mut line, &self.ends, ENDS);
         Some(line)
     }
 

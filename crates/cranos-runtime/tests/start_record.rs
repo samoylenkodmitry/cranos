@@ -73,6 +73,17 @@ fn a_start_names_the_times_in_which_no_processor_worked() {
 }
 
 #[test]
+fn a_person_waits_for_a_start_until_its_picture() {
+    let start = StartRecord::new(500 * MS);
+    assert!(start.is_awaited(|| 501 * MS));
+    assert!(start.is_awaited(|| 10_499 * MS));
+    assert!(!start.is_awaited(|| 10_500 * MS), "a program without a picture");
+    assert!(start.mark(Step::Picture, || 900 * MS));
+    assert!(!start.is_awaited(|| panic!("the start is over")));
+    assert!(!StartRecord::default().is_awaited(|| panic!("nobody asked for this guest")));
+}
+
+#[test]
 fn a_record_keeps_the_longest_waits() {
     let start = StartRecord::new(MS);
     start.works(3, || None, || 2 * MS);

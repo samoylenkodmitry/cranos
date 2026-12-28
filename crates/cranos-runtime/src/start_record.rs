@@ -179,6 +179,7 @@ fn push_ms(line: &mut String, ns: u64) {
 const WAITS: usize = 8;
 const LONG_WAIT_US: u64 = 2_000;
 const SHORT_WORK_US: u64 = 500;
+const AWAITED_NS: u64 = 10_000_000_000;
 const NO_VECTOR: u8 = 0;
 const PICTURE: u8 = 1;
 /// Linux gives its own timer this number.
@@ -526,6 +527,12 @@ impl StartRecord {
     #[inline]
     pub fn is_over(&self) -> bool {
         self.asked == 0 || self.at(Step::Picture).is_some()
+    }
+
+    /// A person waits for the first picture. A program can also run without a picture, so this ends after a time.
+    #[inline]
+    pub fn is_awaited(&self, now: impl FnOnce() -> u64) -> bool {
+        !self.is_over() && now().saturating_sub(self.asked) < AWAITED_NS
     }
 
     fn at(&self, step: Step) -> Option<u64> {

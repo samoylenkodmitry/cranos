@@ -103,6 +103,9 @@ const BASE_MISC1_INTERCEPTS: u32 =
     (1 << 0) | (1 << 1) | (1 << 18) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31);
 const HALT_POLL_START_US: u64 = 4;
 const HALT_POLL_MAX_US: u64 = 30;
+/// A guest in the shared pool waits this long for its next event at most, and only until its first picture. A person
+/// waits for this picture. An open program gives its core away at once.
+const START_POLL_MAX_US: u64 = 200;
 const SERVICE_WAIT_US: u64 = 16;
 
 #[derive(Clone, Copy)]
@@ -1763,6 +1766,8 @@ pub(super) struct VcpuExecContext {
     vmcb_clean: u32,
     local_exits: LocalExitCounts,
     halt_poll: HaltPollState,
+    /// The time at which this processor gave its core back to the pool without work.
+    left_core_tsc: Option<u64>,
     present_buf: Vec<u8>,
 }
 
@@ -1815,6 +1820,7 @@ impl VcpuExecContext {
             vmcb_clean: 0,
             local_exits: LocalExitCounts::default(),
             halt_poll: HaltPollState::new(tsc_hz, HALT_POLL_START_US, HALT_POLL_MAX_US),
+            left_core_tsc: None,
             present_buf: Vec::new(),
         }
     }
@@ -2034,12 +2040,20 @@ pub(super) unsafe fn run_vcpu_slice(
         vc.force_tlb_flush = false;
     }
 
+    let polls = pool_ap_idx.is_none() || shared.start.is_awaited(crate::cpu::now_nanos);
+    if let Some(left) = vc.left_core_tsc.take()
+        && polls
+    {
+        let now = unsafe { core::arch::x86_64::_rdtsc() };
+        vc.halt_poll.record_block(now.wrapping_sub(left));
+    }
     let VcpuExecContext {
         regs,
         guest_fx,
         vlapic,
         local_exits,
         halt_poll,
+        left_core_tsc,
         present_buf,
         ..
     } = vc;
@@ -2346,7 +2360,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         slice_result = VcpuSliceResult::Halted { deadline_tsc };
                         break;
                     }
-                    let poll_budget = halt_poll.poll_cycles();
+                    let poll_budget = if polls { halt_poll.poll_cycles() } else { 0 };
                     if poll_budget > 0 {
                         let venus_app_slot = match shared.slot {
                             SmpSlot::App(i) if vcpu_id == 0 && shared.venus_grant.is_some() => {
@@ -2419,6 +2433,7 @@ pub(super) unsafe fn run_vcpu_slice(
                     }
                     if pool_ap_idx.is_some() {
                         let after_now = core::arch::x86_64::_rdtsc();
+                        *left_core_tsc = Some(after_now);
                         let cycles_1ms = (shared.tsc_hz / 1000).max(1);
                         let deadline_tsc = match (vlapic.next_timer_deadline(), need_1ms_poll) {
                             (Some(d), true) => Some(d.min(after_now.saturating_add(cycles_1ms))),
@@ -4756,7 +4771,7 @@ pub(crate) async fn run_smp_guest<'a>(
             crate::zygote_bridge::set_group_pooled_slot(id, Some(slot_idx));
         }
 
-        let (vcpus, init_states): (
+        let (mut vcpus, init_states): (
             Box<[UnsafeCell<VcpuExecContext>]>,
             Option<[InitialVcpuState; MAX_VM_VCPUS]>,
         ) = if let Some((ref snap, _)) = restore_bundle
@@ -4841,6 +4856,10 @@ pub(crate) async fn run_smp_guest<'a>(
             }
             (vec.into_boxed_slice(), None)
         };
+        for vc in &mut vcpus {
+            vc.get_mut().halt_poll =
+                HaltPollState::new(shared.tsc_hz, HALT_POLL_START_US, START_POLL_MAX_US);
+        }
         let shared_static_ptr: *const SmpShared<'static> = core::ptr::from_ref(&*shared).cast();
         let vcpus_ptr = (&*vcpus) as *const [UnsafeCell<VcpuExecContext>];
         let attach_res = if let Some(ref states) = init_states {

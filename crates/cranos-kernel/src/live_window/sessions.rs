@@ -13,7 +13,6 @@ use cranos_runtime::surface::{Binding, CLOSE, Channel, FOCUS, SHOW};
 use cranos_runtime::vr_livewin_gpucomp_hotpath::write_numbered_label_into;
 use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{CLOSE_REQUEST, SCALE_1X_MILLI, WindowSurfaceTableV2};
-use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
 
 /// Updates the number of windows, the program in front and the interactive move requests from `wl_headless` /

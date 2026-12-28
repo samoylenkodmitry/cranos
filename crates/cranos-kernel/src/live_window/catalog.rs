@@ -9,7 +9,6 @@ use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::{format_display_err, write_u64_dec_into};
 use cranos_runtime::linux_app;
 use cranos_runtime::surface::Binding;
-use cranpose::prelude::*;
 
 pub(super) static NEXT_V2_HOST_WINDOW_ID: AtomicU64 = AtomicU64::new(1000);
 pub(super) static DEDICATED_GUEST_WINDOW_STATE: SpinMutex<Option<cranpose::WindowState>> =

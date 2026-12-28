@@ -17,7 +17,6 @@ use cranos_runtime::win_platform::FixedGuestFit;
 use cranos_runtime::window_protocol_v2::{
     FrameV2, LogicalRect, MetaResultV2, Placeholder, WindowSurfaceTableV2, opening_size,
 };
-use cranpose::prelude::*;
 use cranpose_ui::ImageBitmap;
 
 pub(super) struct Windows {

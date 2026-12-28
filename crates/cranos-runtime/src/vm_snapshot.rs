@@ -1811,6 +1811,71 @@ pub struct SnapshotStoreSlot {
     pub vcpu_count: u8,
 }
 
+/// Retention tier for a slot in [`SnapshotStoreIndex`].
+///
+/// Eviction order strictly prefers [`Self::Prepared`] first, then oldest unheld
+/// [`Self::KeptApp`] slots, and never evicts a [`Self::Base`] stored container
+/// to make room for a kept or prepared program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SnapshotTier {
+    /// Pre-warmed program before first user use (lowest priority; reproducible).
+    Prepared = 0,
+    /// Kept program memory saved on close (evicted deterministically by oldest generation / LRU).
+    KeptApp = 1,
+    /// Stored container / base system (`base:*`, e.g. `base:@linux`, `base:@windows`,
+    /// `base:@shaders`). Never evicted to make room for a kept or prepared program.
+    Base = 2,
+}
+
+impl SnapshotTier {
+    /// Classifies a snapshot store slot by its key and prepared flag.
+    #[inline]
+    pub fn classify(app_key: &str, is_prepared: bool) -> Self {
+        if app_key.starts_with("base:") {
+            Self::Base
+        } else if is_prepared {
+            Self::Prepared
+        } else {
+            Self::KeptApp
+        }
+    }
+
+    /// Returns `true` when this tier represents a stored base container (`base:*`).
+    #[inline]
+    pub const fn is_base(self) -> bool {
+        matches!(self, Self::Base)
+    }
+
+    /// Stable wire/telemetry label for JSON status reporting.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prepared => "prepared",
+            Self::KeptApp => "kept",
+            Self::Base => "base",
+        }
+    }
+}
+
+/// Aggregated byte usage and slot counts per [`SnapshotTier`] in a [`SnapshotStoreIndex`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotStoreUsage {
+    /// Total bytes across all persisted slots.
+    pub total_bytes: u64,
+    /// Bytes occupied by [`SnapshotTier::Base`] stored containers.
+    pub base_bytes: u64,
+    /// Bytes occupied by [`SnapshotTier::KeptApp`] kept user programs.
+    pub kept_bytes: u64,
+    /// Bytes occupied by [`SnapshotTier::Prepared`] pre-warmed programs.
+    pub prepared_bytes: u64,
+    /// Slot count in [`SnapshotTier::Base`].
+    pub base_slots: usize,
+    /// Slot count in [`SnapshotTier::KeptApp`].
+    pub kept_slots: usize,
+    /// Slot count in [`SnapshotTier::Prepared`].
+    pub prepared_slots: usize,
+}
+
 /// Power-loss-safe A/B directory header (`CRANIDX1`, 4 KiB) for `vol0:/cranos/snapshots.img`.
 /// Bank A lives at byte offset `0`, Bank B at byte offset `4096`; the valid bank with the
 /// higher monotonic `seq` wins on mount.
@@ -1891,7 +1956,6 @@ struct SlotPlanMeta {
     is_held: bool,
     is_base: bool,
     is_old_image_base: bool,
-    is_linux_base: bool,
     same_key_mask: u64,
 }
 
@@ -2141,20 +2205,14 @@ impl SnapshotStoreIndex {
             } else {
                 false
             };
-            let is_prepared = note.is_some_and(|n| n.prepared);
+            let is_base = slot.app_key.starts_with("base:");
+            let is_prepared = !is_base && note.is_some_and(|n| n.prepared);
             let used = note.map_or(0, |n| n.used);
-            let rank = if is_prepared {
-                (0, used, slot.generation)
-            } else {
-                (
-                    if slot.app_key.starts_with("base:") {
-                        1
-                    } else {
-                        2
-                    },
-                    0,
-                    slot.generation,
-                )
+            let tier = SnapshotTier::classify(&slot.app_key, is_prepared);
+            let rank = match tier {
+                SnapshotTier::Prepared => (0, used, slot.generation),
+                SnapshotTier::KeptApp => (1, 0, slot.generation),
+                SnapshotTier::Base => (2, 0, slot.generation),
             };
             metas[i] = SlotPlanMeta {
                 offset: slot.offset,
@@ -2171,9 +2229,8 @@ impl SnapshotStoreIndex {
                 has_note: note.is_some(),
                 is_prepared,
                 is_held,
-                is_base: slot.app_key.starts_with("base:"),
+                is_base,
                 is_old_image_base: is_image_base(slot),
-                is_linux_base: slot.app_key == crate::linux_base::KEY,
                 same_key_mask: 1u64 << i,
             };
         }
@@ -2291,33 +2348,39 @@ impl SnapshotStoreIndex {
         let clean_len = self.clean_len_after_replace(key);
         let (alive_replaced, replace_mask) = self.alive_after_remove(all_mask, key);
 
-        if key == crate::linux_base::KEY {
+        if key.starts_with("base:") {
+            let retire_legacy_image_bases = key == crate::linux_base::KEY;
             let mut alive = alive_replaced;
             let mut old_mask = 0u64;
             let mut old_count = 0usize;
-            for (i, meta) in metas[..n].iter().enumerate() {
-                if (alive & (1u64 << i)) != 0 && meta.is_old_image_base {
-                    let bit = 1u64 << i;
-                    alive &= !bit;
-                    old_mask |= bit;
-                    old_count += 1;
+            if retire_legacy_image_bases {
+                for (i, meta) in metas[..n].iter().enumerate() {
+                    if (alive & (1u64 << i)) != 0 && meta.is_old_image_base {
+                        let bit = 1u64 << i;
+                        alive &= !bit;
+                        old_mask |= bit;
+                        old_count += 1;
+                    }
                 }
             }
-            let (at, evicted, evicted_len) = [false, true].into_iter().find_map(|systems| {
-                plan_take_place_masked(
-                    &metas[..n],
-                    alive,
-                    clean_len,
-                    capacity_bytes,
-                    need_bytes,
-                    0,
-                    |m| m.is_prepared || (systems && m.is_base),
-                )
-            })?;
+            // Stored containers retire legacy per-image bases (when saving `base:@linux`) and
+            // evict prepared programs first, then oldest unheld kept programs (LRU). Sibling
+            // active stored containers (`base:*`) and held slots are never evicted.
+            let (at, evicted, evicted_len) = plan_take_place_masked(
+                &metas[..n],
+                alive,
+                clean_len,
+                capacity_bytes,
+                need_bytes,
+                0,
+                |m| !m.is_held && !m.is_base,
+            )?;
             removed_out.reserve(old_count + evicted_len);
-            for (i, meta) in metas[..n].iter().enumerate() {
-                if (alive_replaced & (1u64 << i)) != 0 && meta.is_old_image_base {
-                    removed_out.push(core::mem::take(&mut self.slots[i].app_key));
+            if retire_legacy_image_bases {
+                for (i, meta) in metas[..n].iter().enumerate() {
+                    if (alive_replaced & (1u64 << i)) != 0 && meta.is_old_image_base {
+                        removed_out.push(core::mem::take(&mut self.slots[i].app_key));
+                    }
                 }
             }
             let mut ev_mask = 0u64;
@@ -2351,36 +2414,42 @@ impl SnapshotStoreIndex {
             return Some(at);
         }
 
-        for (persons, linux) in [(false, false), (false, true), (true, false), (true, true)] {
-            if let Some((at, evicted, evicted_len)) = plan_take_place_masked(
+        // Kept programs evict prepared programs first (tier 0) and then oldest unheld kept
+        // programs in deterministic LRU order (tier 1). A stored container (`base:*`, tier 2)
+        // never leaves the store for a kept program.
+        if let Some((at, evicted, evicted_len)) = plan_take_place_masked(
+            &metas[..n],
+            alive_replaced,
+            clean_len,
+            capacity_bytes,
+            need_bytes,
+            1,
+            |m| !m.is_held && !m.is_base,
+        ) {
+            self.commit_evictions_opt(
                 &metas[..n],
-                alive_replaced,
-                clean_len,
-                capacity_bytes,
-                need_bytes,
-                1,
-                |m| !m.is_held && (linux || !m.is_linux_base) && (persons || m.rank.0 < 2),
-            ) {
-                self.commit_evictions_opt(
-                    &metas[..n],
-                    Some(key),
-                    replace_mask,
-                    &evicted[..evicted_len],
-                    Some(removed_out),
-                );
-                return Some(at);
-            }
+                Some(key),
+                replace_mask,
+                &evicted[..evicted_len],
+                Some(removed_out),
+            );
+            return Some(at);
         }
         self.remove(key);
         None
     }
 
-    /// Removes the entry of `key` and the oldest entries until `need_bytes` are free. Returns the free
-    /// place and the names of the other removed entries. The caller must not write there before this
-    /// index is on the disk. A request that can never fit removes only the entry of `key`, because it is
-    /// older than the request.
+    /// Removes the entry of `key` and evicts lower-priority entries until `need_bytes` are free.
+    /// Returns the free offset and the keys of the evicted entries.
     ///
-    /// The next copy of a program often has some more blocks. With a reserve it fits into its old place.
+    /// Eviction strictly prefers [`SnapshotTier::Prepared`] first and then oldest unheld
+    /// [`SnapshotTier::KeptApp`] entries (deterministic LRU by generation). Stored containers
+    /// ([`SnapshotTier::Base`], `base:*`) are never evicted to make room for a kept program.
+    /// When `key` cannot fit without evicting protected entries, returns `None` (for kept
+    /// programs, only the stale entry of `key` itself is dropped; for stored containers, the
+    /// index stays unchanged).
+    ///
+    /// Kept programs request a 1/16 reserve so subsequent saves fit in place without moving.
     pub fn make_room(
         &mut self,
         capacity_bytes: u64,
@@ -2400,38 +2469,30 @@ impl SnapshotStoreIndex {
     ) -> Option<(u64, Vec<String>)> {
         let mut next = self.clone();
         next.replace(key);
-        if key == crate::linux_base::KEY {
+        if key.starts_with("base:") {
             let mut removed = Vec::new();
-            next.slots.retain(|s| {
-                let old = is_image_base(s);
-                if old {
-                    removed.push(s.app_key.clone());
-                }
-                !old
-            });
-            let (index, (at, others)) = [false, true].into_iter().find_map(|systems| {
-                let mut index = next.clone();
-                let place = index.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
-                    index.is_prepared(&slot.app_key)
-                        || (systems && slot.app_key.starts_with("base:"))
-                })?;
-                Some((index, place))
+            if key == crate::linux_base::KEY {
+                next.slots.retain(|s| {
+                    let old = is_image_base(s);
+                    if old {
+                        removed.push(s.app_key.clone());
+                    }
+                    !old
+                });
+            }
+            let (at, others) = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
+                !index.is_held(&slot.app_key) && !slot.app_key.starts_with("base:")
             })?;
-            *self = index;
+            *self = next;
             removed.extend(others);
             return Some((at, removed));
         }
-        for (persons, linux) in [(false, false), (false, true), (true, false), (true, true)] {
-            let mut index = next.clone();
-            let place = index.take_place(capacity_bytes, need_bytes, 1, |index, slot| {
-                !index.is_held(&slot.app_key)
-                    && (linux || slot.app_key != crate::linux_base::KEY)
-                    && (persons || index.rank(slot).0 < 2)
-            });
-            if place.is_some() {
-                *self = index;
-                return place;
-            }
+        let place = next.take_place(capacity_bytes, need_bytes, 1, |index, slot| {
+            !index.is_held(&slot.app_key) && !slot.app_key.starts_with("base:")
+        });
+        if place.is_some() {
+            *self = next;
+            return place;
         }
         self.remove(key);
         None
@@ -2522,12 +2583,16 @@ impl SnapshotStoreIndex {
         removed_out.clear();
         if self.slots.len() <= PLANNER_STACK_LIMIT {
             let (metas, n, all_mask) = self.build_plan_metas();
+            let (alive_after_key, key_mask) = self.alive_after_remove(all_mask, key);
+            // When keeping an existing copy beside the new one (`keeps_old && key_mask != 0`),
+            // only evict reproducible prepared programs so updating a base container never wipes
+            // user kept apps just to hold two copies simultaneously; if that fails, the caller
+            // falls back to `keeps_old = false`, which replaces the old copy in place first and
+            // evicts oldest kept apps only if the single new copy genuinely needs more space.
+            let allow_kept_eviction = !keeps_old || key_mask == 0;
             let (alive, replace_mask, clean_len) = match keeps_old {
                 true => (all_mask, 0, self.clean_len_with_system(key)),
-                false => {
-                    let (alive, replace_mask) = self.alive_after_remove(all_mask, key);
-                    (alive, replace_mask, self.clean_len_after_replace(key))
-                }
+                false => (alive_after_key, key_mask, self.clean_len_after_replace(key)),
             };
             let (at, evicted, evicted_len) = plan_take_place_masked(
                 &metas[..n],
@@ -2536,7 +2601,15 @@ impl SnapshotStoreIndex {
                 capacity_bytes,
                 need_bytes,
                 0,
-                |m| m.is_prepared,
+                |m| {
+                    if allow_kept_eviction {
+                        !m.is_held
+                            && !m.is_base
+                            && (!keeps_old || (m.same_key_mask & key_mask) == 0)
+                    } else {
+                        m.is_prepared
+                    }
+                },
             )?;
             self.commit_evictions_opt(
                 &metas[..n],
@@ -2548,12 +2621,20 @@ impl SnapshotStoreIndex {
             self.note_system(key);
             return Some(at);
         }
+        let has_old = self.slots.iter().any(|s| s.app_key == key);
+        let allow_kept_eviction = !keeps_old || !has_old;
         let mut next = self.clone();
         if !keeps_old {
             next.replace(key);
         }
         let (at, removed) = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
-            index.is_prepared(&slot.app_key)
+            if allow_kept_eviction {
+                !index.is_held(&slot.app_key)
+                    && !slot.app_key.starts_with("base:")
+                    && (!keeps_old || slot.app_key != key)
+            } else {
+                index.is_prepared(&slot.app_key)
+            }
         })?;
         next.note_system(key);
         *self = next;
@@ -2561,9 +2642,10 @@ impl SnapshotStoreIndex {
         Some(at)
     }
 
-    /// Like [`Self::make_room`] for a started system that CranOS can make again. It gets free space or the
-    /// place of prepared programs. `keeps_old`: the older copy of the system stays until
-    /// [`Self::add_copy`]. Without a place the index does not change.
+    /// Like [`Self::make_room`] for a stored container / system (`base:*`). Evicts prepared
+    /// programs first and then oldest unheld kept programs (LRU) while protecting sibling stored
+    /// containers. `keeps_old`: keeps the older copy of `key` until [`Self::add_copy`]. Without a
+    /// place the index does not change.
     pub fn make_room_for_system(
         &mut self,
         capacity_bytes: u64,
@@ -2773,25 +2855,47 @@ impl SnapshotStoreIndex {
                 && all + bytes(MAX_KEY) <= SNAPSHOT_STORE_INDEX_BYTES - INDEX_HEAD - INDEX_TAIL)
     }
 
-    // The entry with the lowest rank leaves first. A prepared program holds nothing of a person. A
-    // reproducible system copy yields to the memory of a program that a person used.
+    /// Returns the retention [`SnapshotTier`] of `slot`.
+    pub fn slot_tier(&self, slot: &SnapshotStoreSlot) -> SnapshotTier {
+        SnapshotTier::classify(&slot.app_key, self.is_prepared(&slot.app_key))
+    }
+
+    /// Aggregates byte usage and slot counts across [`SnapshotTier::Base`],
+    /// [`SnapshotTier::KeptApp`], and [`SnapshotTier::Prepared`] with zero heap allocation.
+    pub fn usage_summary(&self) -> SnapshotStoreUsage {
+        let mut summary = SnapshotStoreUsage::default();
+        for slot in &self.slots {
+            summary.total_bytes = summary.total_bytes.saturating_add(slot.byte_len);
+            match self.slot_tier(slot) {
+                SnapshotTier::Base => {
+                    summary.base_bytes = summary.base_bytes.saturating_add(slot.byte_len);
+                    summary.base_slots += 1;
+                }
+                SnapshotTier::KeptApp => {
+                    summary.kept_bytes = summary.kept_bytes.saturating_add(slot.byte_len);
+                    summary.kept_slots += 1;
+                }
+                SnapshotTier::Prepared => {
+                    summary.prepared_bytes = summary.prepared_bytes.saturating_add(slot.byte_len);
+                    summary.prepared_slots += 1;
+                }
+            }
+        }
+        summary
+    }
+
+    // The entry with the lowest rank leaves first (`Prepared` < `KeptApp` < `Base`); prefetch
+    // pops from the back so stored containers (`Base`) warm first, then newest kept programs.
     fn rank(&self, slot: &SnapshotStoreSlot) -> (u8, u32, u64) {
-        if self.is_prepared(&slot.app_key) {
-            return (
+        match self.slot_tier(slot) {
+            SnapshotTier::Prepared => (
                 0,
                 self.note(&slot.app_key).map_or(0, |note| note.used),
                 slot.generation,
-            );
+            ),
+            SnapshotTier::KeptApp => (1, 0, slot.generation),
+            SnapshotTier::Base => (2, 0, slot.generation),
         }
-        (
-            if slot.app_key.starts_with("base:") {
-                1
-            } else {
-                2
-            },
-            0,
-            slot.generation,
-        )
     }
 
     /// See [`Self::held`].

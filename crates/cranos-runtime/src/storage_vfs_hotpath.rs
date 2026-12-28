@@ -576,10 +576,18 @@ pub fn write_snapshot_store_status_json(
     open_copies: Option<usize>,
 ) {
     out.clear();
+    let usage = index.usage_summary();
     let _ = write!(
         out,
-        "{{\"mounted\":true,\"capacity_mib\":{},\"seq\":{},\"wipes\":{wipes},\"open_copies\":",
+        "{{\"mounted\":true,\"capacity_mib\":{},\"used_mib\":{},\"base_mib\":{},\"kept_mib\":{},\"prepared_mib\":{},\"base_slots\":{},\"kept_slots\":{},\"prepared_slots\":{},\"seq\":{},\"wipes\":{wipes},\"open_copies\":",
         capacity >> 20,
+        usage.total_bytes >> 20,
+        usage.base_bytes >> 20,
+        usage.kept_bytes >> 20,
+        usage.prepared_bytes >> 20,
+        usage.base_slots,
+        usage.kept_slots,
+        usage.prepared_slots,
         index.seq
     );
     match open_copies {
@@ -593,12 +601,14 @@ pub fn write_snapshot_store_status_json(
         if idx != 0 {
             out.push(',');
         }
+        let tier = index.slot_tier(s);
         out.push_str("{\"app_key\":");
         write_json_str(out, &s.app_key);
         let _ = write!(
             out,
-            ",\"prepared\":{},\"mib\":{},\"chunks\":{},\"vcpus\":{},\"image_size\":{},\"home_write_seq\":{},\"generation\":{}}}",
-            index.is_prepared(&s.app_key),
+            ",\"tier\":\"{}\",\"prepared\":{},\"mib\":{},\"chunks\":{},\"vcpus\":{},\"image_size\":{},\"home_write_seq\":{},\"generation\":{}}}",
+            tier.as_str(),
+            tier == crate::vm_snapshot::SnapshotTier::Prepared,
             s.byte_len >> 20,
             s.chunk_count,
             s.vcpu_count,

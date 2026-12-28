@@ -801,7 +801,8 @@ fn zero_allocation_steady_state_proofs() {
 fn planner_corner_cases_multi_nsid_dropped_cow_and_small_manifest() {
     const MIB: u64 = 1 << 20;
 
-    // 1. linux_base upgrade retires old `base:old-*` slots ONLY on success, keeping index untouched on failure.
+    // 1. linux_base upgrade retires old `base:old-*` slots ONLY on success, keeping index untouched
+    //    when sibling base containers prevent fitting, and evicting unheld kept apps when needed.
     let mut base_idx = SnapshotStoreIndex::default();
     base_idx.add(SnapshotStoreSlot {
         app_key: String::from("base:old-a"),
@@ -810,7 +811,7 @@ fn planner_corner_cases_multi_nsid_dropped_cow_and_small_manifest() {
         ..Default::default()
     });
     base_idx.add(SnapshotStoreSlot {
-        app_key: String::from("user/work"),
+        app_key: String::from("base:@windows"),
         offset: 12 * MIB,
         byte_len: 16 * MIB,
         ..Default::default()

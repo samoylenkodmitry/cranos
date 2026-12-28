@@ -14,7 +14,7 @@ use core::task::{Context, Waker};
 use cranos_runtime::checkpoint;
 use cranos_runtime::snapshot_store_init::{
     CreateActivity, CreatePacer, STORE_PATH, STORE_VOL, StoreInitError, WRITE_CHUNK_BYTES,
-    plan_growth,
+    plan_demand_growth, plan_growth,
 };
 use cranos_runtime::vfs_bridge::{OP_FSYNC, OP_WRITE, STATUS_OK};
 
@@ -36,10 +36,25 @@ static WORK: SpinMutex<Option<Piece>> = SpinMutex::new(None);
 static PACER: SpinMutex<Option<CreatePacer>> = SpinMutex::new(None);
 static NEXT_LOOK: AtomicU64 = AtomicU64::new(FIRST_LOOK_NS);
 static TARGET: AtomicU64 = AtomicU64::new(0);
+static DEMAND_NEED_BYTES: AtomicU64 = AtomicU64::new(0);
 static AWAY: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn is_away() -> bool {
     AWAY.load(Ordering::Acquire)
+}
+
+pub(super) fn request_demand(needed_bytes: u64) {
+    let need = needed_bytes.max(1);
+    DEMAND_NEED_BYTES.fetch_max(need, Ordering::AcqRel);
+    let now = now_nanos();
+    let soon = now.saturating_add(LOOK_NS).max(FIRST_LOOK_NS);
+    let mut cur = NEXT_LOOK.load(Ordering::Acquire);
+    while cur > soon {
+        match NEXT_LOOK.compare_exchange_weak(cur, soon, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 pub(super) fn reset() {
@@ -47,6 +62,7 @@ pub(super) fn reset() {
     *PACER.lock() = None;
     NEXT_LOOK.store(now_nanos().saturating_add(FIRST_LOOK_NS), Ordering::Relaxed);
     TARGET.store(0, Ordering::Relaxed);
+    DEMAND_NEED_BYTES.store(0, Ordering::Release);
 }
 
 pub(super) fn abandon() {
@@ -65,6 +81,8 @@ pub(super) fn step() -> bool {
         core::task::Poll::Ready(Ok(true)) => {}
         core::task::Poll::Ready(Ok(false)) => NEXT_LOOK.store(NEVER, Ordering::Relaxed),
         core::task::Poll::Ready(Err(why)) => {
+            TARGET.store(0, Ordering::Relaxed);
+            DEMAND_NEED_BYTES.store(0, Ordering::Release);
             NEXT_LOOK.store(NEVER, Ordering::Relaxed);
             crate::kprintln!(
                 "[vm-snapshot-store] {STORE_PATH} keeps its size: {}",
@@ -127,15 +145,29 @@ impl Drop for Away {
 }
 
 async fn write_piece() -> Result<bool, StoreInitError> {
-    let size = STORE.lock().as_ref().map_or(0, |store| store.capacity);
+    let (size, used_bytes) = {
+        let guard = STORE.lock();
+        match guard.as_ref() {
+            Some(store) => (store.capacity, store.index.usage_summary().total_bytes),
+            None => (0, 0),
+        }
+    };
     if size == 0 {
         return Ok(true);
     }
     let mut target = TARGET.load(Ordering::Relaxed);
-    if target == 0 {
+    let demand_need = DEMAND_NEED_BYTES.load(Ordering::Acquire);
+    if target == 0 || (demand_need > 0 && target <= size) {
         let (free, total) = create::disk_space().await?;
-        let Some(planned) = plan_growth(size, free, total, crate::mem::stats().total_bytes as u64)
-        else {
+        let ram = crate::mem::stats().total_bytes as u64;
+        let planned = if demand_need > 0 {
+            plan_demand_growth(size, used_bytes, demand_need, free, total, ram)
+        } else {
+            plan_growth(size, free, total, ram)
+        };
+        let Some(planned) = planned else {
+            TARGET.store(0, Ordering::Relaxed);
+            DEMAND_NEED_BYTES.store(0, Ordering::Release);
             return Ok(false);
         };
         crate::kprintln!(
@@ -168,6 +200,8 @@ async fn write_piece() -> Result<bool, StoreInitError> {
     if capacity < target {
         return Ok(true);
     }
+    TARGET.store(0, Ordering::Relaxed);
+    DEMAND_NEED_BYTES.store(0, Ordering::Release);
     crate::kprintln!(
         "[vm-snapshot-store] {STORE_PATH} has {} MiB now",
         capacity >> 20

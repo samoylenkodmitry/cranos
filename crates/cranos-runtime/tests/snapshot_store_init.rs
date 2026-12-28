@@ -1,9 +1,10 @@
 use cranos_runtime::snapshot_store_init::{
-    ChunkStep, CreateActivity, CreatePacer, CreateStep, GuestSample, MAX_AUTO_CAP_BYTES,
-    MIN_AUTO_CAP_BYTES, MIN_FREE_RESERVE_BYTES, MIN_STORE_BYTES, PACED_STEP_PAUSE_NS,
-    PACED_SYNC_INTERVAL_BYTES, PACED_WRITE_CHUNK_BYTES, SLOT_ALIGN, START_PAUSE_NS,
-    STARTUP_QUIET_NS, SYNC_INTERVAL_BYTES, StoreInitError, StoreInitPhase, WRITE_CHUNK_BYTES,
-    format_size_human, free_space_reserve, next_chunk_step, plan_growth, plan_store_size,
+    ChunkStep, CreateActivity, CreatePacer, CreateStep, DEFAULT_AUTO_CAP_BYTES, GuestSample,
+    MAX_AUTO_CAP_BYTES, MAX_GROWTH_CAP_BYTES, MIN_AUTO_CAP_BYTES, MIN_FREE_RESERVE_BYTES,
+    MIN_STORE_BYTES, PACED_STEP_PAUSE_NS, PACED_SYNC_INTERVAL_BYTES, PACED_WRITE_CHUNK_BYTES,
+    SLOT_ALIGN, START_PAUSE_NS, STARTUP_QUIET_NS, SYNC_INTERVAL_BYTES, StoreInitError,
+    StoreInitPhase, TARGET_KEPT_PROGRAMS, WRITE_CHUNK_BYTES, format_size_human, free_space_reserve,
+    next_chunk_step, plan_demand_growth, plan_growth, plan_store_size, recommended_store_bytes,
     validate_existing_store,
 };
 
@@ -60,20 +61,30 @@ fn planned_size_fits_free_space_respects_reserve_and_aligns_to_2_mib() {
         MIN_AUTO_CAP_BYTES
     );
 
-    // 16 GiB host with 100 GiB disk (50 GiB free) gets 4 GiB.
+    // 16 GiB host with 100 GiB disk (50 GiB free) gets 8 GiB initially (and can grow on demand).
     assert_eq!(
         plan_store_size(50 * GIB, 100 * GIB, 16 * GIB).unwrap(),
-        4 * GIB
+        8 * GIB
     );
 
-    // 64 GiB host with 1 TiB disk (400 GiB free) caps at MAX_AUTO_CAP_BYTES (8 GiB).
+    // 32 GiB and 64 GiB hosts with plenty of free space cap at MAX_AUTO_CAP_BYTES (16 GiB),
+    // which holds stored containers (~3.1 GiB) plus 10 kept programs (~6-9 GiB).
+    assert_eq!(
+        plan_store_size(100 * GIB, 250 * GIB, 32 * GIB).unwrap(),
+        MAX_AUTO_CAP_BYTES
+    );
     assert_eq!(
         plan_store_size(400 * GIB, 1024 * GIB, 64 * GIB).unwrap(),
         MAX_AUTO_CAP_BYTES
     );
+    assert!(recommended_store_bytes(true, TARGET_KEPT_PROGRAMS) > 8 * GIB);
+    assert!(recommended_store_bytes(true, TARGET_KEPT_PROGRAMS) < MAX_AUTO_CAP_BYTES);
 
-    // Unknown RAM (0) defaults cleanly to 4 GiB cap.
-    assert_eq!(plan_store_size(50 * GIB, 100 * GIB, 0).unwrap(), 4 * GIB);
+    // Unknown RAM (0) defaults cleanly to DEFAULT_AUTO_CAP_BYTES (16 GiB, bounded by usable/2).
+    assert_eq!(
+        plan_store_size(50 * GIB, 100 * GIB, 0).unwrap(),
+        DEFAULT_AUTO_CAP_BYTES
+    );
 }
 
 #[test]
@@ -294,19 +305,53 @@ fn phase_details_report_progress_and_paused_state_clearly() {
 
 #[test]
 fn an_old_store_gets_the_size_of_a_new_one() {
-    // The computer with 4 GiB from an older CranOS: a stored Windows alone needs 2.4 GiB.
+    // Legacy 4 GiB or 8 GiB stores on a 64 GiB host grow to MAX_AUTO_CAP_BYTES (16 GiB).
     let grown = plan_growth(4 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB);
-    assert_eq!(grown, Some(8 * GIB));
-    assert_eq!(plan_growth(8 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB), None);
+    assert_eq!(grown, Some(MAX_AUTO_CAP_BYTES));
     assert_eq!(
-        plan_growth(16 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB),
+        plan_growth(8 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB),
+        Some(MAX_AUTO_CAP_BYTES)
+    );
+    assert_eq!(
+        plan_growth(MAX_AUTO_CAP_BYTES, 1200 * GIB, 3725 * GIB, 64 * GIB),
+        None
+    );
+    assert_eq!(
+        plan_growth(32 * GIB, 1200 * GIB, 3725 * GIB, 64 * GIB),
         None,
         "a person made it larger"
     );
     assert_eq!(
-        plan_growth(8 * GIB - 256 * MIB, 1200 * GIB, 3725 * GIB, 64 * GIB),
+        plan_growth(
+            MAX_AUTO_CAP_BYTES - 256 * MIB,
+            1200 * GIB,
+            3725 * GIB,
+            64 * GIB
+        ),
         None,
         "not worth it"
+    );
+
+    // On-demand growth expands smoothly past 16 GiB up to MAX_GROWTH_CAP_BYTES (32 GiB) under pressure.
+    let step1 = plan_demand_growth(
+        16 * GIB,
+        15 * GIB,
+        900 * MIB,
+        1200 * GIB,
+        3725 * GIB,
+        64 * GIB,
+    );
+    assert_eq!(step1, Some(20 * GIB));
+    assert_eq!(
+        plan_demand_growth(
+            MAX_GROWTH_CAP_BYTES,
+            30 * GIB,
+            900 * MIB,
+            1200 * GIB,
+            3725 * GIB,
+            64 * GIB
+        ),
+        None
     );
 
     // Half of the free space, and the result does not grow again at the next start.

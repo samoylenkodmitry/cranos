@@ -724,23 +724,32 @@ async fn make_room(
         }
         Rank::System => {
             let place = out.change_index(|store| {
+                let mut quiet = StackPreparedKeys::new();
+                quiet.collect_prepared(&store.index.notes);
                 let (index, capacity) = (&mut store.index, store.capacity);
-                [true, false].into_iter().find_map(|keeps_old| {
+                let (place, mut removed) = [true, false].into_iter().find_map(|keeps_old| {
                     index.make_room_for_system(capacity, byte_len, key, keeps_old)
-                })
+                })?;
+                removed.retain(|k| !quiet.contains(k));
+                Some((place, removed))
             });
+            let (place, removed) = place.await?.ok_or_else(|| {
+                super::grow::request_demand(byte_len);
+                let mut msg = String::with_capacity(48);
+                write_snapshot_mib_err_into(&mut msg, "no free place for ", byte_len);
+                msg
+            })?;
+            if !removed.is_empty() {
+                super::grow::request_demand(byte_len);
+            }
+            removed
+                .iter()
+                .for_each(|key| vm_snapshot_host::tell_removed(key));
             place
-                .await?
-                .ok_or_else(|| {
-                    let mut msg = String::with_capacity(48);
-                    write_snapshot_mib_err_into(&mut msg, "no free place for ", byte_len);
-                    msg
-                })?
-                .0
         }
         Rank::Person => {
             let place = out.change_index(|store| {
-                // Nobody misses a prepared program, and CranOS makes a system again.
+                // Prepared slots are reproducible; base containers are never evicted for kept apps.
                 let mut quiet = StackPreparedKeys::new();
                 quiet.collect_prepared(&store.index.notes);
                 let (place, mut removed) = store.index.make_room(store.capacity, byte_len, key)?;
@@ -749,11 +758,15 @@ async fn make_room(
             });
             let place = place.await?;
             let (place, removed) = place.ok_or_else(|| {
+                super::grow::request_demand(byte_len);
                 let prefix = prefixed_err(STORE_FILE_PATH, " is too small for ");
                 let mut msg = String::with_capacity(prefix.len() + 24);
                 write_snapshot_mib_err_into(&mut msg, &prefix, byte_len);
                 msg
             })?;
+            if !removed.is_empty() {
+                super::grow::request_demand(byte_len);
+            }
             removed
                 .iter()
                 .for_each(|key| vm_snapshot_host::tell_removed(key));

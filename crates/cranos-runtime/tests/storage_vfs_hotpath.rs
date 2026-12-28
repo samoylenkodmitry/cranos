@@ -433,7 +433,7 @@ fn snapshot_helpers_extent_translation_and_json_parity() {
     write_snapshot_store_status_json(&mut out, 1024 << 20, &idx, false, Some(2));
     assert_eq!(
         out,
-        "{\"mounted\":true,\"capacity_mib\":1024,\"seq\":7,\"wipes\":false,\"open_copies\":2,\"slots\":[{\"app_key\":\"chrome\",\"prepared\":true,\"mib\":64,\"chunks\":32,\"vcpus\":4,\"image_size\":4096,\"home_write_seq\":9,\"generation\":2}]}"
+        "{\"mounted\":true,\"capacity_mib\":1024,\"used_mib\":64,\"base_mib\":0,\"kept_mib\":0,\"prepared_mib\":64,\"base_slots\":0,\"kept_slots\":0,\"prepared_slots\":1,\"seq\":7,\"wipes\":false,\"open_copies\":2,\"slots\":[{\"app_key\":\"chrome\",\"tier\":\"prepared\",\"prepared\":true,\"mib\":64,\"chunks\":32,\"vcpus\":4,\"image_size\":4096,\"home_write_seq\":9,\"generation\":2}]}"
     );
     write_snapshot_store_status_json(&mut out, 1024 << 20, &idx, true, None);
     assert!(out.contains("\"wipes\":true,\"open_copies\":null"));

@@ -42,7 +42,9 @@ fn the_index_keeps_its_notes() {
     change(&mut index.notes, "refused", |note| {
         (note.version, note.refused, note.settings, note.installed) = (9, 5, 77, true);
     });
-    change(&mut index.notes, "last", |note| note.set_holds_card(4, true));
+    change(&mut index.notes, "last", |note| {
+        note.set_holds_card(4, true)
+    });
     let read = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
     assert_eq!(read.slots, index.slots);
     let sorted = |index: &SnapshotStoreIndex| {
@@ -216,9 +218,14 @@ fn a_program_of_a_person_takes_the_places_of_prepared_ones_first() {
         index.make_room(7 * UNIT, 2 * UNIT, "mine"),
         Some((2 * UNIT, vec!["older".into()]))
     );
-    let (_, gone) = index.make_room(7 * UNIT, 5 * UNIT, "mine").unwrap();
-    assert_eq!(gone, ["last", "base:@linux"]);
-    assert_eq!(keys(&index), ["closed"]);
+    // `base:@linux` sits at `[4*UNIT, 5*UNIT)` and must never leave for a kept program.
+    assert_eq!(index.make_room(7 * UNIT, 5 * UNIT, "mine"), None);
+    // A 3-unit kept program evicts remaining prepared (`last`) then oldest kept (`closed`),
+    // keeping `base:@linux` intact.
+    let (at, gone) = index.make_room(7 * UNIT, 3 * UNIT, "mine").unwrap();
+    assert_eq!(at, UNIT);
+    assert_eq!(gone, ["last", "closed"]);
+    assert_eq!(keys(&index), ["base:@linux"]);
     assert!(index.notes.iter().all(|note| !note.prepared));
 }
 
@@ -276,7 +283,7 @@ fn a_prepared_program_never_replaces_the_copy_of_a_person() {
 }
 
 #[test]
-fn the_common_system_takes_the_place_of_prepared_programs() {
+fn the_common_system_takes_prepared_then_kept_programs_and_respects_held() {
     let mut index = full();
     index.remove("base:@linux");
     assert_eq!(
@@ -285,8 +292,15 @@ fn the_common_system_takes_the_place_of_prepared_programs() {
     );
     let place = index.make_room(7 * UNIT, 2 * UNIT, "base:@linux");
     assert_eq!(place, Some((2 * UNIT, vec!["new".into(), "older".into()])));
+    // Unheld kept apps yield to the common Linux base container.
     let mut mine = SnapshotStoreIndex::default();
     mine.add_copy(slot("closed", 1, 6), 11, false);
+    assert_eq!(
+        mine.clone().make_room(7 * UNIT, UNIT, "base:@linux"),
+        Some((UNIT, vec!["closed".into()]))
+    );
+    // Held slots (unreadable without key) stay protected.
+    mine.held.push("closed".into());
     assert_eq!(mine.make_room(7 * UNIT, UNIT, "base:@linux"), None);
 }
 
@@ -354,7 +368,7 @@ fn index_of(names: &[(&str, bool)]) -> SnapshotStoreIndex {
 }
 
 #[test]
-fn a_started_system_takes_no_place_of_a_person() {
+fn a_stored_system_evicts_prepared_then_kept_apps_and_never_leaves_for_a_kept_app() {
     let kept = [
         ("closed", false),
         (LINUX, false),
@@ -362,7 +376,7 @@ fn a_started_system_takes_no_place_of_a_person() {
         ("later", true),
     ];
     let mut index = index_of(&kept);
-    // The prepared programs make place, and nothing else does.
+    // Prepared programs leave first; `closed` stays when prepared space suffices.
     let (at, removed) = index
         .clone()
         .make_room_for_system(5 * UNIT, 2 * UNIT, SYSTEM, false)
@@ -371,6 +385,7 @@ fn a_started_system_takes_no_place_of_a_person() {
         (at, removed),
         (3 * UNIT, vec!["fresh".to_string(), "later".to_string()])
     );
+    // Sibling `LINUX` at `[2*UNIT, 3*UNIT)` is never evicted for `SYSTEM`, so 3 contiguous units fail.
     let before = index.clone();
     assert_eq!(
         index.make_room_for_system(5 * UNIT, 3 * UNIT, SYSTEM, false),
@@ -387,7 +402,7 @@ fn a_started_system_takes_no_place_of_a_person() {
         offset: at,
         ..slot(SYSTEM, 0, 2)
     });
-    // A prepared program never takes the place of the system.
+    // A prepared program never takes the place of a stored system or kept program.
     use_now(&mut index.notes, "last");
     assert_eq!(
         index
@@ -395,15 +410,16 @@ fn a_started_system_takes_no_place_of_a_person() {
             .make_room_for_prepared(7 * UNIT, 3 * UNIT, "last", 1),
         None
     );
-    // A person needs the place. The system leaves before the memory of another program.
-    let (_, removed) = index.clone().make_room(7 * UNIT, 4 * UNIT, "mine").unwrap();
-    assert_eq!(removed, ["fresh", "later", SYSTEM]);
-    // Each Linux program needs the common Linux.
+    // A kept program can take prepared space, but can never evict `LINUX` or `SYSTEM`.
+    let (_, removed) = index.clone().make_room(7 * UNIT, 2 * UNIT, "mine").unwrap();
+    assert_eq!(removed, ["fresh", "later"]);
+    assert_eq!(index.clone().make_room(7 * UNIT, 4 * UNIT, "mine"), None);
+    // Updating `LINUX` evicts prepared first, then oldest kept (`closed`), never sibling `SYSTEM`.
     let (_, removed) = index.clone().make_room(7 * UNIT, 3 * UNIT, LINUX).unwrap();
     assert_eq!(removed, ["fresh", "later"]);
-    let (_, removed) = index.clone().make_room(7 * UNIT, 5 * UNIT, LINUX).unwrap();
-    assert_eq!(removed, ["fresh", "later", SYSTEM]);
-    assert_eq!(index.clone().make_room(7 * UNIT, 6 * UNIT, LINUX), None);
+    let (_, removed) = index.clone().make_room(7 * UNIT, 4 * UNIT, LINUX).unwrap();
+    assert_eq!(removed, ["fresh", "later", "closed"]);
+    assert_eq!(index.clone().make_room(7 * UNIT, 5 * UNIT, LINUX), None);
 }
 
 #[test]

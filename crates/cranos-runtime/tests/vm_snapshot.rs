@@ -687,7 +687,7 @@ fn a_new_copy_takes_the_place_of_the_oldest_ones() {
 }
 
 #[test]
-fn the_common_linux_leaves_the_store_only_for_the_memory_of_a_person() {
+fn stored_containers_never_leave_the_store_for_a_kept_program() {
     use cranos_runtime::{
         linux_base,
         vm_snapshot::{SnapshotStoreIndex, SnapshotStoreSlot},
@@ -713,20 +713,19 @@ fn the_common_linux_leaves_the_store_only_for_the_memory_of_a_person() {
             .make_room(32 * MIB, mib * MIB, "c")
             .map(|(_, removed)| removed)
     };
-    assert_eq!(removed(4), Some(vec!["base:desktop".to_string()]));
-    assert_eq!(
-        removed(10),
-        Some(vec!["base:@linux".to_string(), "base:desktop".into()])
-    );
-    assert_eq!(
-        removed(14),
-        Some(vec!["base:desktop".to_string(), "a".into()])
-    );
-    assert_eq!(
-        removed(20),
-        Some(vec!["base:desktop".to_string(), "a".into(), "b".into()])
-    );
-    assert_eq!(removed(28).unwrap()[..2], ["base:@linux", "base:desktop"]);
+    // Oldest kept program ("a") leaves first; base containers stay untouched.
+    assert_eq!(removed(4), Some(vec!["a".to_string()]));
+    assert_eq!(removed(10), Some(vec!["a".to_string()]));
+    // Needs both kept programs' contiguous span (12..32 = 20 MiB); base containers remain intact.
+    assert_eq!(removed(14), Some(vec!["a".to_string(), "b".into()]));
+    assert_eq!(removed(20), Some(vec!["a".to_string(), "b".into()]));
+    // Asking for more than the 20 MiB non-base span fails rather than evicting any base slot.
+    assert_eq!(removed(22), None);
+    assert_eq!(removed(28), None);
+    let mut fail = index.clone();
+    assert_eq!(fail.make_room(32 * MIB, 22 * MIB, "c"), None);
+    assert!(fail.slots.iter().any(|s| s.app_key == linux_base::KEY));
+    assert!(fail.slots.iter().any(|s| s.app_key == "base:desktop"));
 }
 
 #[test]

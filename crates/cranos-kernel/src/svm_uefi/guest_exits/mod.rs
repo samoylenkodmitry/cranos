@@ -21,11 +21,11 @@ use super::processors::*;
 use crate::cpu;
 use crate::kprintln;
 use crate::svm::{
-    SAVE_CR0, SAVE_CS, SAVE_EFER, SAVE_RAX, SAVE_RIP, VMCB_EVENTINJ, VMCB_EXITCODE, VMCB_EXITINFO1,
-    VMCB_EXITINFO2, VMCB_EXITINTINFO, VMCB_INT_CTL, VMCB_INT_SHADOW, VMCB_INTERCEPT_MISC1,
-    VMCB_NEXT_RIP, VMEXIT_CPUID, VMEXIT_HLT, VMEXIT_INTR, VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI,
-    VMEXIT_NPF, VMEXIT_PAUSE, VMEXIT_VMMCALL, VMEXIT_XSETBV, handle_guest_xsetbv, rd_u32, rd_u64,
-    wr_u32, wr_u64,
+    SAVE_CR0, SAVE_CS, SAVE_EFER, SAVE_RAX, SAVE_RIP, VMCB_CLEAN_INTERCEPTS, VMCB_CLEAN_TPR_IRQ,
+    VMCB_EVENTINJ, VMCB_EXITCODE, VMCB_EXITINFO1, VMCB_EXITINFO2, VMCB_EXITINTINFO, VMCB_INT_CTL,
+    VMCB_INT_SHADOW, VMCB_INTERCEPT_MISC1, VMCB_NEXT_RIP, VMEXIT_CPUID, VMEXIT_HLT, VMEXIT_INTR,
+    VMEXIT_IOIO, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_NPF, VMEXIT_PAUSE, VMEXIT_VMMCALL, VMEXIT_XSETBV,
+    handle_guest_xsetbv, rd_u32, rd_u64, wr_u32, wr_u64,
 };
 use crate::svm_smp::Turn;
 
@@ -83,11 +83,14 @@ impl Guest<'_> {
                 }
             }
             VMEXIT_PAUSE => {}
-            VMEXIT_VINTR => unsafe {
-                let v_tpr = rd_u32(vmcb, VMCB_INT_CTL) & 0xF;
-                wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-                wr_u32(vmcb, VMCB_INT_CTL, self.base_int_ctl | v_tpr);
-            },
+            VMEXIT_VINTR => {
+                unsafe {
+                    let v_tpr = rd_u32(vmcb, VMCB_INT_CTL) & 0xF;
+                    wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
+                    wr_u32(vmcb, VMCB_INT_CTL, self.base_int_ctl | v_tpr);
+                }
+                p.vmcb_clean &= !(VMCB_CLEAN_INTERCEPTS | VMCB_CLEAN_TPR_IRQ);
+            }
             VMEXIT_HLT => {
                 unsafe {
                     let adv = if next_rip != 0 && next_rip != rip {
@@ -165,6 +168,7 @@ impl Guest<'_> {
                 }
             }
             VMEXIT_IOIO => {
+                b.periph_dirty = true;
                 if let Some(slice) = self.handle_ioio(b, p, exit_info1, exit_info2)? {
                     return Ok(Some(slice));
                 }

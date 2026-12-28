@@ -14,7 +14,7 @@ use super::io_ports::{clock_zone, uefi_io_read, uefi_io_write};
 use crate::cpu;
 use crate::svm::{
     EFER_LMA, SAVE_CR0, SAVE_CR3, SAVE_CR4, SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_RAX, SAVE_RFLAGS,
-    SAVE_RIP, VMCB_TLB_CONTROL, rd_u64, wr_u8, wr_u64,
+    SAVE_RIP, VMCB_CLEAN_NP, VMCB_TLB_CONTROL, rd_u64, wr_u8, wr_u64,
 };
 
 impl Guest<'_> {
@@ -248,6 +248,7 @@ impl Guest<'_> {
                 unsafe {
                     wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
                 }
+                p.vmcb_clean &= !VMCB_CLEAN_NP;
             }
             if !is_rep || rem == 0 {
                 unsafe {
@@ -376,6 +377,7 @@ impl Guest<'_> {
             unsafe {
                 if fb_remapped {
                     wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                    p.vmcb_clean &= !VMCB_CLEAN_NP;
                 }
                 wr_u64(vmcb, SAVE_RIP, exit_info2);
             }

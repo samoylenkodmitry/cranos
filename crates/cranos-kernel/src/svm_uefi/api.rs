@@ -109,6 +109,7 @@ pub(super) const X2APIC_MSR_ICR: u32 = 0x830;
 pub(super) const INJECT_NMI: u64 = 1 << 31 | 2 << 8 | 2;
 pub(super) const MOST_HYPERCALLS: usize = 32;
 pub(super) const FB_PRESENT_INTERVAL_NS: u64 = 16_666_667; // 60 Hz desktop window refresh
+pub(super) const PERIPH_POLL_INTERVAL_NS: u64 = 250_000; // 4 kHz peripheral poll when idle
 pub(super) const NET_RX_POLL_INTERVAL_NS: u64 = 250_000; // 4 kHz active-loop RX poll; HLT/refill polls immediately
 pub(super) const NET_RX_BURST_MAX: usize = 16;
 pub(super) const DEBUG_SNAPSHOT_INTERVAL_NS: u64 = 250_000_000; // Throttle heavy guest-memory status snapshots
@@ -912,6 +913,8 @@ pub(super) struct Boot {
     pub(super) fb_buf: BochsFbBuffer,
     pub(super) last_fb_present_ns: u64,
     pub(super) draws: bool,
+    pub(super) last_periph_poll_ns: u64,
+    pub(super) periph_dirty: bool,
     pub(super) last_net_rx_poll_ns: u64,
     pub(super) logged_vbe: bool,
     pub(super) logged_nvme: bool,
@@ -942,6 +945,7 @@ pub(super) struct Guest<'a> {
     pub(super) acpi_cfg: GuestAcpiConfig,
     pub(super) pages: &'static SvmProbePages,
     pub(super) base_int_ctl: u32,
+    pub(super) vmcb_clean_supported: bool,
     pub(super) host_xsave: Option<HostXsaveCaps>,
     pub(super) host_ucode_rev: u64,
     pub(super) tsc_hz: u64,

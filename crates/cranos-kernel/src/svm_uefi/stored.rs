@@ -534,6 +534,7 @@ impl StoredGuest {
         processor.xcr0 = cpu.xcr0;
         processor.tsc_aux = cpu.tsc_aux;
         processor.spec_ctrl = cpu.spec_ctrl;
+        processor.vmcb_clean = 0;
         apic.base = cpu.apic_base_msr;
         apic.irr = cpu.lapic_irr;
         if cpu.halted {

@@ -22,10 +22,11 @@ use super::super::api::*;
 use super::super::device_events::*;
 use super::super::disks::*;
 use crate::npt::NptTable;
-use crate::svm::{VMCB_INT_CTL, rd_u32, wr_u32};
+use crate::svm::{VMCB_CLEAN_TPR_IRQ, VMCB_INT_CTL, rd_u32, wr_u32};
 
 pub(super) struct MmioDispatchCtx<'a> {
     pub(super) vmcb: u64,
+    pub(super) vmcb_clean: &'a mut u32,
     pub(super) me: usize,
     pub(super) vm_id: SparseVmId,
     pub(super) exits: u64,
@@ -506,6 +507,7 @@ fn handle_write(
                 let cur = rd_u32(ctx.vmcb, VMCB_INT_CTL);
                 wr_u32(ctx.vmcb, VMCB_INT_CTL, (cur & !0xFF) | ((val >> 4) & 0xF));
             }
+            *ctx.vmcb_clean &= !VMCB_CLEAN_TPR_IRQ;
         }
         Some(0)
     } else {

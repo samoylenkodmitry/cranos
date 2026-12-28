@@ -122,7 +122,7 @@ pub fn note_no_place(surface: u64) {
     WITHOUT_PLACE.store(surface, Ordering::Release);
 }
 
-/// CranOS took the card of this prepared program for something else. The program gets another try later.
+/// CranOS removed the copy of this prepared program or took its card. The program gets another try later.
 pub fn try_again(key: &str) {
     for entry in catalog().iter().filter(|entry| memory_name(entry) == key) {
         forget_try(&own_name(entry));
@@ -245,6 +245,8 @@ fn drop_changed(key: &str) {
         |note: &ProgramNote| note.key == key && note.settings != 0 && note.settings != now;
     if store::with_notes(|notes| notes.iter().any(changed)) {
         crate::session_end::delete_memory(key);
+        // The settings are new, so the last try says nothing.
+        try_again(key);
     }
 }
 
@@ -506,6 +508,7 @@ async fn next_temporary() -> Option<Candidate> {
                 crate::session_end::delete_memory(&key);
                 crate::gpu_bridge::parking::end(&key);
             }
+            forget_try(&key);
             continue;
         }
         drop_changed(&key);

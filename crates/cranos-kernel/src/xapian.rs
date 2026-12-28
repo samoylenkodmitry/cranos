@@ -307,7 +307,7 @@ impl GlassIndex {
 
         let inspect_cap = (limit * 6).clamp(24, 96);
         let top_ranked = scores.rank_top_k(inspect_cap);
-        let mut results: Vec<(String, f32)> = Vec::with_capacity(top_ranked.len());
+        let mut candidates: Vec<(u32, String, f32)> = Vec::with_capacity(top_ranked.len());
         let mut doc_buf = Vec::with_capacity(256);
         for &(did, cnt, base_score) in top_ranked {
             let (pk, plen) = pack_docid(did);
@@ -319,8 +319,43 @@ impl GlassIndex {
                 continue;
             };
             let adj = adjust_xapian_path_score(cnt, base_score, path, want_users);
-            results.push((String::from(path), adj));
+            candidates.push((did, String::from(path), adj));
         }
+
+        if crate::ring3_core_services::ring3_ready() && !candidates.is_empty() {
+            let mut doc_inputs = Vec::with_capacity(candidates.len());
+            for (idx, (_, path, adj)) in candidates.iter().enumerate() {
+                let scaled = if *adj > 0.0 {
+                    ((*adj * 16.0).min(1_000_000.0)) as u32
+                } else {
+                    1
+                };
+                doc_inputs.push(cranos_runtime::ring3_services::Ring3XapianDocInput {
+                    doc_id: idx as u32,
+                    base_score: scaled,
+                    path: path.as_bytes(),
+                });
+            }
+            if let Some(rank) =
+                crate::ring3_core_services::rank_xapian_candidates_ring3(query, limit, &doc_inputs)
+                && !rank.hits.is_empty()
+            {
+                let mut results: Vec<(String, f32)> = Vec::with_capacity(rank.hits.len());
+                for hit in rank.hits {
+                    if let Some((_, path, adj)) = candidates.get(hit.doc_id as usize) {
+                        results.push((path.clone(), *adj));
+                    }
+                }
+                if !results.is_empty() {
+                    return results;
+                }
+            }
+        }
+
+        let mut results: Vec<(String, f32)> = candidates
+            .into_iter()
+            .map(|(_, path, adj)| (path, adj))
+            .collect();
         results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
         results.truncate(limit);
         results

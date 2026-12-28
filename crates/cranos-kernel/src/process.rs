@@ -105,6 +105,11 @@ pub(crate) fn current_root() -> u64 {
 }
 
 impl Space {
+    #[inline]
+    pub(crate) fn root_cr3(&self) -> u64 {
+        self.root.address as u64
+    }
+
     pub(crate) fn new() -> Result<Self, String> {
         let mut root = Pages::new(PAGE)?;
         let mut directory = Pages::new(PAGE)?;

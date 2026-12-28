@@ -7,6 +7,7 @@
 use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use core::arch::asm;
 
+use cranos_runtime::cranos_abi::{UI_IPC_HEADER_LEN, UI_IPC_MAX_FRAME};
 use cranos_runtime::driver_sdk::GrantTable;
 use cranos_runtime::driver_service::ServiceChannel;
 use cranos_runtime::kernel_aux_hotpath::{
@@ -19,7 +20,6 @@ use cranos_runtime::kernel_json_worker_fileops_vr_tasks_hotpath::{
 };
 use cranos_runtime::kernel_tools_devloop_zim_hotpath::fill_worker_input_pattern;
 use cranos_runtime::process::BASE;
-use cranos_runtime::cranos_abi::{UI_IPC_HEADER_LEN, UI_IPC_MAX_FRAME};
 use cranos_runtime::service_ipc::{
     AuthorizedTlsHttp, SERVICE_IPC_HEADER_LEN, SERVICE_IPC_MAX_FRAME,
 };
@@ -31,18 +31,18 @@ use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     write_worker_unknown_id_json_into,
 };
 use cranos_runtime::worker::{
-    DEFAULT_MEMORY_LIMIT, EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ELOOP, ENAMETOOLONG, ENOENT,
-    ENOMEM, ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable, MAX_SPAWN_DEPTH,
-    MAX_STDIO_BYTES, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_TRUNC, SPAWN_REPLY_HEADER, SYS_ARGC,
-    SYS_ARGV, SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_DRV_OP, SYS_ENVIRON, SYS_EXIT, SYS_FSTAT,
-    SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR, SYS_MMAP, SYS_MUNMAP, SYS_OPEN,
-    SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME, SYS_RMDIR, SYS_SEEK,
-    SYS_SERVICE_IPC, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_UI_IPC, SYS_WRITE,
-    WORKER_ABI_VERSION,
-    WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE, WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_LEN,
-    WORKER_STACK_MAX_LEN, WORKER_STACK_TOP, Workspace, append_bounded_stdio,
-    decode_spawn_request_ref, encode_spawn_reply, is_valid_rel_path, is_valid_tls_base,
-    resolve_scoped_path_into, worker_image, worker_image_min_bytes_with_stack,
+    COMPACT_SERVICE_STACK_LEN, DEFAULT_MEMORY_LIMIT, EACCES, EAGAIN, EBADF, EFAULT, EINVAL, ELOOP,
+    ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC, ENOSYS, FD_STDERR, FD_STDIN, FD_STDOUT, FdTable,
+    MAX_SPAWN_DEPTH, MAX_STDIO_BYTES, O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_TRUNC,
+    SPAWN_REPLY_HEADER, SYS_ARGC, SYS_ARGV, SYS_CHDIR, SYS_CLOCK_NANOS, SYS_CLOSE, SYS_DRV_OP,
+    SYS_ENVIRON, SYS_EXIT, SYS_FSTAT, SYS_GETCWD, SYS_GETENV, SYS_LIST, SYS_METADATA, SYS_MKDIR,
+    SYS_MMAP, SYS_MUNMAP, SYS_OPEN, SYS_RANDOM, SYS_READ, SYS_READDIR, SYS_REMOVE, SYS_RENAME,
+    SYS_RMDIR, SYS_SEEK, SYS_SERVICE_IPC, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_UI_IPC,
+    SYS_WRITE, WORKER_ABI_VERSION, WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE, WORKER_MMAP_END,
+    WORKER_PAGE, WORKER_STACK_LEN, WORKER_STACK_MAX_LEN, WORKER_STACK_TOP, Workspace,
+    append_bounded_stdio, compact_service_image_min_bytes, decode_spawn_request_ref,
+    encode_spawn_reply, is_valid_rel_path, is_valid_tls_base, resolve_scoped_path_into,
+    worker_image, worker_image_min_bytes_with_stack,
 };
 
 use crate::idt::{self, SliceStop};
@@ -210,6 +210,10 @@ pub struct DriverRunOutcome {
 
 impl HeadlessProcess {
     pub fn load(elf: &[u8], cfg: WorkerConfig) -> Result<Self, String> {
+        Self::load_inner(elf, cfg, WORKER_STACK_LEN)
+    }
+
+    fn load_inner(elf: &[u8], cfg: WorkerConfig, min_stack_len: usize) -> Result<Self, String> {
         if !smp::lapic_timer_ready() || !sandbox::process_ready() {
             return Err("worker requires NX and the preemption timer".into());
         }
@@ -218,14 +222,18 @@ impl HeadlessProcess {
         }
         let image = worker_image(elf)?;
         let stack_len = cfg.stack_len;
-        if !(WORKER_STACK_LEN..=WORKER_STACK_MAX_LEN).contains(&stack_len)
+        if !(min_stack_len..=WORKER_STACK_MAX_LEN).contains(&stack_len)
             || !stack_len.is_multiple_of(WORKER_PAGE)
         {
             return Err(String::from("worker stack size out of range or unaligned"));
         }
         let stack_base = WORKER_STACK_TOP - stack_len as u64;
-        let required = worker_image_min_bytes_with_stack(&image, stack_len)
-            .ok_or_else(|| String::from("worker initial image size overflow"))?;
+        let required = if min_stack_len < WORKER_STACK_LEN {
+            compact_service_image_min_bytes(&image, stack_len)
+        } else {
+            worker_image_min_bytes_with_stack(&image, stack_len)
+        }
+        .ok_or_else(|| String::from("worker initial image size overflow"))?;
         if required > cfg.memory_limit {
             let mut msg = String::new();
             write_worker_mem_limit_err_into(required, cfg.memory_limit, &mut msg);
@@ -316,6 +324,26 @@ impl HeadlessProcess {
         proc.budget = ExecutionBudget::PersistentService;
         proc.service_ipc = Some(service_ipc);
         Ok(proc)
+    }
+
+    pub fn load_compact_service(
+        elf: &[u8],
+        cfg: WorkerConfig,
+        grants: GrantTable,
+        service_ipc: ServiceChannel,
+        readonly: bool,
+    ) -> Result<Self, String> {
+        let mut proc = Self::load_inner(elf, cfg, COMPACT_SERVICE_STACK_LEN)?;
+        proc.driver_grants = Some(grants);
+        proc.budget = ExecutionBudget::PersistentService;
+        proc.service_ipc = Some(service_ipc);
+        proc.readonly = readonly;
+        Ok(proc)
+    }
+
+    #[inline]
+    pub fn root_cr3(&self) -> u64 {
+        self.space.root_cr3()
     }
 
     pub fn attach_pci_binding(&mut self, binding: Option<crate::driver_host::PciDriverBinding>) {

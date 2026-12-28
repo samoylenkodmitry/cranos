@@ -1097,6 +1097,7 @@ impl LlmSession {
     }
 
     pub fn stop(&mut self) {
+        crate::ring3_core_services::cancel_all_qwen_gpu_jobs();
         crate::nvgpu_exec::set_compute_boost(false);
         self.abort_inflight_gpu();
         self.prompt.cancel(&mut self.kv_tokens);
@@ -2218,7 +2219,15 @@ impl LlmSession {
                 {
                     let rem = total.saturating_sub(self.prompt.cursor);
                     let plan = crate::vram_arbiter::plan_inference_chunk(rem.min(batch_limit));
-                    let chunk_len = plan.chunk_tokens.clamp(1, rem.min(batch_limit));
+                    let ring3_bound = crate::ring3_core_services::plan_qwen_inference_chunk(
+                        rem,
+                        plan.chunk_tokens.clamp(1, rem.min(batch_limit)),
+                    )
+                    .unwrap_or(plan.chunk_tokens);
+                    let chunk_len = plan
+                        .chunk_tokens
+                        .min(ring3_bound)
+                        .clamp(1, rem.min(batch_limit));
                     let gpu_slice_end = self.prompt.cursor + chunk_len;
                     let gpu_is_final = gpu_slice_end >= total;
                     let slice = &self.prompt.tokens[self.prompt.cursor..gpu_slice_end];
@@ -3168,6 +3177,7 @@ impl Drop for LlmSession {
                 BgGpuReupload::MappingWindow => {}
             }
         }
+        crate::ring3_core_services::cancel_all_qwen_gpu_jobs();
         crate::nvgpu_exec::set_compute_boost(false);
         self.cancel_pending_build();
         self.reclaim_any_job();

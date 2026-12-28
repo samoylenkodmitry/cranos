@@ -2583,7 +2583,38 @@ impl NetStack {
         let (hdr_part, body_part) = req.split_once("\r\n\r\n").unwrap_or((req, ""));
         self.api_conns[conn_idx].keep_alive = !self.api_conns[conn_idx].peer_fin_recvd
             && listener::http_request_wants_keep_alive(hdr_part);
-        let (method, path, path_base) = parse_http_request_line(hdr_part);
+        let (method, path, path_base) =
+            match crate::ring3_core_services::parse_http_request_ring3(hdr_part) {
+                Ok(Some(b)) => (
+                    &hdr_part[..b.method_len],
+                    &hdr_part[b.path_off..b.path_off + b.path_len],
+                    &hdr_part[b.path_off..b.path_off + b.path_base_len],
+                ),
+                Ok(None) => parse_http_request_line(hdr_part),
+                Err(
+                    crate::ring3_core_services::Ring3HttpParseErr::MalformedRequest
+                    | crate::ring3_core_services::Ring3HttpParseErr::TraversalRejected,
+                ) => {
+                    self.api_conns[conn_idx].keep_alive = false;
+                    self.send_api_http_response(
+                        conn_idx,
+                        "400 Bad Request",
+                        "application/json",
+                        "{\"ok\":false,\"error\":\"rejected by Ring-3 HTTP parser\"}\n",
+                    );
+                    return;
+                }
+                Err(crate::ring3_core_services::Ring3HttpParseErr::ServiceFaulted) => {
+                    self.api_conns[conn_idx].keep_alive = false;
+                    self.send_api_http_response(
+                        conn_idx,
+                        "503 Service Unavailable",
+                        "application/json",
+                        "{\"ok\":false,\"error\":\"Ring-3 HTTP service faulted and restarted\"}\n",
+                    );
+                    return;
+                }
+            };
         // A question changes nothing. Its answer waits for no disk.
         let is_question = matches!(method, "GET" | "HEAD" | "OPTIONS");
         self.api_conns[conn_idx].changes_before = if is_question {
@@ -4844,6 +4875,42 @@ impl NetStack {
         } else if method == "POST" && path_base == "/gpu/service/bar1_race_selftest" {
             let body = crate::gpu_bridge::bar1_race_selftest_json();
             self.send_api_json_line(conn_idx, "200 OK", &body);
+        } else if method == "GET" && path_base == "/services/ring3/status" {
+            let body = crate::ring3_core_services::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/services/ring3/start" {
+            let body = crate::ring3_core_services::start_persistent_services_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/services/ring3/stop" {
+            let body = crate::ring3_core_services::stop_persistent_services_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/services/ring3/http/test" {
+            let (code, body) = crate::ring3_core_services::http_test_json(body_part);
+            let status = match code {
+                200 => "200 OK",
+                400 => "400 Bad Request",
+                _ => "503 Service Unavailable",
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/services/ring3/xapian/query" {
+            let (code, body) = crate::ring3_core_services::xapian_query_json(body_part);
+            let status = match code {
+                200 => "200 OK",
+                400 => "400 Bad Request",
+                500 => "500 Internal Server Error",
+                _ => "503 Service Unavailable",
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/services/ring3/qwen/dispatch" {
+            let (code, body) = crate::ring3_core_services::qwen_dispatch_json(body_part);
+            let status = match code {
+                200 => "200 OK",
+                400 => "400 Bad Request",
+                422 => "422 Unprocessable Entity",
+                500 => "500 Internal Server Error",
+                _ => "503 Service Unavailable",
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/gpu/service/stop" {
             let force = query_param_cow(path, "force")
                 .is_some_and(|v| matches!(v.as_ref(), "1" | "true" | "yes"))

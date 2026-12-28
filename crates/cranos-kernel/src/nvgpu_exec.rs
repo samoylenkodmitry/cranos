@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use crate::cpu;
 use crate::fb;
@@ -48,10 +48,21 @@ use cranos_runtime::kernel_pass3_net_snap_nvexec_ext4_hotpath::{
 use cranos_runtime::nvgpu_host_hotpath::{
     PteDiagKind, push_fifo_engine_entry_into, write_pte_diag_into,
 };
+use cranos_runtime::ring3_services::{NVGPU_MAX_BOUNDED_QMD_CHAIN, validate_nvgpu_qmd_chain_bound};
 use cranos_runtime::vram_layout::{
     C5B5_MAX_COPY_CHUNK, DEFAULT_PT_VRAM_BYTES, VramLayout, VramLayoutRequest,
     encode_turing_pte_run, push_c5b5_copy_cmd, push_c5b5_sem_release, responsive_ui_vram_budget,
 };
+
+static BOUNDED_MODEL_CHUNKS_SUBMITTED: AtomicU64 = AtomicU64::new(0);
+static BOUNDED_MODEL_CHUNKS_REJECTED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn bounded_chunk_stats() -> (u64, u64) {
+    (
+        BOUNDED_MODEL_CHUNKS_SUBMITTED.load(Ordering::Relaxed),
+        BOUNDED_MODEL_CHUNKS_REJECTED.load(Ordering::Relaxed),
+    )
+}
 
 fn compute_live_vram_layout() -> Result<VramLayout, String> {
     let (fb_off, pitch_bytes, scanout_rows, scanout_w, scanout_h) =
@@ -2562,6 +2573,13 @@ impl ComputeState {
         deadline: u64,
         label: &str,
     ) -> Result<(), String> {
+        if validate_nvgpu_qmd_chain_bound(first_qmd_va, 1, NVGPU_MAX_BOUNDED_QMD_CHAIN).is_err() {
+            BOUNDED_MODEL_CHUNKS_REJECTED.fetch_add(1, Ordering::Relaxed);
+            return Err(String::from(
+                "rejected unaligned or unbounded GPU model QMD submission",
+            ));
+        }
+        BOUNDED_MODEL_CHUNKS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
         match &mut self.backend {
             ComputeBackend::Native(n) => {
                 if !n.model_fence.arm(target, deadline) {

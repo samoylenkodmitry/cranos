@@ -1791,3 +1791,29 @@ pub fn execute_venus_hex(hex: &str) -> Result<String, String> {
     out.push_str("\"}\n");
     Ok(out)
 }
+
+/// Returns live paravirtual Vulkan-over-`vsock` (`PVVK` v1) cooperative GPU sharing status.
+pub fn pv_vsock_status_json() -> String {
+    let mut out = String::with_capacity(288);
+    let leased = gpu_leased_to_vm();
+    let mode = vram_arbiter::mode().as_str();
+    let ui_slice = vram_arbiter::vulkan_slab_bytes();
+    let llm_active = !leased && !vram_arbiter::can_submit_ui_gpu();
+    cranos_runtime::pv_vulkan_vsock::write_pv_vulkan_status_json_into(
+        &mut out, mode, ui_slice, llm_active, leased,
+    );
+    out
+}
+
+/// Runs the in-kernel clean-room paravirtual Vulkan-over-`vsock` + shared-memory present ring +
+/// `overlayfs`/`9p` post-init snapshot restore self-test without disturbing active display state.
+pub fn run_pv_vsock_selftest_json() -> String {
+    let leased = gpu_leased_to_vm();
+    let ui_slice = vram_arbiter::vulkan_slab_bytes();
+    let llm_active = !leased && !vram_arbiter::can_submit_ui_gpu();
+    let report =
+        cranos_runtime::pv_vulkan_vsock::run_pv_vulkan_vsock_selftest(ui_slice, 0, llm_active);
+    let mut out = String::with_capacity(384);
+    cranos_runtime::pv_vulkan_vsock::write_pv_vulkan_selftest_json_into(&mut out, &report);
+    out
+}

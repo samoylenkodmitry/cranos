@@ -6997,6 +6997,12 @@ impl NetStack {
                 ),
             }
             self.return_api_json_scratch(json_scratch);
+        } else if method == "GET" && path_base == "/vulkan/pv_vsock/status" {
+            let status = crate::vulkan_host::pv_vsock_status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &status);
+        } else if method == "POST" && path_base == "/vulkan/pv_vsock/selftest" {
+            let body = crate::vulkan_host::run_pv_vsock_selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && (path_base == "/audio" || path_base == "/audio/status") {
             let status = crate::audio::status_json();
             self.send_api_json_line(conn_idx, "200 OK", &status);

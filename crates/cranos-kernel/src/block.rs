@@ -5,13 +5,13 @@
 //! `exfat`, and `iso9660`.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use cranos_runtime::disk_look;
+pub use cranos_fs::block::BlockDiskInfo;
+use cranos_fs::block::BlockReader;
 use cranos_runtime::kernel_tail_apps_pol_hotpath::{
-    BlockBackendKind, compute_raw_sector_read, resolve_block_target, write_block_disk_name_into,
+    BlockBackendKind, resolve_block_target, write_block_disk_name_into,
 };
 use cranos_runtime::sleeping_linux::Place;
 
@@ -20,11 +20,13 @@ use crate::nvme;
 use crate::sync::SpinMutex;
 use crate::xhci;
 
-#[derive(Clone, Debug)]
-pub struct BlockDiskInfo {
-    pub name: String,
-    pub sector_size: usize,
-    pub total_sectors: u64,
+#[derive(Clone, Copy)]
+pub(crate) struct KernelBlock(pub usize);
+
+impl BlockReader for KernelBlock {
+    fn read_bytes(&self, byte_offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
+        read_bytes(self.0, byte_offset, dst)
+    }
 }
 
 pub fn disk_count() -> usize {
@@ -113,19 +115,10 @@ pub fn read_bytes_phys(
 
 /// Returns `(part_num, byte_start, byte_len)` for GPT or MBR primary partitions on `disk_idx`.
 pub fn disk_partitions(disk_idx: usize) -> Vec<(usize, u64, u64)> {
-    let Some(parts) = disk_geometry(disk_idx).and_then(|(_, _, sector_size, total_sectors)| {
-        let size = total_sectors.saturating_mul(sector_size as u64);
-        disk_look::partitions(sector_size, size, |at, bytes| {
-            read_bytes(disk_idx, at, bytes).is_ok()
-        })
-    }) else {
+    let Some((_, _, sector_size, total_sectors)) = disk_geometry(disk_idx) else {
         return Vec::new();
     };
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
-        out.push((part.part_num, part.byte_start, part.byte_len));
-    }
-    out
+    cranos_fs::block::disk_partitions(&KernelBlock(disk_idx), sector_size, total_sectors)
 }
 
 static NOT_STARTED: SpinMutex<Option<Place>> = SpinMutex::new(None);
@@ -148,12 +141,11 @@ pub fn not_started() -> Option<Place> {
 pub fn read_raw_sectors(disk_idx: usize, lba: u64, count: usize) -> Result<Vec<u8>, &'static str> {
     let (_, _, sector_size, total_sectors) =
         disk_geometry(disk_idx).ok_or("invalid block disk index")?;
-    let Some((byte_off, byte_len)) =
-        compute_raw_sector_read(total_sectors, sector_size, lba, count)?
-    else {
-        return Ok(Vec::new());
-    };
-    let mut buf = vec![0u8; byte_len];
-    read_bytes(disk_idx, byte_off, &mut buf)?;
-    Ok(buf)
+    cranos_fs::block::read_raw_sectors(
+        &KernelBlock(disk_idx),
+        sector_size,
+        total_sectors,
+        lba,
+        count,
+    )
 }

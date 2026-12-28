@@ -37,7 +37,7 @@ from build import HERE, NvidiaImage
 PROGRAMS = ("bash", "awk", "cat", "cut", "df", "dmesg", "grep", "insmod", "ln", "mkdir", "mkfifo", "mknod",
             "mktemp", "mount", "rm", "sleep", "tail", "tr")
 CC = ["cc", "-O2", "-Wall", "-Wextra", "-Werror"]
-KERNELS = HERE.parents[1] / "crates/cranos-kernel/src/nvgpu_qwen4_v2_kernels.rs"
+KERNELS = HERE.parents[1] / "crates/cranos-nv/src/qwen4_v2_kernels.rs"
 
 
 def model_kernels(names):

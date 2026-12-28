@@ -3,27 +3,22 @@
 //! table, raw ISO 9660 block media, or `cranos*.iso` residing on mounted exFAT drives.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use cranos_boot_info::BootInfo;
-use cranos_runtime::fs_hotpath::{
-    IsoRecordStep, decode_iso9660_joliet_name, find_ventoy_region,
-    iso9660_ascii_name_eq_ignore_ascii_case, iso9660_joliet_name_eq_ignore_ascii_case,
-    iso9660_parse_rr_su_chunk, iso9660_rr_name_eq_ignore_ascii_case, parse_iso9660_dir_record,
-};
+use cranos_fs::block::BlockReader;
+pub use cranos_fs::iso9660::IsoEntry;
+use cranos_fs::iso9660::{IsoFileHandle, VentoyRegionsReader};
 use cranos_runtime::kernel_pass3_vfs_npt_fs_hotpath::{
     decode_trimmed_lossy, parse_prefixed_vol_path,
 };
 use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
-    parse_iso9660_joliet_svd, parse_iso9660_pvd, parse_ventoy_img_loc_regions_into,
-    parse_ventoy_os_param, write_fs_joined_path_into, write_iso_ventoy_exfat_src_into,
-    write_iso_ventoy_regions_src_into, write_iso_ventoy_unmatched_into, write_vol_joined_path_into,
+    parse_ventoy_img_loc_regions_into, parse_ventoy_os_param, write_fs_joined_path_into,
+    write_iso_ventoy_exfat_src_into, write_iso_ventoy_regions_src_into,
+    write_iso_ventoy_unmatched_into, write_vol_joined_path_into,
 };
-use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
-    decode_iso9660_ascii_id, decode_rr_name_bytes, ends_with_ascii_case, format_vol_prefixed,
-};
+use cranos_runtime::kernel_sysui_fs_intents_hotpath::{ends_with_ascii_case, format_vol_prefixed};
 
-use crate::block;
+use crate::block::{self, KernelBlock};
 use crate::exfat::{self, ExfatFile};
 use crate::ext4::{self, DiscoveredModel, ModelSource};
 use crate::kprintln;
@@ -31,24 +26,16 @@ use crate::kprintln;
 const VENTOY_GUID_BYTES: [u8; 16] = [
     0x20, 0x20, 0x77, 0x77, 0x77, 0x2e, 0x76, 0x65, 0x6e, 0x74, 0x6f, 0x79, 0x2e, 0x6e, 0x65, 0x74,
 ];
-const MAX_DIR_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 enum IsoBacking {
-    VentoyRegions {
-        disk_idx: usize,
-        img_size: u64,
-        regions: Vec<(u64, u64, u64)>, // (img_start_byte, disk_start_byte, len_bytes)
-    },
-    RawBlock {
-        disk_idx: usize,
-        img_size: u64,
-    },
+    VentoyRegions(VentoyRegionsReader<KernelBlock>),
+    RawBlock { disk_idx: usize, img_size: u64 },
     Exfat(ExfatFile),
 }
 
-impl IsoBacking {
-    fn read_exact_at(&self, mut offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
+impl BlockReader for IsoBacking {
+    fn read_bytes(&self, offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
         if dst.is_empty() {
             return Ok(());
         }
@@ -66,54 +53,15 @@ impl IsoBacking {
                 }
                 Ok(())
             }
-            Self::VentoyRegions {
-                disk_idx,
-                img_size,
-                regions,
-            } => {
-                if offset.saturating_add(dst.len() as u64) > *img_size {
-                    return Err("Ventoy ISO read past end of image");
-                }
-                let mut pos = 0usize;
-                while pos < dst.len() {
-                    let (img_s, disk_s, rlen) =
-                        find_ventoy_region(regions, offset).ok_or("Ventoy ISO offset unmapped")?;
-                    let delta = offset - img_s;
-                    let take = (rlen - delta).min((dst.len() - pos) as u64) as usize;
-                    block::read_bytes(*disk_idx, disk_s + delta, &mut dst[pos..pos + take])?;
-                    offset += take as u64;
-                    pos += take;
-                }
-                Ok(())
-            }
+            Self::VentoyRegions(v) => v.read_bytes(offset, dst),
         }
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct IsoEntry {
-    pub name: String,
-    pub is_dir: bool,
-    pub size: u64,
-}
-
 #[derive(Clone)]
-pub struct IsoFile {
-    vol_idx: usize,
-    size: u64,
-    first_extent: (u64, u64),
-    extra_extents: Vec<(u64, u64)>,
-}
+pub struct IsoFile(IsoFileHandle);
 
-struct IsoVolume {
-    source: String,
-    vol_id: String,
-    block_size: u64,
-    root_offset: u64,
-    root_len: u64,
-    use_joliet: bool,
-    backing: IsoBacking,
-}
+type IsoVolume = cranos_fs::iso9660::IsoVolume<IsoBacking>;
 
 static mut ISO_VOLUMES: Vec<IsoVolume> = Vec::new();
 static mut VENTOY_INFO: String = String::new();
@@ -127,273 +75,7 @@ fn volumes() -> &'static [IsoVolume] {
 #[inline]
 fn ventoy_info() -> &'static str {
     let ptr = &raw const VENTOY_INFO;
-    unsafe { (*ptr).as_str() }
-}
-
-struct IsoRawEntry {
-    is_dir: bool,
-    size: u64,
-    first_extent: (u64, u64),
-    extra_extents: Vec<(u64, u64)>,
-}
-
-fn decode_utf16be(raw: &[u8]) -> String {
-    decode_iso9660_joliet_name(raw)
-}
-
-impl IsoVolume {
-    #[inline]
-    fn parse_rock_ridge_name_into(&self, initial: &[u8], name_buf: &mut [u8; 256]) -> usize {
-        let mut name_len = 0usize;
-        if let Some((ce_off, next_len)) =
-            iso9660_parse_rr_su_chunk(initial, self.block_size, name_buf, &mut name_len)
-        {
-            self.parse_rock_ridge_ce_slow(ce_off, next_len, name_buf, &mut name_len);
-        }
-        name_len
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn parse_rock_ridge_ce_slow(
-        &self,
-        mut ce_off: u64,
-        mut next_len: usize,
-        name_buf: &mut [u8; 256],
-        name_len: &mut usize,
-    ) {
-        let mut stack_ce = [0u8; 2048];
-        let mut heap_ce = Vec::new();
-        for _ in 0..7 {
-            let slice: &[u8] = if next_len <= stack_ce.len() {
-                if self
-                    .backing
-                    .read_exact_at(ce_off, &mut stack_ce[..next_len])
-                    .is_err()
-                {
-                    break;
-                }
-                &stack_ce[..next_len]
-            } else {
-                heap_ce.resize(next_len, 0);
-                if self.backing.read_exact_at(ce_off, &mut heap_ce).is_err() {
-                    break;
-                }
-                &heap_ce[..next_len]
-            };
-            let Some((next_off, next_ce_len)) =
-                iso9660_parse_rr_su_chunk(slice, self.block_size, name_buf, name_len)
-            else {
-                break;
-            };
-            ce_off = next_off;
-            next_len = next_ce_len;
-        }
-    }
-
-    fn find_entry_in_dir(
-        &self,
-        dir_offset: u64,
-        dir_len: u64,
-        target: &str,
-    ) -> Result<Option<IsoRawEntry>, &'static str> {
-        let total = (dir_len as usize).min(MAX_DIR_BYTES);
-        let bs = (self.block_size as usize).min(2048);
-        if bs == 0 {
-            return Ok(None);
-        }
-        let mut sec = [0u8; 2048];
-        let mut rr_buf = [0u8; 256];
-        let mut first_ext: Option<(u64, u64)> = None;
-        let mut extra_extents: Vec<(u64, u64)> = Vec::new();
-        let mut pending_size = 0u64;
-        let mut sec_off = 0usize;
-
-        while sec_off < total {
-            let chunk_len = (total - sec_off).min(bs);
-            self.backing
-                .read_exact_at(dir_offset + sec_off as u64, &mut sec[..chunk_len])?;
-            let mut pos = 0usize;
-            while pos < chunk_len {
-                match parse_iso9660_dir_record(&sec[..chunk_len], pos, bs) {
-                    IsoRecordStep::End => break,
-                    IsoRecordStep::Skip(next) => pos = next,
-                    IsoRecordStep::Record(rec, next) => {
-                        pos = next;
-                        if first_ext.is_none() {
-                            first_ext = Some((rec.ext_off, rec.ext_len));
-                        } else {
-                            extra_extents.push((rec.ext_off, rec.ext_len));
-                        }
-                        pending_size = pending_size.saturating_add(rec.ext_len);
-                        if rec.more_extents {
-                            continue;
-                        }
-                        let matched = if self.use_joliet {
-                            iso9660_joliet_name_eq_ignore_ascii_case(rec.id, target)
-                        } else {
-                            let rr_len =
-                                self.parse_rock_ridge_name_into(rec.system_use, &mut rr_buf);
-                            if rr_len > 0 {
-                                iso9660_rr_name_eq_ignore_ascii_case(&rr_buf[..rr_len], target)
-                            } else {
-                                iso9660_ascii_name_eq_ignore_ascii_case(rec.id, target)
-                            }
-                        };
-                        let ext0 = first_ext.take();
-                        let size = pending_size;
-                        pending_size = 0;
-                        if matched {
-                            let first_extent = ext0.unwrap_or((0, 0));
-                            return Ok(Some(IsoRawEntry {
-                                is_dir: rec.is_dir,
-                                size,
-                                first_extent,
-                                extra_extents,
-                            }));
-                        }
-                        extra_extents.clear();
-                    }
-                }
-            }
-            sec_off += chunk_len;
-        }
-        Ok(None)
-    }
-
-    fn read_dir(&self, dir_offset: u64, dir_len: u64) -> Result<Vec<IsoEntry>, &'static str> {
-        let total = (dir_len as usize).min(MAX_DIR_BYTES);
-        let bs = (self.block_size as usize).min(2048);
-        if bs == 0 {
-            return Ok(Vec::new());
-        }
-        let mut sec = [0u8; 2048];
-        let mut rr_buf = [0u8; 256];
-        let mut out = Vec::with_capacity(16);
-        let mut pending_size = 0u64;
-        let mut sec_off = 0usize;
-        while sec_off < total {
-            let chunk_len = (total - sec_off).min(bs);
-            self.backing
-                .read_exact_at(dir_offset + sec_off as u64, &mut sec[..chunk_len])?;
-            let mut pos = 0usize;
-            while pos < chunk_len {
-                match parse_iso9660_dir_record(&sec[..chunk_len], pos, bs) {
-                    IsoRecordStep::End => break,
-                    IsoRecordStep::Skip(next) => pos = next,
-                    IsoRecordStep::Record(rec, next) => {
-                        pos = next;
-                        pending_size = pending_size.saturating_add(rec.ext_len);
-                        if rec.more_extents {
-                            continue;
-                        }
-                        let name = if !self.use_joliet {
-                            let rr_len =
-                                self.parse_rock_ridge_name_into(rec.system_use, &mut rr_buf);
-                            if rr_len > 0 {
-                                decode_rr_name_bytes(&rr_buf[..rr_len])
-                            } else {
-                                decode_iso9660_ascii_id(rec.id)
-                            }
-                        } else {
-                            decode_utf16be(rec.id)
-                        };
-                        let size = pending_size;
-                        pending_size = 0;
-                        if !name.is_empty() {
-                            out.push(IsoEntry {
-                                name,
-                                is_dir: rec.is_dir,
-                                size,
-                            });
-                        }
-                    }
-                }
-            }
-            sec_off += chunk_len;
-        }
-        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-        Ok(out)
-    }
-
-    fn resolve(&self, rel: &str) -> Result<Option<IsoRawEntry>, &'static str> {
-        let mut parts = rel
-            .split('/')
-            .filter(|s| !s.is_empty() && *s != ".")
-            .peekable();
-        if parts.peek().is_none() {
-            return Ok(None);
-        }
-        let mut cur_off = self.root_offset;
-        let mut cur_len = self.root_len;
-        while let Some(seg) = parts.next() {
-            let found = self
-                .find_entry_in_dir(cur_off, cur_len, seg)?
-                .ok_or("ISO path not found")?;
-            if parts.peek().is_none() {
-                return Ok(Some(found));
-            }
-            if !found.is_dir {
-                return Err("ISO path component is not a directory");
-            }
-            let (off, len) = found.first_extent;
-            cur_off = off;
-            cur_len = len;
-        }
-        Ok(None)
-    }
-}
-
-fn mount_backing(source: String, backing: IsoBacking) -> Option<IsoVolume> {
-    let mut pvd = [0u8; 2048];
-    backing.read_exact_at(32_768, &mut pvd).ok()?;
-    let hdr = parse_iso9660_pvd(&pvd)?;
-    let vol_id = decode_trimmed_lossy(&pvd[40..72]);
-    let mut vol = IsoVolume {
-        source,
-        vol_id,
-        block_size: hdr.block_size,
-        root_offset: hdr.root_offset,
-        root_len: hdr.root_len,
-        use_joliet: false,
-        backing,
-    };
-    // Keep Primary Volume Descriptor when Rock Ridge (`NM`) entries exist; use Joliet otherwise.
-    let mut has_rr = false;
-    if hdr.root_len >= 68 {
-        let mut rbuf = [0u8; 2048];
-        if vol
-            .backing
-            .read_exact_at(hdr.root_offset, &mut rbuf)
-            .is_ok()
-        {
-            has_rr = rbuf
-                .windows(2)
-                .any(|w| w == b"RR" || w == b"SP" || w == b"NM");
-        }
-    }
-    if !has_rr {
-        let mut vd = [0u8; 2048];
-        for idx in 1..16u64 {
-            if vol
-                .backing
-                .read_exact_at(32_768 + idx * 2048, &mut vd)
-                .is_err()
-            {
-                break;
-            }
-            if vd[0] == 255 || &vd[1..6] != b"CD001" {
-                break;
-            }
-            if let Some(joliet) = parse_iso9660_joliet_svd(&vd, hdr.block_size) {
-                vol.root_offset = joliet.root_offset;
-                vol.root_len = joliet.root_len;
-                vol.use_joliet = true;
-                break;
-            }
-        }
-    }
-    Some(vol)
+    unsafe { (&*ptr).as_str() }
 }
 
 fn find_ventoy_disk(disk_guid: &[u8; 16], disk_sig: &[u8; 4], disk_size: u64) -> Option<usize> {
@@ -451,13 +133,13 @@ fn try_mount_ventoy(boot_info: &BootInfo) -> (Option<IsoVolume>, Option<String>)
         if parse_ventoy_img_loc_regions_into(loc, &VENTOY_GUID_BYTES, &mut regions) {
             let mut src = String::with_capacity(40 + img_path.len());
             write_iso_ventoy_regions_src_into(disk_idx, &img_path, regions.len(), &mut src);
-            if let Some(vol) = mount_backing(
+            if let Some(vol) = IsoVolume::mount(
                 src.clone(),
-                IsoBacking::VentoyRegions {
-                    disk_idx,
+                IsoBacking::VentoyRegions(VentoyRegionsReader {
+                    reader: KernelBlock(disk_idx),
                     img_size: param.img_size,
                     regions,
-                },
+                }),
             ) {
                 unsafe { VENTOY_INFO = src };
                 return (Some(vol), Some(img_path));
@@ -469,7 +151,7 @@ fn try_mount_ventoy(boot_info: &BootInfo) -> (Option<IsoVolume>, Option<String>)
     {
         let mut src = String::with_capacity(28 + img_path.len());
         write_iso_ventoy_exfat_src_into(disk_idx, param.part_id, &img_path, &mut src);
-        if let Some(vol) = mount_backing(src.clone(), IsoBacking::Exfat(f)) {
+        if let Some(vol) = IsoVolume::mount(src.clone(), IsoBacking::Exfat(f)) {
             unsafe { VENTOY_INFO = src };
             return (Some(vol), Some(img_path));
         }
@@ -494,7 +176,7 @@ pub fn init(boot_info: &BootInfo) -> usize {
         if img_size < 65_536 {
             continue;
         }
-        if let Some(v) = mount_backing(
+        if let Some(v) = IsoVolume::mount(
             info.name.clone(),
             IsoBacking::RawBlock { disk_idx, img_size },
         ) {
@@ -513,7 +195,7 @@ pub fn init(boot_info: &BootInfo) -> usize {
         {
             continue;
         }
-        if let Some(v) = mount_backing(full_path, IsoBacking::Exfat(file)) {
+        if let Some(v) = IsoVolume::mount(full_path, IsoBacking::Exfat(file)) {
             kprintln!(
                 "[iso9660] Mounted /iso{} ('{}', {})",
                 vols.len(),
@@ -562,10 +244,7 @@ pub fn stat_path(raw_path: &str) -> Result<(bool, u64), &'static str> {
     }
     let (idx, rel) = parse_vol_path(raw_path)?;
     let vol = vols.get(idx).ok_or("ISO volume not mounted")?;
-    match vol.resolve(rel)? {
-        None => Ok((true, 0)),
-        Some(e) => Ok((e.is_dir, if e.is_dir { 0 } else { e.size })),
-    }
+    vol.stat(rel)
 }
 
 fn list_dir_in_vol(
@@ -574,14 +253,7 @@ fn list_dir_in_vol(
     rel: &str,
 ) -> Result<Vec<IsoEntry>, &'static str> {
     let vol = vols.get(idx).ok_or("ISO volume not mounted")?;
-    match vol.resolve(rel)? {
-        None => vol.read_dir(vol.root_offset, vol.root_len),
-        Some(e) if e.is_dir => {
-            let (off, len) = e.first_extent;
-            vol.read_dir(off, len)
-        }
-        Some(_) => Err("ISO path is not a directory"),
-    }
+    vol.list_dir(rel)
 }
 
 pub fn list_dir(raw_path: &str) -> Result<Vec<IsoEntry>, &'static str> {
@@ -606,48 +278,18 @@ pub fn open_file(raw_path: &str) -> Result<IsoFile, &'static str> {
     let (idx, rel) = parse_vol_path(raw_path)?;
     let vols = volumes();
     let vol = vols.get(idx).ok_or("ISO volume not mounted")?;
-    let entry = vol.resolve(rel)?.ok_or("ISO path is a directory")?;
-    if entry.is_dir {
-        return Err("ISO path is a directory");
-    }
-    Ok(IsoFile {
-        vol_idx: idx,
-        size: entry.size,
-        first_extent: entry.first_extent,
-        extra_extents: entry.extra_extents,
-    })
+    Ok(IsoFile(vol.open_file(idx, rel)?))
 }
 
 impl IsoFile {
     pub fn size(&self) -> u64 {
-        self.size
+        self.0.size()
     }
 
-    pub fn read_at(&self, mut offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
-        if offset >= self.size || dst.is_empty() {
-            return Ok(0);
-        }
+    pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
         let vols = volumes();
-        let vol = vols.get(self.vol_idx).ok_or("ISO volume not mounted")?;
-        let want = (dst.len() as u64).min(self.size - offset) as usize;
-        let mut pos = 0usize;
-        let mut cursor = 0u64;
-        for &(ext_off, ext_len) in core::iter::once(&self.first_extent).chain(&self.extra_extents) {
-            if pos >= want {
-                break;
-            }
-            let ext_end = cursor.saturating_add(ext_len);
-            if offset < ext_end {
-                let delta = offset - cursor;
-                let take = (ext_len - delta).min((want - pos) as u64) as usize;
-                vol.backing
-                    .read_exact_at(ext_off + delta, &mut dst[pos..pos + take])?;
-                pos += take;
-                offset += take as u64;
-            }
-            cursor = ext_end;
-        }
-        Ok(pos)
+        let vol = vols.get(self.0.vol_idx).ok_or("ISO volume not mounted")?;
+        self.0.read_at_on(vol, offset, dst)
     }
 }
 
@@ -656,15 +298,10 @@ pub fn read_file_range(
     offset: u64,
     max_len: usize,
 ) -> Result<(Vec<u8>, u64), &'static str> {
-    let f = open_file(raw_path)?;
-    if offset >= f.size || max_len == 0 {
-        return Ok((Vec::new(), f.size));
-    }
-    let want = (max_len as u64).min(f.size - offset) as usize;
-    let mut buf = vec![0u8; want];
-    let got = f.read_at(offset, &mut buf)?;
-    buf.truncate(got);
-    Ok((buf, f.size))
+    let (idx, rel) = parse_vol_path(raw_path)?;
+    let vols = volumes();
+    let vol = vols.get(idx).ok_or("ISO volume not mounted")?;
+    vol.read_file_range(rel, offset, max_len)
 }
 
 pub fn read_text_file(
@@ -702,18 +339,11 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
                 let mut rel = String::with_capacity(base.len() + 1 + e.name.len());
                 write_fs_joined_path_into(base, &e.name, &mut rel);
                 let (title, arch) = vols[vol_idx]
-                    .resolve(&rel)
+                    .open_file(vol_idx, &rel)
                     .ok()
-                    .flatten()
-                    .filter(|raw| !raw.is_dir)
-                    .and_then(|raw| {
-                        let f = IsoFile {
-                            vol_idx,
-                            size: raw.size,
-                            first_extent: raw.first_extent,
-                            extra_extents: raw.extra_extents,
-                        };
-                        let want = (32 * 1024).min(f.size as usize);
+                    .and_then(|handle| {
+                        let f = IsoFile(handle);
+                        let want = (32 * 1024).min(f.size() as usize);
                         hdr.resize(want, 0);
                         let n = f.read_at(0, &mut hdr[..want]).ok()?;
                         Some(ext4::peek_gguf_metadata_bytes(&hdr[..n]))

@@ -102,7 +102,7 @@ run cooperatively through the same background write queue (with chunked SHA-256 
 and without stalling the desktop core); a driver and a stored tool still write while the
 desktop core waits.
 
-A [host test](../crates/cranos-runtime/tests/esp_volume.rs) runs this code on
+A [host test](../crates/cranos-fs/tests/esp_volume.rs) runs this code on
 a model of a drive with a write cache. It cuts the power before each command.
 It tries 12 results of the cache for each cut. The name must have its old
 contents or its new ones. The [boot test](../scripts/test_esp_power_boot.py)

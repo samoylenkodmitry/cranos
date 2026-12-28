@@ -57,7 +57,7 @@ jobs:
       # because this job also runs its ignored tests on both source images.
       - id: key
         run: |
-          echo 'key=user-apps-v1-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**', '!crates/cranos-kernel/**', '!crates/cranos-boot/**', '!crates/cranos-nv/**', '!crates/cranos-runtime/tests/*.rs', 'crates/cranos-runtime/tests/frozen.rs', 'x86_64-unknown-cranos.json', 'scripts/sandbox.ld', 'scripts/build_user.sh', 'scripts/*_source_store.py', 'scripts/*freeze_build.py') }}' >> "$GITHUB_OUTPUT"
+          echo 'key=user-apps-v1-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**', '!crates/cranos-kernel/**', '!crates/cranos-boot/**', '!crates/cranos-fs/**', '!crates/cranos-nv/**', '!crates/cranos-runtime/tests/*.rs', 'crates/cranos-runtime/tests/frozen.rs', 'x86_64-unknown-cranos.json', 'scripts/sandbox.ld', 'scripts/build_user.sh', 'scripts/*_source_store.py', 'scripts/*freeze_build.py') }}' >> "$GITHUB_OUTPUT"
           echo 'manifest-hash=${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/cranos-web-time/**', 'x86_64-unknown-cranos.json', 'crates/cranos-user/app.ld', 'scripts/build_user.sh', 'scripts/sandbox.ld', 'scripts/pack_source_store.py') }}' >> "$GITHUB_OUTPUT"
       # Main always builds the applications. A pull request reuses the result of equal sources.
       - name: Reuse the applications of equal sources
@@ -434,7 +434,7 @@ jobs:
           command -v fsck.fat || bash .github/scripts/install-ubuntu.sh dosfstools
           # The snapshot recovery tests save more time at the workspace profile than
           # a pull request saves by compiling them at opt-level 0.
-          cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-shell -p cranos-boot-info -p cranos-nv
+          cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-shell -p cranos-boot-info -p cranos-nv -p cranos-fs
       - name: Keep workspace crates out of the host dependency cache
         if: github.event_name == 'push' && steps.deps.outputs.cache-hit != 'true'
         run: |

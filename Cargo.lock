@@ -675,6 +675,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cranos-fs"
+version = "0.22.0"
+dependencies = [
+ "cranos-runtime",
+ "lzma-rust2",
+ "ruzstd",
+]
+
+[[package]]
 name = "cranos-hosted"
 version = "0.22.0"
 dependencies = [
@@ -689,6 +698,7 @@ version = "0.22.0"
 dependencies = [
  "crangram-ui",
  "cranos-boot-info",
+ "cranos-fs",
  "cranos-llm",
  "cranos-nv",
  "cranos-runtime",
@@ -720,7 +730,6 @@ dependencies = [
  "embedded-tls",
  "getrandom 0.4.4",
  "libm",
- "lzma-rust2",
  "miniz_oxide 0.9.1",
  "p256 0.13.2",
  "p384 0.13.1",

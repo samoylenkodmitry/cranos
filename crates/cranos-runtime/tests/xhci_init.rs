@@ -904,3 +904,120 @@ fn declined_batch_falls_back_to_bounded_single_port_addressing() {
     );
     assert!(init.is_controller_ready(0));
 }
+
+#[test]
+fn staggered_usb2_siblings_coalesce_into_single_parallel_batch() {
+    let ms = 1_000_000u64;
+    let usb2_with_reset = |dur_ms: u64| MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: Some(dur_ms * ms),
+        ..MockPort::default()
+    };
+    let mut bus = BatchMockBus {
+        inner: MockBus::new(vec![MockController::fast(vec![
+            usb2_with_reset(50), // port 1 finishes PR first
+            usb2_with_reset(52), // port 2 finishes PR 2 ms later (Settling when port 1 is Ready)
+            usb2_with_reset(57), // port 3 finishes PR 7 ms later (Settling when port 1/2 are Ready)
+        ])]),
+        batches: Vec::new(),
+        accept_batch: true,
+    };
+    let mut init = ParallelXhciInit::new(1);
+    let step = |bus: &mut BatchMockBus, init: &mut ParallelXhciInit, t: u64| {
+        bus.inner.now_ns = t;
+        init.step(t, bus)
+    };
+
+    let c = CONTROLLER_SETTLE_NS;
+    assert_eq!(step(&mut bus, &mut init, 0), StepOutcome::Progressed);
+    assert_eq!(step(&mut bus, &mut init, c), StepOutcome::Progressed);
+
+    // Port 1 finishes PR at c + 50 ms -> enters Settling until c + 60 ms.
+    assert_eq!(
+        step(&mut bus, &mut init, c + 50 * ms),
+        StepOutcome::Progressed
+    );
+    // Port 2 finishes PR at c + 52 ms -> enters Settling until c + 62 ms.
+    assert_eq!(
+        step(&mut bus, &mut init, c + 52 * ms),
+        StepOutcome::Progressed
+    );
+    // Port 3 finishes PR at c + 57 ms -> enters Settling until c + 67 ms.
+    assert_eq!(
+        step(&mut bus, &mut init, c + 57 * ms),
+        StepOutcome::Progressed
+    );
+
+    // At c + 60 ms, Port 1 hits Ready while Ports 2 & 3 are Settling: scheduler MUST coalesce
+    // instead of addressing Port 1 serially.
+    assert_eq!(
+        step(&mut bus, &mut init, c + 60 * ms),
+        StepOutcome::Progressed
+    );
+    assert!(bus.batches.is_empty());
+    assert!(bus.inner.addressed.is_empty());
+
+    // At c + 61 ms, Waiting deadline points to Port 2's settle completion (c + 62 ms).
+    assert_eq!(
+        step(&mut bus, &mut init, c + 61 * ms),
+        StepOutcome::Waiting {
+            earliest_deadline_ns: Some(c + 62 * ms),
+        }
+    );
+
+    // At c + 62 ms, Port 2 hits Ready while Port 3 is still Settling until c + 67 ms.
+    assert_eq!(
+        step(&mut bus, &mut init, c + 62 * ms),
+        StepOutcome::Progressed
+    );
+    assert!(bus.batches.is_empty());
+    assert!(bus.inner.addressed.is_empty());
+
+    // At c + 67 ms, Port 3 hits Ready -> ALL THREE ports batch in one `address_ready_ports` call!
+    assert_eq!(step(&mut bus, &mut init, c + 67 * ms), StepOutcome::Done);
+    assert_eq!(bus.batches, vec![(c + 67 * ms, 0, vec![1, 2, 3])]);
+    assert!(bus.inner.addressed.is_empty());
+    assert!(init.is_controller_ready(0));
+}
+
+#[test]
+fn stuck_sibling_reset_does_not_delay_ready_port() {
+    let ms = 1_000_000u64;
+    let healthy = MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: Some(50 * ms),
+        ..MockPort::default()
+    };
+    let stuck = MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: None,
+        ..MockPort::default()
+    };
+    let mut bus = BatchMockBus {
+        inner: MockBus::new(vec![MockController::fast(vec![healthy, stuck])]),
+        batches: Vec::new(),
+        accept_batch: true,
+    };
+    let mut init = ParallelXhciInit::new(1);
+    let step = |bus: &mut BatchMockBus, init: &mut ParallelXhciInit, t: u64| {
+        bus.inner.now_ns = t;
+        init.step(t, bus)
+    };
+
+    let c = CONTROLLER_SETTLE_NS;
+    assert_eq!(step(&mut bus, &mut init, 0), StepOutcome::Progressed);
+    assert_eq!(step(&mut bus, &mut init, c), StepOutcome::Progressed);
+    assert_eq!(
+        step(&mut bus, &mut init, c + 50 * ms),
+        StepOutcome::Progressed
+    );
+
+    // At c + 60 ms, Port 1 hits Ready and Port 2 is stuck in Resetting (not Settling):
+    // Port 1 addresses immediately with zero delay while Port 2 waits for its 300 ms timeout.
+    assert_eq!(
+        step(&mut bus, &mut init, c + 60 * ms),
+        StepOutcome::Progressed
+    );
+    assert_eq!(bus.inner.addressed, vec![(c + 60 * ms, 0, 1)]);
+    assert!(!init.is_controller_ready(0));
+}

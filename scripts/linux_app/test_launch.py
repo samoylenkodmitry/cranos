@@ -2248,6 +2248,25 @@ class CranosInitParityTests(unittest.TestCase):
                     self.assertEqual(rc, 1, (prog, extra, out))
                     self.assertIn("ELIG=FALLBACK", out)
 
+            # The log gets the reason for the shell.
+            self.assertIn("REASON=CRANOS_NVENC", check("app_a", {"CRANOS_NVENC": "1"})[1])
+
+            # A program with sound needs no shell when the image has the helper and the kernel has the sound card.
+            sound = {"CRANOS_AUDIO": "1", "CRANOS_WEB": "1"}
+            (mnt / "snd").mkdir()
+            (mnt / "snd/pcmC0D1c").write_text("", encoding="utf-8")
+            (mnt / "vr_audio").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (mnt / "vr_audio").chmod(0o755)
+            self.assertIn("ELIG=FALLBACK", check("app_a", sound)[1])
+            (mnt / "etc/cran-audio-v1").write_text("1\n", encoding="utf-8")
+            for prog in ("app_a", "zygote"):
+                self.assertIn("ELIG=NATIVE", check(prog, sound)[1])
+            for missing in ("snd/pcmC0D1c", "vr_audio"):
+                (mnt / missing).rename(mnt / "away")
+                self.assertIn("ELIG=FALLBACK", check("app_a", sound)[1])
+                self.assertIn("REASON=CRANOS_AUDIO", check("app_a", sound)[1])
+                (mnt / "away").rename(mnt / missing)
+
             # An image with a prepared folder for the home needs launch.sh for each of its programs.
             (mnt / "prefix").mkdir()
             self.assertEqual(check("app_a")[0], 1)
@@ -2307,6 +2326,44 @@ class CranosInitParityTests(unittest.TestCase):
             for extra in ({"CRANOS_DIR_HOME": "1"}, {"CRANOS_MOUNTS": "alpha:ro"}, {"CRANOS_MOUNTS": ","}):
                 rc, out = check("app_a", extra)
                 self.assertEqual(rc, 79, (extra, out))
+
+    def test_speakers_get_the_card_and_the_priority_of_launch_sh(self) -> None:
+        start = LAUNCH_SH.index("    for dev in /dev/snd/*; do")
+        devices = LAUNCH_SH[start : LAUNCH_SH.index("    # Always route VR", start)]
+        start = LAUNCH_SH.index("        (\n            ulimit -r 10")
+        helper = LAUNCH_SH[start : LAUNCH_SH.index("    fi\n", start)]
+        results = {}
+        for runner in ("launch.sh", "cranos_init"):
+            with tempfile.TemporaryDirectory(dir="/tmp") as td:
+                mnt = Path(td)
+                (mnt / "snd").mkdir()
+                for name in ("controlC0", "pcmC0D0p", "pcmC0D1c"):
+                    (mnt / "snd" / name).write_text("", encoding="utf-8")
+                    (mnt / "snd" / name).chmod(0o600)
+                (mnt / "vr_audio").write_text(
+                    f'#!/bin/bash\nprintf "%s %s\\n" "$*" "$(ulimit -r 2>/dev/null)" > {mnt}/said\n', encoding="utf-8")
+                (mnt / "vr_audio").chmod(0o755)
+                if runner == "cranos_init":
+                    run = subprocess.run([str(self._bin), "--speakers", str(mnt)], capture_output=True, text=True)
+                else:
+                    text = (devices + helper + "wait\n").replace("/dev/snd", f"{mnt}/snd").replace("/mnt/", f"{mnt}/")
+                    text = text.replace("[[ -c $dev ]]", "[[ -f $dev ]]")
+                    run = subprocess.run(
+                        ["bash", "-c", 'set -e\nchown() { :; }\nsetpriv() { "${@:4}"; }\n'
+                         + text.replace("exec setpriv", "setpriv")], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                modes = {p.name: oct(p.stat().st_mode & 0o777) for p in (mnt / "snd").iterdir()}
+                results[runner] = ((mnt / "said").read_text(encoding="utf-8"), modes)
+        self.assertTrue(results["cranos_init"][0].startswith("--speakers"))
+        self.assertEqual(set(results["cranos_init"][1].values()), {"0o666"})
+        self.assertEqual(results["cranos_init"], results["launch.sh"])
+
+    def test_an_older_image_gets_the_start_without_a_shell(self) -> None:
+        import guest_tools
+        files = guest_tools.entries({name: b"" for name in ("init", "cranos_tools", *guest_tools.DYNAMIC)})
+        lines = files["tools/list"][0].decode().splitlines()
+        self.assertIn("cranos_init launch.sh", lines)
+        self.assertIn("etc/cran-init-v1 launch.sh", lines)
 
     def _snapshot_tree(self, root: Path) -> dict[str, tuple[str, bytes | str]]:
         out: dict[str, tuple[str, bytes | str]] = {}

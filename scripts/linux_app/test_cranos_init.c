@@ -92,6 +92,9 @@ static int run_check_elig_cli(const char *mnt_dir, const char *prog) {
     cfg.net_bin = net_bin;
     cfg.wl_headless_bin = wl_bin;
     cfg.dri_render_path = render_path;
+    char sound_dir[320];
+    snprintf(sound_dir, sizeof(sound_dir), "%s/snd", mnt_dir);
+    cfg.sound_dir = sound_dir;
     cfg.check_fuse_dev = 0;
     cfg.check_dri_char_dev = 0;
 
@@ -110,7 +113,8 @@ static int run_check_elig_cli(const char *mnt_dir, const char *prog) {
         case ELIG_BAD_NET: label = "BAD_NET"; break;
         case ELIG_BAD_MOUNT: label = "BAD_MOUNT"; break;
     }
-    printf("ELIG=%s NEED_SCOPED=%d MOUNTS=%d WAYLAND=%d\n", label, need_scoped, mcnt, use_wayland);
+    printf("ELIG=%s NEED_SCOPED=%d MOUNTS=%d WAYLAND=%d REASON=%s\n", label, need_scoped, mcnt, use_wayland,
+           g_shell_reason);
     return (int)elig;
 }
 
@@ -307,6 +311,18 @@ static void test_child_signals(const char *self, const char *td) {
     assert(sigprocmask(SIG_SETMASK, NULL, &mask) == 0 && sigismember(&mask, SIGTERM) == 1);
 }
 
+static int run_speakers_cli(const char *mnt_dir) {
+    char sound_dir[320];
+    snprintf(sound_dir, sizeof(sound_dir), "%s/snd", mnt_dir);
+    struct cranos_init_cfg cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.mnt_dir = mnt_dir;
+    cfg.sound_dir = sound_dir;
+    if (start_speakers(&cfg) != 0) return 78;
+    int status = 0;
+    return wait(&status) > 0 ? status_to_code(status) : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strstr(argv[1], "/apps/probe.sh")) probe_child_signals();
     if (argc == 3 && strcmp(argv[1], "--test-child-signals") == 0) {
@@ -328,6 +344,9 @@ int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--check-elig") == 0) {
         return run_check_elig_cli(argv[2], argv[3]);
     }
+    if (argc == 3 && strcmp(argv[1], "--speakers") == 0) {
+        return run_speakers_cli(argv[2]);
+    }
     if (argc == 4 && strcmp(argv[1], "--seed-home") == 0) {
         return run_seed_home_cli(argv[2], argv[3]);
     }
@@ -343,7 +362,7 @@ int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--handoff") == 0) {
         return run_session_cli(argv[0], argv[2], argv[3], 1);
     }
-    fprintf(stderr, "usage: test_cranos_init --self-test | --check-elig <mnt> <prog> | "
+    fprintf(stderr, "usage: test_cranos_init --self-test | --check-elig <mnt> <prog> | --speakers <mnt> | "
                     "--seed-home <home> <host> | --stage-open <tmp> <grants> | "
                     "--setup-web <mnt> <sys_net> <tmp> | --session <td> <prog> | "
                     "--handoff <td> <prog> | --session-only <prog>\n");

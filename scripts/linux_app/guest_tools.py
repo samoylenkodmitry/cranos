@@ -119,7 +119,7 @@ MARKERS = {
     "etc/cran-vfs-daemon-v1": "vfs_ro",
     "cran-document-write-v1": "vfs_ro",
     "etc/cran-wait-socket-v1": "cranos_snap_wait",
-    "etc/cran-init-v1": "cranos_init",
+    "etc/cran-init-v1": "launch.sh",
     "etc/cran-restored-windows-v1": "wl_headless",
     "etc/cran-x11-randr-v1": "x11",
 }
@@ -170,6 +170,8 @@ def entries(programs):
     places = {name: name for name in STATIC if name not in ("xdg_open", "cranos_commands")}
     # The start script cannot work without this program, so each image with the script gets it.
     places["cranos_root"] = "launch.sh"
+    # An image from an older builder has only the start script. This program starts a session without a shell.
+    places["cranos_init"] = "launch.sh"
     places |= {f"cranos/commands/{name}": "launch.sh" for name in COMMANDS} | {"cranos/bin/xdg-open": "launch.sh"}
     for path, need in places.items():
         files[f"tools/{path}"] = (b"/tools/cranos_tools", 0o120777)

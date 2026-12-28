@@ -88,7 +88,11 @@ pub fn finish_eject(
             {
                 last.fault = Some(why.clone());
             }
-            EjectFinish { result, cancel_unmount: false, stop_service: same_gen }
+            EjectFinish {
+                result,
+                cancel_unmount: false,
+                stop_service: same_gen,
+            }
         }
     }
 }
@@ -121,16 +125,29 @@ pub fn step_last_eject(
     }
     if last.generation != view.generation {
         // The service that had the eject has ended. This one started later.
-        *last = LastEject { generation: view.generation, ticket: None, fault: None };
+        *last = LastEject {
+            generation: view.generation,
+            ticket: None,
+            fault: None,
+        };
     }
     match last.ticket {
         None if !user_eject_pending
-            && check_may_eject(view.ready, view.stopping, view.eject_received, view.generation, 0)
-                .is_ok() =>
+            && check_may_eject(
+                view.ready,
+                view.stopping,
+                view.eject_received,
+                view.generation,
+                0,
+            )
+            .is_ok() =>
         {
             LastStep::Submit(view.generation)
         }
         None => LastStep::Pump,
-        Some(ticket) => LastStep::Poll { generation: view.generation, ticket },
+        Some(ticket) => LastStep::Poll {
+            generation: view.generation,
+            ticket,
+        },
     }
 }

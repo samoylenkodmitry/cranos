@@ -303,7 +303,7 @@ flowchart LR
 - **Pure-Rust NVMe & Boot Atomics (`nvme.rs`, `fat32.rs`, `write_queue.rs`)**:
   - Direct NVMe writeback (`2.9–3.1 GiB/s` `ext4` read) honors `VIRTIO_BLK_F_FLUSH` barriers, coalesces Core 0 writes, and serializes ESP mutations (data + both FAT tables + flush + directory update + flush) so power loss never leaves half-written boot or settings state.
   - Claimed blocks for `snapshots.img` and loop home images cannot be rewritten through `storage-service` (`fault` read-only protection prevents journal/raw-extent corruption).
-- **Cooperative Storage Service & Folder Homes (`storage_bridge.rs`, `vfs_bridge.rs`, `vfs_ro.c`, `guest_bell.rs`)**:
+- **Cooperative Storage Service & Folder Homes (`storage_bridge/mod.rs`, `vfs_bridge.rs`, `vfs_ro.c`, `guest_bell.rs`)**:
   - Starts on demand without slowing desktop frame readiness; sleeps via `/dev/hvc0` doorbell wakeups (`0` idle spin), waits inside CranOS for at most 1 ms after a reply because the next request often follows at once (`NextRequest`), recovers transparently up to 3 crashes in 10 minutes (`EIO` on un-synced dirty file descriptors), and executes direct guest-core RPCs with Core 0 fallback for slow disks.
   - Folder homes use a bounded `1.5 s` FUSE write cache inside single-writer containers while `fsync`, `close`, hibernate, and app exit (`OP_SYNC_VOLUME`) flush durably to disk (`home_mark` validates directory digests on resume).
   - Unlinked-while-open files persist cleanly via `.cran-save-open` inside homes/mounts without exposing host paths.

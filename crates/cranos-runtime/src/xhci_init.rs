@@ -83,6 +83,65 @@ pub const fn full_speed_ep0_mps_update(speed: u32, desc8: &[u8]) -> Option<u32> 
     }
 }
 
+/// Next EP0 action after an initial 18-byte `GET_DESCRIPTOR(Device)` attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceDescriptorFollowup {
+    /// Initial 18-byte descriptor read succeeded; optionally update EP0 MPS before
+    /// reading larger descriptors (e.g., 32-byte Full-Speed EP0 returned all 18 bytes
+    /// in one packet, while 64-byte Full-Speed and non-Full-Speed slots need no update).
+    Complete {
+        /// New EP0 Max Packet Size to apply via `Evaluate Context`, if different from initial.
+        update_ep0_mps: Option<u32>,
+    },
+    /// Initial 18-byte read returned a short packet (`8..18` bytes) from a Full-Speed
+    /// device whose `bMaxPacketSize0` is smaller than [`initial_ep0_mps`]. Update EP0
+    /// MPS to `update_ep0_mps` and re-issue the 18-byte `GET_DESCRIPTOR(Device)`.
+    UpdateMpsAndReread {
+        /// Advertised `bMaxPacketSize0` from byte 7 of the short descriptor packet.
+        update_ep0_mps: u32,
+    },
+    /// Initial 18-byte read failed or returned fewer than 8 bytes on a Full-Speed device.
+    /// Fall back to the legacy 8-byte `GET_DESCRIPTOR(Device)` probe, update EP0 MPS
+    /// if needed, and retry the 18-byte read.
+    FallbackShortProbe,
+    /// Initial read failed or returned fewer than 18 bytes on a non-Full-Speed device
+    /// (or yielded no usable Full-Speed MPS update); leave device metadata zeroed.
+    Unavailable,
+}
+
+/// Decides the follow-up EP0 action after an initial 18-byte `GET_DESCRIPTOR(Device)` read.
+///
+/// Per xHCI Spec §4.3.3, Full-Speed (`speed == 1`) slots start at EP0 MPS = 64 bytes.
+/// Because a USB Device Descriptor is 18 bytes (never an exact multiple of any valid
+/// EP0 MPS in `{8, 16, 32, 64}`), requesting 18 bytes directly completes in one
+/// transfer on 64-byte and 32-byte Full-Speed devices, returns a short 8- or 16-byte
+/// packet on smaller Full-Speed EP0 devices so we can update EP0 MPS and re-read, and
+/// falls back to the 8-byte probe if a legacy Full-Speed device rejects the 18-byte
+/// request.
+#[must_use]
+pub const fn plan_device_descriptor_followup(
+    speed: u32,
+    initial_read: Option<&[u8]>,
+) -> DeviceDescriptorFollowup {
+    match initial_read {
+        Some(bytes) if bytes.len() >= 18 => DeviceDescriptorFollowup::Complete {
+            update_ep0_mps: full_speed_ep0_mps_update(speed, bytes),
+        },
+        Some(bytes) if speed == 1 && bytes.len() >= 8 => {
+            if let Some(new_mps) = full_speed_ep0_mps_update(speed, bytes) {
+                DeviceDescriptorFollowup::UpdateMpsAndReread {
+                    update_ep0_mps: new_mps,
+                }
+            } else {
+                DeviceDescriptorFollowup::Unavailable
+            }
+        }
+        None if speed == 1 => DeviceDescriptorFollowup::FallbackShortProbe,
+        Some(_) if speed == 1 => DeviceDescriptorFollowup::FallbackShortProbe,
+        _ => DeviceDescriptorFollowup::Unavailable,
+    }
+}
+
 /// Result of validating MMIO capability registers and initiating BIOS handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControllerStart {

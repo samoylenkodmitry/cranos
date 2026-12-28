@@ -77,6 +77,7 @@ impl Guest<'_> {
     ) -> Option<Slice> {
         UEFI_STORE_REQ.store(false, Ordering::Release);
         let fw_bytes = &self.fw_bytes;
+        let fw_sha256 = self.fw_sha256;
         let fw_start_off = self.fw_start_off;
         let fw_varstore_len = self.fw_varstore_len;
         let ram_bytes = self.ram_bytes;
@@ -119,7 +120,7 @@ impl Guest<'_> {
                     agent: self.agent_host.tcp_opt_mut().map(|tcp| tcp.clone()),
                 };
                 own_core::on_desktop(|| {
-                    stored::source_of(fw_bytes, disk, ram_bytes)
+                    stored::source_of(fw_sha256, disk, ram_bytes)
                         .and_then(|source| stored::keep(stopped, disk, source, quiet))
                 })
             }

@@ -548,17 +548,60 @@ pub(super) fn tail_string(bytes: &[u8], max_chars: usize) -> String {
     out
 }
 
-pub(super) fn read_firmware_bytes(path: &str) -> Result<Vec<u8>, String> {
+pub(super) struct LoadedFirmware {
+    pub(super) bytes: alloc::sync::Arc<Vec<u8>>,
+    pub(super) sha256: [u8; 32],
+}
+
+struct CachedFirmware {
+    path: String,
+    stamp: String,
+    bytes: alloc::sync::Arc<Vec<u8>>,
+    sha256: [u8; 32],
+}
+
+static FIRMWARE_CACHE: crate::sync::SpinMutex<Option<CachedFirmware>> =
+    crate::sync::SpinMutex::new(None);
+
+pub(super) fn read_firmware(path: &str) -> Result<LoadedFirmware, String> {
     let esp_path = path
         .strip_prefix("esp:")
         .or_else(|| path.strip_prefix("esp0:"));
     if esp_path.is_some() || !path.contains(':') {
-        crate::fat32::read_file(esp_path.unwrap_or(path), MAX_OVMF_BYTES)
-            .map_err(|e| format_fs_read_err("fat32", path, e))
-    } else {
-        crate::ext4::read_file_all(path, MAX_OVMF_BYTES)
-            .map_err(|e| format_fs_read_err("ext4", path, &e))
+        let bytes = crate::fat32::read_file(esp_path.unwrap_or(path), MAX_OVMF_BYTES)
+            .map_err(|e| format_fs_read_err("fat32", path, e))?;
+        let sha256 = cranos_runtime::win_snapshot::sha256_bytes(&bytes);
+        return Ok(LoadedFirmware {
+            bytes: alloc::sync::Arc::new(bytes),
+            sha256,
+        });
     }
+    let stamp = crate::ext4::OpenFile::open(path)
+        .and_then(|file| file.stamp())
+        .ok();
+    if let Some(ref current_stamp) = stamp
+        && let Some(cached) = FIRMWARE_CACHE.lock().as_ref()
+        && cached.path == path
+        && cached.stamp == *current_stamp
+    {
+        return Ok(LoadedFirmware {
+            bytes: alloc::sync::Arc::clone(&cached.bytes),
+            sha256: cached.sha256,
+        });
+    }
+    let raw = crate::ext4::read_file_all(path, MAX_OVMF_BYTES)
+        .map_err(|e| format_fs_read_err("ext4", path, &e))?;
+    let sha256 = cranos_runtime::win_snapshot::sha256_bytes(&raw);
+    let bytes = alloc::sync::Arc::new(raw);
+    if let Some(stamp) = stamp {
+        *FIRMWARE_CACHE.lock() = Some(CachedFirmware {
+            path: String::from(path),
+            stamp,
+            bytes: alloc::sync::Arc::clone(&bytes),
+            sha256,
+        });
+    }
+    Ok(LoadedFirmware { bytes, sha256 })
 }
 
 pub(super) fn remap_bochs_fb(

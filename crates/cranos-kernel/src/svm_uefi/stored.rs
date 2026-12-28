@@ -113,7 +113,7 @@ pub(super) struct Stopped<'a> {
 }
 
 pub(super) fn source_of(
-    firmware: &[u8],
+    firmware_sha256: [u8; 32],
     disk: &UefiDiskSet,
     ram_bytes: usize,
 ) -> Result<WinSourceFingerprint, String> {
@@ -145,11 +145,10 @@ pub(super) fn source_of(
         String::with_capacity(own.len().saturating_mul(80))
     };
     for disk in own {
-        let DiskSource::Memory { name, bytes } = &disk.source else {
+        let DiskSource::Memory { name, sha256, .. } = &disk.source else {
             return Err(String::from("only a guest with one own disk can be stored"));
         };
-        let sum = sha256_bytes(bytes);
-        push_own_disk_tag_into(&mut own_disks, name, &sum);
+        push_own_disk_tag_into(&mut own_disks, name, sha256);
     }
     let stamp = stamp.map_err(|err| {
         let mut msg = String::with_capacity(28 + path.len() + err.len());
@@ -159,7 +158,7 @@ pub(super) fn source_of(
     let mut disk_rev_tag = String::with_capacity(own_disks.len() + path.len() + stamp.len() + 4);
     write_disk_rev_tag_into(&mut disk_rev_tag, &own_disks, path, &stamp);
     Ok(WinSourceFingerprint {
-        firmware_sha256: sha256_bytes(firmware),
+        firmware_sha256,
         disk_rev_tag,
         total_sectors: *total_sectors,
         mem_mib: (ram_bytes >> 20) as u32,
@@ -193,7 +192,7 @@ fn disk_stamp(disk: usize) -> Result<String, String> {
 }
 
 pub(super) fn find(
-    firmware: &[u8],
+    firmware_sha256: [u8; 32],
     disk: &UefiDiskSet,
     ram_bytes: usize,
     wish: &UefiVmLaunchConfig,
@@ -216,7 +215,7 @@ pub(super) fn find(
         write_stored_guest_proc_mismatch_err_into(&mut msg, copy.processors());
         return Err(msg);
     }
-    let wanted = source_of(firmware, disk, ram_bytes)?;
+    let wanted = source_of(firmware_sha256, disk, ram_bytes)?;
     match copy.manifest.source.validate_for_restore(&wanted, false) {
         Ok(()) => {
             copy.starts.fetch_add(1, Ordering::Relaxed);

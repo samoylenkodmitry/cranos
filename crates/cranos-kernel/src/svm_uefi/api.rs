@@ -933,7 +933,8 @@ pub(super) struct Boot {
 pub(super) struct Guest<'a> {
     pub(super) cfg: &'a UefiVmLaunchConfig,
     pub(super) fw_path: &'a str,
-    pub(super) fw_bytes: Vec<u8>,
+    pub(super) fw_bytes: Arc<Vec<u8>>,
+    pub(super) fw_sha256: [u8; 32],
     pub(super) disk: UefiDiskSet,
     pub(super) mem_mib: usize,
     pub(super) ram_bytes: usize,

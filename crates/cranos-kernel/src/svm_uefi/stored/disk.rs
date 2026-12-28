@@ -268,7 +268,7 @@ pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(
     }
     let machine = Machine::open(&container)
         .map_err(|_| Missing::NotNow("the disk with Windows does not open"))?;
-    let wanted = source_of(&machine.fw_bytes, &machine.disk, machine.ram_bytes);
+    let wanted = source_of(machine.fw_sha256, &machine.disk, machine.ram_bytes);
     let wanted = wanted.map_err(|_| Missing::NotNow("the disk with Windows gives no answer"))?;
     let room = machine.one_container();
     drop(machine);

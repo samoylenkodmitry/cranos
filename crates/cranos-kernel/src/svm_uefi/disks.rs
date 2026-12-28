@@ -45,14 +45,42 @@ pub(super) enum DiskSource {
     Memory {
         name: &'static str,
         bytes: Arc<Vec<u8>>,
+        sha256: [u8; 32],
     },
+}
+
+fn copy_start_bytes(data: &crate::start_reads::Bytes, to: &mut [u8]) {
+    let mut pos = 0usize;
+    for slice in data.slices() {
+        let n = slice.len().min(to.len().saturating_sub(pos));
+        to[pos..pos + n].copy_from_slice(&slice[..n]);
+        pos += n;
+    }
+    to[pos..].fill(0);
 }
 
 impl DiskSource {
     pub(super) fn read(&mut self, at: u64, to: &mut [u8]) -> bool {
+        self.read_with_start(at, to, None)
+    }
+
+    pub(super) fn read_with_start(
+        &mut self,
+        at: u64,
+        to: &mut [u8],
+        start: Option<&crate::start_reads::StartReads>,
+    ) -> bool {
         match self {
             // Only the desktop core uses the drives.
-            Self::File { file, .. } => own_core::read_on_desktop(|| read_ext4_range(file, at, to)),
+            Self::File { file, .. } => own_core::read_on_desktop(|| {
+                if let Some(sr) = start
+                    && let crate::start_reads::Answer::Data(data) = sr.read(at, to.len())
+                {
+                    copy_start_bytes(&data, to);
+                    return true;
+                }
+                read_ext4_range(file, at, to)
+            }),
             Self::Raw { disk_idx, .. } => {
                 own_core::read_on_desktop(|| crate::nvme::read_bytes(*disk_idx, at, to).is_ok())
             }
@@ -78,6 +106,8 @@ pub(super) struct ImageReads {
     pub(super) here: Vec<Piece>,
     pub(super) free_bufs: Vec<Vec<u8>>,
     pub(super) missing: bool,
+    pub(super) start: Option<Arc<crate::start_reads::StartReads>>,
+    pub(super) prefetched: Vec<(u64, u64)>,
 }
 
 pub(super) struct Piece {
@@ -96,6 +126,7 @@ pub(super) enum Blocks {
 pub(super) struct Fetch {
     pub(super) disk: usize,
     pub(super) source: DiskSource,
+    pub(super) start: Option<Arc<crate::start_reads::StartReads>>,
     pub(super) piece: Piece,
     pub(super) took_ns: u64,
 }
@@ -103,7 +134,11 @@ pub(super) struct Fetch {
 impl Fetch {
     pub(super) fn read(&mut self) {
         let since = cpu::now_nanos();
-        self.piece.good = self.source.read(self.piece.at, &mut self.piece.bytes);
+        self.piece.good = self.source.read_with_start(
+            self.piece.at,
+            &mut self.piece.bytes,
+            self.start.as_deref(),
+        );
         self.took_ns = cpu::now_nanos().saturating_sub(since);
     }
 }
@@ -129,6 +164,17 @@ impl ImageReads {
             to.copy_from_slice(&piece.bytes[(at - piece.at) as usize..][..to.len()]);
             return piece.good;
         }
+        if let Some(start) = &self.start {
+            let t0 = cpu::now_nanos();
+            if let Some(data) = start.look(at, to.len()) {
+                copy_start_bytes(&data, to);
+                let took = cpu::now_nanos().saturating_sub(t0);
+                self.bytes += to.len() as u64;
+                self.again += self.blocks.lock().note(at, to.len());
+                self.prefetched.push((to.len() as u64, took));
+                return true;
+            }
+        }
         if blocks == Blocks::Later {
             self.missing = true;
             if !self.away {
@@ -143,6 +189,9 @@ impl ImageReads {
     pub(super) fn count(&mut self, at: u64, bytes: usize) {
         self.bytes += bytes as u64;
         self.again += self.blocks.lock().note(at, bytes);
+        if let Some(start) = &self.start {
+            start.note(at, bytes);
+        }
     }
 
     pub(super) fn command_ended(&mut self) {
@@ -259,9 +308,11 @@ impl UefiDiskSet {
             .take()
             .unwrap_or_else(|| disk.source.clone());
         let piece_bytes = take_zeroed_piece_buf(&mut disk.image.free_bufs, bytes);
+        let start = disk.image.start.clone();
         Some(Fetch {
             disk: at,
             source,
+            start,
             piece: Piece {
                 at: from,
                 bytes: piece_bytes,
@@ -270,6 +321,35 @@ impl UefiDiskSet {
             },
             took_ns: 0,
         })
+    }
+
+    pub(super) async fn begin_start_reads(
+        &mut self,
+        program: u64,
+    ) -> Option<Arc<crate::start_reads::StartReads>> {
+        let disk = self.namespaces.first_mut()?;
+        let DiskSource::File { path, file } = &disk.source else {
+            return None;
+        };
+        if !file.has_queue() {
+            return None;
+        }
+        let image_path = file.path_with_volume(path);
+        let len = file.size();
+        let source = crate::svm_mmio::ImageSource::Ext4(Arc::new(SpinMutex::new(file.clone())));
+        let sr = crate::start_reads::StartReads::begin(source, &image_path, len, program)
+            .await
+            .map(Arc::new)?;
+        disk.image.start = Some(Arc::clone(&sr));
+        Some(sr)
+    }
+
+    pub(super) fn drain_prefetched_reads(&mut self, mut on_hit: impl FnMut(u64, u64)) {
+        for disk in &mut self.namespaces {
+            for (bytes, ns) in disk.image.prefetched.drain(..) {
+                on_hit(bytes, ns);
+            }
+        }
     }
 
     pub(super) fn bring(&mut self, fetch: Fetch) {

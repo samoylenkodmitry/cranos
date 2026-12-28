@@ -46,7 +46,8 @@ use super::windows_base;
 
 pub(super) struct Machine<'a> {
     pub(super) fw_path: &'a str,
-    pub(super) fw_bytes: Vec<u8>,
+    pub(super) fw_bytes: Arc<Vec<u8>>,
+    pub(super) fw_sha256: [u8; 32],
     pub(super) disk: UefiDiskSet,
     pub(super) mem_mib: usize,
     pub(super) ram_bytes: usize,
@@ -60,7 +61,10 @@ impl<'a> Machine<'a> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| resolve_default_firmware_path().unwrap_or(DEFAULT_FIRMWARE_PATH));
-        let fw_bytes = read_firmware_bytes(fw_path)?;
+        let LoadedFirmware {
+            bytes: fw_bytes,
+            sha256: fw_sha256,
+        } = read_firmware(fw_path)?;
         if fw_bytes.len() < 0x20000 || !fw_bytes.len().is_multiple_of(4096) {
             return Err(format_uefi_ovmf_size_err(fw_bytes.len()));
         }
@@ -73,6 +77,7 @@ impl<'a> Machine<'a> {
         Ok(Self {
             fw_path,
             fw_bytes,
+            fw_sha256,
             disk,
             mem_mib,
             ram_bytes,
@@ -131,6 +136,7 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
     let Machine {
         fw_path,
         fw_bytes,
+        fw_sha256,
         mut disk,
         mem_mib,
         ram_bytes,
@@ -198,7 +204,7 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
     let found = if cfg.role == Role::Preparation {
         Ok(None)
     } else {
-        stored::find(&fw_bytes, &disk, ram_bytes, &cfg)
+        stored::find(fw_sha256, &disk, ram_bytes, &cfg)
     };
     let (copy, copy_refused) = match found {
         Ok(copy) => (copy, String::new()),
@@ -211,9 +217,19 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
         return Err(format_joined_3(NO_COPY, &copy_refused, ""));
     }
     let started_from = if copy.is_some() { "copy" } else { "firmware" };
-    if let Some(copy) = &copy {
+    let start_reads = if let Some(copy) = &copy {
         disk.begin_with(copy.disks(), copy.read_blocks());
-    }
+        let program_label = crate::win_agent_host::pending_launches()
+            .into_iter()
+            .next()
+            .map(|(_, label)| label)
+            .or_else(|| cfg.container_label.clone())
+            .or_else(|| cfg.title.clone());
+        let key = cranos_runtime::start_reads::key(program_label.as_deref().unwrap_or("windows"));
+        disk.begin_start_reads(key).await
+    } else {
+        None
+    };
 
     let control = ControlPagesLease::acquire()?;
     let pages = control.pages;
@@ -299,6 +315,7 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
     let guest = Guest {
         fw_path,
         fw_bytes,
+        fw_sha256,
         disk,
         mem_mib,
         ram_bytes,
@@ -374,7 +391,7 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
             result: None,
         },
         processors,
-        start,
+        start.clone(),
     );
     let in_pool = InPool::new(session_id);
     // The first processor starts the guest and wakes the other ones.
@@ -383,6 +400,9 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
         Ok(place) => {
             while !guest.ended.load(Ordering::Acquire) {
                 let _ = svm_smp::reap_drained_workers();
+                if let Some(sr) = &start_reads {
+                    sr.step(start.picture());
+                }
                 // Nobody sees the work of a preparation, so the programs go first.
                 place.set_background(
                     cfg.role == Role::Preparation && !crate::win_agent_host::is_waited_for(),
@@ -406,6 +426,9 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
             // One core runs all processors in turns. They share the number of the address space.
             for id in (0..guest.count()).cycle() {
                 core.flush |= guest.count() > 1;
+                if let Some(sr) = &start_reads {
+                    sr.step(start.picture());
+                }
                 if matches!(guest.step(id, &mut core), Slice::Ended) {
                     break;
                 }
@@ -415,7 +438,13 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
             }
         }
     }
-    guest.into_result()
+    let result = guest.into_result();
+    if let Some(sr) = &start_reads
+        && start.picture().is_some()
+    {
+        sr.finish().await;
+    }
+    result
 }
 
 pub(super) struct InPool;

@@ -22,12 +22,14 @@ use crate::svm::VmExecOutput;
 use crate::svm_mmio::GuestDiskFile;
 use crate::{cpu, mem};
 
-use super::{
-    DEFAULT_VTX_LINUX_CMDLINE, EMBEDDED_LINUX_KERNEL, EptTable, GuestSyscallMsrGuard,
-    IrqDisableGuard, ShadowMsrMap, VTX_HLT_TIMER_WAIT_CAP_NS, VTX_LINUX_MAX_BZIMAGE_BYTES,
-    VTX_LINUX_MAX_INITRD_BYTES, VmArenaGuard, VtxGuestRegs, VtxVcpu, apply_mmio_load,
-    decode_mmio_insn, filter_linux_cpuid, probe, read_vtx_boot_file, vmread, vmwrite,
-    vtx_enter_guest,
+use cranos_runtime::vtx_mmio::{apply_mmio_load, decode_mmio_insn};
+
+use super::ept::{EptTable, VmArenaGuard};
+use super::vcpu::{VtxVcpu, filter_linux_cpuid, read_vtx_boot_file};
+use super::vmx_ops::{
+    DEFAULT_VTX_LINUX_CMDLINE, EMBEDDED_LINUX_KERNEL, GuestSyscallMsrGuard, IrqDisableGuard,
+    ShadowMsrMap, VTX_HLT_TIMER_WAIT_CAP_NS, VTX_LINUX_MAX_BZIMAGE_BYTES,
+    VTX_LINUX_MAX_INITRD_BYTES, VtxGuestRegs, probe, vmread, vmwrite, vtx_enter_guest,
 };
 
 const VTX_WS_BLK_RO_GPA: u64 = 0xD000_1000;

@@ -457,12 +457,15 @@ context makes the instance and the device at once, while the program still
 loads. The program gets both when it asks for exactly the same. Else it
 gets new ones, and the renderer ends the device that nobody took.
 
-The renderer compares the encoded parameters byte by byte. It removes the
-file before it makes the device. The program writes it again with its own
-device. So a program that makes no device leaves no file, and a driver that
-ends at a parameter does not end at the next start too. A temporary start
-finds no file. The first start after a power-on finds it with the compiled
-shaders.
+The renderer compares the encoded parameters byte by byte. A text fills a
+multiple of four bytes there. The guest does not set the unused bytes, so
+they differ at every start. The renderer sets them to zero in its copy
+before it compares or stores it. Without this step a program with such a
+name never got its ready device. The renderer removes the file before it
+makes the device. The program writes it again with its own device. So a
+program that makes no device leaves no file, and a driver that ends at a
+parameter does not end at the next start too. A temporary start finds no
+file. The first start after a power-on finds it with the compiled shaders.
 
 A ready device holds 8 MiB of the card memory until the program takes it.
 The log of the service names the time that the driver needed and how long

@@ -24,8 +24,8 @@ if str(HERE) not in sys.path:
 import build as linux_build
 
 # The builder runs and copies these files. test_arch_pkg.py finds a missing one.
-SCRIPTS = ("arch_pkg.py", "aur.py", "image_packages.py", "program_icon.py", "build.py", "fonts.conf", "bus.conf",
-           "asound.conf", "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh")
+SCRIPTS = ("arch_pkg.py", "aur.py", "image_packages.py", "mirror_sysroot.py", "program_icon.py", "build.py",
+           "fonts.conf", "bus.conf", "asound.conf", "pkgbuilder.sh", "chrome.sh", "shared.sh", "venuscheck.sh")
 
 
 def pacman_keyring(img, keyrings=Path("/usr/share/pacman/keyrings"), name="archlinux"):

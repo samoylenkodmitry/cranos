@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Build a private Linux application image from installed x86-64 Arch packages.
+"""Build a private Linux application image from Arch packages (via mirror/sysroot or test host).
+
+The CranOS App Installer (`pkgbuilder.sh`) is the primary way to build application images from
+Arch mirrors. This script supports the same mirror/sysroot path (`--mirror`, `--mirrorlist`, or
+`--sysroot`) without an installed host Arch system; host-filesystem copying is retained for tests
+only (`--from-host-for-tests`).
 
 The guest has no access to host profiles or the host X display. The web
 option grants public HTTP and HTTPS access to the catalog browser.
@@ -19,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import mirror_sysroot
 import program_icon
 
 MAX_CATALOG_ENTRIES = 32
@@ -152,13 +158,63 @@ CHROME_TYPES = (
 
 
 class Image:
-    def __init__(self, root, modules_root=None, prebuilt_dir=None, sysroot=None):
+    def __init__(self, root, modules_root=None, prebuilt_dir=None, sysroot=None, *, strict_sysroot=False):
         self.root = root
         self.modules_root = modules_root.resolve() if modules_root else None
         self.prebuilt_dir = Path(prebuilt_dir).resolve() if prebuilt_dir else None
         # The root folder of the packages when they are not installed on this machine.
         self.sysroot = Path(sysroot).resolve() if sysroot and Path(sysroot) != Path("/") else None
+        self.strict_sysroot = bool(strict_sysroot and self.sysroot is not None)
         self._xkbcomp_cache_enabled = False
+
+    def _source(self, rel, *, required=False):
+        """Resolve an absolute container path inside `self.sysroot` first, then host `/` unless strict."""
+        rel_str = str(rel)
+        if self.sysroot is not None:
+            cand = self.sysroot / rel_str.lstrip("/")
+            if cand.exists() or cand.is_symlink():
+                return cand
+            if self.strict_sysroot:
+                if required:
+                    raise FileNotFoundError(f"missing {rel_str} in sysroot {self.sysroot}")
+                return None
+        host = Path(rel_str)
+        if host.exists() or host.is_symlink() or required:
+            return host
+        return None
+
+    def _program(self, name, *, required=True):
+        """Resolve an executable inside `self.sysroot` first, then host `/usr/{bin,sbin}` unless strict."""
+        if self.sysroot is not None:
+            for folder in ("usr/bin", "usr/sbin"):
+                cand = self.sysroot / folder / name
+                if cand.is_file():
+                    return cand
+            if self.strict_sysroot:
+                if required:
+                    raise FileNotFoundError(f"missing {name} in sysroot {self.sysroot}")
+                return None
+        return host_program(name, required=required)
+
+    def _lib_dir(self):
+        if self.sysroot is not None:
+            cand = self.sysroot / "usr/lib"
+            if cand.is_dir():
+                return cand
+            if self.strict_sysroot:
+                raise FileNotFoundError(f"missing usr/lib in sysroot {self.sysroot}")
+        return host_lib_dir()
+
+    def _dest_for(self, src, dst):
+        if dst is not None:
+            return dst
+        src_p = Path(src)
+        if self.sysroot is not None:
+            try:
+                return str(src_p.resolve().relative_to(self.sysroot))
+            except ValueError:
+                pass
+        return src
 
     def _prebuilt(self, name):
         if self.prebuilt_dir:
@@ -181,7 +237,7 @@ class Image:
 
     def put(self, src, dst=None, overwrite=False):
         src = Path(src)
-        target = self.target(dst or src)
+        target = self.target(self._dest_for(src, dst))
         if overwrite or not target.exists():
             shutil.copyfile(src, target)
             target.chmod(0o755 if src.stat().st_mode & 0o111 else 0o644)
@@ -199,11 +255,28 @@ class Image:
         # Debian keeps chroot in /usr/sbin.
         env = {"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"}
         root, command, path = Path("/"), [], Path(src)
-        if self.sysroot and path.resolve().is_relative_to(self.sysroot):
-            # A library can name the full path of a private folder, such as /usr/lib/libproxy.
-            # The loader finds that folder only when the package root is its root.
-            root, command = self.sysroot, ["chroot", self.sysroot]
-            path = Path("/") / path.resolve().relative_to(root)
+        in_sysroot = False
+        if self.sysroot is not None:
+            try:
+                rel_in_sysroot = path.resolve().relative_to(self.sysroot)
+                in_sysroot = True
+            except ValueError:
+                rel_in_sysroot = None
+            if in_sysroot and rel_in_sysroot is not None:
+                root = self.sysroot
+                if os.geteuid() == 0:
+                    # A library can name the full path of a private folder, such as /usr/lib/libproxy.
+                    # The loader finds that folder only when the package root is its root.
+                    command = ["chroot", self.sysroot]
+                    path = Path("/") / rel_in_sysroot
+                elif shutil.which("unshare") and subprocess.run(
+                    ["unshare", "--map-root-user", "chroot", str(self.sysroot), "/usr/lib/ld-linux-x86-64.so.2", "--version"],
+                    capture_output=True,
+                ).returncode == 0:
+                    command = ["unshare", "--map-root-user", "chroot", self.sysroot]
+                    path = Path("/") / rel_in_sysroot
+                else:
+                    path = path.resolve()
         lib_dirs = [str(self.sysroot / "usr/lib")] if self.sysroot and not command else []
         parent = str(path.parent if command else path.resolve().parent)
         if parent not in ("/usr/bin", "/bin", "/mnt", "/mnt/prebuilt"):
@@ -219,7 +292,11 @@ class Image:
             None,
         )
         if rtld is not None:
-            proc = subprocess.run([*command, rtld, "--list", str(path)], text=True, capture_output=True, env=env)
+            loader_cmd = [*command, str(root / rtld.lstrip("/")) if not command else rtld]
+            if in_sysroot and not command:
+                loader_cmd.append("--inhibit-cache")
+            loader_cmd.extend(["--list", str(path)])
+            proc = subprocess.run(loader_cmd, text=True, capture_output=True, env=env)
             if proc.returncode == 0:
                 report = proc.stdout
             elif "statically linked" in (proc.stdout + proc.stderr):
@@ -228,17 +305,26 @@ class Image:
                 raise RuntimeError(
                     f"{rtld} --list {src} failed ({proc.returncode}): {proc.stdout}{proc.stderr}"
                 )
-        elif command:
+        elif command or in_sysroot:
             raise RuntimeError(f"{root} has no dynamic loader for {path}")
         else:
             report = subprocess.check_output(["ldd", str(src)], text=True, env=env)
         if "not found" in report:
             raise RuntimeError(report)
+        sysroot_prefix = str(self.sysroot) if self.sysroot is not None else ""
         for name in re.findall(r"(/[^\s()]+) \(0x", report):
-            self.put(root / name.lstrip("/"), "usr/lib/" + Path(name).name)
+            if in_sysroot and not command:
+                resolved = Path(name)
+                if self.strict_sysroot and not resolved.resolve().is_relative_to(self.sysroot):
+                    raise RuntimeError(f"refusing host library {name} in strict sysroot mode")
+                src_lib = resolved if name.startswith(sysroot_prefix + "/") else (root / name.lstrip("/"))
+            else:
+                src_lib = root / name.lstrip("/")
+            self.put(src_lib, "usr/lib/" + Path(name).name)
 
     def directory(self, name):
-        shutil.copytree(name, self.root / name.lstrip("/"))
+        src = self._source(name, required=True)
+        shutil.copytree(src, self.root / str(name).lstrip("/"), dirs_exist_ok=True)
 
     def base(self, build):
         bridge = self._prebuilt("x11")
@@ -284,14 +370,15 @@ class Image:
             self.write("cran-group-home-v1", "1\n")
         for program in ("bash", "cp", "cat", "chmod", "chown", "ln", "mkdir", "mount", "umount", "rm",
                         "setpriv", "insmod", "tail", "sleep", "ip", "Xvfb"):
-            src = host_program(program)
-            self.binary(str(src), f"usr/bin/{program}" if src.parent != Path("/usr/bin") else None)
+            src = self._program(program)
+            self.binary(str(src), f"usr/bin/{program}")
         for randr_lib in ("/usr/lib/libXrandr.so.2", "/usr/lib/x86_64-linux-gnu/libXrandr.so.2"):
-            if Path(randr_lib).exists():
-                self.binary(randr_lib, "usr/lib/libXrandr.so.2")
+            cand = self._source(randr_lib)
+            if cand is not None and cand.exists():
+                self.binary(cand, "usr/lib/libXrandr.so.2")
                 break
         self._install_xkbcomp(build)
-        self.put("/usr/bin/bash", "usr/bin/sh")
+        self.put(self._program("bash"), "usr/bin/sh")
         for script in ("launch.sh", "session.sh", "open_again.sh"):
             self.put(HERE / script, script)
             self.target(script).chmod(0o755)
@@ -300,15 +387,16 @@ class Image:
         for name in ("xkb", "locale"):
             self.directory("/usr/share/X11/" + name)
         self.refresh_xkb_cache(build)
-        self.put("/usr/share/zoneinfo/UTC", "etc/localtime")
+        self.put(self._source("/usr/share/zoneinfo/UTC", required=True), "etc/localtime")
         self.write("etc/cran-home-v1", "1\n")
         self.write("etc/cran-guest", "1\n")
         self.write("etc/passwd", "root:x:0:0:root:/root:/bin/bash\napp:x:1000:1000:app:/tmp/home:/bin/bash\n")
         self.write("etc/group", "root:x:0:\napp:x:1000:\n")
         self.write("etc/hosts", "127.0.0.1 localhost\n")
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files\n")
-        for font_dir in (Path("/usr/share/fonts/TTF"), Path("/usr/share/fonts/truetype/dejavu")):
-            fonts = sorted(font_dir.glob("DejaVu*.ttf"))
+        for font_rel in ("/usr/share/fonts/TTF", "/usr/share/fonts/truetype/dejavu"):
+            font_dir = self._source(font_rel)
+            fonts = sorted(font_dir.glob("DejaVu*.ttf")) if font_dir and font_dir.is_dir() else []
             if fonts:
                 for font in fonts:
                     self.put(font, f"usr/share/fonts/TTF/{font.name}")
@@ -322,8 +410,19 @@ class Image:
         """
         self.write(f"apps/{program}.open", "".join(t + "\n" for t in types))
 
-    def _install_xkbcomp(self, build, host_bin_dir: Path = Path("/usr/bin")):
-        real_xkbcomp = resolve_real_xkbcomp(host_bin_dir)
+    def _xkbcomp_bin_dir(self, host_bin_dir: Path | None) -> Path:
+        if host_bin_dir is not None:
+            return host_bin_dir
+        if self.sysroot is not None:
+            sys_bin = self.sysroot / "usr/bin"
+            if (sys_bin / "xkbcomp").is_file() or (sys_bin / "xkbcomp.real").is_file():
+                return sys_bin
+            if self.strict_sysroot:
+                return sys_bin
+        return Path("/usr/bin")
+
+    def _install_xkbcomp(self, build, host_bin_dir: Path | None = None):
+        real_xkbcomp = resolve_real_xkbcomp(self._xkbcomp_bin_dir(host_bin_dir))
         cache_bin = self._prebuilt("xkbcomp_cache")
         if cache_bin is None and self.prebuilt_dir is None:
             cache_bin = build / "xkbcomp_cache"
@@ -337,18 +436,23 @@ class Image:
             self.binary(real_xkbcomp, "usr/bin/xkbcomp")
             self._xkbcomp_cache_enabled = False
 
-    def refresh_xkb_cache(self, build, host_bin_dir: Path = Path("/usr/bin")):
+    def refresh_xkb_cache(self, build, host_bin_dir: Path | None = None):
         if not self._xkbcomp_cache_enabled:
             return
-        real_xkbcomp = resolve_real_xkbcomp(host_bin_dir)
+        real_xkbcomp = resolve_real_xkbcomp(self._xkbcomp_bin_dir(host_bin_dir))
         final_xkb_dir = self.root / "usr/share/X11/xkb"
         if not real_xkbcomp.is_file() or not final_xkb_dir.is_dir():
             return
         xkm_out = Path(build) / "default.xkm"
         if xkm_out.exists():
             xkm_out.unlink()
+        cmd = [str(real_xkbcomp)]
+        if self.sysroot is not None and real_xkbcomp.resolve().is_relative_to(self.sysroot):
+            loader = self.sysroot / "usr/lib/ld-linux-x86-64.so.2"
+            if loader.is_file():
+                cmd = [str(loader), "--library-path", str(self.sysroot / "usr/lib"), str(real_xkbcomp)]
         subprocess.run(
-            [str(real_xkbcomp), "-w", "1", f"-R{final_xkb_dir}", "-xkm", "-", str(xkm_out)],
+            [*cmd, "-w", "1", f"-R{final_xkb_dir}", "-xkm", "-", str(xkm_out)],
             input=DEFAULT_XKB_SPEC.encode("utf-8"),
             check=True,
         )
@@ -410,8 +514,13 @@ class Image:
 
         The packages find the service on the session bus. An older builder has no helper or no bus.
         """
-        daemon, helper = Path("/usr/bin/dbus-daemon"), self._prebuilt("cranos_notify")
-        if not daemon.is_file() or (helper is None and self.prebuilt_dir is not None):
+        daemon = (
+            self.sysroot / "usr/bin/dbus-daemon"
+            if self.sysroot is not None and (self.sysroot / "usr/bin/dbus-daemon").is_file()
+            else (None if self.strict_sysroot else Path("/usr/bin/dbus-daemon"))
+        )
+        helper = self._prebuilt("cranos_notify")
+        if daemon is None or not daemon.is_file() or (helper is None and self.prebuilt_dir is not None):
             return
         if helper is None:
             helper = build_notify(build)
@@ -424,23 +533,27 @@ class Image:
         # Use a guest-local window manager. Neither X11 nor D-Bus connects
         # to the builder's desktop. All members run as the same guest UID.
         for name in ("xfwm4", "xprop", "dbus-daemon", "dbus-run-session"):
-            self.binary("/usr/bin/" + name)
-        self.binary("/usr/lib/xfce4/xfconf/xfconfd")
+            self.binary(self._program(name), f"usr/bin/{name}")
+        self.binary(self._source("/usr/lib/xfce4/xfconf/xfconfd", required=True), "usr/lib/xfce4/xfconf/xfconfd")
         for name in ("dbus-1/session.conf", "dbus-1/services/org.xfce.Xfconf.service",
                      "glib-2.0/schemas/gschemas.compiled", "xfwm4/defaults"):
-            self.put("/usr/share/" + name)
+            self.put(self._source("/usr/share/" + name, required=True), "usr/share/" + name)
         self.directory("/usr/share/themes/Default/xfwm4")
-        self.put("/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml")
+        self.put(
+            self._source("/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml", required=True),
+            "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml",
+        )
         self.put(HERE / "shared.sh", "apps/shared.sh")
         self.write("etc/cran-group", " ".join(programs) + "\n")
 
     def gpu_graphics(self, build):
         """Both GPU modes need a compositor, the X11 fallback and Vulkan."""
         self.software_graphics(None)
+        lib_dir = self._lib_dir()
         for lib in ("libvulkan.so.1", "libgbm.so.1", "libGLESv2.so.2"):
-            self.binary("/usr/lib/" + lib)
-        self.binary("/usr/bin/vulkaninfo")
-        self.binary("/usr/bin/Xwayland")
+            self.binary(lib_dir / lib, "usr/lib/" + lib)
+        self.binary(self._program("vulkaninfo"), "usr/bin/vulkaninfo")
+        self.binary(self._program("Xwayland"), "usr/bin/Xwayland")
         self.compositor(build)
 
     def compositor(self, build):
@@ -466,8 +579,9 @@ class Image:
             self.put(manifest)
 
     def venus_graphics(self, build, venus_dir, core_driver=None):
+        lib_dir = self._lib_dir()
         for lib in ("dri/zink_dri.so", "dri/virtio_gpu_dri.so"):
-            self.binary("/usr/lib/" + lib)
+            self.binary(lib_dir / lib, "usr/lib/" + lib)
         gbm_so = self._prebuilt("venus_gbm.so")
         if gbm_so is None:
             gbm_so = build / "venus_gbm.so"
@@ -591,9 +705,10 @@ class Image:
         self.binary(vr_audio_bin, "vr_audio")
         for mod in ("soundcore", "snd", "snd-timer", "snd-pcm", "snd-aloop"):
             self.module(release, mod)
-        self.put("/usr/share/alsa/alsa.conf")
+        self.put(self._source("/usr/share/alsa/alsa.conf", required=True), "usr/share/alsa/alsa.conf")
         for sub in ("cards", "pcm", "ctl"):
-            if Path("/usr/share/alsa/" + sub).is_dir():
+            cand = self._source("/usr/share/alsa/" + sub)
+            if cand is not None and cand.is_dir():
                 self.directory("/usr/share/alsa/" + sub)
         self.put(HERE / "asound.conf", "etc/asound.conf", overwrite=True)
         self.write("etc/cran-vr-audio", "1\n")
@@ -636,7 +751,7 @@ class Image:
         self.write("etc/cran-dxvk", "1\n")
 
     def software_graphics(self, mesa):
-        lib_dir = host_lib_dir()
+        lib_dir = self._lib_dir()
         libs = ["libGL.so.1", "libGLX_mesa.so.0", "libEGL.so.1", "libEGL_mesa.so.0",
                 "libGLU.so.1", "dri/swrast_dri.so"]
         if lib_dir == Path("/usr/lib") or (lib_dir / "gbm/dri_gbm.so").exists():
@@ -644,38 +759,40 @@ class Image:
         for lib in libs:
             self.binary(lib_dir / lib, "usr/lib/" + lib)
         galliums = sorted(lib_dir.glob("libgallium-*.so"))
-        if lib_dir == Path("/usr/lib"):
+        if lib_dir == Path("/usr/lib") or (self.sysroot is not None and lib_dir == self.sysroot / "usr/lib"):
             gallium, = galliums
             self.binary(gallium, "usr/lib/" + gallium.name)
         else:
             for gallium in galliums:
                 self.binary(gallium, "usr/lib/" + gallium.name)
-        self.put("/usr/share/glvnd/egl_vendor.d/50_mesa.json")
-        self.binary("/usr/bin/glxinfo")
+        self.put(self._source("/usr/share/glvnd/egl_vendor.d/50_mesa.json", required=True),
+                 "usr/share/glvnd/egl_vendor.d/50_mesa.json")
+        self.binary(self._program("glxinfo"), "usr/bin/glxinfo")
         if mesa:
             self.binary(mesa / "lib/libvulkan_lvp.so", "usr/lib/libvulkan_lvp.so")
             self.put(mesa / "share/vulkan/icd.d/lvp_icd.json", "usr/share/vulkan/icd.d/lvp_icd.json")
-            self.binary("/usr/bin/vulkaninfo")
+            self.binary(self._program("vulkaninfo"), "usr/bin/vulkaninfo")
 
     def wine(self, release, steam, games, fonts, wineserver):
         # Initialize the prefix before importing any Windows program.
         if os.getuid() != 1000:
             raise ValueError("The Wine image needs the guest UID 1000 for its overlay files")
         self.module(release, "overlay")
-        self.binary("/usr/bin/wine")
+        self.binary(self._program("wine"), "usr/bin/wine")
         self.icon("wine", "wine")
         self.takes_files("wine", ())
-        self.binary(wineserver or "/usr/bin/wineserver", "usr/bin/wineserver")
+        self.binary(wineserver or self._program("wineserver"), "usr/bin/wineserver")
+        lib_dir = self._lib_dir()
         for lib in ("libXext.so.6", "libXi.so.6", "libXcursor.so.1", "libXfixes.so.3", "libXrandr.so.2",
                     "libXinerama.so.1", "libXcomposite.so.1", "libXrender.so.1", "libgnutls.so.30",
                     "libvulkan.so.1", "libdbus-1.so.3", "libunwind.so.8", "libgssapi_krb5.so.2",
                     "libXxf86vm.so.1", "libfontconfig.so.1", "libfreetype.so.6", "libz.so.1", "libudev.so.1",
                     "libwayland-client.so.0", "libwayland-egl.so.1", "libxkbcommon.so.0", "libxkbregistry.so.0"):
-            self.binary("/usr/lib/" + lib)
+            self.binary(lib_dir / lib, "usr/lib/" + lib)
         self.directory("/usr/lib/wine")
         for name in ("nls", "fonts", "winmd"):
             self.directory("/usr/share/wine/" + name)
-        self.put("/usr/share/wine/wine.inf")
+        self.put(self._source("/usr/share/wine/wine.inf", required=True), "usr/share/wine/wine.inf")
         self.put(HERE / "wine.sh", "apps/wine.sh")
         # Wine registers external faces during prefix creation.
         for font in fonts:
@@ -735,17 +852,19 @@ class Image:
                             "-o", bridge], check=True)
         self.binary(bridge, "net")
         self.module(release, "tun")
-        self.put("/etc/ssl/certs/ca-certificates.crt")
+        self.put(self._source("/etc/ssl/certs/ca-certificates.crt", required=True),
+                 "etc/ssl/certs/ca-certificates.crt")
         for tls_bundle in (
             "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
             "/etc/ssl/cert.pem",
         ):
-            if Path(tls_bundle).is_file():
-                self.put(tls_bundle)
+            cand = self._source(tls_bundle)
+            if cand is not None and cand.is_file():
+                self.put(cand, tls_bundle.lstrip("/"))
         for nss_lib in ("libnss_files.so.2", "libnss_dns.so.2"):
-            for lib_dir in (Path("/usr/lib"), Path("/usr/lib/x86_64-linux-gnu")):
-                cand = lib_dir / nss_lib
-                if cand.is_file():
+            for lib_rel in ("/usr/lib/" + nss_lib, "/usr/lib/x86_64-linux-gnu/" + nss_lib):
+                cand = self._source(lib_rel)
+                if cand is not None and cand.is_file():
                     self.binary(cand, "usr/lib/" + nss_lib)
                     break
         self.write("etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n")
@@ -763,24 +882,25 @@ class Image:
         self.put(HERE / "chrome.sh", "apps/chrome.sh")
         self.icon("chrome", "/opt/google/chrome/product_logo_128.png")
         self.takes_files("chrome", CHROME_TYPES)
-        chrome = Path("/opt/google/chrome")
-        self.binary(chrome / "chrome")
-        self.binary(chrome / "chrome_crashpad_handler")
+        chrome = self._source("/opt/google/chrome", required=True)
+        self.binary(chrome / "chrome", "opt/google/chrome/chrome")
+        self.binary(chrome / "chrome_crashpad_handler", "opt/google/chrome/chrome_crashpad_handler")
         for name in ("chrome_100_percent.pak", "chrome_200_percent.pak", "resources.pak",
                      "icudtl.dat", "v8_context_snapshot.bin", "locales/en-US.pak", "CHROME_VERSION_EXTRA"):
-            self.put(chrome / name)
+            self.put(chrome / name, f"opt/google/chrome/{name}")
         # Chrome also loads X11, GTK and NSS modules dynamically.
+        lib_dir = self._lib_dir()
         for name in ("libX11-xcb.so.1", "libgtk-3.so.0", "libgdk-3.so.0", "libsoftokn3.so",
                      "libfreeblpriv3.so", "libnssckbi.so", "libnss_files.so.2", "libnss_dns.so.2",
                      "libXcursor.so.1", "libXss.so.1", "libxkbcommon-x11.so.0", "libEGL.so.1",
                      "libGLESv2.so.2"):
-            self.binary("/usr/lib/" + name)
-        for lib in Path("/usr/lib").glob("libxcb-*.so.[0-9]"):
-            self.binary(lib)
+            self.binary(lib_dir / name, "usr/lib/" + name)
+        for lib in lib_dir.glob("libxcb-*.so.[0-9]"):
+            self.binary(lib, "usr/lib/" + lib.name)
         self.directory("/usr/share/glib-2.0/schemas")
         self.window_buttons()
         if book:
-            self.binary("/usr/bin/kiwix-serve")
+            self.binary(self._program("kiwix-serve"), "usr/bin/kiwix-serve")
             self.put(book, "library.zim")
             if article:
                 self.write("article", article + "\n")
@@ -788,9 +908,10 @@ class Image:
     def calculator(self):
         self.put(HERE / "calc.sh", "apps/calc.sh")
         self.write("apps/calc.x11", "")
-        self.binary("/usr/bin/xcalc")
+        self.binary(self._program("xcalc"), "usr/bin/xcalc")
         for name in ("XCalc", "XCalc-color"):
-            self.put("/usr/share/X11/app-defaults/" + name)
+            self.put(self._source("/usr/share/X11/app-defaults/" + name, required=True),
+                     "usr/share/X11/app-defaults/" + name)
         for family in ("75dpi", "misc"):
             self.directory("/usr/share/fonts/" + family)
 
@@ -1037,7 +1158,38 @@ def parse_args(argv=None):
                         help="trusted DXVK directory (x64/ and optional x32/ d3d11/dxgi/d3d10core/d3d9 DLLs) for Wine/Steam")
     parser.add_argument("--game", type=Path, action="append", default=[],
                         help="one appmanifest file in a trusted Windows library (repeatable, e.g. SteamVR + game)")
+    parser.add_argument("--sysroot", type=Path, default=None,
+                        help="isolated Arch sysroot staged from mirrors (avoids reading host Arch packages)")
+    parser.add_argument("--mirror", action="append", default=[], metavar="URL",
+                        help="Arch mirror URL template or local path (repeatable); stages a temporary sysroot")
+    parser.add_argument("--mirrorlist", type=Path,
+                        help="pacman mirrorlist file for mirror-based sysroot staging")
+    parser.add_argument("--repo", action="append", default=[], metavar="REPO",
+                        help="repository name for --mirror/--mirrorlist (repeatable; default: core, extra)")
+    parser.add_argument("--cache-dir", type=Path,
+                        help="optional local package download cache for --mirror/--mirrorlist")
+    parser.add_argument("--gpg-dir", type=Path,
+                        help="trusted GnuPG home directory for verifying mirror package signatures")
+    parser.add_argument("--verify-sig", action="store_true",
+                        help="require valid trusted PGP signatures from --gpg-dir for mirror packages")
+    parser.add_argument("--prebuilt-dir", type=Path,
+                        help="directory of precompiled CranOS guest helpers (x11, wl_headless, .ko)")
+    parser.add_argument("--from-host-for-tests", action="store_true",
+                        help="test-only: copy packages from the installed host Arch filesystem (/)")
     args = parser.parse_args(argv)
+    use_mirror = bool(args.mirror or args.mirrorlist)
+    if use_mirror and args.sysroot is not None:
+        parser.error("--mirror/--mirrorlist cannot be combined with --sysroot")
+    if use_mirror and args.from_host_for_tests:
+        parser.error("--mirror/--mirrorlist cannot be combined with --from-host-for-tests")
+    if args.from_host_for_tests and args.sysroot is not None and args.sysroot != Path("/"):
+        parser.error("--from-host-for-tests cannot be combined with a non-root --sysroot")
+    if args.verify_sig and (not use_mirror or args.gpg_dir is None):
+        parser.error("--verify-sig requires --mirror/--mirrorlist and --gpg-dir")
+    if not use_mirror and (args.repo or args.cache_dir or args.gpg_dir):
+        parser.error("--repo, --cache-dir, and --gpg-dir require --mirror or --mirrorlist")
+    if args.mirrorlist is not None and not args.mirrorlist.is_file():
+        parser.error(f"--mirrorlist file not found: {args.mirrorlist}")
     if args.modules_root and args.direct_gpu is not None:
         parser.error("--direct-gpu requires the installed NVIDIA module tree")
     if args.audio and any(r and r != args.audio for r in (args.web, args.wine, args.vr_net, args.direct_gpu)):
@@ -1147,16 +1299,46 @@ def parse_args(argv=None):
     return args, catalog
 
 
-def main():
-    args, catalog = parse_args()
-    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
-        raise SystemExit("build on the Linux machine with the installed applications")
+def mirror_packages_for_args(args) -> list[str]:
+    """Return the Arch packages needed to stage a clean mirror sysroot for `build.py` options."""
+    pkgs = [
+        "glibc", "bash", "coreutils", "util-linux", "iproute2", "kmod",
+        "xorg-server-xvfb", "xorg-xkbcomp", "xkeyboard-config", "libx11", "libxrandr",
+        "tzdata", "ttf-dejavu", "dbus",
+    ]
+    if args.web or args.vr_net:
+        pkgs.append("ca-certificates")
+    if args.venus or args.direct_gpu:
+        pkgs.extend(["mesa", "mesa-utils", "libglvnd", "glu", "vulkan-icd-loader", "vulkan-tools", "xorg-xwayland"])
+    if args.calculator:
+        pkgs.extend(["xorg-xcalc", "xorg-fonts-75dpi", "xorg-fonts-misc"])
+    if args.wine or args.steam:
+        pkgs.extend(["wine", "mesa", "mesa-utils", "libglvnd", "glu"])
+    if audio_release(args):
+        pkgs.append("alsa-lib")
+    if args.share:
+        pkgs.extend(["xfwm4", "xfconf", "xorg-xprop"])
+    if not args.no_chrome:
+        pkgs.append("google-chrome")
+        if args.zim:
+            pkgs.append("kiwix-tools")
+    return list(dict.fromkeys(pkgs))
+
+
+def _build_image_from_sysroot(args, catalog, *, sysroot: Path | None, strict_sysroot: bool) -> None:
     if args.out.exists():
         raise SystemExit("output directory already exists")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out.parent) as temporary:
         temp = Path(temporary)
         tree = temp / "tree"
-        image = Image(tree, args.modules_root)
+        image = Image(
+            tree,
+            args.modules_root,
+            prebuilt_dir=args.prebuilt_dir,
+            sysroot=sysroot,
+            strict_sysroot=strict_sysroot,
+        )
         image.base(temp)
         if args.venus or args.direct_gpu:
             image.gpu_graphics(temp)
@@ -1177,7 +1359,8 @@ def main():
             image.browser(args.zim, args.article)
             if args.venus or args.direct_gpu:
                 # ANGLE loads the package's Vulkan loader beside the Chrome binary.
-                image.put("/opt/google/chrome/libvulkan.so.1")
+                image.put(image._source("/opt/google/chrome/libvulkan.so.1", required=True),
+                          "opt/google/chrome/libvulkan.so.1")
         if args.nvenc_probe:
             image.nvenc_probe(temp)
         if args.cranvr_nvenc_host:
@@ -1221,10 +1404,48 @@ def main():
         disk = result / "desktop.img"
         with disk.open("xb") as f:
             f.truncate((size + (1 << 20) - 1) // (1 << 20) * (1 << 20))
-        subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tree, disk], check=True)
+        subprocess.run([str(host_program("mkfs.ext4")), "-q", "-F", "-d", tree, disk], check=True)
         (result / "LINUX.CFG").write_text(catalog)
         result.rename(args.out)
         print(f"Wrote {args.out} with a {disk.name} image and LINUX.CFG")
+
+
+def main():
+    args, catalog = parse_args()
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise SystemExit("build on an x86_64 Linux machine (pass --mirror or --sysroot to avoid host Arch dependencies)")
+    if args.mirror or args.mirrorlist is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="cranos-mirror-sysroot-", dir=args.out.parent) as tmp_root:
+            staged = Path(tmp_root) / "sysroot"
+            try:
+                mirror_sysroot.stage_sysroot(
+                    mirror_packages_for_args(args),
+                    staged,
+                    mirrors=args.mirror or None,
+                    mirrorlist=args.mirrorlist,
+                    repos=args.repo or mirror_sysroot.DEFAULT_REPOS,
+                    cache_dir=args.cache_dir,
+                    verify_sig=args.verify_sig,
+                    gpg_dir=args.gpg_dir,
+                )
+            except mirror_sysroot.MirrorSysrootError as err:
+                raise SystemExit(str(err)) from err
+            _build_image_from_sysroot(args, catalog, sysroot=staged, strict_sysroot=True)
+            return
+
+    sysroot = args.sysroot
+    if sysroot is None or sysroot == Path("/"):
+        if not args.from_host_for_tests:
+            print(
+                "note: copying installed host packages from / is for tests only; "
+                "use the CranOS App Installer or pass --mirror / --sysroot "
+                "(pass --from-host-for-tests to silence this note)",
+                file=sys.stderr,
+            )
+        _build_image_from_sysroot(args, catalog, sysroot=None, strict_sysroot=False)
+    else:
+        _build_image_from_sysroot(args, catalog, sysroot=sysroot, strict_sysroot=True)
 
 
 if __name__ == "__main__":

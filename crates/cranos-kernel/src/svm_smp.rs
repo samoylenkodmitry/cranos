@@ -20,6 +20,9 @@ use cranos_runtime::ap_service::{ApBlkMailbox, ReplyWait};
 use cranos_runtime::close_wait::{Order, SaveOrder};
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
+use cranos_runtime::guest_memory_wait::{
+    GuestMemoryWait, MemoryWaitAction, MemoryWaitEligibility, ParkedVcpuMask,
+};
 use cranos_runtime::guest_user::CopyError;
 use cranos_runtime::kernel_svm_smp_uefi_hotpath::{
     InlineHpaBuf, PageWaitsSnap, SerialChunkBuf, SmpExitStatsSnap,
@@ -54,6 +57,7 @@ pub use pool::{
     reclaim_pool_aps_for_dedicated, shared_pool_capacity_aps,
 };
 
+use crate::ended_programs::MemoryQuestion;
 use crate::gpu_bridge::parking::may_copy;
 use crate::mem;
 use crate::npt::{DemandRamBitmap, NptTable};
@@ -137,6 +141,10 @@ static SMP_APP_SURFACES: [AtomicU64; MAX_SMP_APP_SLOTS] =
     [const { AtomicU64::new(0) }; MAX_SMP_APP_SLOTS];
 static SMP_APP_SAVE_ORDER: [SaveOrder; MAX_SMP_APP_SLOTS] =
     [const { SaveOrder::new() }; MAX_SMP_APP_SLOTS];
+static SMP_APP_WAITS_MEMORY: [AtomicBool; MAX_SMP_APP_SLOTS] =
+    [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
+static SMP_APP_EXTERNAL_STILL: [AtomicBool; MAX_SMP_APP_SLOTS] =
+    [const { AtomicBool::new(false) }; MAX_SMP_APP_SLOTS];
 pub static SMP_APP_BLK_CHANNELS: [ApBlkChannel; MAX_SMP_APP_SLOTS] =
     [const { ApBlkChannel::new() }; MAX_SMP_APP_SLOTS];
 
@@ -154,8 +162,17 @@ pub fn give_order(surface_id: u64, order: Order) -> bool {
 /// instruction.
 pub fn set_still(surface_id: u64, still: bool) -> bool {
     app_slot(surface_id)
-        .inspect(|&slot| pool::set_still(slot, still))
+        .inspect(|&slot| {
+            SMP_APP_EXTERNAL_STILL[slot].store(still, Ordering::Release);
+            let effective = still || SMP_APP_WAITS_MEMORY[slot].load(Ordering::Acquire);
+            pool::set_still(slot, effective);
+        })
         .is_some()
+}
+
+/// True when the Linux guest owning `surface_id` is paused waiting for free memory.
+pub fn waits_for_memory(surface_id: u64) -> bool {
+    app_slot(surface_id).is_some_and(|slot| SMP_APP_WAITS_MEMORY[slot].load(Ordering::Acquire))
 }
 
 /// A processor of this guest runs now.
@@ -409,6 +426,8 @@ pub(crate) fn release_smp_slot_for(slot: SmpSlot) {
                 crate::wgpu_custom::revoke_surface_shaders(sid);
             }
             SMP_APP_SAVE_ORDER[i].clear();
+            SMP_APP_WAITS_MEMORY[i].store(false, Ordering::Release);
+            SMP_APP_EXTERNAL_STILL[i].store(false, Ordering::Release);
             SMP_PROXY_PENDING[i].store(false, Ordering::Release);
             SMP_VFS_PENDING[i].store(false, Ordering::Release);
             SMP_APP_ACTIVE[i].store(false, Ordering::Release);
@@ -1046,6 +1065,8 @@ pub(super) struct SmpShared<'a> {
     pub(crate) vcpu0_dev_irq_hint: AtomicBool,
     blk_wait: ReplyWait,
     pub(crate) stop: AtomicBool,
+    pub(crate) memory_wait: AtomicBool,
+    memory_wait_parked: ParkedVcpuMask,
     pub(crate) live_vcpus: AtomicU32,
     pub(crate) cow_active: AtomicBool,
     pub(crate) snapshot_freeze: AtomicBool,
@@ -1076,6 +1097,32 @@ impl<'a> SmpShared<'a> {
     #[inline]
     fn is_stopping_or_frozen(&self) -> bool {
         self.stop.load(Ordering::Acquire) || self.snapshot_freeze.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn can_pause_for_memory(&self) -> bool {
+        let hidden = self
+            .surface
+            .is_some_and(|id| crate::live_window::is_hidden(id.surface));
+        MemoryWaitEligibility {
+            is_app_slot: matches!(self.slot, SmpSlot::App(_)),
+            has_surface: self.surface.is_some(),
+            hidden,
+            has_sparse_ram: self.sparse_vm_id.is_some(),
+            is_infra_service: self.gpu_service_ctrl || self.storage_service.is_some(),
+        }
+        .can_pause()
+    }
+
+    fn request_memory_pause(&self) {
+        if let SmpSlot::App(slot_idx) = self.slot {
+            SMP_APP_WAITS_MEMORY[slot_idx].store(true, Ordering::Release);
+        }
+        let was_waiting = self.memory_wait.swap(true, Ordering::SeqCst);
+        crate::smp::wake_bsp();
+        if !was_waiting {
+            self.wake_all_aps();
+        }
     }
 
     #[inline]
@@ -1309,7 +1356,11 @@ impl<'a> SmpShared<'a> {
     fn wait_for_disk(&self, gpa: u64, channel: &ApBlkChannel) {
         channel.wait(
             &self.blk_wait,
-            || self.stop.load(Ordering::Acquire) || self.snapshot_freeze.load(Ordering::Acquire),
+            || {
+                self.stop.load(Ordering::Acquire)
+                    || self.snapshot_freeze.load(Ordering::Acquire)
+                    || self.memory_wait.load(Ordering::Acquire)
+            },
             || self.has_blk_reply(),
             || {
                 let mut dev = self.devices.lock();
@@ -1433,6 +1484,7 @@ struct DedicatedApGroupGuard<'s, 'a> {
 impl Drop for DedicatedApGroupGuard<'_, '_> {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.memory_wait.store(false, Ordering::SeqCst);
         match self.shared.slot {
             SmpSlot::App(i) => {
                 SMP_APP_BLK_CHANNELS[i].abort();
@@ -1476,6 +1528,7 @@ struct PooledVmGuard<'s, 'a> {
 impl Drop for PooledVmGuard<'_, '_> {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.memory_wait.store(false, Ordering::SeqCst);
         SMP_APP_BLK_CHANNELS[self.slot_idx].abort();
         SMP_APP_VOL_CHANNELS[self.slot_idx].abort();
         if let Some(service) = self.shared.storage_service {
@@ -2087,6 +2140,39 @@ pub(super) unsafe fn run_vcpu_slice(
                 shared.stop.store(true, Ordering::Release);
                 shared.wake_all_aps();
                 break;
+            }
+            if shared.memory_wait.load(Ordering::Acquire) {
+                if pool_ap_idx.is_some() {
+                    shared.memory_wait_parked.mark(vcpu_id);
+                    if !shared.memory_wait.load(Ordering::SeqCst) {
+                        shared.memory_wait_parked.clear(vcpu_id);
+                        continue;
+                    }
+                    slice_result = VcpuSliceResult::Halted { deadline_tsc: None };
+                    break;
+                }
+                let idle_now = core::arch::x86_64::_rdtsc();
+                sync_ap_host_timer(
+                    vlapic,
+                    idle_now,
+                    shared.tsc_hz,
+                    host_ticks_per_ms,
+                    ApTimerFlags {
+                        need_1ms_poll: false,
+                        halted: true,
+                        pooled_preempt_cap: false,
+                    },
+                    &mut host_timer,
+                );
+                crate::smp::enter_deep_idle_sti();
+                crate::power::sync_current_core_policy(&mut policy_epoch);
+                if let ApHostTimer::Oneshot {
+                    expired_possible, ..
+                } = &mut host_timer
+                {
+                    *expired_possible = true;
+                }
+                continue;
             }
             let now = core::arch::x86_64::_rdtsc();
             if let Some(ap_idx) = pool_ap_idx {
@@ -2918,10 +3004,15 @@ pub(super) unsafe fn run_vcpu_slice(
                     if let Some(ref demand_bm) = shared.demand_bitmap
                         && let Some(ram_off) = shared.mem.layout().gpa_to_offset(exit_info2, 1)
                     {
+                        enum NpfRamOutcome {
+                            Handled,
+                            Oom,
+                            Unhandled,
+                        }
                         let flush_ctrl = if ap.flush_by_asid { 3u8 } else { 1u8 };
                         let began = core::arch::x86_64::_rdtsc();
                         let is_copy = (exit_info1 & 0x03) == 0x03;
-                        let handled = if is_copy {
+                        let outcome = if is_copy {
                             let cow_src = shared
                                 .npt
                                 .lock()
@@ -2931,7 +3022,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                 if let Some(dst_hpa) = shared.alloc_sparse_frame() {
                                     if !dst_hpa.is_multiple_of(cranos_runtime::npt_plan::PAGE_2M) {
                                         shared.free_sparse_frame(dst_hpa);
-                                        false
+                                        NpfRamOutcome::Unhandled
                                     } else {
                                         core::ptr::copy_nonoverlapping(
                                             src_hpa as *const u8,
@@ -2950,16 +3041,16 @@ pub(super) unsafe fn run_vcpu_slice(
                                             })
                                         });
                                         match commit {
-                                            Some(Ok(true)) => true,
+                                            Some(Ok(true)) => NpfRamOutcome::Handled,
                                             Some(Ok(false)) => {
                                                 shared.free_sparse_frame(dst_hpa);
                                                 wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                                                 vmcb_clean &= !VMCB_CLEAN_NP;
-                                                true
+                                                NpfRamOutcome::Handled
                                             }
                                             _ => {
                                                 shared.free_sparse_frame(dst_hpa);
-                                                false
+                                                NpfRamOutcome::Unhandled
                                             }
                                         }
                                     }
@@ -2972,26 +3063,28 @@ pub(super) unsafe fn run_vcpu_slice(
                                     if already_done {
                                         wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                                         vmcb_clean &= !VMCB_CLEAN_NP;
+                                        NpfRamOutcome::Handled
+                                    } else {
+                                        NpfRamOutcome::Oom
                                     }
-                                    already_done
                                 }
                             } else {
                                 // Another vCPU already upgraded this CoW leaf to RW; flush
                                 // this vCPU's stale RO NPT TLB entry and retry instruction.
                                 wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                                 vmcb_clean &= !VMCB_CLEAN_NP;
-                                true
+                                NpfRamOutcome::Handled
                             }
                         } else if shared.sparse_vm_id.is_some() {
                             let chunk_idx = ram_off >> 21;
                             if demand_bm.is_chunk_mapped(chunk_idx) {
                                 wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                                 vmcb_clean &= !VMCB_CLEAN_NP;
-                                true
+                                NpfRamOutcome::Handled
                             } else if let Some(dst_hpa) = shared.alloc_sparse_frame() {
                                 if !dst_hpa.is_multiple_of(cranos_runtime::npt_plan::PAGE_2M) {
                                     shared.free_sparse_frame(dst_hpa);
-                                    false
+                                    NpfRamOutcome::Unhandled
                                 } else {
                                     crate::npt::zero_page_2m(dst_hpa);
                                     let commit =
@@ -2999,25 +3092,25 @@ pub(super) unsafe fn run_vcpu_slice(
                                             npt.commit_demand_frame(exit_info2, dst_hpa)
                                         });
                                     match commit {
-                                        Some(Ok(true)) => true,
+                                        Some(Ok(true)) => NpfRamOutcome::Handled,
                                         Some(Ok(false)) => {
                                             shared.free_sparse_frame(dst_hpa);
                                             wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                                             vmcb_clean &= !VMCB_CLEAN_NP;
-                                            true
+                                            NpfRamOutcome::Handled
                                         }
                                         _ => {
                                             shared.free_sparse_frame(dst_hpa);
-                                            false
+                                            NpfRamOutcome::Unhandled
                                         }
                                     }
                                 }
                             } else if demand_bm.is_chunk_mapped(chunk_idx) {
                                 wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                                 vmcb_clean &= !VMCB_CLEAN_NP;
-                                true
+                                NpfRamOutcome::Handled
                             } else {
-                                false
+                                NpfRamOutcome::Oom
                             }
                         } else {
                             let mut npt_guard = shared.npt.lock();
@@ -3025,25 +3118,41 @@ pub(super) unsafe fn run_vcpu_slice(
                                 match npt.fault_demand_ram_with(exit_info2, || {
                                     shared.alloc_sparse_frame()
                                 }) {
-                                    Ok(true) => true,
+                                    Ok(true) => NpfRamOutcome::Handled,
                                     Ok(false) => {
                                         wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                                         vmcb_clean &= !VMCB_CLEAN_NP;
-                                        true
+                                        NpfRamOutcome::Handled
                                     }
-                                    Err(_) => false,
+                                    Err(_) => NpfRamOutcome::Unhandled,
                                 }
                             } else {
-                                false
+                                NpfRamOutcome::Unhandled
                             }
                         };
-                        if handled {
-                            shared
-                                .start
-                                .part(if is_copy { Part::Copy } else { Part::Empty }, || {
-                                    shared.ns_since(began)
-                                });
-                            continue;
+                        match outcome {
+                            NpfRamOutcome::Handled => {
+                                shared
+                                    .start
+                                    .part(if is_copy { Part::Copy } else { Part::Empty }, || {
+                                        shared.ns_since(began)
+                                    });
+                                continue;
+                            }
+                            NpfRamOutcome::Oom if shared.can_pause_for_memory() => {
+                                shared.request_memory_pause();
+                                if pool_ap_idx.is_some() {
+                                    shared.memory_wait_parked.mark(vcpu_id);
+                                    if !shared.memory_wait.load(Ordering::SeqCst) {
+                                        shared.memory_wait_parked.clear(vcpu_id);
+                                        continue;
+                                    }
+                                    slice_result = VcpuSliceResult::Halted { deadline_tsc: None };
+                                    break;
+                                }
+                                continue;
+                            }
+                            NpfRamOutcome::Oom | NpfRamOutcome::Unhandled => {}
                         }
                     }
                     let cr3 = rd_u64(v, SAVE_CR3);
@@ -3163,14 +3272,20 @@ pub(super) unsafe fn run_vcpu_slice(
                             shared.wake_all_aps();
                             break;
                         }
+                        let mut mmio_oom = false;
                         if let Some(ilen) = pci_handled {
                             local_exits.inc(ExitStat::NpfPci);
                             dev.mmio_exits = dev.mmio_exits.saturating_add(1);
                             wr_u64(v, SAVE_RAX, rax);
                             wr_u64(v, SAVE_RIP, rip.wrapping_add(ilen));
                         } else if let Some(ilen) = {
-                            let mut ensure_ram =
-                                |gpa: u64, len: usize| shared.ensure_ram_mapped(gpa, len);
+                            let mut ensure_ram = |gpa: u64, len: usize| {
+                                let ok = shared.ensure_ram_mapped(gpa, len);
+                                if !ok && shared.mem.layout().gpa_to_offset(gpa, len).is_some() {
+                                    mmio_oom = true;
+                                }
+                                ok
+                            };
                             crate::svm_mmio::emulate_npf_with_ram(
                                 &mut dev.mmio_bus,
                                 &shared.mem,
@@ -3258,6 +3373,19 @@ pub(super) unsafe fn run_vcpu_slice(
                                 shared.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);
                                 shared.wake_vcpu0(vcpu_id, local_exits);
                             }
+                        } else if mmio_oom && shared.can_pause_for_memory() {
+                            drop(dev);
+                            shared.request_memory_pause();
+                            if pool_ap_idx.is_some() {
+                                shared.memory_wait_parked.mark(vcpu_id);
+                                if !shared.memory_wait.load(Ordering::SeqCst) {
+                                    shared.memory_wait_parked.clear(vcpu_id);
+                                    continue;
+                                }
+                                slice_result = VcpuSliceResult::Halted { deadline_tsc: None };
+                                break;
+                            }
+                            continue;
                         } else {
                             dev.exit_code = exit_code;
                             dev.exit_info1 = exit_info1;
@@ -4215,6 +4343,63 @@ pub(crate) struct SmpRunArgs<'a> {
     pub snapshot_restore: Option<(Arc<crate::vm_snapshot_host::LiveVmSnapshot>, SnapshotCookie)>,
 }
 
+fn step_linux_memory_wait(
+    shared: &SmpShared<'_>,
+    mem_wait: &mut GuestMemoryWait,
+    memory_question: &mut Option<MemoryQuestion>,
+) {
+    if !shared.memory_wait.load(Ordering::Acquire) {
+        return;
+    }
+    let now_ns = crate::cpu::now_nanos();
+    if !mem_wait.is_waiting() && mem_wait.on_oom_fault(now_ns) == MemoryWaitAction::EnterPause {
+        if let Some(slot_idx) = shared.pooled_slot {
+            pool::set_still(slot_idx, true);
+        }
+        if let Some(binding) = shared.surface {
+            let label = crate::live_window::guest_label(binding);
+            let name = if label.is_empty() {
+                "Linux program"
+            } else {
+                label.as_str()
+            };
+            crate::kprintln!(
+                "[svm-smp] '{name}' stands still: {} MiB are free",
+                mem::free_guest_ram_bytes() >> 20
+            );
+            let is_app = matches!(shared.window, Some(Window::Application(..)));
+            *memory_question = Some(MemoryQuestion::new_linux(binding, name, is_app));
+        }
+    }
+    let can_grow = shared
+        .npt
+        .try_lock()
+        .is_none_or(|guard| guard.as_ref().is_none_or(NptTable::can_grow));
+    if mem_wait.poll(now_ns, mem::free_guest_ram_bytes(), can_grow) == MemoryWaitAction::Resume {
+        let had_question = memory_question.take().is_some();
+        if let SmpSlot::App(slot_idx) = shared.slot {
+            SMP_APP_WAITS_MEMORY[slot_idx].store(false, Ordering::Release);
+        }
+        shared.memory_wait.store(false, Ordering::SeqCst);
+        if let Some(slot_idx) = shared.pooled_slot {
+            if !SMP_APP_EXTERNAL_STILL[slot_idx].load(Ordering::Acquire) {
+                pool::set_still(slot_idx, false);
+            }
+            let parked = shared.memory_wait_parked.take_all();
+            wake_vcpu_mask(slot_idx, parked as u8);
+        } else {
+            let _ = shared.memory_wait_parked.take_all();
+            shared.wake_all_aps();
+        }
+        if had_question {
+            crate::kprintln!(
+                "[svm-smp] Linux guest has memory and goes on ({} MiB free)",
+                mem::free_guest_ram_bytes() >> 20
+            );
+        }
+    }
+}
+
 fn serve_disks(
     slot_idx: usize,
     shared: &SmpShared<'_>,
@@ -4731,6 +4916,8 @@ pub(crate) async fn run_smp_guest<'a>(
         blk_wait: ReplyWait::new(),
         devices: SpinMutex::new(args.devices),
         stop: AtomicBool::new(false),
+        memory_wait: AtomicBool::new(false),
+        memory_wait_parked: ParkedVcpuMask::new(),
         live_vcpus: AtomicU32::new(vcpu_count as u32),
         cow_active: AtomicBool::new(is_cow_restore),
         snapshot_freeze: AtomicBool::new(false),
@@ -4887,11 +5074,14 @@ pub(crate) async fn run_smp_guest<'a>(
             slot_idx,
             shared: &shared,
         };
-        // Declared AFTER `pool_guard` so async cancellation cancels any broker ticket first,
-        // before `pool_guard` aborts the channel and quiesces AP workers.
+        // Declared AFTER `pool_guard` so async cancellation cancels any broker ticket and removes
+        // any active memory-wait panel first, before `pool_guard` aborts the channel and quiesces APs.
         let mut bsp_vfs: Option<BspPendingVfs> = None;
+        let mut mem_wait = GuestMemoryWait::default_linux();
+        let mut memory_question: Option<MemoryQuestion> = None;
 
         while !shared.stop.load(Ordering::Acquire) {
+            step_linux_memory_wait(&shared, &mut mem_wait, &mut memory_question);
             if shared.snapshot_freeze.load(Ordering::Acquire) {
                 let t0 = crate::cpu::now_nanos();
                 // The end of a session can end a guest without a copy of its memory.
@@ -4959,6 +5149,7 @@ pub(crate) async fn run_smp_guest<'a>(
             cranos_runtime::checkpoint().await;
         }
 
+        drop(memory_question);
         drop(bsp_vfs);
         drop(pool_guard);
         drop(vcpus);
@@ -5036,15 +5227,18 @@ pub(crate) async fn run_smp_guest<'a>(
     let mut bsp_vol = args.bsp_volume;
 
     // Declared AFTER `shared`, `runners`, and BSP storage handles so async cancellation drops
-    // `ap_guard` first, stopping and joining every AP core before any shared resource drops.
+    // `memory_question` and `ap_guard` first, stopping and joining every AP core before cleanup.
     let ap_guard = DedicatedApGroupGuard {
         handles,
         shared: &shared,
     };
+    let mut mem_wait = GuestMemoryWait::default_linux();
+    let mut memory_question: Option<MemoryQuestion> = None;
 
     let boot_start_ns = crate::cpu::now_nanos();
     let mut next_bar1_verify_ns = boot_start_ns.saturating_add(1_500_000_000);
     while !ap_guard.handles.iter().all(|&h| crate::smp::is_ap_done(h)) {
+        step_linux_memory_wait(&shared, &mut mem_wait, &mut memory_question);
         let batch_deadline = crate::cpu::now_nanos().saturating_add(2_000_000);
         match slot {
             SmpSlot::GpuService => {
@@ -5099,6 +5293,7 @@ pub(crate) async fn run_smp_guest<'a>(
         cranos_runtime::checkpoint().await;
     }
 
+    drop(memory_question);
     drop(ap_guard);
     drop(runners);
     shared.drain_deferred_frees();

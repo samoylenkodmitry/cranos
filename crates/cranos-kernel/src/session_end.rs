@@ -773,7 +773,7 @@ fn program(mut guest: Running, keeps: bool) -> Program {
         crate::home_mark::can_keep_over_restart(guest.id.surface)
             && crate::vm_snapshot_store::is_open()
     };
-    let way = if !guest.app || wakes {
+    let way = if !guest.app || wakes || crate::svm_smp::waits_for_memory(guest.id.surface) {
         Way::Nothing
     } else if !guest.open {
         Way::Request

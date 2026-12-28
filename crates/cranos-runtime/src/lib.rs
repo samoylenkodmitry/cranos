@@ -219,6 +219,7 @@ pub mod guest_kernel;
 pub mod guest_keyboard;
 pub mod guest_mem;
 pub mod guest_memory;
+pub mod guest_memory_wait;
 pub mod guest_net;
 pub mod guest_room;
 pub mod guest_start;

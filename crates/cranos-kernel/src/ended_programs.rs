@@ -21,15 +21,24 @@ use crate::{live_window, session_end, storage_bridge, tools, zygote_bridge};
 static PANELS: SpinMutex<Panels<Entry>> = SpinMutex::new(Panels::new());
 static HAS_PANELS: AtomicBool = AtomicBool::new(false);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitingKind {
+    Uefi,
+    Linux { is_app: bool },
+}
+
 struct Waiting {
     guest: Binding,
     name: String,
     seen: bool,
+    kind: WaitingKind,
 }
 
 static WAITING: SpinMutex<Vec<Waiting>> = SpinMutex::new(Vec::new());
 static HAS_WAITING: AtomicBool = AtomicBool::new(false);
 const WAITING_ID: u64 = 1 << 63;
+static ENDED_BY_MEMORY: SpinMutex<Vec<Binding>> = SpinMutex::new(Vec::new());
+static HAS_ENDED_BY_MEMORY: AtomicBool = AtomicBool::new(false);
 
 static REFUSED: SpinMutex<Option<Shown>> = SpinMutex::new(None);
 static HAS_REFUSED: AtomicBool = AtomicBool::new(false);
@@ -71,11 +80,20 @@ pub struct MemoryQuestion(Binding);
 
 impl MemoryQuestion {
     pub fn new(guest: Binding, name: &str) -> Self {
+        Self::register(guest, name, WaitingKind::Uefi)
+    }
+
+    pub fn new_linux(guest: Binding, name: &str, is_app: bool) -> Self {
+        Self::register(guest, name, WaitingKind::Linux { is_app })
+    }
+
+    fn register(guest: Binding, name: &str, kind: WaitingKind) -> Self {
         let mut waiting = WAITING.lock();
         waiting.push(Waiting {
             guest,
             name: name.into(),
             seen: false,
+            kind,
         });
         HAS_WAITING.store(true, Ordering::Release);
         Self(guest)
@@ -221,12 +239,38 @@ fn add_closed_home(name: &str, entry: &Entry) -> bool {
 /// memory of a program that ended can hold the same fault, so the program starts without it. Other
 /// programs of a shared guest go on.
 pub fn open_again(id: u64) -> Result<(), String> {
-    if (id & WAITING_ID) != 0
-        && HAS_WAITING.load(Ordering::Acquire)
-        && WAITING.lock().iter().any(|one| waiting_id(one.guest) == id)
-    {
-        crate::svm_uefi::request_stop();
-        return Ok(());
+    if (id & WAITING_ID) != 0 && HAS_WAITING.load(Ordering::Acquire) {
+        let target = {
+            let mut waiting = WAITING.lock();
+            waiting
+                .iter_mut()
+                .find(|one| waiting_id(one.guest) == id)
+                .map(|one| {
+                    if matches!(one.kind, WaitingKind::Linux { .. }) {
+                        one.seen = true;
+                    }
+                    (one.guest, one.kind)
+                })
+        };
+        if let Some((guest, kind)) = target {
+            match kind {
+                WaitingKind::Uefi => {
+                    let _ = crate::svm_uefi::request_stop();
+                }
+                WaitingKind::Linux { is_app } => {
+                    {
+                        let mut ended = ENDED_BY_MEMORY.lock();
+                        if ended.len() >= 32 {
+                            ended.remove(0);
+                        }
+                        ended.push(guest);
+                        HAS_ENDED_BY_MEMORY.store(true, Ordering::Release);
+                    }
+                    tools::close_guest(guest.instance, is_app);
+                }
+            }
+            return Ok(());
+        }
     }
     if !HAS_PANELS.load(Ordering::Acquire) {
         return Ok(());
@@ -264,8 +308,25 @@ pub fn open_again(id: u64) -> Result<(), String> {
     }
 }
 
+fn was_ended_by_memory_panel(guest: Binding) -> bool {
+    if !HAS_ENDED_BY_MEMORY.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut ended = ENDED_BY_MEMORY.lock();
+    let found = ended.iter().position(|&b| b == guest);
+    if let Some(idx) = found {
+        ended.swap_remove(idx);
+        HAS_ENDED_BY_MEMORY.store(!ended.is_empty(), Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
 fn is_wanted(guest: Binding, launch: Option<u32>) -> bool {
-    session_end::is_wanted(guest, launch) || live_window::is_closing(guest)
+    session_end::is_wanted(guest, launch)
+        || live_window::is_closing(guest)
+        || (launch.is_none() && was_ended_by_memory_panel(guest))
 }
 
 /// Writes the error of a guest into the log. The processes of a closed program can end with an error too. This

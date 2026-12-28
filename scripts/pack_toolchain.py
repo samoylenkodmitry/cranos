@@ -105,15 +105,29 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--toolchain", default="nightly")
-    parser.add_argument("--compiler", type=Path, help="optional hosted rustc executable")
-    parser.add_argument("--linker", type=Path, help="optional hosted linker executable")
+    parser.add_argument("--compiler", type=Path, help="optional hosted Cranelift rustc executable")
+    parser.add_argument("--llvm-compiler", type=Path, help="optional hosted LLVM-backed rustc executable (bin/rustc-llvm)")
+    parser.add_argument("--linker", type=Path, help="optional hosted cranos-ld executable (bin/ld)")
+    parser.add_argument("--lld", type=Path, help="optional hosted GNU-flavor LLD executable (bin/lld)")
+    parser.add_argument("--nak-compiler", type=Path, help="optional pinned Ring-3 Mesa NAK shader compiler (bin/nak-compile)")
+    parser.add_argument("--include-kernel-target", action="store_true",
+                        help="include verified link/kernel.ld and x86_64-cranos.json for native kernel linking")
     parser.add_argument("--object", type=Path, action="append", default=[],
                         help="target object file for the native linker (repeatable)")
     args = parser.parse_args()
     files, release, commit, abi = build(args.toolchain)
-    for name, executable in [("bin/rustc", args.compiler), ("bin/ld", args.linker)]:
+    for name, executable in [
+        ("bin/rustc", args.compiler),
+        ("bin/rustc-llvm", args.llvm_compiler),
+        ("bin/ld", args.linker),
+        ("bin/lld", args.lld),
+        ("bin/nak-compile", args.nak_compiler),
+    ]:
         if executable:
             files[name] = executable
+    if args.include_kernel_target:
+        files["link/kernel.ld"] = ROOT / "crates/cranos-kernel/linker.ld"
+        files["x86_64-cranos.json"] = ROOT / "x86_64-cranos.json"
     for obj in args.object:
         name = f"link/{obj.name}"
         if (len(name) > 240 or name in files

@@ -257,6 +257,8 @@ toolchain() {
   if (( setup_ok )); then
     queue_boot leaf_parity "${efi[@]}"
     queue_boot stage3_offline_store "${efi[@]}" --linker dist/cranos-ld.elf
+    queue_boot native_llvm_lld_shader "${efi[@]}" --linker dist/cranos-ld.elf
+    queue_boot builder_limits "${efi[@]}"
     queue_boot native_driver "${efi[@]}" --volume "$volume" --pin "$pin" --scan-only
     queue_boot autonomous_drivers "${efi[@]}" --toolchain-volume "$volume" --pin "$pin" --iommu both --scan-only
     queue_boot toolchain "${efi[@]}" --volume "$volume" --pin "$pin" --worker "$worker"

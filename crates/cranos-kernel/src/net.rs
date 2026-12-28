@@ -2959,11 +2959,24 @@ impl NetStack {
                     false,
                 ),
             }
+        } else if method == "GET" && path_base == "/build/status" {
+            let body = crate::build_service::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/build/graph/status" {
             let body = crate::build_graph::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/build/graph/selftest" {
             match crate::build_graph::selftest_json() {
+                Ok(body) => {
+                    self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
+                }
+                Err(err) => self.send_api_json_ok_err(conn_idx, "422 Unprocessable Entity", &err),
+            }
+        } else if method == "GET" && path_base == "/build/backends/capabilities" {
+            let body = crate::build_service::backend_capabilities_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/build/llvm_lld_shader/verify" {
+            match crate::build_service::run_llvm_lld_shader_provenance_verify_json(body_part) {
                 Ok(body) => {
                     self.send_api_http_response(conn_idx, "200 OK", "application/json", &body)
                 }

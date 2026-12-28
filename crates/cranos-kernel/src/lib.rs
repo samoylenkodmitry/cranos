@@ -27,6 +27,7 @@ mod brightness;
 mod build_graph;
 mod build_job;
 mod build_service;
+mod builder_volumes;
 mod buttons;
 mod capability_broker;
 mod capture_pipeline;

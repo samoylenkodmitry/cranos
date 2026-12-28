@@ -103,10 +103,13 @@ sha256=$SHA256
 EOF
 
 if [[ "$REBUILD_SHADERS" -eq 1 ]]; then
-  python3 "$ROOT/scripts/compile_cranpose_shaders.py" \
-    --cranpose "$CRANPOSE_DIR" \
-    --include-demo \
-    --pack "$OUT_DIR/SHADERS.CRNP"
+  shader_args=(--pack "$OUT_DIR/SHADERS.CRNP")
+  if [[ -n "${CRANPOSE_SHADER_MANIFEST:-}" && -f "$CRANPOSE_SHADER_MANIFEST" ]]; then
+    shader_args+=(--manifest "$CRANPOSE_SHADER_MANIFEST")
+  fi
+  cargo run --release --locked \
+    --manifest-path "$ROOT/tools/cranos-shader-precompile/Cargo.toml" \
+    -- "${shader_args[@]}"
 fi
 
 echo "SLOT_B_STAGED magic=$MAGIC_HEX size=$SIZE tries=$TRIES sha256=$SHA256 dir=$OUT_DIR"

@@ -40,9 +40,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::checkpoint;
-use cranos_runtime::kernel_audio_acpi_native_hotpath::{
-    StackPreparedKeys, snapshot_index_can_free_place,
-};
+use cranos_runtime::kernel_audio_acpi_native_hotpath::StackPreparedKeys;
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
     estimate_snapshot_save_remaining_ns, next_snapshot_chunk_offset, write_prefixed_err_into,
     write_snapshot_mib_err_into,
@@ -53,7 +51,7 @@ use cranos_runtime::kernel_pass4_reg_inst_zim_host_hotpath::{
     sealed_snapshot_span_uniform,
 };
 use cranos_runtime::linux_base;
-use cranos_runtime::packed_chunk::CHUNK;
+use cranos_runtime::packed_chunk::{CHUNK, pack_cache_budget_bytes};
 use cranos_runtime::sealed::{self, Block};
 use cranos_runtime::session_end::Hold;
 use cranos_runtime::store_keys::Kind;
@@ -567,55 +565,68 @@ async fn write(source: Source) -> Result<(), String> {
     loads_end().await;
     let count = memory.chunks();
     let (first, most_bytes) = head.span_uniform(count, CHUNK as u32)?;
+    let is_system = rank == Rank::System;
+    let evict_prepared = !only_free && rank != Rank::Prepared;
     let find = |index: &mut SnapshotStoreIndex, capacity: u64| {
         // The memory of a person stays when a prepared program has the same version.
         let is_refused =
             rank == Rank::Prepared && index.has_version(&key, version) && !index.is_prepared(&key);
-        (!is_refused)
-            .then(|| index.free_place(capacity, most_bytes, &key, rank == Rank::System))
-            .flatten()
+        if is_refused {
+            return None;
+        }
+        let mut ignored_prepared = Vec::new();
+        index.single_pass_place_into(
+            capacity,
+            most_bytes,
+            &key,
+            is_system,
+            evict_prepared,
+            &mut ignored_prepared,
+        )
     };
     let mut place = None;
-    let can_free_place = out.store(|store| {
+    let can_single_pass = out.store(|store| {
         let is_refused = rank == Rank::Prepared
             && store.index.has_version(&key, version)
             && !store.index.is_prepared(&key);
         !is_refused
-            && snapshot_index_can_free_place(
-                &store.index,
+            && store.index.can_single_pass_place(
                 store.capacity,
                 most_bytes,
                 &key,
-                rank == Rank::System,
+                is_system,
+                evict_prepared,
             )
     })?;
-    if can_free_place {
+    if can_single_pass {
         place = out
             .change_index(|store| find(&mut store.index, store.capacity))
             .await?;
     }
-    let has_older = rank == Rank::System && super::has_slot(&key);
+    let has_older = is_system && super::has_slot(&key);
     let mut size_ms = 0;
+    let mut cached_chunks = None;
     // A chunk has 2 MiB. Each pass over it counts as a half.
     let (place, room, mib) = match place {
         Some(place) => (place, most_bytes, 2),
         None if only_free => return Err(String::from("no free place")),
         None => {
             let began = now_nanos();
+            let cache_budget = pack_cache_budget_bytes(crate::mem::heap_free_bytes());
             let mut stored = Vec::with_capacity(count);
-            let mut chunks = Chunks::measure(&memory);
-            while let Some(packed) = chunks.next().await {
-                stored.push(packed.len);
+            let mut measured = Vec::with_capacity(count);
+            let mut chunks = Chunks::measure(&memory, cache_budget);
+            while let Some(chunk) = chunks.next_measured().await {
+                stored.push(chunk.len());
+                measured.push(Some(chunk));
                 DONE_MIB.fetch_add(1, Ordering::Relaxed);
             }
             size_ms = now_nanos().saturating_sub(began) / 1_000_000;
             loads_end().await;
             let byte_len = head.span_lens(&stored)?.1;
-            (
-                make_room(&out, rank, &key, version, byte_len).await?,
-                byte_len,
-                1,
-            )
+            let place = make_room(&out, rank, &key, version, byte_len).await?;
+            cached_chunks = Some(measured);
+            (place, byte_len, 1)
         }
     };
 
@@ -635,7 +646,10 @@ async fn write(source: Source) -> Result<(), String> {
         Head::Sealed(save, _) => Some(save.key().clone()),
         Head::Open(_) => None,
     };
-    let mut chunks = Chunks::new(&memory, save_key);
+    let mut chunks = match cached_chunks {
+        Some(measured) => Chunks::from_measured(&memory, save_key, measured),
+        None => Chunks::new(&memory, save_key),
+    };
     let mut blocks = Vec::with_capacity(count);
     let mut writer = ChunkWriter::<Packed>::new(out.disk).map_err(failed)?;
     let mut unsafe_bytes = 0;

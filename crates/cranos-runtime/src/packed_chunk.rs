@@ -13,9 +13,32 @@ pub const BLOCK: usize = 256 * 1024;
 const BLOCKS: usize = CHUNK / BLOCK;
 const TABLE: usize = BLOCKS * 4;
 // The drive takes only whole sectors. The rest of the last one is empty.
-const SECTOR: usize = 4096;
+/// Disk sector alignment granularity for packed chunks (4 KiB); an all-zero 2 MiB chunk occupies
+/// exactly one `SECTOR` of zero bytes.
+pub const SECTOR: usize = 4096;
+/// Minimum free kernel heap kept untouched before caching compressed chunks across the exact-size
+/// fallback path (512 MiB).
+pub const PACK_CACHE_HEAP_RESERVE: usize = 512 << 20;
+/// Upper bound on RAM retained to avoid double-packing compressed chunks when a tight store lacks
+/// contiguous free space for the uncompressed worst-case upper bound (3 GiB).
+pub const PACK_CACHE_MAX_BYTES: usize = 3 << 30;
 // A smaller gain costs more time than it saves.
 const LONGEST: usize = CHUNK - CHUNK / 16;
+
+/// Returns the safe RAM budget in bytes for caching compressed chunks between size measurement
+/// and NVMe writing on the exact-size fallback path so chunks are compressed only once when free
+/// heap permits. Leaves at least [`PACK_CACHE_HEAP_RESERVE`] untouched and caps at
+/// [`PACK_CACHE_MAX_BYTES`].
+#[inline]
+pub const fn pack_cache_budget_bytes(heap_free_bytes: usize) -> usize {
+    let surplus = heap_free_bytes.saturating_sub(PACK_CACHE_HEAP_RESERVE);
+    let budget = surplus / 2;
+    if budget > PACK_CACHE_MAX_BYTES {
+        PACK_CACHE_MAX_BYTES
+    } else {
+        budget
+    }
+}
 
 const _: () = assert!(CHUNK.is_multiple_of(BLOCK));
 const _: () = assert!(BLOCK.is_multiple_of(512));
@@ -76,20 +99,30 @@ impl Packer {
         self.next == BLOCKS
     }
 
-    /// The bytes for the store. `None`: the chunk stays as it is.
-    pub fn finish(mut self) -> Option<Vec<u8>> {
-        if self.too_long || self.next != BLOCKS {
+    /// Returns the packed bytes for the finished chunk (`None` when incompressible) and resets the
+    /// chunk cursor while keeping internal scratch and hash-table buffers allocated for reuse.
+    pub fn finish_and_reset(&mut self) -> Option<Vec<u8>> {
+        let completed = !self.too_long && self.next == BLOCKS;
+        self.next = 0;
+        self.too_long = false;
+        let mut bytes = core::mem::take(&mut self.bytes);
+        if !completed {
             return None;
         }
-        if self.bytes.is_empty() {
+        if bytes.is_empty() {
             return Some(vec![0; SECTOR]);
         }
-        let padded = self.bytes.len().next_multiple_of(SECTOR);
+        let padded = bytes.len().next_multiple_of(SECTOR);
         if padded > LONGEST {
             return None;
         }
-        self.bytes.resize(padded, 0);
-        Some(self.bytes)
+        bytes.resize(padded, 0);
+        Some(bytes)
+    }
+
+    /// The bytes for the store. `None`: the chunk stays as it is.
+    pub fn finish(mut self) -> Option<Vec<u8>> {
+        self.finish_and_reset()
     }
 }
 

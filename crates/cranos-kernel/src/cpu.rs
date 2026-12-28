@@ -5,6 +5,11 @@ use std::sync::OnceLock;
 
 use cranos_runtime::clock_rate::{self, Check, Clock, First, Moment, Rate, Reading};
 use cranos_runtime::session_end::Goal;
+pub use cranos_x86::regs::CpuFeatures;
+use cranos_x86::regs::{
+    CpuidRaw, EFER_NXE_BIT, IA32_EFER_MSR, IA32_PAT_MSR, MSR_APERF, XCR0_X87_SSE_AVX,
+    decode_cpu_features, enable_simd_cr0, enable_simd_cr4,
+};
 
 use crate::kprintln;
 use crate::serial::{inb, outb};
@@ -12,14 +17,9 @@ use crate::sync::SpinMutex;
 
 static REBOOTING: AtomicBool = AtomicBool::new(false);
 
-const IA32_PAT_MSR: u32 = 0x277;
-const IA32_EFER_MSR: u32 = 0xC000_0080;
-const EFER_NXE_BIT: u64 = 1 << 11;
-
 /// The core counts its cycles while it works (APERF). This number is the real clock, also after a change by the
 /// heat of the processor. A virtual machine usually has no such count.
 pub fn cycles() -> Option<u64> {
-    const MSR_APERF: u32 = 0xE8;
     static HAS_COUNT: OnceLock<bool> = OnceLock::new();
     HAS_COUNT
         .get_or_init(|| __cpuid(0).eax >= 6 && __cpuid(6).ecx & 1 != 0)
@@ -33,107 +33,62 @@ pub fn cycles_since(before: Option<u64>) -> Option<u64> {
     Some(cycles()?.wrapping_sub(before))
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct CpuFeatures {
-    pub brand: [u8; 48],
-    pub brand_len: usize,
-    pub avx2: bool,
-    pub fma: bool,
-    pub f16c: bool,
-    pub avx_vnni: bool,
-    pub pat: bool,
-}
-
-impl CpuFeatures {
-    pub fn brand_str(&self) -> &str {
-        core::str::from_utf8(&self.brand[..self.brand_len])
-            .unwrap_or("x86_64")
-            .trim()
+#[inline]
+fn to_cpuid_raw(r: core::arch::x86_64::CpuidResult) -> CpuidRaw {
+    CpuidRaw {
+        eax: r.eax,
+        ebx: r.ebx,
+        ecx: r.ecx,
+        edx: r.edx,
     }
 }
 
 pub fn detect_features() -> CpuFeatures {
     let max_leaf = __cpuid(0).eax;
-    let leaf1 = __cpuid(1);
+    let leaf1 = to_cpuid_raw(__cpuid(1));
     let leaf7_0 = if max_leaf >= 7 {
-        __cpuid_count(7, 0)
+        to_cpuid_raw(__cpuid_count(7, 0))
     } else {
-        core::arch::x86_64::CpuidResult {
-            eax: 0,
-            ebx: 0,
-            ecx: 0,
-            edx: 0,
-        }
+        CpuidRaw::default()
     };
     let leaf7_1 = if max_leaf >= 7 && leaf7_0.eax >= 1 {
-        __cpuid_count(7, 1)
+        to_cpuid_raw(__cpuid_count(7, 1))
     } else {
-        core::arch::x86_64::CpuidResult {
-            eax: 0,
-            ebx: 0,
-            ecx: 0,
-            edx: 0,
-        }
+        CpuidRaw::default()
     };
     let max_ext = __cpuid(0x8000_0000).eax;
-
-    let mut brand = [0u8; 48];
-    let mut brand_len = 0usize;
-    if max_ext >= 0x8000_0004 {
-        for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004]
-            .iter()
-            .enumerate()
-        {
-            let r = __cpuid(*leaf);
-            brand[i * 16..i * 16 + 4].copy_from_slice(&r.eax.to_le_bytes());
-            brand[i * 16 + 4..i * 16 + 8].copy_from_slice(&r.ebx.to_le_bytes());
-            brand[i * 16 + 8..i * 16 + 12].copy_from_slice(&r.ecx.to_le_bytes());
-            brand[i * 16 + 12..i * 16 + 16].copy_from_slice(&r.edx.to_le_bytes());
-        }
-        brand_len = brand.iter().position(|&b| b == 0).unwrap_or(48);
-    }
-
+    let brand_leaves = (max_ext >= 0x8000_0004).then(|| {
+        [
+            to_cpuid_raw(__cpuid(0x8000_0002)),
+            to_cpuid_raw(__cpuid(0x8000_0003)),
+            to_cpuid_raw(__cpuid(0x8000_0004)),
+        ]
+    });
     let has_osxsave = (leaf1.ecx & (1 << 27)) != 0;
-    let xcr0_avx = if has_osxsave {
+    let xcr0_eax = has_osxsave.then(|| {
         let eax: u32;
         unsafe {
             asm!("xgetbv", in("ecx") 0u32, out("eax") eax, out("edx") _, options(nomem, nostack));
         }
-        (eax & 0x6) == 0x6
-    } else {
-        false
-    };
+        eax
+    });
 
-    CpuFeatures {
-        brand,
-        brand_len,
-        avx2: xcr0_avx && ((leaf7_0.ebx & (1 << 5)) != 0),
-        fma: xcr0_avx && ((leaf1.ecx & (1 << 12)) != 0),
-        f16c: xcr0_avx && ((leaf1.ecx & (1 << 29)) != 0),
-        avx_vnni: xcr0_avx && ((leaf7_1.eax & (1 << 4)) != 0),
-        pat: (leaf1.edx & (1 << 16)) != 0,
-    }
+    decode_cpu_features(leaf1, leaf7_0, leaf7_1, brand_leaves, xcr0_eax)
 }
 
 /// Enables SSE/AVX/OSXSAVE on the calling CPU core (used by both BSP and APs).
 pub fn enable_simd_on_current_core() {
     unsafe {
-        let mut cr0: u64;
+        let cr0: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
-        cr0 &= !((1 << 2) | (1 << 3)); // Clear EM and TS
-        cr0 |= 1 << 1; // Set MP
-        asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
+        asm!("mov cr0, {}", in(reg) enable_simd_cr0(cr0), options(nomem, nostack));
 
-        let mut cr4: u64;
+        let cr4: u64;
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
-        cr4 |= (1 << 9) | (1 << 10); // OSFXSR | OSXMMEXCPT
         let leaf1 = __cpuid(1);
         let has_xsave = (leaf1.ecx & (1 << 26)) != 0;
         let has_avx = (leaf1.ecx & (1 << 28)) != 0;
-        if has_xsave {
-            cr4 |= 1 << 18; // OSXSAVE
-        }
-        asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+        asm!("mov cr4, {}", in(reg) enable_simd_cr4(cr4, has_xsave), options(nomem, nostack));
 
         if has_xsave && has_avx {
             let mut eax: u32;
@@ -145,7 +100,7 @@ pub fn enable_simd_on_current_core() {
                 out("edx") edx,
                 options(nomem, nostack)
             );
-            eax |= 0x7;
+            eax |= XCR0_X87_SSE_AVX;
             asm!(
                 "xsetbv",
                 in("ecx") 0u32,

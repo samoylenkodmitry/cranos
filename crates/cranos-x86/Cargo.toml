@@ -1,0 +1,12 @@
+[package]
+name = "cranos-x86"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cranos-boot-info = { path = "../cranos-boot-info" }
+cranos-runtime = { path = "../cranos-runtime" }
+
+[lints]
+workspace = true

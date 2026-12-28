@@ -84,7 +84,7 @@ flowchart LR
 
 ### Current GPU support
 
-The automatic policy prefers `shared_gpu_service` on supported hosts with at least 16 GiB of RAM, the service image and IOMMU support for passthrough. The service runs the NVIDIA driver for KMS display, Venus graphics and NVENC. The [compute worker](../scripts/gpu_service/cranos_compute_worker.c) gives the [host](../crates/cranos-kernel/src/nvgpu_card.rs) private queues. The IOMMU grants read access to the model weights. Asynchronous unload keeps those pages reserved until the GPU and IOMMU confirm removal of the mappings.
+The automatic policy prefers `shared_gpu_service` on supported hosts with at least 16 GiB of RAM, the service image and IOMMU support for passthrough. The service runs the NVIDIA driver for KMS display, Venus graphics and NVENC. The [compute worker](../scripts/gpu_service/cranos_compute_worker.c) gives the [host](../crates/cranos-kernel/src/nvgpu_card/mod.rs) private queues. The IOMMU grants read access to the model weights. Asynchronous unload keeps those pages reserved until the GPU and IOMMU confirm removal of the mappings.
 
 The native path (`native_gsp`, GSP-RM 570.144) supports local compute and desktop composition on the RTX 2070. The native path also serves machines without the shared service. Venus still requires the service. A change of driver can require a new model upload. CranOS refuses to stop a service that owns the display because a PCI function reset can blank the panel. The [GPU command formats](../crates/cranos-runtime/src/gpu_hal_arch.rs) cover more architectures than the hardware tests below.
 

@@ -290,6 +290,7 @@ workers() {
   queue_boot system_config "${efi[@]}"
   queue_boot intents "${efi[@]}"
   queue_boot known_images "${efi[@]}"
+  queue_boot vmm_guest_profiles "${efi[@]}"
   drain_parallel 2
   boot audio "${efi[@]}" --app dist/music.elf --capture "$tmp/audio"
   boot audio "${efi[@]}" --stream --app dist/stream.elf --capture "$tmp/streams"

@@ -40,6 +40,34 @@ pub struct NvClassIds {
     pub sass_version: u8,
 }
 
+impl NvClassIds {
+    /// Encodes the `SET_SPA_VERSION` (`0x0310`) register word (`(major << 8) | minor`):
+    /// `0x0705` (Turing `sm_75`), `0x0806` (Ampere `sm_86`), `0x0809` (Ada `sm_89`).
+    pub const fn spa_version(self) -> u32 {
+        (((self.sass_version >> 4) as u32) << 8) | ((self.sass_version & 0x0F) as u32)
+    }
+
+    /// Compute subchannel PCAS signaling method offset:
+    /// `0x02BC` (`SEND_SIGNALING_PCAS_B`) for `QMD v02_03`, `0x02C0` (`SEND_SIGNALING_PCAS2_B`)
+    /// for `QMD v03_00` (Ampere/Ada).
+    pub const fn pcas_signaling_method(self) -> u32 {
+        if self.qmd_major >= 3 { 0x02C0 } else { 0x02BC }
+    }
+}
+
+/// GSP-RM `570.144` firmware & SM capability profile for one NVIDIA GPU architecture family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvGspFirmwareProfile {
+    /// Firmware family directory prefix (`tu10x`, `ga10x`, `ad10x`).
+    pub family: &'static str,
+    /// Signed ELF signature section name inside `gsp.bin`.
+    pub gsp_sig_section: &'static str,
+    /// Maximum configurable per-SM shared memory capacity in KiB (`64` Turing, `100` Ampere/Ada).
+    pub max_sm_shared_mem_kib: u16,
+    /// Whether this family uses LIBOS3 (`GA10x`/`AD10x`) rather than LIBOS2 (`TU10x`).
+    pub uses_libos3: bool,
+}
+
 /// Supported bare-metal NVIDIA GPU microarchitectures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NvArch {
@@ -85,6 +113,56 @@ impl NvArch {
             0x2200..=0x25FF => Self::AmpereSm86,
             0x2600..=0x28FF => Self::AdaSm89,
             _ => Self::Other,
+        }
+    }
+
+    /// Classifies an NVIDIA GPU from its `NV_PMC_BOOT_0` (`0x000000`) register value
+    /// (`chip_id = (boot0 >> 20) & 0x1FF`: `TU10x` `0x160..=0x16F`, `GA10x` `0x170..=0x17F`,
+    /// `AD10x` `0x190..=0x19F`).
+    pub const fn from_pmc_boot0(boot0: u32) -> Self {
+        let chip_id = (boot0 >> 20) & 0x1FF;
+        match chip_id {
+            0x160..=0x16F => Self::TuringSm75,
+            0x170..=0x17F => Self::AmpereSm86,
+            0x190..=0x19F => Self::AdaSm89,
+            _ => Self::Other,
+        }
+    }
+
+    /// Returns GSP-RM `570.144` firmware metadata for supported NVIDIA families.
+    pub const fn gsp_firmware_profile(self) -> Option<NvGspFirmwareProfile> {
+        match self {
+            Self::TuringSm75 => Some(NvGspFirmwareProfile {
+                family: "tu10x",
+                gsp_sig_section: ".fwsignature_tu10x",
+                max_sm_shared_mem_kib: 64,
+                uses_libos3: false,
+            }),
+            Self::AmpereSm86 => Some(NvGspFirmwareProfile {
+                family: "ga10x",
+                gsp_sig_section: ".fwsignature_ga10x",
+                max_sm_shared_mem_kib: 100,
+                uses_libos3: true,
+            }),
+            Self::AdaSm89 => Some(NvGspFirmwareProfile {
+                family: "ad10x",
+                gsp_sig_section: ".fwsignature_ad10x",
+                max_sm_shared_mem_kib: 100,
+                uses_libos3: true,
+            }),
+            Self::Other => None,
+        }
+    }
+
+    /// Returns GSP-RM `570.144` class IDs for `self`, falling back to Turing `sm_75` defaults
+    /// when `self` is [`NvArch::Other`].
+    pub const fn active_classes_or_turing(self) -> NvClassIds {
+        match self.classes() {
+            Some(c) => c,
+            None => match Self::TuringSm75.classes() {
+                Some(t) => t,
+                None => unreachable!(),
+            },
         }
     }
 

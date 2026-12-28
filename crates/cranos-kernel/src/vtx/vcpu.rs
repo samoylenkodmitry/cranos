@@ -2013,48 +2013,16 @@ fn format_linux_report_json(report: &VtxLinuxBootReport) -> String {
 // ============================================================================
 
 pub(super) fn filter_linux_cpuid(leaf: u32, subleaf: u32) -> (u64, u64, u64, u64) {
-    let (mut eax, mut ebx, mut ecx, mut edx) = match leaf {
-        0x4000_0000 => (0x4000_0000, 0x6E61_7243, 0x694D_534F, 0x566F_7263),
-        0xD | 0x8000_001F => (0, 0, 0, 0),
+    let raw = match leaf {
+        0x4000_0000 | 0xD | 0x8000_001F => (0, 0, 0, 0),
         _ => ring0::cpuid_read(leaf, subleaf),
     };
-    if leaf == 0 {
-        eax = eax.min(0x9);
-    } else if leaf == 1 {
-        // Hide MONITOR/MWAIT, VMX, FMA, PCID, x2APIC, TSC-deadline, XSAVE/AVX/F16C
-        // and advertise hypervisor presence.
-        ecx = cranos_runtime::svm_xstate::filter_cpuid_leaf1_ecx(ecx, 0, false, false)
-            & !((1 << 5) | (1 << 17));
-    } else if leaf == 7 && subleaf == 0 {
-        eax = 0;
-        ebx = cranos_runtime::svm_xstate::filter_cpuid_leaf7_ebx(ebx, false, true)
-            & !((1 << 2) | (1 << 10) | (1 << 14));
-        // Hide AVX-512 ECX extensions (VBMI/VBMI2/VNNI/BITALG/VPOPCNTDQ), LA57 (5-level
-        // paging incompatible with 4-level GVA walker), PKU/OSPKE, WAITPKG (TPAUSE/UMWAIT/
-        // UMONITOR #UD without secondary VMX enable), CET_SS, VAES/VPCLMULQDQ (require AVX),
-        // and SGX_LC.
-        ecx &= !((1 << 1)
-            | (1 << 3)
-            | (1 << 4)
-            | (1 << 5)
-            | (1 << 6)
-            | (1 << 7)
-            | (1 << 9)
-            | (1 << 10)
-            | (1 << 11)
-            | (1 << 12)
-            | (1 << 14)
-            | (1 << 16)
-            | (1 << 30));
-        // Hide unemulated speculation MSRs, HYBRID, CET_IBT, and AVX512_FP16.
-        edx = cranos_runtime::svm_xstate::filter_cpuid_leaf7_edx(edx)
-            & !((1 << 15) | (1 << 20) | (1 << 23));
-    } else if leaf == 7 {
-        (eax, ebx, ecx, edx) = (0, 0, 0, 0);
-    } else if leaf == 0x8000_0001 {
-        ecx &= !((1 << 2) | (1 << 29));
-    } else if leaf == 0x8000_0008 {
-        ebx = cranos_runtime::svm_xstate::filter_cpuid_ext8_ebx(ebx);
-    }
-    (eax as u64, ebx as u64, ecx as u64, edx as u64)
+    let (eax, ebx, ecx, edx) =
+        cranos_runtime::vtx_cpuid::filter_vtx_linux_cpuid(leaf, subleaf, raw);
+    (
+        u64::from(eax),
+        u64::from(ebx),
+        u64::from(ecx),
+        u64::from(edx),
+    )
 }

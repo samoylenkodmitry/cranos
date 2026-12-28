@@ -57,7 +57,7 @@ jobs:
       # because this job also runs its ignored tests on both source images.
       - id: key
         run: |
-          echo 'key=user-apps-v1-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**', '!crates/cranos-kernel/**', '!crates/cranos-boot/**', '!crates/cranos-nv/**', '!crates/cranos-runtime/tests/*.rs', 'crates/cranos-runtime/tests/frozen.rs', 'x86_64-unknown-cranos.json', 'scripts/sandbox.ld', 'scripts/build_user.sh', 'scripts/*_source_store.py', 'scripts/*freeze_build.py') }}' >> "$GITHUB_OUTPUT"
+          echo 'key=user-apps-v1-${{ env.CRANOS_BUILD_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**', '!crates/cranos-kernel/**', '!crates/cranos-boot/**', '!crates/cranos-fs/**', '!crates/cranos-nv/**', '!crates/cranos-runtime/tests/*.rs', 'crates/cranos-runtime/tests/frozen.rs', 'x86_64-unknown-cranos.json', 'scripts/sandbox.ld', 'scripts/build_user.sh', 'scripts/*_source_store.py', 'scripts/*freeze_build.py') }}' >> "$GITHUB_OUTPUT"
           echo 'manifest-hash=${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'crates/cranos-web-time/**', 'x86_64-unknown-cranos.json', 'crates/cranos-user/app.ld', 'scripts/build_user.sh', 'scripts/sandbox.ld', 'scripts/pack_source_store.py') }}' >> "$GITHUB_OUTPUT"
       # Main always builds the applications. A pull request reuses the result of equal sources.
       - name: Reuse the applications of equal sources
@@ -284,8 +284,7 @@ jobs:
     env:
       CARGO_UNSTABLE_CHECKSUM_FRESHNESS: "true"
       CARGO_BUILD_FINGERPRINT: content
-      # A stalled Git dependency download once consumed the full kernel job.
-      # Use Git's HTTP progress check so the build can retry the fetch.
+      # Git ends a slow download itself, and the download step then repeats it.
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       GIT_HTTP_LOW_SPEED_LIMIT: "1024"
       GIT_HTTP_LOW_SPEED_TIME: "60"
@@ -333,15 +332,16 @@ jobs:
             echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             cat dist/guest-kernel/manifest.json
           } > dist/linux-source.txt
-      - name: Build the kernel and retry a stalled Git download once
-        shell: bash
+      # A server can take a Git request and then send nothing. The check of Git did not end such a download, and it
+      # used the whole time of the job. A normal download takes 20 s. Each try has a longer limit than the last one.
+      - name: Download the sources of the kernel and repeat a stalled download
         run: |
-          set -o pipefail
-          log="$RUNNER_TEMP/kernel-build.log"
-          if ! bash scripts/build.sh 2>&1 | tee "$log"; then
-            grep -Eq '^fatal: .*Operation too slow\.' "$log" || exit 1
-            bash scripts/build.sh
-          fi
+          for limit in 90 180 600; do
+            timeout -k 10 "$limit" cargo "+$CRANOS_BUILD_TOOLCHAIN" tree --locked -p cranos-kernel --target all >/dev/null && exit 0
+            echo "The download ended with status $? (limit $limit s)."
+          done
+          exit 1
+      - run: bash scripts/build.sh
       - run: python3 scripts/check_kernel_atomics.py
       # Keep the full feature switch on one runner to exercise Cargo's cached default.
       # It takes longer than the default build. The boot jobs of a pull request do not wait for it.
@@ -434,7 +434,7 @@ jobs:
           command -v fsck.fat || bash .github/scripts/install-ubuntu.sh dosfstools
           # The snapshot recovery tests save more time at the workspace profile than
           # a pull request saves by compiling them at opt-level 0.
-          cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-shell -p cranos-boot-info -p cranos-nv
+          cargo +nightly test --locked -p cranos-runtime -p cranos-window -p cranos-shell -p cranos-boot-info -p cranos-nv -p cranos-fs
       - name: Keep workspace crates out of the host dependency cache
         if: github.event_name == 'push' && steps.deps.outputs.cache-hit != 'true'
         run: |

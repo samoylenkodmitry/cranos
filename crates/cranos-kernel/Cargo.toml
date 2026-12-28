@@ -17,6 +17,7 @@ wgpu-custom = ["cranpose/wgpu-custom", "dep:cranpose-render-wgpu", "dep:cranpose
 
 [dependencies]
 cranos-boot-info = { path = "../cranos-boot-info" }
+cranos-fs = { path = "../cranos-fs" }
 cranos-llm = { path = "../cranos-llm", default-features = false }
 cranos-nv = { path = "../cranos-nv" }
 cranos-runtime = { path = "../cranos-runtime" }
@@ -45,7 +46,6 @@ naga = { package = "cranpose-naga", git = "https://github.com/samoylenkodmitry/C
 serde_json = "1"
 wgpu = { package = "cranpose-wgpu", version = "31.0.1", default-features = false, features = ["std", "custom"], optional = true }
 libm = "0.2"
-lzma-rust2 = { version = "0.26", default-features = false, features = ["xz"] }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 ruzstd = { version = "0.9", default-features = false }
 digest = { version = "0.10", default-features = false }

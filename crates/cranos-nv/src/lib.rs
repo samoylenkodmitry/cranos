@@ -17,8 +17,8 @@ pub mod ui_kernels;
 
 pub use arch::{
     ALL_SUPPORTED_ARCHES, GSP_RM_VERSION, GpuAllocation, GpuLaunchDesc, GpuTelemetry,
-    NVIDIA_VENDOR_ID, NvArch, NvClassIds, SUBCH_COMPUTE, SUBCH_DMA_COPY, VIRTIO_GPU_DEVICE_ID,
-    VIRTIO_VENDOR_ID,
+    NVIDIA_VENDOR_ID, NvArch, NvClassIds, NvGspFirmwareProfile, SUBCH_COMPUTE, SUBCH_DMA_COPY,
+    VIRTIO_GPU_DEVICE_ID, VIRTIO_VENDOR_ID,
 };
 pub use kernels::NvKernelBlob;
 pub use shaders_3d::{ALL_3D_SHADERS, Nv3dShaderDesc};

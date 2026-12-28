@@ -9,17 +9,16 @@
  * 2. Live desktop session supervisor (`--live-session -- <cmd...>`):
  *    Runs as root around an unprivileged desktop session (e.g. `setpriv ... session.sh`),
  *    polls `VMMCALL(HC_SNAPSHOT_POLL)` every 32 ms, and on checkpoint (`cmd == 1`) or
- *    hibernate-on-close (`cmd == 2`) cleanly quiesces the session, kills only the
- *    GPU child process (`--type=gpu-process`), signals `wl_headless` (`SIGUSR1`) to drop
- *    Vulkan/Venus state, unbinds `virtio_gpu`, calls `sync()`, and invokes
- *    `VMMCALL(HC_SNAPSHOT_READY)` with `SNAP_FLAG_LIVE_SESSION`.
+ *    hibernate-on-close (`cmd == 2`) freezes all session processes (`SIGSTOP`).
+ *    If any session process holds an open DRM/dmabuf descriptor or mapping (`/dev/dri/`,
+ *    `/dmabuf:`, `anon_inode:dmabuf`), the guest asks CranOS to keep the graphics card
+ *    (`save_with_card`) without terminating any app process. Otherwise it signals
+ *    `wl_headless` (`SIGUSR1`) to drop Vulkan/Venus state, unbinds `virtio_gpu`, flushes
+ *    writes, and invokes `VMMCALL(HC_SNAPSHOT_READY)` with `SNAP_FLAG_LIVE_SESSION`.
  *    On wake (either in-place continue `rax == 0` or restored snapshot `rax == 1`),
- *    rebinds `virtio_gpu`, restores `/dev/dri` node permissions, signals `wl_headless`
- *    (`SIGUSR2`) to immediately present its cached frame and re-init Venus, resumes
- *    all stopped session processes (`SIGCONT`), and forwards any fresh `open_file`/
- *    `open_url` cookie target into the running app.
- *    A program can hold the graphics card in another process. Then the guest asks CranOS to keep the
- *    card and only stops all processes. Nothing leaves the card. See `save_with_card`.
+ *    rebinds `virtio_gpu` when unbound, restores `/dev/dri` node permissions, signals
+ *    `wl_headless` (`SIGUSR2`) to re-init Venus, resumes all stopped session processes
+ *    (`SIGCONT`), and forwards any fresh `open_file`/`open_url` cookie target.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -385,29 +384,6 @@ static int is_session_descendant(pid_t pid, pid_t root_pid, pid_t root_pgid) {
     return 0;
 }
 
-/* Code for one family of programs. It goes away when each program can give the graphics card back. */
-static int cmdline_is_gpu_process(pid_t pid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    char buf[4096];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = '\0';
-    const char *needle = "--type=gpu-process";
-    size_t nlen = strlen(needle);
-    for (ssize_t i = 0; i < n; ) {
-        const char *arg = buf + i;
-        size_t alen = strlen(arg);
-        if (alen >= nlen && strncmp(arg, needle, nlen) == 0)
-            return 1;
-        i += (ssize_t)alen + 1;
-    }
-    return 0;
-}
-
 static int pid_list_contains(const pid_t *list, size_t count, pid_t pid) {
     for (size_t i = 0; i < count; i++) {
         if (list[i] == pid) return 1;
@@ -420,9 +396,7 @@ static void collect_session_pids(
     pid_t root_pid,
     pid_t wl_pid,
     pid_t *stopped,
-    size_t *stopped_cnt,
-    pid_t *gpu,
-    size_t *gpu_cnt)
+    size_t *stopped_cnt)
 {
     DIR *dir = opendir("/proc");
     if (!dir) return;
@@ -437,14 +411,8 @@ static void collect_session_pids(
             continue;
         if (!is_session_descendant(pid, root_pid, root_pid))
             continue;
-        if (cmdline_is_gpu_process(pid)) {
-            if (!pid_list_contains(gpu, *gpu_cnt, pid) && *gpu_cnt < MAX_SESSION_PIDS) {
-                gpu[(*gpu_cnt)++] = pid;
-            }
-        } else {
-            if (!pid_list_contains(stopped, *stopped_cnt, pid) && *stopped_cnt < MAX_SESSION_PIDS) {
-                stopped[(*stopped_cnt)++] = pid;
-            }
+        if (!pid_list_contains(stopped, *stopped_cnt, pid) && *stopped_cnt < MAX_SESSION_PIDS) {
+            stopped[(*stopped_cnt)++] = pid;
         }
     }
     closedir(dir);
@@ -454,24 +422,6 @@ static int pid_alive(pid_t pid) {
     if (pid <= 1) return 0;
     char st = '\0';
     return parse_proc_stat(pid, &st, NULL, NULL) == 0 && st != 'Z' && st != 'X';
-}
-
-static void wait_gpu_pids_dead(const pid_t *gpu, size_t gpu_cnt, int timeout_ms) {
-    if (gpu_cnt == 0) return;
-    int waited_us = 0;
-    while (waited_us < timeout_ms * 1000) {
-        int alive = 0;
-        for (size_t i = 0; i < gpu_cnt; i++) {
-            char st = '\0';
-            if (parse_proc_stat(gpu[i], &st, NULL, NULL) == 0 && st != 'Z' && st != 'X') {
-                alive = 1;
-                break;
-            }
-        }
-        if (!alive) return;
-        usleep(500);
-        waited_us += 500;
-    }
 }
 
 static int find_virtio_gpu_dev(char *out, size_t out_sz) {
@@ -587,62 +537,135 @@ static void dispatch_restored_open_target(const struct cranos_snap_cookie *cooki
     _exit(0);
 }
 
-/* `name` gets the first letters of the process that has the file open. */
-/* `target` is the name of an open file in /proc. The kernel names a graphics buffer "/dmabuf:" and an own
- * name. The display server has a table of formats open, "/memfd:cranos-dmabuf-fmt", and the copy keeps it. */
+/* `target` is an open-file link target or `/proc/<pid>/maps` pathname. The kernel names a
+ * graphics buffer "/dmabuf:" (or "anon_inode:dmabuf"). The display server keeps its format table
+ * open as "/memfd:cranos-dmabuf-fmt", which is ordinary shared memory and stays across snapshots. */
 static int is_card_file(const char *target) {
-    return strncmp(target, "/dev/dri/", 9) == 0 || strncmp(target, "/dmabuf:", 8) == 0;
+    return strncmp(target, "/dev/dri/", 9) == 0 ||
+           strncmp(target, "/dmabuf:", 8) == 0 ||
+           strncmp(target, "anon_inode:dmabuf", 17) == 0;
 }
 
-static int find_open_drm_or_dmabuf_fd(const pid_t *skip, size_t skip_cnt, char *out, size_t out_sz,
-                                      uint64_t *name) {
+static int find_pid_gpu_fd(const char *proc_root, pid_t pid, char *fd_out, size_t fd_sz,
+                           char *target_out, size_t target_sz) {
+    char fddir_path[256];
+    snprintf(fddir_path, sizeof(fddir_path), "%s/%d/fd", proc_root, (int)pid);
+    DIR *fdir = opendir(fddir_path);
+    if (!fdir) return 0;
+    struct dirent *fde;
+    while ((fde = readdir(fdir)) != NULL) {
+        if (!isdigit((unsigned char)fde->d_name[0])) continue;
+        char link_path[512];
+        char target[256];
+        snprintf(link_path, sizeof(link_path), "%s/%d/fd/%.63s", proc_root, (int)pid, fde->d_name);
+        ssize_t n = readlink(link_path, target, sizeof(target) - 1);
+        if (n <= 0) continue;
+        target[n] = '\0';
+        if (is_card_file(target)) {
+            if (fd_out && fd_sz > 0) snprintf(fd_out, fd_sz, "%.16s", fde->d_name);
+            if (target_out && target_sz > 0) snprintf(target_out, target_sz, "%s", target);
+            closedir(fdir);
+            return 1;
+        }
+    }
+    closedir(fdir);
+    return 0;
+}
+
+static int find_pid_gpu_map(const char *proc_root, pid_t pid, char *target_out, size_t target_sz) {
+    char maps_path[256];
+    snprintf(maps_path, sizeof(maps_path), "%s/%d/maps", proc_root, (int)pid);
+    FILE *f = fopen(maps_path, "re");
+    if (!f) return 0;
+    char line[512];
+    int found = 0;
+    int skip_rest = 0;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        size_t len = strlen(line);
+        int has_nl = (len > 0 && line[len - 1] == '\n');
+        if (skip_rest) {
+            skip_rest = !has_nl;
+            continue;
+        }
+        if (!has_nl) skip_rest = 1;
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        /* Format: <addr> <perms> <offset> <dev> <inode>[   <pathname>] */
+        const char *p = line;
+        for (int field = 0; field < 5; field++) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '\0') break;
+            while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+        }
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p != '\0' && is_card_file(p)) {
+            if (target_out && target_sz > 0) snprintf(target_out, target_sz, "%s", p);
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+/* Generic OS-level GPU-usage detection: inspects `/proc/<pid>/fd` and `/proc/<pid>/maps`
+ * for active DRM/dmabuf descriptors or mappings without checking program names or cmdlines. */
+static int process_holds_gpu_device_in(const char *proc_root, pid_t pid,
+                                       char *kind_out, size_t kind_sz,
+                                       char *target_out, size_t target_sz) {
+    char fd_name[20];
+    if (find_pid_gpu_fd(proc_root, pid, fd_name, sizeof(fd_name), target_out, target_sz)) {
+        if (kind_out && kind_sz > 0) snprintf(kind_out, kind_sz, "fd=%.16s", fd_name);
+        return 1;
+    }
+    if (find_pid_gpu_map(proc_root, pid, target_out, target_sz)) {
+        if (kind_out && kind_sz > 0) snprintf(kind_out, kind_sz, "map");
+        return 1;
+    }
+    return 0;
+}
+
+/* `name` gets the first letters of the process that holds a GPU descriptor or mapping. */
+static int find_gpu_device_holder_in(const char *proc_root, const pid_t *skip, size_t skip_cnt,
+                                     char *out, size_t out_sz, uint64_t *name) {
     if (out && out_sz > 0) out[0] = '\0';
-    *name = 0;
-    DIR *pdir = opendir("/proc");
+    if (name) *name = 0;
+    DIR *pdir = opendir(proc_root);
     if (!pdir) return 0;
     struct dirent *pde;
     while ((pde = readdir(pdir)) != NULL) {
         if (!isdigit((unsigned char)pde->d_name[0])) continue;
         long v = strtol(pde->d_name, NULL, 10);
         if (v <= 1 || pid_list_contains(skip, skip_cnt, (pid_t)v)) continue;
-        char fddir_path[64];
-        snprintf(fddir_path, sizeof(fddir_path), "/proc/%ld/fd", v);
-        DIR *fdir = opendir(fddir_path);
-        if (!fdir) continue;
-        struct dirent *fde;
-        while ((fde = readdir(fdir)) != NULL) {
-            if (!isdigit((unsigned char)fde->d_name[0])) continue;
-            char link_path[320];
-            char target[256];
-            snprintf(link_path, sizeof(link_path), "/proc/%ld/fd/%s", v, fde->d_name);
-            ssize_t n = readlink(link_path, target, sizeof(target) - 1);
-            if (n <= 0) continue;
-            target[n] = '\0';
-            if (is_card_file(target)) {
-                if (out && out_sz > 0) {
-                    char comm[64] = "?";
-                    char cpath[64];
-                    snprintf(cpath, sizeof(cpath), "/proc/%ld/comm", v);
-                    int cfd = open(cpath, O_RDONLY | O_CLOEXEC);
-                    if (cfd >= 0) {
-                        ssize_t cn = read(cfd, comm, sizeof(comm) - 1);
-                        close(cfd);
-                        if (cn > 0) {
-                            comm[cn] = '\0';
-                            for (ssize_t k = 0; k < cn; k++) {
-                                if (comm[k] == '\n' || comm[k] == '\r') { comm[k] = '\0'; break; }
-                            }
+        char kind[24];
+        char target[256];
+        if (process_holds_gpu_device_in(proc_root, (pid_t)v, kind, sizeof(kind), target, sizeof(target))) {
+            if (name || (out && out_sz > 0)) {
+                char comm[64] = "?";
+                char cpath[512];
+                snprintf(cpath, sizeof(cpath), "%s/%ld/comm", proc_root, v);
+                int cfd = open(cpath, O_RDONLY | O_CLOEXEC);
+                if (cfd >= 0) {
+                    ssize_t cn = read(cfd, comm, sizeof(comm) - 1);
+                    close(cfd);
+                    if (cn > 0) {
+                        comm[cn] = '\0';
+                        for (ssize_t k = 0; k < cn; k++) {
+                            if (comm[k] == '\n' || comm[k] == '\r') { comm[k] = '\0'; break; }
                         }
                     }
-                    memcpy(name, comm, strnlen(comm, sizeof(*name)));
-                    snprintf(out, out_sz, "pid=%ld(%.32s) fd=%.16s target=%.160s", v, comm, fde->d_name, target);
                 }
-                closedir(fdir);
-                closedir(pdir);
-                return 1;
+                if (name) {
+                    memcpy(name, comm, strnlen(comm, sizeof(*name)));
+                }
+                if (out && out_sz > 0) {
+                    snprintf(out, out_sz, "pid=%ld(%.32s) %.20s target=%.160s", v, comm, kind, target);
+                }
             }
+            closedir(pdir);
+            return 1;
         }
-        closedir(fdir);
     }
     closedir(pdir);
     return 0;
@@ -715,13 +738,11 @@ static void wake_x11_bridge(void) {
 /* CranOS keeps the card with all its pictures and gives it back at the wake. The memory of the guest and the
  * card fit together only when nothing is on its way between them, so all processes stop first. */
 static void save_with_card(struct cranos_snap_cookie *cookie, pid_t wl_pid, uint64_t holder,
-                           const pid_t *stopped, size_t stopped_cnt, const pid_t *gpu, size_t gpu_cnt) {
+                           const pid_t *stopped, size_t stopped_cnt) {
     int has_display = pid_alive(wl_pid);
-    signal_all(gpu, gpu_cnt, SIGSTOP);
     signal_all(&wl_pid, (size_t)has_display, SIGSTOP);
     int64_t end = mono_ms() + STOP_WAIT_MS;
     wait_stopped(stopped, stopped_cnt, end);
-    wait_stopped(gpu, gpu_cnt, end);
     wait_stopped(&wl_pid, (size_t)has_display, end);
     int sent = send_all_writes();
     end = mono_ms() + CARD_WAIT_MS;
@@ -733,7 +754,6 @@ static void save_with_card(struct cranos_snap_cookie *cookie, pid_t wl_pid, uint
     }
     int64_t t_wake = mono_ms();
     signal_all(&wl_pid, (size_t)has_display, SIGCONT);
-    signal_all(gpu, gpu_cnt, SIGCONT);
     if (ret == SNAP_CARD_BUSY) {
         log_serial_line(sent ? "[snap-abort] card_busy=1 the card has work that does not end\n" : FILES_LEFT);
         if (cannot_save(1, holder, stopped, stopped_cnt)) return;
@@ -762,39 +782,29 @@ static void run_live_snapshot_cycle(
 
     pid_t stopped[MAX_SESSION_PIDS];
     size_t stopped_cnt = 0;
-    pid_t gpu[MAX_SESSION_PIDS];
-    size_t gpu_cnt = 0;
 
-    /* 1. Freeze app processes first (two passes so nothing forks mid-freeze) so Chrome
-     *    cannot respawn `--type=gpu-process` while we tear down Venus/virtio_gpu. */
+    /* 1. Freeze all session processes first (two passes so nothing forks mid-freeze) before
+     *    inspecting GPU descriptors/mappings or tearing down Venus/virtio_gpu. */
     for (int pass = 0; pass < 2; pass++) {
         size_t prev_stopped = stopped_cnt;
-        collect_session_pids(self_pid, child_root, wl_pid, stopped, &stopped_cnt, gpu, &gpu_cnt);
+        collect_session_pids(self_pid, child_root, wl_pid, stopped, &stopped_cnt);
         for (size_t i = prev_stopped; i < stopped_cnt; i++) {
             (void)kill(stopped[i], SIGSTOP);
         }
         if (pass == 0) usleep(1000);
     }
 
-    /* A process that holds the card itself cannot give it back. CranOS can keep the card for it. */
+    /* 2. Any session process holding a DRM/dmabuf descriptor or mapping cannot detach the
+     *    graphics card by itself. Ask CranOS to keep the card for the whole session intact. */
     char busy_detail[256];
     uint64_t holder = 0;
-    pid_t gives_back[MAX_SESSION_PIDS + 2];
-    memcpy(gives_back, gpu, gpu_cnt * sizeof(*gpu));
-    gives_back[gpu_cnt] = self_pid;
-    gives_back[gpu_cnt + 1] = wl_pid;
+    pid_t skip_display[2] = {self_pid, wl_pid};
     if (exit_after &&
-        find_open_drm_or_dmabuf_fd(gives_back, gpu_cnt + 2, busy_detail, sizeof(busy_detail), &holder) &&
+        find_gpu_device_holder_in("/proc", skip_display, 2, busy_detail, sizeof(busy_detail), &holder) &&
         vmcall2(HC_SNAPSHOT_POLL, SNAP_ASKS_FOR_CARD, holder) == SNAP_KEEPS_CARD) {
-        save_with_card(cookie, wl_pid, holder, stopped, stopped_cnt, gpu, gpu_cnt);
+        save_with_card(cookie, wl_pid, holder, stopped, stopped_cnt);
         return;
     }
-
-    /* 2. Terminate only Chrome's GPU child process so /dev/dri/renderD128 has zero client fds. */
-    for (size_t i = 0; i < gpu_cnt; i++) {
-        (void)kill(gpu[i], SIGKILL);
-    }
-    wait_gpu_pids_dead(gpu, gpu_cnt, 300);
 
     /* 3. Signal wl_headless to drop its Vulkan/Venus instance and dmabuf VkImages cleanly. */
     if (pid_alive(wl_pid)) {
@@ -803,10 +813,10 @@ static void run_live_snapshot_cycle(
         wait_path_state("/tmp/cranos-venus-detached", 1, 600);
     }
 
-    /* 4. Verify zero processes still hold /dev/dri or dmabuf fds before unbinding virtio_gpu.
-     *    Linux removes /dev/dri/renderD128 immediately on unbind, but keeps DRM minor 0 pinned
-     *    until the last drm_file/dmabuf fd closes — which would force minor 1 on wake and break
-     *    Venus GPU acceleration. Abort live snapshot capture whenever any DRM/dmabuf fd remains. */
+    /* 4. Verify zero processes still hold /dev/dri or dmabuf descriptors/mappings before unbinding
+     *    virtio_gpu. Linux removes /dev/dri/renderD128 immediately on unbind, but keeps DRM minor 0
+     *    pinned until the last drm_file/dmabuf reference closes — which would force minor 1 on wake
+     *    and break Venus GPU acceleration. Abort live snapshot capture whenever any reference remains. */
     char vgpu_dev[64];
     vgpu_dev[0] = '\0';
     int drm_unbound_clean = 1;
@@ -814,7 +824,7 @@ static void run_live_snapshot_cycle(
     if (find_virtio_gpu_dev(vgpu_dev, sizeof(vgpu_dev)) == 0) {
         int fd_busy = 0;
         for (int tries = 0; tries < 20; tries++) {
-            fd_busy = find_open_drm_or_dmabuf_fd(&self_pid, 1, busy_detail, sizeof(busy_detail), &holder);
+            fd_busy = find_gpu_device_holder_in("/proc", &self_pid, 1, busy_detail, sizeof(busy_detail), &holder);
             if (!fd_busy) break;
             usleep(5000);
         }
@@ -905,7 +915,7 @@ static void run_live_snapshot_cycle(
     }
     int64_t wl_ms = mono_ms() - t_wl0;
 
-    /* 10. Resume all stopped session processes; Chrome reaps zombie GPU proc & respawns on Venus. */
+    /* 10. Resume all stopped session processes. */
     for (size_t i = 0; i < stopped_cnt; i++) {
         (void)kill(stopped[i], SIGCONT);
     }

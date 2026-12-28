@@ -103,16 +103,58 @@ static void on_term(int number) {
     g_end = 1;
 }
 
-/* A program with unsaved work. */
-static int program(int holds_card) {
+/* A program with unsaved work. Modes:
+ * - "none": uses no graphics device.
+ * - "card": main process holds `/dev/dri/renderD128`.
+ * - "child-fd": main process holds no device; a child subprocess holds `/dev/dri/renderD128`.
+ * - "child-map": main process holds no device; a child subprocess mmaps `/dev/dri/card0` and closes its fd. */
+static int program(const char *mode) {
     assert(!prctl(PR_SET_NAME, "draws-itself"));
+    int holds_card = strcmp(mode, "card") == 0;
+    int child_fd = strcmp(mode, "child-fd") == 0;
+    int child_map = strcmp(mode, "child-map") == 0;
     assert(!holds_card || open("/dev/dri/renderD128", O_RDONLY) >= 0);
+    pid_t helper = -1;
+    if (child_fd || child_map) {
+        int ready[2];
+        assert(pipe(ready) == 0);
+        helper = fork();
+        assert(helper >= 0);
+        if (helper == 0) {
+            (void)close(ready[0]);
+            assert(!prctl(PR_SET_NAME, child_fd ? "gpu-helper" : "map-helper"));
+            if (child_fd) {
+                assert(open("/dev/dri/renderD128", O_RDONLY) >= 0);
+            } else {
+                int mfd = open("/dev/dri/card0", O_RDONLY);
+                assert(mfd >= 0);
+                void *p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, mfd, 0);
+                assert(p != MAP_FAILED);
+                assert(close(mfd) == 0);
+            }
+            char ok = '1';
+            assert(write(ready[1], &ok, 1) == 1);
+            (void)close(ready[1]);
+            for (;;) pause();
+        }
+        (void)close(ready[1]);
+        char ok = 0;
+        assert(read(ready[0], &ok, 1) == 1 && ok == '1');
+        (void)close(ready[0]);
+    }
     signal(SIGTERM, on_term);
     int fd = open("/tmp/count", O_WRONLY);
     assert(fd >= 0);
     for (int value = 1; !g_end; value++) {
+        if (helper > 0) {
+            /* Generic GPU detection must never SIGKILL the GPU subprocess. */
+            assert(waitpid(helper, NULL, WNOHANG) == 0);
+        }
         assert(pwrite(fd, &value, sizeof(value), 0) == sizeof(value));
         usleep(1000);
+    }
+    if (helper > 0) {
+        (void)kill(helper, SIGTERM);
     }
     put("/tmp/ended", "1");
     return 0;
@@ -148,18 +190,22 @@ static int has_text(const char *path) {
 }
 
 /* Closes the program. `drops_card`: the driver takes the card away when the guest wants this. */
-static void run_with(int holds_card, int drops_card, uint64_t order, uint64_t answer, uint64_t card_answer,
-                     int busy_turns) {
+static void run_with_mode(const char *mode, int drops_card, uint64_t order, uint64_t answer,
+                          uint64_t card_answer, int busy_turns) {
     memset(g_seen, 0, sizeof(*g_seen));
     g_seen->card_answer = card_answer;
     g_seen->busy_turns = busy_turns;
     g_seen->order = order;
     g_seen->answer = answer;
-    const char *old[] = {"/tmp/ended", "/tmp/cranos-venus-detached"};
+    const char *old[] = {"/tmp/ended", "/tmp/cranos-venus-detached", "/dev/dri/card0"};
     for (size_t i = 0; i < sizeof(old) / sizeof(*old); i++) (void)unlink(old[i]);
     const char *files[] = {"/tmp/count", "/dev/dri/renderD128", "/sys/bus/virtio/drivers/virtio_gpu/bind",
                            "/sys/bus/virtio/drivers/virtio_gpu/unbind"};
     for (size_t i = 0; i < sizeof(files) / sizeof(*files); i++) put(files[i], "");
+    if (strcmp(mode, "child-map") == 0) {
+        int mfd = open("/dev/dri/card0", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        assert(mfd >= 0 && ftruncate(mfd, 4096) == 0 && !close(mfd));
+    }
 
     /* The real display server keeps its table of formats open too. */
     int table = memfd_create("cranos-dmabuf-fmt", MFD_CLOEXEC);
@@ -190,7 +236,7 @@ static void run_with(int holds_card, int drops_card, uint64_t order, uint64_t an
     pid_t guest = fork();
     if (guest == 0) {
         alarm(20);
-        char *words[] = {"/proc/self/exe", "program", holds_card ? "card" : "none", NULL};
+        char *words[] = {"/proc/self/exe", "program", (char *)mode, NULL};
         _exit(run_live_session(3, words, 0));
     }
     assert(display > 0 && driver > 0 && guest > 0);
@@ -200,6 +246,11 @@ static void run_with(int holds_card, int drops_card, uint64_t order, uint64_t an
     assert(getpid() == 1);
     kill(-1, SIGKILL);
     while (waitpid(-1, NULL, 0) > 0) {}
+}
+
+static void run_with(int holds_card, int drops_card, uint64_t order, uint64_t answer, uint64_t card_answer,
+                     int busy_turns) {
+    run_with_mode(holds_card ? "card" : "none", drops_card, order, answer, card_answer, busy_turns);
 }
 
 /* CranOS does not keep the card. */
@@ -288,6 +339,99 @@ static void check_cookie_memory_limit(void) {
     (void)unlink(CRANOS_CGROUP_MEM_MAX_PATH);
 }
 
+static void make_fake_proc_entry(const char *root, int pid, const char *comm, const char *maps) {
+    char p[256];
+    snprintf(p, sizeof(p), "%s/%d", root, pid);
+    assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/%d/fd", root, pid);
+    assert(mkdir(p, 0755) == 0);
+    snprintf(p, sizeof(p), "%s/%d/comm", root, pid);
+    put(p, comm);
+    if (maps) {
+        snprintf(p, sizeof(p), "%s/%d/maps", root, pid);
+        put(p, maps);
+    }
+}
+
+static void check_generic_gpu_detection(void) {
+    const char *root = "/tmp/fakeproc";
+    assert(mkdir(root, 0755) == 0);
+
+    /* Skipped processes (self & display server) holding DRM devices must be ignored via skip[]. */
+    make_fake_proc_entry(root, 100, "snap-wait\n", NULL);
+    assert(symlink("/dev/dri/renderD128", "/tmp/fakeproc/100/fd/3") == 0);
+    make_fake_proc_entry(root, 101, "wl_headless\n", NULL);
+    assert(symlink("/dev/dri/card0", "/tmp/fakeproc/101/fd/4") == 0);
+
+    /* Non-GPU process carrying browser-like cmdline + libdrm/vulkan shared libs + memfd:
+     * must NOT be classified as a GPU device holder. */
+    make_fake_proc_entry(
+        root, 200, "ordinary\n",
+        "7f000000-7f010000 r-xp 00000000 08:01 11 /usr/lib/libdrm.so.2\n"
+        "7f010000-7f020000 r-xp 00000000 08:01 12 /usr/lib/libvulkan_virtio.so\n"
+        "7f020000-7f030000 r--p 00000000 08:01 13 /home/person/dmabuf.txt\n"
+        "7f030000-7f040000 rw-s 00000000 00:01 14 /memfd:cranos-dmabuf-fmt (deleted)\n"
+        "7f040000-7f050000 rw-p 00000000 00:00 0  [heap]\n");
+    {
+        const char fake_cmdline[] = "app\0--type=gpu-process";
+        int cfd = open("/tmp/fakeproc/200/cmdline", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        assert(cfd >= 0 && write(cfd, fake_cmdline, sizeof(fake_cmdline)) == (ssize_t)sizeof(fake_cmdline) &&
+               !close(cfd));
+    }
+    assert(symlink("/memfd:cranos-dmabuf-fmt (deleted)", "/tmp/fakeproc/200/fd/3") == 0);
+    assert(symlink("/dev/null", "/tmp/fakeproc/200/fd/4") == 0);
+
+    char kind[24], target[256], detail[256];
+    assert(!process_holds_gpu_device_in(root, 200, kind, sizeof(kind), target, sizeof(target)));
+
+    pid_t skip[2] = {100, 101};
+    uint64_t holder = 0xdeadbeefULL;
+    assert(!find_gpu_device_holder_in(root, skip, 2, detail, sizeof(detail), &holder));
+    assert(holder == 0);
+
+    /* Direct `/dev/dri/renderD*` and `/dmabuf:*` FD detection. */
+    make_fake_proc_entry(root, 201, "dri-fd-app\n", NULL);
+    assert(symlink("/dev/dri/renderD128", "/tmp/fakeproc/201/fd/7") == 0);
+    assert(process_holds_gpu_device_in(root, 201, kind, sizeof(kind), target, sizeof(target)));
+    assert(strcmp(kind, "fd=7") == 0 && strcmp(target, "/dev/dri/renderD128") == 0);
+
+    make_fake_proc_entry(root, 202, "dma-fd-app\n", NULL);
+    assert(symlink("/dmabuf:surface-42", "/tmp/fakeproc/202/fd/9") == 0);
+    assert(process_holds_gpu_device_in(root, 202, kind, sizeof(kind), target, sizeof(target)));
+    assert(strcmp(kind, "fd=9") == 0 && strcmp(target, "/dmabuf:surface-42") == 0);
+
+    /* `/proc/<pid>/maps` detection when FD was closed (including >512-byte preceding line). */
+    char long_maps[1024];
+    char filler[600];
+    memset(filler, 'a', sizeof(filler) - 1);
+    filler[sizeof(filler) - 1] = '\0';
+    snprintf(long_maps, sizeof(long_maps),
+             "7f000000-7f001000 r--p 00000000 08:01 1 /tmp/%s\n"
+             "7f001000-7f002000 rw-s 100000000 00:06 99 /dev/dri/card0 (deleted)\n",
+             filler);
+    make_fake_proc_entry(root, 203, "map-dri-app\n", long_maps);
+    assert(process_holds_gpu_device_in(root, 203, kind, sizeof(kind), target, sizeof(target)));
+    assert(strcmp(kind, "map") == 0 && strcmp(target, "/dev/dri/card0 (deleted)") == 0);
+
+    /* `anon_inode:dmabuf` VMA detection. */
+    make_fake_proc_entry(
+        root, 204, "map-dma-app\n",
+        "7f002000-7f003000 rw-s 00000000 00:0d 42 anon_inode:dmabuf\n");
+    assert(process_holds_gpu_device_in(root, 204, kind, sizeof(kind), target, sizeof(target)));
+    assert(strcmp(kind, "map") == 0 && strcmp(target, "anon_inode:dmabuf") == 0);
+
+    /* Scan finds a maps-only holder when FD holders are skipped, and populates `name` even when `out == NULL`. */
+    pid_t skip_all_fds[4] = {100, 101, 201, 202};
+    assert(find_gpu_device_holder_in(root, skip_all_fds, 4, detail, sizeof(detail), &holder));
+    char hname[9] = {0};
+    memcpy(hname, &holder, 8);
+    assert((strcmp(hname, "map-dri-") == 0 || strcmp(hname, "map-dma-") == 0) && strstr(detail, "map") != NULL);
+
+    uint64_t holder_only = 0;
+    assert(find_gpu_device_holder_in(root, skip_all_fds, 4, NULL, 0, &holder_only));
+    assert(holder_only == holder);
+}
+
 static int tests(void) {
     assert(!mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) && !mount("proc", "/proc", "proc", 0, NULL));
     const char *places[] = {"/sys", "/dev", "/tmp"};
@@ -303,9 +447,11 @@ static int tests(void) {
     signal(SIGHUP, on_display);
 
     assert(is_card_file("/dev/dri/renderD128") && is_card_file("/dev/dri/card0"));
-    assert(is_card_file("/dmabuf:") && is_card_file("/dmabuf:picture"));
+    assert(is_card_file("/dmabuf:") && is_card_file("/dmabuf:picture") && is_card_file("anon_inode:dmabuf"));
     assert(!is_card_file("/memfd:cranos-dmabuf-fmt (deleted)") && !is_card_file("/home/person/dmabuf.txt"));
+    assert(!is_card_file("/usr/lib/libdrm.so.2") && !is_card_file("/dev/null"));
 
+    check_generic_gpu_detection();
     check_cookie_memory_limit();
     check_end();
 
@@ -351,6 +497,24 @@ static int tests(void) {
     put("/tmp/meminfo", "MemTotal: 1024 kB\nDirty: 0 kB\nWriteback: 0 kB\nWritebackTmp: 0 kB\n");
     run(0, 1, 2, NEW_DESKTOP);
     assert(g_seen->copied && !g_seen->reason);
+    /* A child subprocess holding `/dev/dri/` via FD or VMA mapping (without any special cmdline)
+     * is detected generically, kept alive across `save_with_card`, and never SIGKILLed on refusal. */
+    run_with_mode("child-fd", 1, 2, NEW_DESKTOP, SNAP_KEEPS_CARD, 0);
+    check_card_stayed();
+    assert(g_seen->copied && g_seen->shown && g_seen->bridge_shown && g_seen->asked_for_card == 1);
+
+    run_with_mode("child-fd", 1, 2, NEW_DESKTOP, 0, 0);
+    assert(g_seen->detached && g_seen->asked_for_card == 1 && g_seen->went_on && !g_seen->copied);
+    assert(g_seen->reason == SNAP_CANNOT_GRAPHICS && !strcmp(g_seen->name, "gpu-help"));
+
+    run_with_mode("child-map", 1, 2, NEW_DESKTOP, SNAP_KEEPS_CARD, 0);
+    check_card_stayed();
+    assert(g_seen->copied && g_seen->shown && g_seen->bridge_shown && g_seen->asked_for_card == 1);
+
+    run_with_mode("child-map", 1, 2, NEW_DESKTOP, 0, 0);
+    assert(g_seen->detached && g_seen->asked_for_card == 1 && g_seen->went_on && !g_seen->copied);
+    assert(g_seen->reason == SNAP_CANNOT_GRAPHICS && !strcmp(g_seen->name, "map-help"));
+
     puts("test_snap_wait: a program goes on when CranOS cannot keep its memory");
     puts("test_snap_wait: a program that holds the card stops and wakes with it");
     return 0;
@@ -358,7 +522,7 @@ static int tests(void) {
 
 int main(int argc, char **argv) {
     if (argc == 2) return 7;
-    if (argc == 3) return program(!strcmp(argv[2], "card"));
+    if (argc == 3) return program(argv[2]);
     assert(!unshare(CLONE_NEWNS | CLONE_NEWPID));
     pid_t first = fork();
     if (first == 0) _exit(tests());

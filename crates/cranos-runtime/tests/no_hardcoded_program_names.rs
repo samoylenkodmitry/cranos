@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-// Production source roots guarded against hardcoded third-party program names (Issue #415 p.109).
+// Production Rust source roots guarded against hardcoded third-party program names (Issue #415 p.109).
 const GUARDED_SRC_ROOTS: &[&str] = &[
     "crates/cranos-kernel/src",
     "crates/cranos-runtime/src",
@@ -13,6 +13,14 @@ const GUARDED_SRC_ROOTS: &[&str] = &[
     "crates/cranos-fs/src",
     "crates/cranos-x86/src",
 ];
+
+// Production C guest-tool root guarded against hardcoded third-party program names and
+// browser-specific GPU-process cmdline checks (Issue #415 p.109).
+const GUARDED_C_GUEST_TOOL_ROOT: &str = "scripts/linux_app";
+
+// Browser-specific GPU subprocess flags that must not appear in guest C tools (use generic
+// OS-level `/proc/<pid>/fd` + `/proc/<pid>/maps` GPU device detection instead).
+const FORBIDDEN_GPU_CMDLINE_MARKERS: &[&str] = &["--type=gpu-process", "gpu-process"];
 
 // Hardcoded third-party program names that must not appear as string literals in CranOS
 // production logic (name, icon, file types, and container role come from image metadata and
@@ -364,6 +372,216 @@ fn production_rust_sources_contain_no_new_hardcoded_program_names() {
             "Stale allowlist entry `{allowed}` ({reason}) has 0 hits — remove it from ALLOWED_UI_TEXT_FILES"
         );
     }
+}
+
+fn collect_c_guest_tool_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|de| de.path())).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
+                continue;
+            }
+            collect_c_guest_tool_files(&path, out);
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("c" | "h")) {
+            let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if fname.starts_with("test_") || fname.ends_with("_test.c") {
+                continue;
+            }
+            out.push(path);
+        }
+    }
+}
+
+// Extracts every non-comment string literal (`"..."`) along with its 1-based line number from C/H source text.
+fn extract_c_string_literals(src: &str) -> Vec<(usize, String)> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut out = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        // Line comment (`// ...`)
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Standard C non-nested block comment (`/* ... */`)
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i < len {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Character literal (`'a'`, `'\''`, `'"'`)
+        if b == b'\'' {
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // String literal (`"..."`)
+        if b == b'"' {
+            let start_line = line;
+            i += 1;
+            let mut content = String::new();
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < len {
+                    content.push(c as char);
+                    content.push(bytes[i + 1] as char);
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == b'\n' {
+                    line += 1;
+                }
+                if c == b'"' {
+                    i += 1;
+                    break;
+                }
+                content.push(c as char);
+                i += 1;
+            }
+            out.push((start_line, content));
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn c_scanner_catches_program_names_and_gpu_cmdline_and_ignores_comments() {
+    let sample = r##"
+        // chrome --type=gpu-process in line comment must be ignored
+        /* firefox keepassxc --type=gpu-process in block comment must be ignored */
+        char q = '"';
+        const char *ok = "/dev/dri/renderD128";
+        const char *bad1 = "--type=gpu-process";
+        const char *bad2 = "chrome";
+        const char *bad3 = "/opt/firefox/firefox";
+    "##;
+    let lits = extract_c_string_literals(sample);
+    let mut caught = Vec::new();
+    for (_, lit) in &lits {
+        for &name in FORBIDDEN_PROGRAM_NAMES {
+            if contains_forbidden_program_name(lit, name) {
+                caught.push(name);
+            }
+        }
+        for &marker in FORBIDDEN_GPU_CMDLINE_MARKERS {
+            if lit.to_ascii_lowercase().contains(marker) {
+                caught.push(marker);
+            }
+        }
+    }
+    assert_eq!(
+        caught,
+        vec!["--type=gpu-process", "gpu-process", "chrome", "firefox"]
+    );
+}
+
+#[test]
+fn production_c_guest_tools_contain_no_hardcoded_program_names_or_gpu_cmdline_checks() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_c_guest_tool_files(&root.join(GUARDED_C_GUEST_TOOL_ROOT), &mut files);
+    assert!(
+        files.len() >= 15,
+        "expected >= 15 production C/H guest-tool files under {GUARDED_C_GUEST_TOOL_ROOT}, found {}",
+        files.len()
+    );
+
+    let mut violations = Vec::new();
+    for path in &files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("path inside repo root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = fs::read_to_string(path).expect("read C guest-tool file");
+        for (line_no, lit) in extract_c_string_literals(&src) {
+            for &name in FORBIDDEN_PROGRAM_NAMES {
+                if contains_forbidden_program_name(&lit, name) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden program name `{name}` in C string literal {lit:?}"
+                    ));
+                }
+            }
+            let lower = lit.to_ascii_lowercase();
+            for &marker in FORBIDDEN_GPU_CMDLINE_MARKERS {
+                if lower.contains(marker) {
+                    violations.push(format!(
+                        "{rel}:{line_no}: forbidden GPU cmdline marker `{marker}` in C string literal {lit:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Hardcoded program names or GPU cmdline markers found in C guest tools (Issue #415 p.109):\n{}\n\
+         Use generic OS-level DRM/dmabuf detection (/proc/<pid>/fd and /proc/<pid>/maps) instead.",
+        violations.join("\n")
+    );
+
+    let snap_wait = fs::read_to_string(root.join("scripts/linux_app/cranos_snap_wait.c"))
+        .expect("read cranos_snap_wait.c");
+    assert!(
+        !snap_wait.contains("cmdline_is_gpu_process"),
+        "cranos_snap_wait.c must not reintroduce cmdline_is_gpu_process"
+    );
+    assert!(
+        !snap_wait.contains("--type=gpu-process"),
+        "cranos_snap_wait.c must not match browser-specific --type=gpu-process flags"
+    );
+    assert!(
+        snap_wait.contains("/dev/dri/") && snap_wait.contains("/maps"),
+        "cranos_snap_wait.c must retain generic /proc/<pid>/fd + /proc/<pid>/maps GPU detection"
+    );
 }
 
 #[test]

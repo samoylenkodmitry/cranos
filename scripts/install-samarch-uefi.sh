@@ -91,6 +91,29 @@ echo "==> Installing CranOS EFI binary into isolated $EFI_DST (leaving EFI/Linux
 mkdir -p "$EFI_DIR"
 install -m 0644 "$EFI_SRC" "$EFI_DST"
 
+# Best-effort mirror of CranOS-owned runtime assets (shaders, hwids, Wi-Fi ucode) into CranOS
+# storage so CranOS boots independently of host-Linux `/usr` and `/boot` paths.
+EFI_SRC_DIR="$(dirname "$EFI_SRC")"
+if [[ -f "$EFI_SRC_DIR/SHADERS.CRNP" ]]; then
+    install -m 0644 "$EFI_SRC_DIR/SHADERS.CRNP" "$EFI_DIR/SHADERS.CRNP"
+    mkdir -p "$CRANOS_DATA_DIR"
+    install -m 0644 "$EFI_SRC_DIR/SHADERS.CRNP" "$CRANOS_DATA_DIR/SHADERS.CRNP"
+fi
+for ids_name in pci.ids usb.ids; do
+    if [[ -f "/usr/share/hwdata/$ids_name" ]]; then
+        mkdir -p "$CRANOS_DATA_DIR/hwdata"
+        install -m 0644 "/usr/share/hwdata/$ids_name" "$CRANOS_DATA_DIR/hwdata/$ids_name"
+    fi
+done
+for fw_dir in /usr/lib/firmware/intel/iwlwifi /usr/lib/firmware; do
+    for fw_file in "$fw_dir"/iwlwifi-cc-a0-*.ucode "$fw_dir"/iwlwifi-cc-a0-*.ucode.zst; do
+        if [[ -f "$fw_file" ]]; then
+            mkdir -p "$CRANOS_DATA_DIR/firmware/intel/iwlwifi"
+            install -m 0644 "$fw_file" "$CRANOS_DATA_DIR/firmware/intel/iwlwifi/$(basename "$fw_file")"
+        fi
+    done
+done
+
 if [[ -n "$MODEL_SRC" && -f "$MODEL_SRC" ]]; then
     if mountpoint -q /media/data 2>/dev/null; then
         MODEL_DIR="/media/data/cranos"

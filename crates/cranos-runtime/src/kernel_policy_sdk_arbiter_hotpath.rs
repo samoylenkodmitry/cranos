@@ -389,8 +389,47 @@ pub fn write_vram_llm_cap_err_into(out: &mut String, req_kib: u64, cap_mib: u64)
 }
 
 // ============================================================================
-// 3. Hardware ID Database & PCI BDF Formatters (`hwids.rs`)
+// 3. Hardware ID Database & PCI BDF Formatters (`hwids.rs`) + Shader Pack Paths
 // ============================================================================
+
+/// Canonical CranOS-owned ext4 search paths for `pci.ids`.
+pub const PCI_IDS_EXT4_PATHS: &[&str] = &[
+    "/cranos/hwdata/pci.ids",
+    "/cranos/refs/pci.ids",
+    "/cranos/pci.ids",
+];
+
+/// Canonical CranOS-owned ESP FAT32 search paths for `pci.ids`.
+pub const PCI_IDS_ESP_PATHS: &[&str] = &[
+    "/esp/EFI/cranos/hwdata/pci.ids",
+    "/esp/EFI/cranos/refs/pci.ids",
+    "/esp/EFI/cranos/pci.ids",
+];
+
+/// Canonical CranOS-owned ext4 search paths for `usb.ids`.
+pub const USB_IDS_EXT4_PATHS: &[&str] = &[
+    "/cranos/hwdata/usb.ids",
+    "/cranos/refs/usb.ids",
+    "/cranos/usb.ids",
+];
+
+/// Canonical CranOS-owned ESP FAT32 search paths for `usb.ids`.
+pub const USB_IDS_ESP_PATHS: &[&str] = &[
+    "/esp/EFI/cranos/hwdata/usb.ids",
+    "/esp/EFI/cranos/refs/usb.ids",
+    "/esp/EFI/cranos/usb.ids",
+];
+
+/// Relative directories probed on removable exFAT and ISO 9660 media for `pci.ids` / `usb.ids`.
+pub const HWIDS_MEDIA_DIRS: &[&str] = &["/cranos/hwdata/", "/cranos/refs/", "/cranos/", "/"];
+
+/// Canonical CranOS-owned `(source_label, path)` search order for automatic `CRNP` shader packs.
+pub const SHADER_PACK_AUTO_PATHS: &[(&str, &str)] = &[
+    ("esp", "/EFI/cranos/SHADERS.CRNP"),
+    ("esp", "/EFI/cranos/cranpose_sm75_pack.crnp"),
+    ("ext4", "vol0:/cranos/SHADERS.CRNP"),
+    ("ext4", "vol0:/cranos/cranpose_sm75_pack.crnp"),
+];
 
 /// Converts loaded IDs bytes into `String`, moving directly with zero copy when already valid UTF-8.
 pub fn decode_ids_text_utf8_lossy(raw: Vec<u8>) -> String {

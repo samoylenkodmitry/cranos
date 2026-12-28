@@ -59,6 +59,7 @@ static void x11_rest(Display *d, int extra_fd, uint64_t quiet_ms) {
 #include "open_inbox.h"
 #define HC_CLOCK 0xc4a00005ULL
 #define CLOCK_ASKS_LOOK 2ULL
+#define CLOCK_ASKS_SCALE 3ULL
 #define HC_SURFACE_META 0xc4a00021ULL
 // This program takes event 9. The number of windows is exact, also zero.
 #define SURFACE_META_ASKS 8ULL
@@ -78,9 +79,23 @@ static unsigned x11_query_host_look(void) {
     return (answer == X11_XSETTINGS_LOOK_DARK || answer == X11_XSETTINGS_LOOK_LIGHT) ? (unsigned)answer
                                                                                      : X11_XSETTINGS_LOOK_UNKNOWN;
 }
+
+static unsigned x11_query_host_scale(void) {
+    const char *test_scale = getenv("CRANOS_TEST_SCALE");
+    if (test_scale && test_scale[0])
+        return X11_XSETTINGS_SCALE_UNKNOWN;
+    uint64_t answer = call(HC_CLOCK, 0, CLOCK_ASKS_SCALE, 0);
+    return (answer >= X11_XSETTINGS_SCALE_ONE && answer <= X11_XSETTINGS_SCALE_MAX)
+               ? (unsigned)answer
+               : X11_XSETTINGS_SCALE_UNKNOWN;
+}
 #else
 static unsigned x11_query_host_look(void) {
     return X11_XSETTINGS_LOOK_UNKNOWN;
+}
+
+static unsigned x11_query_host_scale(void) {
+    return X11_XSETTINGS_SCALE_UNKNOWN;
 }
 #endif
 
@@ -984,7 +999,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     if (x11_randr_parse_mode(getenv("CRANOS_X11_INIT_MODE"), &init_w, &init_h))
         (void)x11_randr_resize(&rr, d, root, init_w, init_h, &c.w, &c.h);
     struct x11_xsettings xset;
-    x11_xsettings_init(&xset, d, root, x11_query_host_look());
+    x11_xsettings_init(&xset, d, root, x11_query_host_look(), x11_query_host_scale());
+    xset.scale_poll_ms = probe_clock() / 1000000;
     const char *ready_path = getenv("CRANOS_X11_READY");
     if (ready_path && ready_path[0]) {
         int rfd = open(ready_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
@@ -1046,7 +1062,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             last_meta_wins = UINT_MAX;
             more_meta |= SURFACE_META_WOKE;
             meta_ticks = 0;
-            x11_xsettings_tick(&xset, probe_clock() / 1000000, 1, x11_query_host_look());
+            x11_xsettings_tick(&xset, probe_clock() / 1000000, 1,
+                               x11_query_host_look(), x11_query_host_scale());
         }
 #endif
         // Keep polling input when the display is idle. A periodic refresh
@@ -1087,7 +1104,14 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         }
         const uint64_t tick_ms = probe_clock() / 1000000;
         front_tick(&front, tick_ms);
-        x11_xsettings_tick(&xset, tick_ms, 0, X11_XSETTINGS_LOOK_UNKNOWN);
+        unsigned live_scale = X11_XSETTINGS_SCALE_UNKNOWN;
+        unsigned live_look = X11_XSETTINGS_LOOK_UNKNOWN;
+        if (!xset.use_test_scale && cranos_is_due(&xset.scale_poll_ms, tick_ms, 1000)) {
+            live_scale = x11_query_host_scale();
+            if (live_scale != X11_XSETTINGS_SCALE_UNKNOWN && live_scale != xset.last_scale_120)
+                live_look = x11_query_host_look();
+        }
+        x11_xsettings_tick(&xset, tick_ms, 0, live_look, live_scale);
 #ifndef CRANOS_X11_TEST
         const uint64_t now_ms = tick_ms;
         xclip_tick(d, &xclip, now_ms);
@@ -1177,6 +1201,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     if (apply_x11_resize(d, root, &rr, &c, &probe, pending_rw, pending_rh)) {
                         dirty = 1;
                         resize_present = 1;
+                        x11_xsettings_tick(&xset, probe_clock() / 1000000, 0,
+                                           X11_XSETTINGS_LOOK_UNKNOWN, x11_query_host_scale());
                     }
                     pending_rw = 0;
                     pending_rh = 0;

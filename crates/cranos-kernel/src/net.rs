@@ -3586,6 +3586,9 @@ impl NetStack {
         } else if method == "GET" && (path_base == "/gpu/hal" || path_base == "/gpu/hal/status") {
             let body = crate::gpu_hal::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/hal/arch_selftest" {
+            let body = crate::gpu_hal::arch_selftest_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/gpu/vas/status" {
             let body = crate::nvgpu_exec::vas_status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

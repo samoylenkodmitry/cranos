@@ -990,13 +990,14 @@ impl SharedCardState {
     }
 
     fn submit_channel_inits(&mut self) -> Result<(u32, u32), String> {
-        // Initialize Turing 0xC5C0 compute subchannel 1 and queue host semaphore release.
+        let classes = crate::nvgpu::probed_nv_arch().active_classes_or_turing();
+        // Initialize compute subchannel 1 (0xC5C0 Turing / 0xC7C0 Ampere / 0xC9C0 Ada) and queue host semaphore release.
         let c_sem = self.compute_q.ended_address();
         let c_target = self.compute_q.next_number();
         let lmem_va = self.local_mem.address;
         let init_comp = [
             head(1, 0x0000, 1),
-            0xC5C0,
+            classes.compute,
             head(1, 0x07B0, 2),
             (LOCAL_MEM_WINDOW >> 32) as u32,
             LOCAL_MEM_WINDOW as u32,
@@ -1004,7 +1005,7 @@ impl SharedCardState {
             (SHARED_MEM_WINDOW >> 32) as u32,
             SHARED_MEM_WINDOW as u32,
             head(1, 0x0310, 1),
-            0x0705,
+            classes.spa_version(),
             head(1, 0x0790, 2),
             (lmem_va >> 32) as u32,
             lmem_va as u32,
@@ -1023,12 +1024,12 @@ impl SharedCardState {
         self.last_compute_sem = c_target;
         self.planned_compute_sem = c_target;
 
-        // Initialize Turing 0xC5B5 copy subchannel 4 and queue semaphore release.
+        // Initialize copy subchannel 4 (0xC5B5 Turing / 0xC7B5 Ampere & Ada) and queue semaphore release.
         let d_sem = self.copy_q.ended_address();
         let d_target = self.copy_q.next_number();
         let init_copy = [
             head(4, 0x0000, 1),
-            0xC5B5,
+            classes.dma_copy,
             head(4, 0x0240, 3),
             (d_sem >> 32) as u32,
             d_sem as u32,

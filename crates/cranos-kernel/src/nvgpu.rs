@@ -576,6 +576,18 @@ pub(crate) fn find_tu106m_pci_bar0() -> Option<u64> {
     Some(d.bar0)
 }
 
+pub(crate) fn probed_nv_arch() -> cranos_nv::NvArch {
+    for d in ring0::gpu_devices() {
+        if d.vendor == NVIDIA_VENDOR_ID {
+            let arch = cranos_nv::NvArch::from_pci_device(d.device);
+            if arch != cranos_nv::NvArch::Other {
+                return arch;
+            }
+        }
+    }
+    cranos_nv::NvArch::TuringSm75
+}
+
 fn find_tu106m() -> Result<GpuDeviceInfo, String> {
     let d = find_tu106m_pci()?;
     let boot0 = rd32(d.bar0, NV_PMC_BOOT_0);
@@ -2806,9 +2818,12 @@ fn init_gsp_hw_from_blobs(pci: GpuDeviceInfo, blobs: GspFirmwareBlobs) -> Result
     }
     flush_dma_range(bl_dma_phys, bl_data_sz);
 
-    // 4. Extract .fwimage and .fwsignature_tu10x from gsp.bin ELF64 and build Radix3 page table.
+    // 4. Extract .fwimage and the architecture-matched signature section from gsp.bin ELF64.
+    let gsp_sig_section = probed_nv_arch()
+        .gsp_firmware_profile()
+        .map_or(".fwsignature_tu10x", |p| p.gsp_sig_section);
     let fwimage = find_elf64_section(&gsp_elf, ".fwimage")?;
-    let fwsig = find_elf64_section(&gsp_elf, ".fwsignature_tu10x")?;
+    let fwsig = find_elf64_section(&gsp_elf, gsp_sig_section)?;
     let fwimage_len = fwimage.len();
     let fwsig_len = fwsig.len();
     let radix3_phys = build_radix3_for_image(fwimage)?;

@@ -5,12 +5,14 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write;
 use core::ops::ControlFlow;
 
 pub use cranos_nv::arch::{GpuAllocation, GpuLaunchDesc, GpuTelemetry};
 use cranos_runtime::gpu_hal_arch::{
-    ConstantBufferDesc, GSP_RM_VERSION, NVIDIA_VENDOR_ID, QmdV03_00, QmdV03_00Spec,
-    VIRTIO_GPU_DEVICE_ID, VIRTIO_VENDOR_ID, all_arch_dispatch_plans, self_check as hal_self_check,
+    ConstantBufferDesc, GSP_RM_VERSION, NVIDIA_VENDOR_ID, QmdRelease0, QmdV03_00, QmdV03_00Spec,
+    ReleaseMembar, SemaphoreSize, VIRTIO_GPU_DEVICE_ID, VIRTIO_VENDOR_ID, all_arch_dispatch_plans,
+    self_check as hal_self_check,
 };
 pub use cranos_runtime::gpu_hal_arch::{GpuArch, GpuClassIds};
 use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
@@ -59,13 +61,25 @@ pub trait GpuHal {
     fn telemetry(&self) -> GpuTelemetry;
 }
 
-/// Encodes validated `QMD v03_00` descriptor bytes for Ampere (`0x86`) and Ada (`0x89`) compute queues.
-#[allow(dead_code)]
-pub fn fill_qmd_v03_00_header(
-    arch: GpuArch,
+fn nv_arch_to_gpu_arch(arch: cranos_nv::NvArch) -> GpuArch {
+    match arch {
+        cranos_nv::NvArch::TuringSm75 => GpuArch::TuringSm75,
+        cranos_nv::NvArch::AmpereSm86 => GpuArch::AmpereSm86,
+        cranos_nv::NvArch::AdaSm89 => GpuArch::AdaSm89,
+        cranos_nv::NvArch::Other => GpuArch::Other,
+    }
+}
+
+/// Encodes validated `QMD v03_00` descriptor bytes with an optional completion semaphore release
+/// for Ampere (`0x86`) and Ada (`0x89`) compute queues.
+pub fn fill_qmd_v03_00_with_release(
+    arch: cranos_nv::NvArch,
     desc: &GpuLaunchDesc<'_>,
+    release_sem_va: u64,
+    release_payload: u32,
     qmd_bytes: &mut [u8; 256],
 ) -> Result<(), String> {
+    let gpu_arch = nv_arch_to_gpu_arch(arch);
     let mut constant_buffers = [None; 8];
     if desc.cbuf0_va != 0 {
         constant_buffers[0] = Some(ConstantBufferDesc {
@@ -74,9 +88,15 @@ pub fn fill_qmd_v03_00_header(
             invalidate: true,
         });
     }
+    let release0 = (release_sem_va != 0).then_some(QmdRelease0 {
+        address: release_sem_va,
+        payload: release_payload as u64,
+        structure_size: SemaphoreSize::OneWord,
+        membar: ReleaseMembar::FeSysmembar,
+    });
     let spec = QmdV03_00Spec {
-        arch,
-        binary_sm: arch.sm_number(),
+        arch: gpu_arch,
+        binary_sm: gpu_arch.sm_number(),
         prog_va: desc.prog_va,
         code_size_bytes: desc.kernel.code.len() as u32,
         grid: desc.grid,
@@ -86,7 +106,7 @@ pub fn fill_qmd_v03_00_header(
         local_mem_high_bytes: 0,
         barrier_count: 1,
         constant_buffers,
-        release0: None,
+        release0,
         dependent_qmd: None,
     };
     let encoded = QmdV03_00::encode(&spec).map_err(|err| {
@@ -96,6 +116,22 @@ pub fn fill_qmd_v03_00_header(
     })?;
     qmd_bytes.copy_from_slice(&encoded.bytes);
     Ok(())
+}
+
+/// Encodes validated `QMD v03_00` descriptor bytes for Ampere (`0x86`) and Ada (`0x89`) compute queues.
+#[allow(dead_code)]
+pub fn fill_qmd_v03_00_header(
+    arch: GpuArch,
+    desc: &GpuLaunchDesc<'_>,
+    qmd_bytes: &mut [u8; 256],
+) -> Result<(), String> {
+    let nv_arch = match arch {
+        GpuArch::TuringSm75 => cranos_nv::NvArch::TuringSm75,
+        GpuArch::AmpereSm86 => cranos_nv::NvArch::AmpereSm86,
+        GpuArch::AdaSm89 => cranos_nv::NvArch::AdaSm89,
+        GpuArch::Other => cranos_nv::NvArch::Other,
+    };
+    fill_qmd_v03_00_with_release(nv_arch, desc, 0, 0, qmd_bytes)
 }
 
 fn scan_pci(mut visit: impl FnMut(u8, u8, u8, u16, u16) -> ControlFlow<()>) {
@@ -326,6 +362,106 @@ pub fn status_json() -> String {
         rows_slice,
         &plans,
         check_ref,
+    );
+    out
+}
+
+/// Runs the in-kernel multi-architecture NVIDIA GSP-RM `570.144` HAL self-test proving
+/// Turing (`sm_75`), Ampere (`sm_86`), and Ada (`sm_89`) class tables, `PMC_BOOT_0` decoding,
+/// GSP firmware profiles, `SPA` / `PCAS2_B` method binding, and `QMD v03_00` header encoding.
+pub fn arch_selftest_json() -> String {
+    let report = hal_self_check();
+    let sample_kern = &cranos_nv::kernels::ALL_BASE_KERNELS[0];
+    let sample_desc = GpuLaunchDesc {
+        kernel: sample_kern,
+        prog_va: 0x0000_0001_0000_0000,
+        cbuf0_va: 0x0000_0001_0010_0000,
+        grid: [16, 1, 1],
+        block: [128, 1, 1],
+    };
+    let mut sm86_qmd = [0u8; 256];
+    let mut sm89_qmd = [0u8; 256];
+    let mut sm75_qmd = [0u8; 256];
+    let sm86_qmd_ok = fill_qmd_v03_00_with_release(
+        cranos_nv::NvArch::AmpereSm86,
+        &sample_desc,
+        0x0000_0002_0000_0000,
+        7,
+        &mut sm86_qmd,
+    )
+    .is_ok();
+    let sm89_qmd_ok = fill_qmd_v03_00_with_release(
+        cranos_nv::NvArch::AdaSm89,
+        &sample_desc,
+        0x0000_0002_0000_0000,
+        9,
+        &mut sm89_qmd,
+    )
+    .is_ok();
+    let sm75_rejected_v3 = fill_qmd_v03_00_with_release(
+        cranos_nv::NvArch::TuringSm75,
+        &sample_desc,
+        0,
+        0,
+        &mut sm75_qmd,
+    )
+    .is_err();
+
+    let tu = cranos_nv::NvArch::TuringSm75.classes().unwrap();
+    let am = cranos_nv::NvArch::AmpereSm86.classes().unwrap();
+    let ad = cranos_nv::NvArch::AdaSm89.classes().unwrap();
+    let boot0_ok = cranos_nv::NvArch::from_pmc_boot0(0x1660_00A1) == cranos_nv::NvArch::TuringSm75
+        && cranos_nv::NvArch::from_pmc_boot0(0x1720_00A1) == cranos_nv::NvArch::AmpereSm86
+        && cranos_nv::NvArch::from_pmc_boot0(0x1920_00A1) == cranos_nv::NvArch::AdaSm89;
+    let fw_ok = cranos_nv::NvArch::TuringSm75
+        .gsp_firmware_profile()
+        .is_some_and(|p| p.gsp_sig_section == ".fwsignature_tu10x" && !p.uses_libos3)
+        && cranos_nv::NvArch::AmpereSm86
+            .gsp_firmware_profile()
+            .is_some_and(|p| p.gsp_sig_section == ".fwsignature_ga10x" && p.uses_libos3)
+        && cranos_nv::NvArch::AdaSm89
+            .gsp_firmware_profile()
+            .is_some_and(|p| p.gsp_sig_section == ".fwsignature_ad10x" && p.uses_libos3);
+    let classes_ok = tu.gpfifo == 0xC46F
+        && tu.compute == 0xC5C0
+        && tu.dma_copy == 0xC5B5
+        && tu.graphics_3d == 0xC597
+        && tu.spa_version() == 0x0705
+        && tu.pcas_signaling_method() == 0x02BC
+        && am.gpfifo == 0xC56F
+        && am.compute == 0xC7C0
+        && am.dma_copy == 0xC7B5
+        && am.graphics_3d == 0xC797
+        && am.spa_version() == 0x0806
+        && am.pcas_signaling_method() == 0x02C0
+        && ad.gpfifo == 0xC56F
+        && ad.compute == 0xC9C0
+        && ad.dma_copy == 0xC7B5
+        && ad.graphics_3d == 0xC997
+        && ad.spa_version() == 0x0809
+        && ad.pcas_signaling_method() == 0x02C0;
+
+    let hal_ok = report.as_ref().is_ok_and(|r| r.ok);
+    let all_ok =
+        hal_ok && sm86_qmd_ok && sm89_qmd_ok && sm75_rejected_v3 && boot0_ok && fw_ok && classes_ok;
+    let mut out = String::with_capacity(384);
+    let _ = writeln!(
+        out,
+        "{{\"ok\":{},\"gsp_rm_version\":\"{}\",\"hal_self_check_ok\":{},\"boot0_decode_ok\":{},\"firmware_profiles_ok\":{},\"class_tables_ok\":{},\"sm86_qmd_v03_00_ok\":{},\"sm89_qmd_v03_00_ok\":{},\"sm75_rejected_v03_00\":{},\"sm75_compute\":\"0x{:04x}\",\"sm86_compute\":\"0x{:04x}\",\"sm89_compute\":\"0x{:04x}\",\"sm86_pcas_method\":\"0x{:04x}\",\"sm89_pcas_method\":\"0x{:04x}\"}}",
+        all_ok,
+        GSP_RM_VERSION,
+        hal_ok,
+        boot0_ok,
+        fw_ok,
+        classes_ok,
+        sm86_qmd_ok,
+        sm89_qmd_ok,
+        sm75_rejected_v3,
+        tu.compute,
+        am.compute,
+        ad.compute,
+        am.pcas_signaling_method(),
+        ad.pcas_signaling_method(),
     );
     out
 }

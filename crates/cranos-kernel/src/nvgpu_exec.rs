@@ -143,10 +143,6 @@ const NV01_ROOT: u32 = 0x0000;
 const NV01_DEVICE_0: u32 = 0x0080;
 const NV20_SUBDEVICE_0: u32 = 0x2080;
 const FERMI_VASPACE_A: u32 = 0x90F1;
-const TURING_CHANNEL_GPFIFO_A: u32 = 0xC46F;
-const TURING_DMA_COPY_A: u32 = 0xC5B5;
-const TURING_COMPUTE_A: u32 = 0xC5C0;
-const TURING_A: u32 = 0xC597;
 
 const CMD_DMA_UNSET_PAGE_DIRECTORY: u32 = 0x0080_1814;
 const CMD_FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
@@ -179,7 +175,6 @@ const NVC5B5_LAUNCH_DMA_MULTI_LINE_ENABLE: u32 = 1 << 9;
 const NVC5C0_SET_OBJECT: u32 = 0x0000;
 const NVC5C0_SET_SHADER_SHARED_MEMORY_WINDOW_A: u32 = 0x02A0;
 const NVC5C0_SEND_PCAS_A: u32 = 0x02B4;
-const NVC5C0_SEND_SIGNALING_PCAS_B: u32 = 0x02BC;
 const NVC5C0_SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A: u32 = 0x02E4;
 const NVC5C0_SET_SPA_VERSION: u32 = 0x0310;
 const NVC5C0_SET_SHADER_LOCAL_MEMORY_A: u32 = 0x0790;
@@ -1071,6 +1066,8 @@ struct GrCtxDesc {
 }
 
 struct NativeComputeState {
+    arch: cranos_nv::NvArch,
+    classes: cranos_nv::NvClassIds,
     bar0: u64,
     mmu: GpuMmu,
     user_dev: u32,
@@ -2488,21 +2485,41 @@ impl ComputeState {
 
         n.compute_ch.sem_seq = n.compute_ch.sem_seq.wrapping_add(1);
         let target = n.compute_ch.sem_seq;
-        let mut qmd = QmdV203::build_kernel(kern, prog_va, cbuf_va, grid_x, block_x);
-        qmd.set_release0(n.compute_ch.sem_va, target);
+        let mut qmd_bytes = [0u8; 256];
+        if n.classes.qmd_major >= 3 {
+            let desc = cranos_nv::GpuLaunchDesc {
+                kernel: kern,
+                prog_va,
+                cbuf0_va: cbuf_va,
+                grid: [grid_x, 1, 1],
+                block: [block_x, 1, 1],
+            };
+            crate::gpu_hal::fill_qmd_v03_00_with_release(
+                n.arch,
+                &desc,
+                n.compute_ch.sem_va,
+                target,
+                &mut qmd_bytes,
+            )?;
+        } else {
+            let mut qmd = QmdV203::build_kernel(kern, prog_va, cbuf_va, grid_x, block_x);
+            qmd.set_release0(n.compute_ch.sem_va, target);
+            qmd_bytes.copy_from_slice(&qmd.bytes);
+        }
 
         unsafe {
-            core::ptr::copy_nonoverlapping(qmd.bytes.as_ptr(), n.scratch_qmd_pa as *mut u8, 256);
+            core::ptr::copy_nonoverlapping(qmd_bytes.as_ptr(), n.scratch_qmd_pa as *mut u8, 256);
             core::ptr::copy_nonoverlapping(cbuf.as_ptr(), (n.scratch_qmd_pa + 256) as *mut u8, 512);
         }
         flush_dma_pub(n.scratch_qmd_pa, 768);
 
+        let pcas_sig = n.classes.pcas_signaling_method();
         let pb = [
             nvm_hdr(1, NVC5C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
             0x1011,
             nvm_hdr(1, NVC5C0_SEND_PCAS_A, 1),
             (qmd_va >> 8) as u32,
-            nvm_hdr(1, NVC5C0_SEND_SIGNALING_PCAS_B, 1),
+            nvm_hdr(1, pcas_sig, 1),
             0x3,
         ];
         n.compute_ch.submit(n.bar0, &pb);
@@ -2531,12 +2548,13 @@ impl ComputeState {
     pub fn submit_qmd_chain_async(&mut self, first_qmd_va: u64) -> Result<(), String> {
         match &mut self.backend {
             ComputeBackend::Native(n) => {
+                let pcas_sig = n.classes.pcas_signaling_method();
                 let pb = [
                     nvm_hdr(1, NVC5C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
                     0x1011,
                     nvm_hdr(1, NVC5C0_SEND_PCAS_A, 1),
                     (first_qmd_va >> 8) as u32,
-                    nvm_hdr(1, NVC5C0_SEND_SIGNALING_PCAS_B, 1),
+                    nvm_hdr(1, pcas_sig, 1),
                     0x3,
                 ];
                 n.compute_ch.submit(n.bar0, &pb);
@@ -2964,7 +2982,9 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         &copy_p,
     )?;
 
-    // Allocate golden GPFIFO channel (0xC46F).
+    // Allocate golden GPFIFO channel (0xC46F Turing, 0xC56F Ampere/Ada).
+    let nv_arch = nvgpu::probed_nv_arch();
+    let nv_classes = nv_arch.active_classes_or_turing();
     let (gg_va, gg_pa) = mmu.valloc_vram(0x1000, 0x1000, true, false)?;
     let (_, g_ramfc_pa) = mmu.valloc_vram(0x1000, 0x1000, true, false)?;
     let g_mthd_pa = mmu.alloc_vram_zeroed(0x5000, 0x1000)?;
@@ -2982,7 +3002,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     wr_mem_desc(&mut gg_p, 216, g_mthd_pa, 0x5000, 2, 0); // mthdbufMem
     wr32_le(&mut gg_p, 244, 0x1A); // internalFlags
     let p_ch = gen_h(&mut nh);
-    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_ch, TURING_CHANNEL_GPFIFO_A, &gg_p)?;
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_ch, nv_classes.gpfifo, &gg_p)?;
 
     // Query GR context buffer sizes from GSP (matches nouveau r535_gr_get_ctxbuf_info).
     let ctx_req = [0u8; 1664];
@@ -3078,9 +3098,9 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     )?;
 
     let p_comp = gen_h(&mut nh);
-    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_ch, p_comp, TURING_COMPUTE_A, &[])?;
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_ch, p_comp, nv_classes.compute, &[])?;
     let p_dma = gen_h(&mut nh);
-    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_ch, p_dma, TURING_DMA_COPY_A, &[])?;
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_ch, p_dma, nv_classes.dma_copy, &[])?;
     kprintln!(
         "[nvgpu] golden GR context ready (gr_sz={}KiB patch={}KiB)",
         gr_sz >> 10,
@@ -3171,8 +3191,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         wr32_le(&mut cp, 244, 0x1A); // internalFlags
 
         let ch_obj = gen_h(&mut nh);
-        let ch_resp =
-            nvgpu::rpc_rm_alloc_resp(USER_ROOT, u_dev, ch_obj, TURING_CHANNEL_GPFIFO_A, &cp)?;
+        let ch_resp = nvgpu::rpc_rm_alloc_resp(USER_ROOT, u_dev, ch_obj, nv_classes.gpfifo, &cp)?;
         let resp_cid = if ch_resp.len() >= 136 {
             rd32_le(&ch_resp, 132)
         } else {
@@ -3181,7 +3200,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
 
         let cls_obj = gen_h(&mut nh);
         if is_compute {
-            // Promote GR context BEFORE allocating TURING_COMPUTE_A (per nouveau r535_gr_chan_new).
+            // Promote GR context BEFORE allocating compute class (per nouveau r535_gr_chan_new).
             promote_ctx(
                 "user_gr",
                 &mut mmu,
@@ -3194,14 +3213,14 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
                 &grctx_descs,
                 Some(&golden_bufs),
             )?;
-            nvgpu::rpc_rm_alloc(USER_ROOT, ch_obj, cls_obj, TURING_COMPUTE_A, &[])?;
+            nvgpu::rpc_rm_alloc(USER_ROOT, ch_obj, cls_obj, nv_classes.compute, &[])?;
         } else if eng_type >= 9 {
             let mut ce_p = [0u8; 8]; // NVC0B5_ALLOCATION_PARAMETERS
             wr32_le(&mut ce_p, 0, 1); // VERSION_1
             wr32_le(&mut ce_p, 4, eng_type);
-            nvgpu::rpc_rm_alloc(USER_ROOT, ch_obj, cls_obj, TURING_DMA_COPY_A, &ce_p)?;
+            nvgpu::rpc_rm_alloc(USER_ROOT, ch_obj, cls_obj, nv_classes.dma_copy, &ce_p)?;
         } else {
-            nvgpu::rpc_rm_alloc(USER_ROOT, ch_obj, cls_obj, TURING_DMA_COPY_A, &[])?;
+            nvgpu::rpc_rm_alloc(USER_ROOT, ch_obj, cls_obj, nv_classes.dma_copy, &[])?;
         }
 
         nvgpu::rpc_rm_control(USER_ROOT, ch_obj, CMD_GPFIFO_BIND, &eng_type.to_le_bytes())?;
@@ -3347,7 +3366,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     let c_sem = compute_ch.sem_va;
     let init_comp = [
         nvm_hdr(1, NVC5C0_SET_OBJECT, 1),
-        TURING_COMPUTE_A,
+        nv_classes.compute,
         nvm_hdr(1, NVC5C0_SET_SHADER_LOCAL_MEMORY_WINDOW_A, 2),
         (LOCAL_MEM_WINDOW >> 32) as u32,
         LOCAL_MEM_WINDOW as u32,
@@ -3355,7 +3374,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
         (SHARED_MEM_WINDOW >> 32) as u32,
         SHARED_MEM_WINDOW as u32,
         nvm_hdr(1, NVC5C0_SET_SPA_VERSION, 1),
-        0x0705, // sm_75
+        nv_classes.spa_version(),
         nvm_hdr(1, NVC5C0_SET_SHADER_LOCAL_MEMORY_A, 2),
         (lmem_va >> 32) as u32,
         lmem_va as u32,
@@ -3380,7 +3399,7 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     let d_sem = copy_ch.sem_va;
     let init_copy = [
         nvm_hdr(4, NVC5B5_SET_OBJECT, 1),
-        TURING_DMA_COPY_A,
+        nv_classes.dma_copy,
         nvm_hdr(4, NVC5B5_SET_SEMAPHORE_A, 3),
         (d_sem >> 32) as u32,
         d_sem as u32,
@@ -3461,6 +3480,8 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     unsafe {
         COMPUTE = Some(ComputeState {
             backend: ComputeBackend::Native(Box::new(NativeComputeState {
+                arch: nv_arch,
+                classes: nv_classes,
                 bar0,
                 mmu,
                 user_dev: u_dev,
@@ -3518,20 +3539,22 @@ pub fn teardown() {
 }
 
 impl ComputeState {
-    /// Ensures `TURING_A` (`0xC597`) is allocated on the user GR channel and bound on subchannel `0`.
+    /// Ensures the active 3D graphics class (`0xC597` Turing, `0xC797` Ampere, `0xC997` Ada)
+    /// is allocated on the user GR channel and bound on subchannel `0`.
     pub fn ensure_turing_3d(&mut self) -> Result<(u32, bool), String> {
-        let (obj, golden_primed) = {
+        let (obj, golden_primed, class_3d) = {
             let n = self.native_mut()?;
+            let class_3d = n.classes.graphics_3d;
             if let Some(existing) = n.turing_3d_obj {
                 return Ok((existing, false));
             }
             let mut golden_primed = false;
             let h_user = gen_h(&mut n.next_rm_handle);
-            let obj = match nvgpu::rpc_rm_alloc(USER_ROOT, n.user_gr_ch, h_user, TURING_A, &[]) {
+            let obj = match nvgpu::rpc_rm_alloc(USER_ROOT, n.user_gr_ch, h_user, class_3d, &[]) {
                 Ok(()) => h_user,
                 Err(first_err) => {
                     let h_priv = gen_h(&mut n.next_rm_handle);
-                    nvgpu::rpc_rm_alloc(PRIV_ROOT, n.priv_gr_ch, h_priv, TURING_A, &[]).map_err(
+                    nvgpu::rpc_rm_alloc(PRIV_ROOT, n.priv_gr_ch, h_priv, class_3d, &[]).map_err(
                         |pe| {
                             let mut msg = String::with_capacity(first_err.len() + pe.len() + 56);
                             write_nvexec_turing_3d_dual_err_into(&first_err, &pe, &mut msg);
@@ -3540,7 +3563,7 @@ impl ComputeState {
                     )?;
                     golden_primed = true;
                     let h_retry = gen_h(&mut n.next_rm_handle);
-                    nvgpu::rpc_rm_alloc(USER_ROOT, n.user_gr_ch, h_retry, TURING_A, &[]).map_err(
+                    nvgpu::rpc_rm_alloc(USER_ROOT, n.user_gr_ch, h_retry, class_3d, &[]).map_err(
                         |ue| {
                             let mut msg = String::with_capacity(ue.len() + 44);
                             write_nvexec_turing_3d_retry_err_into(&ue, &mut msg);
@@ -3550,9 +3573,9 @@ impl ComputeState {
                     h_retry
                 }
             };
-            (obj, golden_primed)
+            (obj, golden_primed, class_3d)
         };
-        let bind_pb = [nvm_hdr(0, 0x0000, 1), TURING_A];
+        let bind_pb = [nvm_hdr(0, 0x0000, 1), class_3d];
         self.submit_gr_sync(&bind_pb, 1000, "turing_3d_bind")?;
         self.native_mut()?.turing_3d_obj = Some(obj);
         Ok((obj, golden_primed))

@@ -53,6 +53,8 @@ LIMITS = {"ms": ("low", 50, 0.5), "s": ("low", 0.2, 0.25), "tokens/s": ("high", 
 PARTS = ("linux", "windows", "model", "prepare")
 OWN_ENTRY = "CranOS check"  # The label in the launcher.
 PREPARE_TIME = 150  # CranOS waits 10 s for a quiet computer, starts the program and stores its memory.
+PREPARE_HEAT = 94  # CranOS prepares nothing from 95 C on and goes on below this temperature.
+PREPARE_WAIT = 600  # The longest wait for a cooler processor and for the preparation of other programs.
 QUIET = 3  # The check begins after this time without a new program and without a preparation.
 START_STEPS = re.compile(r"\[start\] (first picture after (\d+) ms: .* processors worked \d+ ms.*)")
 START_STOPS = re.compile(r"\[start\] (work of CranOS for the stops of the guest: .*)")
@@ -175,6 +177,32 @@ class Live(Machine):
     def is_preparing(self, name):
         now = self.d.get("/vm/snapshots")["prepare"]["now"]
         return bool(now) and now["app_key"] == name
+
+    def wait_for_preparation(self, name):
+        """The limit counts only the time in which CranOS can prepare this program."""
+        began = last = time.monotonic()
+        waited, hot, other = 0.0, 0.0, 0.0
+
+        def prepared():
+            nonlocal last, waited, hot, other
+            passed, last = time.monotonic() - last, time.monotonic()
+            now = self.d.get("/vm/snapshots")["prepare"]["now"]
+            if (self.d.get("/health").get("cpu_c") or 0) >= PREPARE_HEAT:
+                hot += passed
+            elif now and now["app_key"] != name:
+                other += passed
+            else:
+                waited += passed
+            return waited > PREPARE_TIME or self.memory(name) == "CranOS" and not self.is_preparing(name)
+        try:
+            wait_for("preparation of the program", prepared, PREPARE_WAIT, 1)
+        except AssertionError:
+            if max(hot, other) > waited:
+                raise NotRun(f"CranOS had no time for the preparation: the processor was too hot for {hot:.0f} s, and "
+                             f"CranOS prepared other programs for {other:.0f} s") from None
+            raise
+        assert self.memory(name) == "CranOS", f"no preparation of the program after {waited:.0f} s"
+        self.steps.note(f"CranOS prepared the program in {time.monotonic() - began:.0f} s")
 
     def add_entry(self, label):
         """Give a program an own entry without a home. Return its label.
@@ -520,12 +548,7 @@ def prepared_program(m, args):
     if m.memory(key) != "CranOS":
         # CranOS prepares only programs that a person opened.
         m.end(m.start(label)[0])
-    began = time.monotonic()
-
-    def prepared():
-        return m.memory(key) == "CranOS" and not m.is_preparing(key)
-    wait_for("preparation of the program", prepared, PREPARE_TIME, 1)
-    m.steps.note(f"CranOS prepared the program in {time.monotonic() - began:.0f} s")
+    m.wait_for_preparation(key)
     for number in range(args.starts):
         m.cool()
         surface, host, seconds = m.start(label)

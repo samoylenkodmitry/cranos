@@ -11,6 +11,7 @@ use cranos_runtime::virtio_blk::SHORT_WAIT;
 
 use crate::guest_volume::Volume;
 use crate::nvme::{Job, RECOVERY_WAIT, Work};
+use crate::start_reads::Bytes;
 use crate::svm_mmio::GuestDiskFile;
 use crate::sync::SpinMutex;
 
@@ -23,12 +24,12 @@ pub enum Request {
     Flush,
 }
 
-pub type Reply = Result<Vec<u8>, ()>;
+pub type Reply = Result<Bytes, ()>;
 
 struct ImageRead {
     offset: u64,
     len: usize,
-    work: Work<Result<Vec<u8>, &'static str>>,
+    work: Work<Result<Bytes, &'static str>>,
     limit: Option<u64>,
 }
 
@@ -36,7 +37,7 @@ struct ImageRead {
 pub struct ApBlkChannel {
     mailbox: ApBlkMailbox,
     request: SpinMutex<Option<Request>>,
-    reply: SpinMutex<Vec<u8>>,
+    reply: SpinMutex<Bytes>,
     job: SpinMutex<Option<Job>>,
     image: SpinMutex<Option<ImageRead>>,
     replied: AtomicU64,
@@ -50,7 +51,7 @@ impl ApBlkChannel {
         Self {
             mailbox: ApBlkMailbox::new(),
             request: SpinMutex::new(None),
-            reply: SpinMutex::new(Vec::new()),
+            reply: SpinMutex::new(Bytes::new()),
             job: SpinMutex::new(None),
             image: SpinMutex::new(None),
             replied: AtomicU64::new(0),
@@ -64,9 +65,7 @@ impl ApBlkChannel {
         *self.job.lock() = None;
         *self.image.lock() = None;
         *self.request.lock() = None;
-        let mut reply = self.reply.lock();
-        reply.clear();
-        reply.shrink_to_fit();
+        *self.reply.lock() = Bytes::new();
     }
 
     /// Prepares the channel for a new guest.
@@ -242,7 +241,7 @@ impl ApBlkChannel {
                 Some(job) => {
                     let (disk, result) = job.poll()?;
                     volume.finish(disk, result.is_ok());
-                    result.map_err(|_| ())
+                    result.map(Bytes::from).map_err(|_| ())
                 }
             };
             if !self.failed() && volume.failed() {

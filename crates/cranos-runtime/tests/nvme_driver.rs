@@ -115,6 +115,9 @@ mod ext4 {
 mod smp {
     pub fn wake_bsp() {}
 }
+mod start_reads {
+    pub use cranos_runtime::start_reads::Bytes;
+}
 mod svm_mmio {
     /// The image starts at the first byte of the disk.
     pub struct GuestDiskFile;
@@ -126,13 +129,13 @@ mod svm_mmio {
             &self,
             at: u64,
             len: usize,
-        ) -> super::job::Work<Result<Vec<u8>, &'static str>> {
+        ) -> super::job::Work<Result<super::start_reads::Bytes, &'static str>> {
             super::job::Work::new(async move {
                 let mut data = Vec::new();
                 super::OpenDisk::new(0)?
                     .append_later(at, len, &mut data)
                     .await?;
-                Ok(data)
+                Ok(data.into())
             })
         }
     }
@@ -1465,7 +1468,7 @@ fn a_read_of_the_guest_image_waits_for_a_short_recovery() {
             assert!(read_bytes(0, 0, &mut [0; 512]).is_err());
         }
         let (reply, waited, longest) = read_image(&channel);
-        assert_eq!(reply, Ok(vec![2; 512]));
+        assert_eq!(reply, Ok(vec![2; 512].into()));
         assert!(waited < 200 && longest < 30, "{waited} ms, {longest} ms");
         assert_eq!(device().events, [Event::ResetStarted, Event::ResetDone]);
     }
@@ -1490,7 +1493,7 @@ fn a_read_of_the_guest_image_has_a_bound() {
         "{waited} ms, {longest} ms"
     );
     wait_until(Health::Ready, 26_000);
-    assert_eq!(read_image(&channel).0, Ok(vec![2; 512]));
+    assert_eq!(read_image(&channel).0, Ok(vec![2; 512].into()));
 }
 
 #[test]
@@ -1511,7 +1514,7 @@ fn a_closed_guest_leaves_no_read_of_its_image() {
         device().now += MS;
         device().tick();
     }
-    assert_eq!(channel.take_reply(), Some(Ok(vec![3; 512])));
+    assert_eq!(channel.take_reply(), Some(Ok(vec![3; 512].into())));
     // The drive got only the read of the new guest.
     assert_eq!(device().commands, [2]);
 }

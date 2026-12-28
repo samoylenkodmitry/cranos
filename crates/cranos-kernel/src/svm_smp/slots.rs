@@ -133,6 +133,8 @@ pub(super) struct SmpAppSlot {
     pub(super) surface: AtomicU64,
     pub(super) save_order: SaveOrder,
     pub(super) waits_memory: AtomicBool,
+    /// The person ends this program.
+    pub(super) ends: AtomicBool,
     pub(super) external_still: AtomicBool,
     pub(super) proxy_pending: AtomicBool,
     pub(super) vfs_pending: AtomicBool,
@@ -149,6 +151,7 @@ impl SmpAppSlot {
             surface: AtomicU64::new(0),
             save_order: SaveOrder::new(),
             waits_memory: AtomicBool::new(false),
+            ends: AtomicBool::new(false),
             external_still: AtomicBool::new(false),
             proxy_pending: AtomicBool::new(false),
             vfs_pending: AtomicBool::new(false),
@@ -245,6 +248,13 @@ pub fn set_still(surface_id: u64, still: bool) -> bool {
 pub fn waits_for_memory(surface_id: u64) -> bool {
     app_slot_with_entry(surface_id)
         .is_some_and(|(_, entry)| entry.waits_memory.load(Ordering::Acquire))
+}
+
+/// A program that ends gets some of the memory that the others leave free. `false`: the person keeps it after all.
+pub fn set_ending(surface_id: u64, ends: bool) {
+    if let Some((_, entry)) = app_slot_with_entry(surface_id) {
+        entry.ends.store(ends, Ordering::Release);
+    }
 }
 
 /// A processor of this guest runs now.
@@ -516,6 +526,7 @@ pub(crate) fn release_smp_slot_for(slot: SmpSlot) {
                 }
                 entry.save_order.clear();
                 entry.waits_memory.store(false, Ordering::Release);
+                entry.ends.store(false, Ordering::Release);
                 entry.external_still.store(false, Ordering::Release);
                 entry.proxy_pending.store(false, Ordering::Release);
                 entry.vfs_pending.store(false, Ordering::Release);

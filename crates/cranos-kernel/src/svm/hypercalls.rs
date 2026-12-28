@@ -247,7 +247,7 @@ pub(crate) unsafe fn handle_gpu_svc_recv(
         let page_rem = 4096usize - ((va as usize) & 4095);
         let take = (cap - off).min(page_rem);
         let gpa = unsafe { crate::svm_mmio::user_write_gpa(mem, cr3, va)? };
-        let (host_u64, avail) = mem.translate_chunk(gpa, take)?;
+        let (host_u64, avail) = mem.translate_for_write(gpa, take)?;
         if avail < take {
             return None;
         }

@@ -2,8 +2,9 @@
 //! and `PoolScheduler` SMP quiesce/resume coordination.
 
 use cranos_runtime::guest_memory_wait::{
-    GuestMemoryWait, MEMORY_WAIT_POLL_NS, MemoryWaitAction, MemoryWaitEligibility, MemoryWaitPhase,
-    ParkedVcpuMask, SPARSE_FRAME_BYTES,
+    ASKS_AFTER_NS, GuestMemoryWait, MEMORY_WAIT_POLL_NS, MemoryWaitAction, MemoryWaitEligibility,
+    MemoryWaitPhase, ParkedVcpuMask, ROOM_FOR_DEVICES, ROOM_FOR_SERVICES, ROOM_TO_GO_ON,
+    SPARSE_FRAME_BYTES,
 };
 use cranos_runtime::vcpu_sched::{InitialVcpuState, PickDecision, PoolScheduler, YieldOutcome};
 
@@ -15,6 +16,7 @@ fn eligibility_allows_only_visible_sparse_linux_app_containers() {
         hidden: false,
         has_sparse_ram: true,
         is_infra_service: false,
+        ends: false,
     };
     assert!(interactive.can_pause());
 
@@ -59,7 +61,7 @@ fn eligibility_allows_only_visible_sparse_linux_app_containers() {
 fn pause_wait_resume_and_multi_cycle_oom_recovery() {
     let mut wait = GuestMemoryWait::default_linux();
     assert!(!wait.is_waiting());
-    assert_eq!(wait.min_resume_bytes(), SPARSE_FRAME_BYTES);
+    assert_eq!(wait.min_resume_bytes(), ROOM_TO_GO_ON);
     assert_eq!(wait.poll(100, 0, true), MemoryWaitAction::None);
 
     // First sparse-frame OOM enters pause; concurrent second vCPU fault is idempotent.
@@ -69,9 +71,9 @@ fn pause_wait_resume_and_multi_cycle_oom_recovery() {
     assert_eq!(wait.on_oom_fault(1_000_500), MemoryWaitAction::StayPaused);
     assert_eq!(wait.total_pauses(), 1);
 
-    // While free RAM remains below one 2 MiB block, polling stays paused and advances next_check_ns.
+    // While free RAM remains below the limit, polling stays paused and advances next_check_ns.
     assert_eq!(
-        wait.poll(5_000_000, SPARSE_FRAME_BYTES - 1, true),
+        wait.poll(5_000_000, ROOM_TO_GO_ON - 1, true),
         MemoryWaitAction::StayPaused
     );
     assert_eq!(
@@ -86,10 +88,10 @@ fn pause_wait_resume_and_multi_cycle_oom_recovery() {
         } if next_check_ns == 1_000_000 + 2 * MEMORY_WAIT_POLL_NS
     ));
 
-    // As soon as another program closes and frees >= 2 MiB, resume immediately without waiting
+    // As soon as another program closes and frees enough, resume immediately without waiting
     // for the next 10 ms tick.
     assert_eq!(
-        wait.poll(12_500_000, SPARSE_FRAME_BYTES, true),
+        wait.poll(12_500_000, ROOM_TO_GO_ON, true),
         MemoryWaitAction::Resume
     );
     assert!(!wait.is_waiting());
@@ -119,7 +121,7 @@ fn cancel_while_paused_aborts_cleanly_and_never_resumes() {
 
     // Subsequent polls (even with plenty of free RAM) or late OOM faults never resume.
     assert_eq!(
-        wait.poll(3_000_000, 64 << 20, true),
+        wait.poll(3_000_000, 2 * ROOM_TO_GO_ON, true),
         MemoryWaitAction::AbortCleanly
     );
     assert_eq!(wait.on_oom_fault(4_000_000), MemoryWaitAction::AbortCleanly);
@@ -194,7 +196,7 @@ fn parked_vcpu_mask_and_pool_scheduler_quiesce_resume_and_cancel() {
     // Memory frees -> BSP resumes VM, unfreezes, and wakes ONLY parked vCPUs (0 and 1),
     // leaving vCPU 2 untouched in WaitingSipi.
     assert_eq!(
-        wait.poll(5_000, SPARSE_FRAME_BYTES, true),
+        wait.poll(5_000, ROOM_TO_GO_ON, true),
         MemoryWaitAction::Resume
     );
     let _ = sched.set_vm_frozen(0, false);
@@ -228,4 +230,86 @@ fn parked_vcpu_mask_and_pool_scheduler_quiesce_resume_and_cancel() {
     assert!(sched.is_vm_quiesced(0));
     assert!(sched.unregister_vm(0));
     assert_eq!(sched.active_vm_count(), 0);
+}
+
+#[test]
+fn a_program_stops_before_the_devices_lack_memory() {
+    // One block above the limit of the processors must not start the program again. It would stop at the next block.
+    const { assert!(ROOM_TO_GO_ON >= ROOM_FOR_DEVICES + 4 * SPARSE_FRAME_BYTES) };
+    let mut wait = GuestMemoryWait::default_linux();
+    wait.on_oom_fault(0);
+    assert_eq!(
+        wait.poll(1, ROOM_FOR_DEVICES + SPARSE_FRAME_BYTES, true),
+        MemoryWaitAction::StayPaused
+    );
+    assert_eq!(wait.poll(2, ROOM_TO_GO_ON, true), MemoryWaitAction::Resume);
+
+    let program = MemoryWaitEligibility {
+        is_app_slot: true,
+        has_surface: true,
+        hidden: false,
+        has_sparse_ram: true,
+        is_infra_service: false,
+        ends: false,
+    };
+    // A prepared program leaves the room too, but nobody can answer for it.
+    let prepared = MemoryWaitEligibility {
+        hidden: true,
+        ..program
+    };
+    let service = MemoryWaitEligibility {
+        is_infra_service: true,
+        ..program
+    };
+    assert!(program.leaves() == ROOM_FOR_DEVICES && program.can_pause());
+    assert!(prepared.leaves() == ROOM_FOR_DEVICES && !prepared.can_pause());
+    assert!(service.leaves() == 0 && !service.can_pause());
+}
+
+#[test]
+fn a_program_that_ends_gets_memory_from_the_reserve() {
+    // Another program waits at the limit, and this one frees much memory with its end.
+    let mut wait = GuestMemoryWait::default_linux();
+    wait.on_oom_fault(0);
+    let left = ROOM_FOR_DEVICES - SPARSE_FRAME_BYTES;
+    assert_eq!(wait.poll(1, left, true), MemoryWaitAction::StayPaused);
+    wait.set_ending(true);
+    assert_eq!(wait.poll(2, left, true), MemoryWaitAction::Resume);
+    // It leaves the rest to the services.
+    wait.on_oom_fault(3);
+    assert_eq!(wait.poll(4, ROOM_FOR_SERVICES, true), MemoryWaitAction::StayPaused);
+    // The person keeps the program after all.
+    wait.set_ending(false);
+    assert_eq!(wait.poll(5, left, true), MemoryWaitAction::StayPaused);
+
+    let program = MemoryWaitEligibility {
+        is_app_slot: true,
+        has_surface: true,
+        hidden: false,
+        has_sparse_ram: true,
+        is_infra_service: false,
+        ends: true,
+    };
+    assert!(program.leaves() == ROOM_FOR_SERVICES && program.can_pause());
+    let service = MemoryWaitEligibility {
+        is_infra_service: true,
+        ..program
+    };
+    assert!(service.leaves() == 0 && !service.can_pause());
+}
+
+#[test]
+fn a_short_wait_asks_nobody() {
+    let mut wait = GuestMemoryWait::default_linux();
+    assert!(!wait.asks(u64::MAX));
+    wait.on_oom_fault(1_000);
+    assert!(!wait.asks(1_000) && !wait.asks(999 + ASKS_AFTER_NS));
+    assert!(wait.asks(1_000 + ASKS_AFTER_NS));
+    // The next wait counts from its own start.
+    assert_eq!(wait.poll(2_000 + ASKS_AFTER_NS, ROOM_TO_GO_ON, true), MemoryWaitAction::Resume);
+    assert!(!wait.asks(u64::MAX));
+    wait.on_oom_fault(3_000 + ASKS_AFTER_NS);
+    assert!(!wait.asks(4_000 + ASKS_AFTER_NS));
+    wait.cancel();
+    assert!(!wait.asks(u64::MAX));
 }

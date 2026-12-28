@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use cranos_runtime::ap_service::ReplyWait;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
-use cranos_runtime::guest_memory_wait::{MemoryWaitEligibility, ParkedVcpuMask};
+use cranos_runtime::guest_memory_wait::{MemoryWaitEligibility, ParkedVcpuMask, ROOM_FOR_DEVICES};
 use cranos_runtime::mp_table::MAX_VM_VCPUS;
 use cranos_runtime::page_change::Changes;
 use cranos_runtime::start_record::{Part, StartRecord, Step};
@@ -141,17 +141,31 @@ impl<'a> SmpShared<'a> {
 
     #[inline]
     pub(super) fn can_pause_for_memory(&self) -> bool {
-        let hidden = self
-            .surface
-            .is_some_and(|id| crate::live_window::is_hidden(id.surface));
+        self.memory_rules().can_pause()
+    }
+
+    fn memory_rules(&self) -> MemoryWaitEligibility {
         MemoryWaitEligibility {
             is_app_slot: matches!(self.slot, SmpSlot::App(_)),
             has_surface: self.surface.is_some(),
-            hidden,
+            hidden: self
+                .surface
+                .is_some_and(|id| crate::live_window::is_hidden(id.surface)),
             has_sparse_ram: self.sparse_vm_id.is_some(),
             is_infra_service: self.gpu_service_ctrl || self.storage_service.is_some(),
+            ends: self.is_ending(),
         }
-        .can_pause()
+    }
+
+    /// The person ends this program.
+    pub(super) fn is_ending(&self) -> bool {
+        matches!(self.slot, SmpSlot::App(slot) if app_slot_entry(slot).ends.load(Ordering::Acquire))
+    }
+
+    /// Less memory is free than this guest has to leave to others.
+    fn takes_last_memory(&self) -> bool {
+        let free = mem::free_guest_ram_bytes();
+        free < ROOM_FOR_DEVICES && free < self.memory_rules().leaves()
     }
 
     pub(super) fn request_memory_pause(&self) {
@@ -180,8 +194,17 @@ impl<'a> SmpShared<'a> {
         }
     }
 
+    /// A block for a processor of the guest.
     #[inline]
     pub(super) fn alloc_sparse_frame(&self) -> Option<u64> {
+        (!self.takes_last_memory())
+            .then(|| self.frame_for_device())
+            .flatten()
+    }
+
+    /// A block for a device of the guest. The processors left the last ones for it.
+    #[inline]
+    pub(super) fn frame_for_device(&self) -> Option<u64> {
         self.sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
     }
 
@@ -201,7 +224,29 @@ impl<'a> SmpShared<'a> {
         ended.saturating_sub(began).saturating_mul(1000) / (self.tsc_hz / 1_000_000).max(1)
     }
 
+    /// Gives the guest own memory for a write of a device. `false`: no block is free, and the guest stands still or ends.
+    /// The caller leaves the request as it is, and the guest asks again when it goes on. A service cannot wait. It gets
+    /// `true`, and [`GuestMemTable`] refuses the write.
     pub(super) fn ensure_ram_mapped(&self, gpa: u64, len: usize) -> bool {
+        let Some(done) = self.map_ram(gpa, len) else {
+            return true;
+        };
+        if done && !self.takes_last_memory() {
+            return true;
+        }
+        let rules = self.memory_rules();
+        if rules.can_pause() {
+            self.request_memory_pause();
+        } else if !done && rules.is_program() {
+            // Nobody waits for a program that CranOS prepares. The others need the memory.
+            self.stop.store(true, Ordering::Release);
+            self.wake_all_aps();
+        }
+        done || !rules.is_program()
+    }
+
+    /// Returns `None` when the guest already has the whole range, else the success.
+    fn map_ram(&self, gpa: u64, len: usize) -> Option<bool> {
         if self.cow_active.load(Ordering::Acquire) {
             // Check CoW BEFORE demand (matching `reclaim_demand_chunk`'s demand -> fence -> CoW
             // clear order) so private writable chunks take a lock-free fast path without missing
@@ -215,14 +260,14 @@ impl<'a> SmpShared<'a> {
                 .as_ref()
                 .is_some_and(|bm| !bm.is_range_mapped(gpa, len));
             if !need_cow && !need_demand {
-                return true;
+                return None;
             }
             let began = unsafe { core::arch::x86_64::_rdtsc() };
             let done = self.npt.lock().as_mut().is_some_and(|npt| {
                 npt.ensure_ram_range_writable_with(
                     gpa,
                     len,
-                    || self.alloc_sparse_frame(),
+                    || self.frame_for_device(),
                     || _ = self.leave_old_pages(),
                 )
                 .is_ok()
@@ -231,26 +276,25 @@ impl<'a> SmpShared<'a> {
                 .part(if need_cow { Part::Copy } else { Part::Empty }, || {
                     self.ns_since(began)
                 });
-            return done;
+            return Some(done);
         }
         if let Some(ref bm) = self.demand_bitmap
             && !bm.is_range_mapped(gpa, len)
         {
             let began = unsafe { core::arch::x86_64::_rdtsc() };
             let done = self.npt.lock().as_mut().is_some_and(|npt| {
-                npt.ensure_ram_range_mapped_with(gpa, len, || self.alloc_sparse_frame())
+                npt.ensure_ram_range_mapped_with(gpa, len, || self.frame_for_device())
                     .is_ok()
             });
             self.start.part(Part::Empty, || self.ns_since(began));
-            return done;
+            return Some(done);
         }
-        true
+        None
     }
 
-    pub(super) unsafe fn ensure_gva_range_writable(&self, cr3: u64, gva: u64, len: usize) {
-        if len == 0 || !self.cow_active.load(Ordering::Acquire) {
-            return;
-        }
+    /// Calls [`Self::ensure_ram_mapped`] for the pages of a range that the guest names by its own addresses. A page that
+    /// the guest does not have ends the range. The writer of the answer refuses it.
+    pub(super) unsafe fn ensure_gva_range_writable(&self, cr3: u64, gva: u64, len: usize) -> bool {
         let mut off = 0usize;
         while off < len {
             let Some(cur) = gva.checked_add(off as u64) else {
@@ -258,11 +302,15 @@ impl<'a> SmpShared<'a> {
             };
             let page_rem = 0x1000usize - ((cur as usize) & 0xFFF);
             let chunk = (len - off).min(page_rem);
-            if let Some(gpa) = unsafe { crate::svm_mmio::translate_gva(&self.mem, cr3, cur) } {
-                self.ensure_ram_mapped(gpa, chunk);
+            let Some(gpa) = (unsafe { crate::svm_mmio::translate_gva(&self.mem, cr3, cur) }) else {
+                break;
+            };
+            if !self.ensure_ram_mapped(gpa, chunk) {
+                return false;
             }
             off += chunk;
         }
+        true
     }
 
     pub(super) fn leave_old_pages(&self) -> u64 {
@@ -418,9 +466,7 @@ impl<'a> SmpShared<'a> {
     }
 
     pub(super) fn pump_blk(&self, dev: &mut SmpDevices<'_>, start: bool) -> bool {
-        let mut ensure_ram = |gpa: u64, len: usize| {
-            self.ensure_ram_mapped(gpa, len);
-        };
+        let mut ensure_ram = |gpa: u64, len: usize| self.ensure_ram_mapped(gpa, len);
         unsafe { dev.mmio_bus.pump_blk(start, &self.mem, &mut ensure_ram) }
     }
 

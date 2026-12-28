@@ -73,25 +73,30 @@ fn step_linux_memory_wait(
         return;
     }
     let now_ns = crate::cpu::now_nanos();
-    if !mem_wait.is_waiting() && mem_wait.on_oom_fault(now_ns) == MemoryWaitAction::EnterPause {
-        if let Some(slot_idx) = shared.pooled_slot {
-            pool::set_still(slot_idx, true);
-        }
-        if let Some(binding) = shared.surface {
-            let label = crate::live_window::guest_label(binding);
-            let name = if label.is_empty() {
-                "Linux program"
-            } else {
-                label.as_str()
-            };
-            crate::kprintln!(
-                "[svm-smp] '{name}' stands still: {} MiB are free",
-                mem::free_guest_ram_bytes() >> 20
-            );
-            let is_app = matches!(shared.window, Some(Window::Application(..)));
-            *memory_question = Some(MemoryQuestion::new_linux(binding, name, is_app));
-        }
+    if !mem_wait.is_waiting()
+        && mem_wait.on_oom_fault(now_ns) == MemoryWaitAction::EnterPause
+        && let Some(slot_idx) = shared.pooled_slot
+    {
+        pool::set_still(slot_idx, true);
     }
+    if memory_question.is_none()
+        && mem_wait.asks(now_ns)
+        && let Some(binding) = shared.surface
+    {
+        let label = crate::live_window::guest_label(binding);
+        let name = if label.is_empty() {
+            "Linux program"
+        } else {
+            label.as_str()
+        };
+        crate::kprintln!(
+            "[svm-smp] '{name}' stands still: {} MiB are free",
+            mem::free_guest_ram_bytes() >> 20
+        );
+        let is_app = matches!(shared.window, Some(Window::Application(..)));
+        *memory_question = Some(MemoryQuestion::new_linux(binding, name, is_app));
+    }
+    mem_wait.set_ending(shared.is_ending());
     let can_grow = shared
         .npt
         .try_lock()
@@ -104,6 +109,8 @@ fn step_linux_memory_wait(
                 .store(false, Ordering::Release);
         }
         shared.memory_wait.store(false, Ordering::SeqCst);
+        // The first processor starts the disk requests that found no memory.
+        shared.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);
         if let Some(slot_idx) = shared.pooled_slot {
             if !app_slot_entry(slot_idx)
                 .external_still
@@ -112,7 +119,7 @@ fn step_linux_memory_wait(
                 pool::set_still(slot_idx, false);
             }
             let parked = shared.memory_wait_parked.take_all();
-            wake_vcpu_mask(slot_idx, parked as u8);
+            wake_vcpu_mask(slot_idx, parked as u8 | 1);
         } else {
             let _ = shared.memory_wait_parked.take_all();
             shared.wake_all_aps();

@@ -65,3 +65,55 @@ fn sparse_guest_mem_crosses_non_contiguous_2m_boundaries_and_rejects_unbacked() 
     assert!(unsafe { mem.read_u8(PAGE_2M - 1) }.is_some());
     assert!(unsafe { mem.read_u8(PAGE_2M) }.is_none());
 }
+
+#[test]
+fn a_write_never_reaches_a_piece_of_the_stored_guest() {
+    let (stored, own, copy) = (AlignedFrame::new(), AlignedFrame::new(), AlignedFrame::new());
+    let mem = GuestMemTable::sparse(4 * (PAGE_2M as usize));
+    mem.set_chunk_hpa(0, own.hpa());
+    mem.set_shared_chunk_hpa(1, stored.hpa());
+    let at = PAGE_2M + 4096;
+
+    // A read works as before.
+    unsafe { (stored.hpa() as *mut u8).add(4096).write(7) };
+    assert_eq!(unsafe { mem.read_u8(at) }, Some(7));
+    assert_eq!(mem.chunk_hpa(1), Some(stored.hpa()));
+    assert_eq!(mem.translate_chunk(at, 1), Some((stored.hpa() + 4096, 1)));
+    assert!(mem.is_range_backed(0, 2 * PAGE_2M as usize) && !mem.is_split(1));
+
+    // Each kind of write fails, also when only its end lies in the shared piece.
+    let edge = PAGE_2M - 1;
+    let writes = |at: u64| unsafe {
+        [
+            mem.write_u16(at, !0),
+            mem.write_u32(at, !0),
+            mem.write_u64(at, !0),
+            mem.write_bytes(at, &[1; 64]),
+            mem.zero_range(at, 64),
+            mem.visit_for_write(at, 64, |_, _| true),
+        ]
+    };
+    for refused in [at, edge] {
+        assert_eq!(writes(refused), [false; 6]);
+    }
+    assert!(!unsafe { mem.write_u8(at, 1) } && mem.translate_for_write(at, 1).is_none());
+    let bytes = unsafe { core::slice::from_raw_parts(stored.hpa() as *const u8, PAGE_2M as usize) };
+    assert_eq!(bytes.iter().map(|&byte| byte as u32).sum::<u32>(), 7, "a write came through");
+
+    // The copy of the container takes writes.
+    mem.set_chunk_hpa(1, copy.hpa());
+    for allowed in [at, edge] {
+        assert_eq!(writes(allowed), [true; 6]);
+    }
+    assert_eq!(mem.translate_for_write(at, 1), Some((copy.hpa() + 4096, 1)));
+
+    // A piece goes back without its mark. The owner of a split piece looks at each page.
+    mem.set_shared_chunk_hpa(1, stored.hpa());
+    assert!(mem.split_chunk(1) && mem.is_split(1));
+    mem.set_page_hpa(1, 1, copy.hpa());
+    assert_eq!(mem.translate_for_write(at, 1), Some((copy.hpa(), 1)));
+    assert_eq!(mem.page_hpa(1, 0), Some(stored.hpa()));
+    mem.set_shared_chunk_hpa(1, stored.hpa());
+    assert_eq!(mem.clear_chunk_hpa(1), stored.hpa());
+    assert!(!mem.is_range_backed(at, 1));
+}

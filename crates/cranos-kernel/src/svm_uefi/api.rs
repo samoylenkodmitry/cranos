@@ -89,7 +89,7 @@ use super::windows_base;
 pub(super) const MAX_OVMF_BYTES: usize = 8 << 20;
 pub(super) const LAPIC_BASE: u64 = 0xFEE0_0000;
 pub(super) const LAPIC_END: u64 = LAPIC_BASE + 0x1000;
-pub(super) const ROOM_FOR_DEVICES: usize = 32 * PAGE_2M as usize;
+pub(super) use cranos_runtime::guest_memory_wait::ROOM_FOR_DEVICES;
 pub(super) const BOCHS_FB_FRAMES: usize = (BOCHS_FB_SIZE / PAGE_2M) as usize;
 pub(super) const MAX_DEBUG_LOG_BYTES: usize = 32 * 1024;
 pub(super) const VMEXIT_SHUTDOWN: u64 = 0x7F;

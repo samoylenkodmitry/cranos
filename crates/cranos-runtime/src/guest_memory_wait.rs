@@ -5,6 +5,10 @@
 //! advancing `RIP`, sibling vCPUs quiesce without busy-spinning, a desktop panel names the
 //! container, and execution resumes seamlessly as soon as free guest RAM returns — or aborts
 //! cleanly with zero leaks if the user closes/cancels the paused container.
+//!
+//! A device of the guest also writes into its memory. A disk request without a free block stays in the queue of the
+//! guest, and a call into CranOS runs again after the pause. The processors stop at [`ROOM_FOR_DEVICES`], so this
+//! seldom happens.
 
 #![forbid(unsafe_code)]
 
@@ -13,8 +17,22 @@ use core::sync::atomic::{AtomicU32, Ordering};
 /// Poll interval while a paused Linux guest waits for free memory (`10 ms`, matching UEFI).
 pub const MEMORY_WAIT_POLL_NS: u64 = 10_000_000;
 
-/// Minimum free guest RAM required to resume a paused sparse Linux guest (one `2 MiB` block).
+/// Smallest free guest RAM with which a paused guest can go on (one `2 MiB` block).
 pub const SPARSE_FRAME_BYTES: usize = 2 << 20;
+
+/// The processors of a guest leave this memory to its devices, to the services of CranOS and to programs that end.
+pub const ROOM_FOR_DEVICES: usize = 64 << 20;
+
+/// With this much free memory a program goes on. The distance keeps it from a stop after each single block.
+pub const ROOM_TO_GO_ON: usize = ROOM_FOR_DEVICES + (16 << 20);
+
+/// A program that the person ends leaves only this memory. It needs a few blocks for its end, and then it frees all of
+/// its own.
+pub const ROOM_FOR_SERVICES: usize = ROOM_FOR_DEVICES / 2;
+
+/// CranOS can often free memory by itself, for example the kept memory of a closed program. The desktop asks the person
+/// only after this time.
+pub const ASKS_AFTER_NS: u64 = 500_000_000;
 
 /// Eligibility inputs deciding whether a Linux VM may pause with a user-facing memory panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,17 +47,31 @@ pub struct MemoryWaitEligibility {
     pub has_sparse_ram: bool,
     /// Whether this VM is a host infrastructure service (`gpu-service` or `storage-service`).
     pub is_infra_service: bool,
+    /// The person ends this program.
+    pub ends: bool,
 }
 
 impl MemoryWaitEligibility {
+    /// The services are no programs.
+    #[inline]
+    pub const fn is_program(self) -> bool {
+        self.is_app_slot && self.has_sparse_ram && !self.is_infra_service
+    }
+
+    /// The free memory that the processors of this guest leave to others. The services take the memory that they need.
+    #[inline]
+    pub const fn leaves(self) -> usize {
+        match (self.is_program(), self.ends) {
+            (false, _) => 0,
+            (true, false) => ROOM_FOR_DEVICES,
+            (true, true) => ROOM_FOR_SERVICES,
+        }
+    }
+
     /// Returns `true` only for visible, user-facing sparse Linux application containers.
     #[inline]
     pub const fn can_pause(self) -> bool {
-        self.is_app_slot
-            && self.has_surface
-            && !self.hidden
-            && self.has_sparse_ram
-            && !self.is_infra_service
+        self.is_program() && self.has_surface && !self.hidden
     }
 }
 
@@ -104,10 +136,31 @@ impl GuestMemoryWait {
         }
     }
 
-    /// Creates a memory-wait tracker with the default `2 MiB` block threshold and `10 ms` poll.
+    /// Creates a memory-wait tracker for a Linux program with a `10 ms` poll.
     #[inline]
     pub const fn default_linux() -> Self {
-        Self::new(SPARSE_FRAME_BYTES, MEMORY_WAIT_POLL_NS)
+        Self::new(ROOM_TO_GO_ON, MEMORY_WAIT_POLL_NS)
+    }
+
+    /// A Linux program goes on earlier while the person ends it.
+    #[inline]
+    pub const fn set_ending(&mut self, ends: bool) {
+        self.min_resume_bytes = if ends {
+            ROOM_FOR_SERVICES + SPARSE_FRAME_BYTES
+        } else {
+            ROOM_TO_GO_ON
+        };
+    }
+
+    /// The wait is so long that the person has to know about it.
+    #[inline]
+    pub const fn asks(&self, now_ns: u64) -> bool {
+        match self.phase {
+            MemoryWaitPhase::WaitingForMemory {
+                paused_since_ns, ..
+            } => now_ns.saturating_sub(paused_since_ns) >= ASKS_AFTER_NS,
+            _ => false,
+        }
     }
 
     /// Returns the current phase.

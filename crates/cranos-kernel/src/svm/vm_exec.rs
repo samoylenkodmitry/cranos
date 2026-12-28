@@ -323,11 +323,12 @@ impl VmExecState<'_> {
         if self.mmio_bus.has_gpu_ctrl() {
             let dyn_npt = &mut self.dynamic_npt;
             let mut ensure_ram = |gpa: u64, len: usize| {
-                if let Some(npt) = dyn_npt.as_mut() {
-                    let _ = npt.ensure_ram_range_mapped_with(gpa, len, || {
+                dyn_npt.as_mut().is_none_or(|npt| {
+                    npt.ensure_ram_range_mapped_with(gpa, len, || {
                         sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
-                    });
-                }
+                    })
+                    .is_ok()
+                })
             };
             let _ = unsafe {
                 self.mmio_bus
@@ -1693,7 +1694,7 @@ impl VmExecState<'_> {
                         let dyn_npt = &mut self.dynamic_npt;
                         let vmcb_clean = &mut self.vmcb_clean;
                         let mut ensure_ram = |gpa: u64, len: usize| {
-                            dyn_npt.as_mut().is_none_or(|npt| {
+                            let _ = dyn_npt.as_mut().map(|npt| {
                                 npt.ensure_ram_range_writable_with(
                                     gpa,
                                     len,
@@ -1703,8 +1704,9 @@ impl VmExecState<'_> {
                                         *vmcb_clean &= !VMCB_CLEAN_NP;
                                     },
                                 )
-                                .is_ok()
-                            })
+                            });
+                            // This guest cannot wait. Without memory its request fails.
+                            true
                         };
                         unsafe {
                             crate::svm_mmio::emulate_npf_with_ram(
@@ -1763,11 +1765,12 @@ impl VmExecState<'_> {
                         if self.mmio_bus.has_gpu_ctrl() {
                             let dyn_npt = &mut self.dynamic_npt;
                             let mut ensure_ram = |gpa: u64, len: usize| {
-                                if let Some(npt) = dyn_npt.as_mut() {
-                                    let _ = npt.ensure_ram_range_mapped_with(gpa, len, || {
+                                dyn_npt.as_mut().is_none_or(|npt| {
+                                    npt.ensure_ram_range_mapped_with(gpa, len, || {
                                         sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
-                                    });
-                                }
+                                    })
+                                    .is_ok()
+                                })
                             };
                             let _ = unsafe {
                                 self.mmio_bus
@@ -1818,11 +1821,12 @@ impl VmExecState<'_> {
                 if self.mmio_bus.has_gpu_ctrl() {
                     let dyn_npt = &mut self.dynamic_npt;
                     let mut ensure_ram = |gpa: u64, len: usize| {
-                        if let Some(npt) = dyn_npt.as_mut() {
-                            let _ = npt.ensure_ram_range_mapped_with(gpa, len, || {
+                        dyn_npt.as_mut().is_none_or(|npt| {
+                            npt.ensure_ram_range_mapped_with(gpa, len, || {
                                 sparse_vm_id.and_then(mem::alloc_sparse_guest_frame)
-                            });
-                        }
+                            })
+                            .is_ok()
+                        })
                     };
                     let _ = unsafe {
                         self.mmio_bus

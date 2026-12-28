@@ -1136,8 +1136,8 @@ pub(super) async unsafe fn run_guest_sliced_ex(
                                 let dyn_npt = &mut state.dynamic_npt;
                                 let vmcb_clean = &mut state.vmcb_clean;
                                 let mut ensure_ram = |gpa: u64, len: usize| {
-                                    if let Some(npt) = dyn_npt.as_mut() {
-                                        let _ = npt.ensure_ram_range_writable_with(
+                                    dyn_npt.as_mut().is_none_or(|npt| {
+                                        npt.ensure_ram_range_writable_with(
                                             gpa,
                                             len,
                                             || sparse_vm_id.and_then(mem::alloc_sparse_guest_frame),
@@ -1145,8 +1145,9 @@ pub(super) async unsafe fn run_guest_sliced_ex(
                                                 wr_u8(v, VMCB_TLB_CONTROL, 1);
                                                 *vmcb_clean &= !VMCB_CLEAN_NP;
                                             },
-                                        );
-                                    }
+                                        )
+                                        .is_ok()
+                                    })
                                 };
                                 let _ = state
                                     .mmio_bus

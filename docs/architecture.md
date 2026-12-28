@@ -52,6 +52,7 @@ CranOS separates interactive desktop readiness (`193 ms` UEFI to first frame on 
   - All 2 MiB frames belong to one physical pool: model weights and KV cache grow upward from base, while sparse demand-paged containers, CoW forks, and contiguous IOMMU DMA regions allocate top-down.
   - Default containers specify `ram=0` and `vcpus=0` (`frame_pool::auto_guest_resources`): CranOS assigns a host-scaled virtual E820 ceiling (`(arena / 2).clamp(1 GiB, 8 GiB)`) backed only by an initial `128 MiB` boot window, fault-allocating remaining 2 MiB frames lazily on `VMEXIT_NPF` / EPT violations and reclaiming freed guest memory via `virtio-balloon` (`CRNVTXB1` / VM balloon unmap).
   - Start admission checks active open reserves (`guest_room.rs`), evicts disk-backed prepared copies first, preserves `CRANDSK3` user sessions when possible, and caps concurrent guest tables at 32 running programs (up to 8 with accelerated GPU contexts).
+  - A Linux program that needs a block [stands still](../crates/cranos-runtime/src/guest_memory_wait.rs) when less than 64 MiB are free. The devices of the programs and the services of CranOS use this reserve. A disk request without memory for its answer stays in the queue. A call into CranOS runs again after the wait. The desktop names the program after half a second and offers "End It". The program goes on by itself as soon as 80 MiB are free. A program that the person ends can use the first half of the reserve, because its end frees memory. A program that CranOS only prepares ends instead.
 - **Elastic Shared CPU Pool (`vcpu_sched.rs`, `svm_smp/pool.rs`)**:
   - Both Linux and Windows containers execute as preemptive time slices inside `vcpu_pool` across available physical AP cores, never pinning idle physical cores (`1.50 s` aged Windows first frame vs `2.44 s` dedicated-core baseline, `-38.78%`).
   - Idle vCPUs park cleanly; one core holds the next-timer alarm while others sleep on core affinity to keep L1/L2 caches warm.
@@ -229,7 +230,7 @@ The [snapshot manifest](../crates/cranos-runtime/src/vm_snapshot.rs) records the
 
 The store packs 2 MiB frames into `CRANDSK3` as eight 256 KiB LZ4 pieces and skips zero pieces. SHA-256 checks detect damaged chunks. Alternating `CRANIDX1` index banks publish completed saves. The [saved memory guide](private-files.md#saved-memory-with-a-password) explains password changes and the limits of encryption.
 
-Two invariants protect a copy-on-write fork. An AMD nested page fault during event delivery to a read-only stack requires reinjection of `VMCB_EXITINTINFO` into `VMCB_EVENTINJ`. The host must also give a guest a private page before any host or device write to shared memory. This includes network receive, file reads, clipboard delivery and messages to a running group.
+Two invariants protect a copy-on-write fork. An AMD nested page fault during event delivery to a read-only stack requires reinjection of `VMCB_EXITINTINFO` into `VMCB_EVENTINJ`. The host must also give a guest a private page before any host or device write to shared memory. This includes network receive, file reads, clipboard delivery and messages to a running group. The [table of the guest memory](../crates/cranos-runtime/src/guest_mem.rs) refuses a write into a shared block.
 
 ## Implementation gaps
 

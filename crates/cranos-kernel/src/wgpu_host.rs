@@ -26,6 +26,8 @@ use cranos_runtime::quad_compositor::{
     QUAD_COMPOSITE_SHADER_LABEL, QUAD_COMPOSITE_UBO_STRIDE, QUAD_COMPOSITE_UNIFORM_BYTES,
     QUAD_COMPOSITE_WGSL, QuadDamageCompositor, QuadFramePlan, QuadLayerDesc,
 };
+use cranos_ui_host::hal::SwapchainFramePacer;
+pub use cranos_ui_host::hal::WgpuCompositeStats;
 use cranpose::GpuContext;
 use cranpose::window_host::WindowHost;
 use cranpose_app_shell::{AppShell, RootId, default_root_key};
@@ -43,20 +45,6 @@ use crate::cranpose_host::WindowRouter;
 use crate::input::KeyCode;
 use crate::nvgpu_ui::PresentStats;
 use crate::wgpu_custom::{DoubleBufferedTarget, create_gpu_context};
-
-/// Per-host compositing diagnostics for `CranposeWgpuHost`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WgpuCompositeStats {
-    pub gpu_composites: u64,
-    pub cpu_composites: u64,
-    pub gpu_quad_draws: u64,
-    pub cpu_fallback_blits: u64,
-    pub damage_culled_layers: u64,
-    pub layers_composited: u64,
-    pub damaged_px: u64,
-    pub zero_damage_skips: u64,
-    pub last_damage: Option<PixelRect>,
-}
 
 struct QuadCompositorPipelines {
     bgl: wgpu::BindGroupLayout,
@@ -358,8 +346,7 @@ pub struct CranposeWgpuHost {
     layer_inputs: Vec<QuadLayerDesc>,
     plan_scratch: QuadFramePlan,
     stats: WgpuCompositeStats,
-    last_gpu_active: bool,
-    pending_flip: bool,
+    pacer: SwapchainFramePacer,
 }
 
 impl CranposeWgpuHost {
@@ -427,8 +414,7 @@ impl CranposeWgpuHost {
                 ..QuadFramePlan::default()
             },
             stats: WgpuCompositeStats::default(),
-            last_gpu_active: crate::nvgpu_ui::is_ready(),
-            pending_flip: false,
+            pacer: SwapchainFramePacer::new(crate::nvgpu_ui::is_ready()),
         };
         host.sync_window_surfaces();
         Ok(host)
@@ -656,7 +642,7 @@ impl CranposeWgpuHost {
         // extra texture allocation or copy overhead when no secondary windows exist.
         if visible.is_empty() && self.primary_target.is_none() {
             if !primary_dirty {
-                self.stats.zero_damage_skips += 1;
+                self.stats.record_zero_damage_skip();
                 crate::gpu_compositor::record_wgpu_zero_damage_skip();
                 return Ok(false);
             }
@@ -675,7 +661,7 @@ impl CranposeWgpuHost {
                     if force || explicit_dirty {
                         return Ok(true);
                     }
-                    self.stats.zero_damage_skips += 1;
+                    self.stats.record_zero_damage_skip();
                     crate::gpu_compositor::record_wgpu_zero_damage_skip();
                     return Ok(false);
                 }
@@ -687,8 +673,7 @@ impl CranposeWgpuHost {
 
         // Re-allocate retained offscreen textures cleanly across runtime GPU attach/detach.
         let gpu_active = crate::nvgpu_ui::is_ready();
-        if gpu_active != self.last_gpu_active {
-            self.last_gpu_active = gpu_active;
+        if self.pacer.detect_gpu_transition(gpu_active) {
             self.primary_target = None;
             self.win_targets.clear();
             self.quad_pipelines = None;
@@ -844,7 +829,7 @@ impl CranposeWgpuHost {
             .damage
             .plan_quad_frame_into(back_slot, &mut self.plan_scratch)
         {
-            self.stats.zero_damage_skips += 1;
+            self.stats.record_zero_damage_skip();
             crate::gpu_compositor::record_wgpu_zero_damage_skip();
             return Ok(false);
         }
@@ -870,19 +855,14 @@ impl CranposeWgpuHost {
             .plan_scratch
             .total_layers
             .saturating_sub(self.plan_scratch.culled_layers) as u64;
-        if gpu_active {
-            self.stats.gpu_composites += 1;
-        } else {
-            self.stats.cpu_composites += 1;
-        }
-        self.stats.gpu_quad_draws = self.stats.gpu_quad_draws.saturating_add(drawn);
-        self.stats.damage_culled_layers = self
-            .stats
-            .damage_culled_layers
-            .saturating_add(self.plan_scratch.culled_layers as u64);
-        self.stats.layers_composited += layers_composited;
-        self.stats.damaged_px = self.stats.damaged_px.saturating_add(damaged_px);
-        self.stats.last_damage = Some(self.plan_scratch.damage);
+        self.stats.record_composite_pass(
+            gpu_active,
+            drawn,
+            self.plan_scratch.culled_layers as u64,
+            layers_composited,
+            damaged_px,
+            self.plan_scratch.damage,
+        );
         crate::gpu_compositor::record_wgpu_composite(gpu_active, damaged_px, layers_composited);
         self.damage
             .commit_slot_rendered(back_slot, self.plan_scratch.damage_epoch);
@@ -922,34 +902,19 @@ impl CranposeWgpuHost {
     }
 
     pub fn tick(&mut self) -> bool {
-        if self.pending_flip {
-            match self.flip_paced_tracked(true, true) {
-                Ok(Some(ps)) => {
-                    self.pending_flip = ps.skipped_busy;
-                    return !ps.skipped_busy;
-                }
-                Ok(None) => {
-                    self.pending_flip = false;
-                    return false;
-                }
-                Err(_) => {
-                    // Keep `pending_flip = true` and visible front intact to retry next tick.
-                    return false;
-                }
-            }
+        if self.pacer.pending_flip {
+            let outcome = self
+                .flip_paced_tracked(true, true)
+                .map(|opt| opt.map(|ps| ps.skipped_busy))
+                .map_err(|_| ());
+            return self.pacer.apply_flip_outcome(outcome);
         }
         if let Ok(true) = self.render_frame() {
-            match self.flip_paced_tracked(true, true) {
-                Ok(Some(ps)) => {
-                    self.pending_flip = ps.skipped_busy;
-                    return !ps.skipped_busy;
-                }
-                Ok(None) => return false,
-                Err(_) => {
-                    self.pending_flip = true;
-                    return false;
-                }
-            }
+            let outcome = self
+                .flip_paced_tracked(true, true)
+                .map(|opt| opt.map(|ps| ps.skipped_busy))
+                .map_err(|_| ());
+            return self.pacer.apply_flip_outcome(outcome);
         }
         false
     }

@@ -23,6 +23,7 @@ cranos-net = { path = "../cranos-net" }
 cranos-nv = { path = "../cranos-nv" }
 cranos-runtime = { path = "../cranos-runtime" }
 cranos-shell = { path = "../cranos-shell" }
+cranos-ui-host = { path = "../cranos-ui-host" }
 cranos-window = { path = "../cranos-window" }
 cranos-x86 = { path = "../cranos-x86" }
 cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "8f73d6208142f881165e21af4693806aed4d0806" }

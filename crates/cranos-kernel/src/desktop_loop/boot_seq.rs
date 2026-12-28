@@ -644,7 +644,6 @@ pub(super) fn init(ctx: KernelMainAfterStd) -> DesktopLoop {
         tsc_source,
         pci_buses,
         max_seq_len,
-        load_ctx,
         ui_scale,
         logical_w,
         logical_h,

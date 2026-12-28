@@ -104,6 +104,40 @@ pub fn closed_by_linux() -> Option<&'static str> {
     LEASES.lock().closed.why()
 }
 
+/// Current read-only lock state and user-facing explanation (naming the affected disk or PCI place).
+pub fn closed_state() -> (Closed, Option<String>) {
+    let closed = LEASES.lock().closed;
+    (closed, closed.tell(disk_name))
+}
+
+/// Explicitly acknowledges currently unreadable or unstarted disks so healthy disks can be
+/// remounted read-write without physically unplugging failed hardware.
+///
+/// Fails closed if an actual hibernated Linux was detected or if an unrefuted UEFI
+/// `HibernateLocation` variable is present.
+pub fn allow_writes_with_faulted_disk() -> Result<bool, String> {
+    let places = crate::block::not_started_places();
+    let changed = {
+        let mut leases = LEASES.lock();
+        leases
+            .acknowledge_unreadable_disks(
+                crate::boot_slots::hibernate_location(),
+                crate::block::inside_count(),
+                &places,
+            )
+            .map_err(String::from)?
+    };
+    if changed {
+        crate::kprintln!(
+            "[storage] user acknowledged unreadable/unstarted disk(s); unlocking healthy disks"
+        );
+        main_service().late_ns.store(0, Ordering::Relaxed);
+        UI_CHANGED.store(true, Ordering::Release);
+        crate::smp::wake_bsp();
+    }
+    Ok(changed)
+}
+
 /// Returns the registered partition descriptor and current [`cranos_runtime::storage_service::FileMap`]
 /// for `vol_name`, refreshing partition discovery once if needed.
 pub fn vol_file_map(
@@ -142,6 +176,9 @@ pub fn why_read_only(vol: &str) -> String {
     let leases = LEASES.lock();
     if let Some(why) = leases.closed.tell(disk_name) {
         return why;
+    }
+    if let Some(why) = leases.closed_by_faulted_disk(vol) {
+        return String::from(why);
     }
     if sticks::is_stick(vol) {
         return String::from("CranOS only reads USB sticks.");
@@ -306,7 +343,7 @@ impl Service {
             let leases = LEASES.lock();
             (
                 leases.closed.is_closed(),
-                leases.unknown_disk(crate::block::inside_count()),
+                leases.unacknowledged_unknown_disk(crate::block::inside_count()),
             )
         };
         if self.only_reads.load(Ordering::Relaxed) && !is_closed {
@@ -330,13 +367,18 @@ impl Service {
         if self.generation() != generation {
             return true;
         }
-        take_looks(vec![look]);
+        flush_volume_identities().await;
+        let named = take_looks(vec![look]);
+        crate::ext4::add_volumes(named.ext4);
+        crate::ntfs::add_volumes(named.ntfs);
+        crate::exfat::add_volumes(named.exfat);
         look_for_linux();
+        flush_volume_identities().await;
         let (is_closed, unknown) = {
             let leases = LEASES.lock();
             (
                 leases.closed.is_closed(),
-                leases.unknown_disk(crate::block::inside_count()),
+                leases.unacknowledged_unknown_disk(crate::block::inside_count()),
             )
         };
         if self.only_reads.load(Ordering::Relaxed) && !is_closed {

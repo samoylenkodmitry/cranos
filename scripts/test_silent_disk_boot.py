@@ -6,9 +6,11 @@ start without it. The disk answers again after ten seconds, then its volume open
 start: the disk is silent from the power-on and answers after ten seconds. A Linux can sleep there, so
 CranOS changes nothing and tells why. After the answer it can write without a click, and an open program
 goes on.
-order: the same with the silent disk in front of the disk with the programs. The volumes got other names
-than before, so CranOS changes nothing until the next power-on.
-never: the disk is silent from the power-on and stays so. The files are readable and an eject works.
+order: the same with the silent disk in front of the disk with the programs. Volume names stay bound
+to disk identity in /EFI/cranos/VOLUMES.MAP, so when the silent disk answers, CranOS opens its volume
+and transitions both disks to read-write without restarting, and a second boot keeps the same names.
+never: the disk is silent from the power-on and stays so. Default safety keeps all disks read-only;
+explicitly allowing writes unlocks healthy disks while keeping the silent disk inaccessible, and eject works.
 setup: the controller of the second disk refuses the queues of CranOS, so the disk does not start. A Linux
 sleeps there. CranOS cannot see it, so it changes nothing on all disks and names the place of the disk.
 sectors: the same with a disk whose sectors are too large for CranOS.
@@ -155,16 +157,39 @@ def start(test, disk):
 
 def order(test, _):
     from_start(test)
-    test.answer()
-    test.wait("message", 20, lambda: "answered too late, so CranOS only reads the disks. Restart" in test.text())
-    time.sleep(5)
-    for volume in ("vol0", "vol1"):
-        reply = test.d.post("/storage/vfs", {"action": "write", "path": f"/{volume}/note", "text": "x"})
-        test.check("error" in reply, f"CranOS writes to {volume}, and its name can be wrong")
+    at = test.answer()
+    test.wait(
+        "writable disks after late disk 0",
+        30,
+        lambda: test.state() == "ready"
+        and test.d.post("/storage/vfs", {"action": "write", "path": "/vol0/note", "text": "x"}).get("ok")
+        and test.d.post("/storage/vfs", {"action": "write", "path": "/vol1/other/note", "text": "y"}).get("ok"),
+    )
+    print(f"  both disks writable without restart {time.monotonic() - at:.1f} s after disk 0 answered", flush=True)
+    test.check("answered too late, so CranOS only reads the disks" not in test.text(),
+               "late disk 0 still triggered Closed::Renamed despite disk-identity naming")
+    # Verify across a clean second boot (both disks answering immediately) that disk identity
+    # preserves exact volume names without shifting vol0/vol1.
+    test.check(test.eject().get("ok"), "no eject before reboot")
+    test.lose_power()
+    test.stores = False
+    test.boot(volumes=[test.tmp / "second.img"])
+    test.service()
+    test.check(test.d.post("/storage/vfs", {"action": "read", "path": "/vol0/note"}).get("text") == "x",
+               "vol0 shifted across reboot")
+    test.check(test.d.post("/storage/vfs", {"action": "read", "path": "/vol1/other/note"}).get("text") == "y",
+               "vol1 shifted across reboot")
 
 
 def never(test, disk):
     from_start(test, disk)
+    svc = test.d.get("/storage/service")
+    test.check(svc.get("can_allow_writes") is True, f"expected can_allow_writes=true: {svc}")
+    allow = test.d.post("/storage/service/allow-writes", {})
+    test.check(allow.get("ok") is True, f"allow-writes failed: {allow}")
+    test.wait("healthy disk writable after user confirmation", 30,
+              lambda: test.state() == "ready" and test.vfs("write", "note").get("ok"))
+    test.check("error" in test.second_volume("write"), "silent disk unexpectedly writable")
     test.check(test.took("the eject", 5, test.eject).get("ok"), "no eject with a silent disk")
 
 

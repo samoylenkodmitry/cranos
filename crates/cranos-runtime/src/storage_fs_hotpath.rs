@@ -356,6 +356,36 @@ pub fn write_ntfs_summary_line_into(vols: &[(usize, usize, &str)], out: &mut Str
     }
 }
 
+/// Streams `ntfs::summary_line()` using each volume's canonical `StorageLeaseTable` number and
+/// physical disk name (`nvme0`, `sata0`, ...), preserving exact numbering when disks answer late.
+pub fn write_ntfs_summary_line_numbered_into(
+    vols: &[(usize, &str, usize, &str)],
+    out: &mut String,
+) {
+    if vols.is_empty() {
+        out.push_str("no NTFS volumes");
+        return;
+    }
+    out.reserve(24 + vols.len().saturating_mul(32));
+    push_usize_dec(out, vols.len());
+    out.push_str(" NTFS vol(s):");
+    for &(vol_idx, disk_name, part_num, label) in vols {
+        out.push_str(" ntfs");
+        push_usize_dec(out, vol_idx);
+        if label.is_empty() {
+            out.push('(');
+        } else {
+            out.push_str("('");
+            out.push_str(label);
+            out.push_str("',");
+        }
+        out.push_str(disk_name);
+        out.push('p');
+        push_usize_dec(out, part_num);
+        out.push(')');
+    }
+}
+
 // ============================================================================
 // Ext4 Multi-Block Directory Scanning, Container Markers & GGUF Header Peeking
 // ============================================================================

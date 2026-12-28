@@ -95,7 +95,7 @@ pub(super) fn storage_page(props: &Rc<SystemViewProps>, shared: &Shared) {
         let st = &p_vol.storage;
         let rows = Rows::default();
         let running = svc_vol.state != "stopped";
-        let sh = Rc::clone(&sh);
+        let sh_svc = Rc::clone(&sh);
         let state = match svc_vol.state {
             "ready" => "Programs and Files can use them.",
             "starting" => "They open now.",
@@ -105,7 +105,7 @@ pub(super) fn storage_page(props: &Rc<SystemViewProps>, shared: &Shared) {
         rows.row("Linux and Windows disks", state, move || {
             if running {
                 button(
-                    &sh,
+                    &sh_svc,
                     "storage:stop",
                     "Eject All",
                     ButtonKind::Normal,
@@ -113,7 +113,7 @@ pub(super) fn storage_page(props: &Rc<SystemViewProps>, shared: &Shared) {
                 );
             } else {
                 button(
-                    &sh,
+                    &sh_svc,
                     "storage:start",
                     "Open",
                     ButtonKind::Primary,
@@ -121,6 +121,23 @@ pub(super) fn storage_page(props: &Rc<SystemViewProps>, shared: &Shared) {
                 );
             }
         });
+        let (closed_val, closed_msg) = crate::storage_bridge::closed_state();
+        if let Some(why) = closed_msg {
+            if closed_val.can_allow_writes_on_other_disks() {
+                let sh_allow = Rc::clone(&sh);
+                rows.row("Disks are read-only", why, move || {
+                    button(
+                        &sh_allow,
+                        "storage:allow-writes",
+                        "Use Other Disks",
+                        ButtonKind::Normal,
+                        UiAction::AllowWritesWithFaultedDisk,
+                    );
+                });
+            } else {
+                rows.warning_note(why);
+            }
+        }
         if let (Some(free), Some(total)) = (st.esp_free_mib, st.esp_total_mib) {
             let mut text_buf = String::with_capacity(32);
             append_free_of_total_gb_into(&mut text_buf, free, total);

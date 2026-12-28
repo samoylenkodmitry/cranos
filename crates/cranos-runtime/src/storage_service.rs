@@ -11,8 +11,9 @@ use alloc::vec::Vec;
 
 use crate::block_volume::PhysicalExtent;
 use crate::disk_look::{DiskPartition, Look};
-use crate::sleeping_linux::{Closed, OnDisk, Place};
+use crate::sleeping_linux::{ASLEEP, Closed, OnDisk, Place};
 use crate::unsaved_files::{Time, Unsaved};
+use crate::volume_identity::{DiskIdentity, VolumeIdentity, VolumeIdentityMap};
 use crate::windows_disk::WindowsDisk;
 
 /// Maximum simultaneous physical partitions exposed to `storage-service` (`0xD000_8000..0xD000_F000`).
@@ -526,6 +527,42 @@ pub struct Ext4Part {
     pub superblock: [u8; 1024],
 }
 
+/// An NTFS volume with the name `ntfs<number>` assigned by [`StorageLeaseTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NtfsPart {
+    pub number: usize,
+    pub disk: usize,
+    pub part: DiskPartition,
+}
+
+/// An exFAT volume with the name `exfat<number>` assigned by [`StorageLeaseTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExfatPart {
+    pub number: usize,
+    pub disk: usize,
+    pub part: DiskPartition,
+}
+
+/// Kernel-readable volumes discovered and canonically numbered in one pass by [`StorageLeaseTable`].
+#[derive(Default)]
+pub struct NamedVolumes {
+    pub ext4: Vec<Ext4Part>,
+    pub ntfs: Vec<NtfsPart>,
+    pub exfat: Vec<ExfatPart>,
+}
+
+impl NamedVolumes {
+    pub fn extend(&mut self, other: Self) {
+        self.ext4.extend(other.ext4);
+        self.ntfs.extend(other.ntfs);
+        self.exfat.extend(other.exfat);
+    }
+}
+
+/// Plain-language reason why a partition on an acknowledged faulted disk remains read-only.
+pub const FAULTED_DISK_READ_ONLY: &str =
+    "This disk had a read fault, so CranOS keeps its volumes read-only.";
+
 /// Single-owner partition lease table preventing dual-mount corruption between CranOS,
 /// legacy `CRANVOL1` volumes, and the isolated multi-FS `storage-service` VM.
 pub struct StorageLeaseTable {
@@ -540,8 +577,18 @@ pub struct StorageLeaseTable {
     pub closed: Closed,
     // The last look at each disk for a sleeping Linux.
     memory: Vec<Option<OnDisk>>,
+    // Repeated failed look counts per disk (distinguishes permanent read faults).
+    read_fault_counts: Vec<u16>,
+    // Disks explicitly acknowledged by the user as unreadable/faulted so healthy disks may write.
+    acknowledged_unknown: Vec<usize>,
+    // Unstarted hardware places explicitly acknowledged by the user so healthy disks may write.
+    acknowledged_not_started: Vec<Place>,
     // See [`Closed::Renamed`].
     renamed: Option<usize>,
+    // Persistent disk-identity -> canonical volume-name bindings.
+    identities: VolumeIdentityMap,
+    // Enabled when CranOS has an identity store (e.g. boot ESP `VOLUMES.MAP`).
+    identity_store_enabled: bool,
     /// The NTFS volumes and what Windows left there. See [`crate::windows_disk`].
     pub windows: Vec<(String, WindowsDisk)>,
 }
@@ -564,8 +611,45 @@ impl StorageLeaseTable {
             closed: Closed::No,
             renamed: None,
             memory: Vec::new(),
+            read_fault_counts: Vec::new(),
+            acknowledged_unknown: Vec::new(),
+            acknowledged_not_started: Vec::new(),
+            identities: VolumeIdentityMap::new(),
+            identity_store_enabled: false,
             windows: Vec::new(),
         }
+    }
+
+    /// Loads persisted physical disk-identity -> volume-name bindings (e.g. `/EFI/cranos/VOLUMES.MAP`)
+    /// and activates identity-pinned volume naming.
+    pub fn load_volume_identities(&mut self, bytes: &[u8]) {
+        self.identities = VolumeIdentityMap::decode(bytes);
+        self.identity_store_enabled = true;
+    }
+
+    /// Activates identity-pinned volume naming when persistent storage is available even before
+    /// the first map file has been created.
+    pub fn enable_identity_store(&mut self) {
+        self.identity_store_enabled = true;
+    }
+
+    /// Returns `(revision, encoded_bytes)` when new or updated volume-identity bindings need to be
+    /// saved to persistent storage.
+    pub fn encode_dirty_volume_identities(&self) -> Option<(u64, Vec<u8>)> {
+        if !self.identity_store_enabled || !self.identities.is_dirty() {
+            return None;
+        }
+        Some((self.identities.revision(), self.identities.encode()))
+    }
+
+    /// Records that all volume-identity bindings up to `flushed_rev` were durably persisted.
+    pub fn mark_volume_identities_persisted(&mut self, flushed_rev: u64) {
+        self.identities.mark_persisted_through(flushed_rev);
+    }
+
+    /// Current volume-identity registry.
+    pub fn volume_identities(&self) -> &VolumeIdentityMap {
+        &self.identities
     }
 
     #[inline]
@@ -599,6 +683,15 @@ impl StorageLeaseTable {
         let mut written = 0usize;
         if self.memory.len() <= disk {
             self.memory.resize(disk + 1, None);
+        }
+        if self.read_fault_counts.len() <= disk {
+            self.read_fault_counts.resize(disk + 1, 0);
+        }
+        if memory.is_some() {
+            self.read_fault_counts[disk] = 0;
+            self.acknowledged_unknown.retain(|&d| d != disk);
+        } else {
+            self.read_fault_counts[disk] = self.read_fault_counts[disk].saturating_add(1);
         }
         // A look without an answer keeps the look before.
         self.memory[disk] = memory.or(self.memory[disk]);
@@ -643,6 +736,11 @@ impl StorageLeaseTable {
         open
     }
 
+    /// Number of consecutive incomplete looks recorded for `disk`.
+    pub fn disk_read_fault_count(&self, disk: usize) -> u16 {
+        self.read_fault_counts.get(disk).copied().unwrap_or(0)
+    }
+
     /// Decides if a Linux can sleep on one of the first `disks` disks, or on one that did not start. Returns true
     /// when this is new.
     pub fn look_for_linux(
@@ -651,9 +749,37 @@ impl StorageLeaseTable {
         disks: usize,
         not_started: Option<Place>,
     ) -> bool {
+        let mut places = [Place {
+            pci: (0, 0, 0),
+            sata_port: None,
+        }; 1];
+        let slice = match not_started {
+            Some(place) => {
+                places[0] = place;
+                &places[..]
+            }
+            None => &[],
+        };
+        self.look_for_linux_places(variable, disks, slice)
+    }
+
+    /// Like [`Self::look_for_linux`], evaluating all unstarted hardware places and honoring
+    /// explicit user acknowledgments for unreadable/unstarted disks.
+    pub fn look_for_linux_places(
+        &mut self,
+        variable: Option<&str>,
+        disks: usize,
+        not_started: &[Place],
+    ) -> bool {
         self.memory.resize(self.memory.len().max(disks), None);
         let closed = match (
-            Closed::new(variable, &self.memory[..disks], not_started),
+            Closed::new_with_acknowledged(
+                variable,
+                &self.memory[..disks],
+                not_started,
+                &self.acknowledged_unknown,
+                &self.acknowledged_not_started,
+            ),
             self.renamed,
         ) {
             (Closed::No, Some(disk)) => Closed::Renamed(disk),
@@ -662,9 +788,111 @@ impl StorageLeaseTable {
         core::mem::replace(&mut self.closed, closed) != closed
     }
 
+    /// Explicitly acknowledges `disk` as unreadable/faulted for this session so healthy disks may
+    /// become writable while keeping `disk`'s own partitions strictly read-only.
+    pub fn acknowledge_unknown_disk(&mut self, disk: usize) {
+        if !self.acknowledged_unknown.contains(&disk) {
+            self.acknowledged_unknown.push(disk);
+        }
+    }
+
+    /// Explicitly acknowledges an unstarted hardware `place` for this session so healthy disks may
+    /// become writable.
+    pub fn acknowledge_not_started(&mut self, place: Place) {
+        if !self.acknowledged_not_started.contains(&place) {
+            self.acknowledged_not_started.push(place);
+        }
+    }
+
+    /// Explicitly acknowledges all currently unreadable disks and unstarted hardware places so
+    /// healthy disks can transition to read-write.
+    ///
+    /// Fails closed (rolling back any acknowledgment) if a real sleeping Linux was detected or if
+    /// an unrefuted UEFI `HibernateLocation` variable is present.
+    pub fn acknowledge_unreadable_disks(
+        &mut self,
+        variable: Option<&str>,
+        disks: usize,
+        not_started: &[Place],
+    ) -> Result<bool, &'static str> {
+        self.look_for_linux_places(variable, disks, not_started);
+        match self.closed {
+            Closed::No => return Ok(false),
+            Closed::Asleep => return Err(ASLEEP),
+            Closed::Renamed(_) => {
+                return Err(self
+                    .closed
+                    .why()
+                    .unwrap_or("A disk answered too late, so CranOS only reads the disks."));
+            }
+            Closed::NotStarted(_) | Closed::Unknown(_) => {}
+        }
+        let prev_unknown = self.acknowledged_unknown.len();
+        let prev_places = self.acknowledged_not_started.len();
+        for &place in not_started {
+            self.acknowledge_not_started(place);
+        }
+        for disk in 0..disks {
+            if self.memory.get(disk).copied().flatten().is_none() {
+                self.acknowledge_unknown_disk(disk);
+            }
+        }
+        let next = Closed::new_with_acknowledged(
+            variable,
+            &self.memory[..disks],
+            not_started,
+            &self.acknowledged_unknown,
+            &self.acknowledged_not_started,
+        );
+        if next == Closed::Asleep {
+            self.acknowledged_unknown.truncate(prev_unknown);
+            self.acknowledged_not_started.truncate(prev_places);
+            return Err(ASLEEP);
+        }
+        let final_closed = match (next, self.renamed) {
+            (Closed::No, Some(disk)) => Closed::Renamed(disk),
+            (closed, _) => closed,
+        };
+        let changed = core::mem::replace(&mut self.closed, final_closed) != final_closed;
+        Ok(changed)
+    }
+
+    /// Returns `true` when `disk` was explicitly acknowledged as unreadable/faulted and has still
+    /// not completed a clean look (its own partitions remain read-only).
+    pub fn is_disk_acknowledged_faulted(&self, disk: usize) -> bool {
+        self.acknowledged_unknown.contains(&disk)
+            && self.memory.get(disk).copied().flatten().is_none()
+    }
+
+    /// Disks currently acknowledged as unreadable/faulted.
+    pub fn acknowledged_faulted_disks(&self) -> &[usize] {
+        &self.acknowledged_unknown
+    }
+
+    /// Unstarted hardware places currently acknowledged.
+    pub fn acknowledged_not_started_places(&self) -> &[Place] {
+        &self.acknowledged_not_started
+    }
+
+    /// Plain-language reason when `vol` belongs to an acknowledged faulted disk and stays read-only.
+    pub fn closed_by_faulted_disk(&self, vol: &str) -> Option<&'static str> {
+        let entry = self.entries.iter().find(|e| e.desc.vol_name == vol)?;
+        self.is_disk_acknowledged_faulted(entry.desc.disk_idx)
+            .then_some(FAULTED_DISK_READ_ONLY)
+    }
+
     /// The first one of these disks without a whole look since the power-on.
     pub fn unknown_disk(&self, disks: usize) -> Option<usize> {
         (0..disks).find(|&disk| self.memory.get(disk).is_none_or(Option::is_none))
+    }
+
+    /// Like [`Self::unknown_disk`], skipping disks the user already acknowledged as permanently
+    /// unreadable/faulted.
+    pub fn unacknowledged_unknown_disk(&self, disks: usize) -> Option<usize> {
+        (0..disks).find(|&disk| {
+            self.memory.get(disk).is_none_or(Option::is_none)
+                && !self.acknowledged_unknown.contains(&disk)
+        })
     }
 
     /// Gives the new volumes of a disk their names after a look. Returns the ext4 volumes with the numbers in their
@@ -676,33 +904,99 @@ impl StorageLeaseTable {
         sector_size: usize,
         is_writable: bool,
     ) -> Vec<Ext4Part> {
+        self.name_volumes_with_identity(
+            disk,
+            &DiskIdentity::Slot(disk),
+            false,
+            found,
+            sector_size,
+            is_writable,
+        )
+        .ext4
+    }
+
+    /// Names every newly discovered volume on `disk` using its physical [`DiskIdentity`] (when the
+    /// identity store is enabled) and returns canonical `ext4`, `ntfs`, and `exfat` descriptors for
+    /// kernel direct readers so they never diverge from `storage-service`.
+    pub fn name_volumes_with_identity(
+        &mut self,
+        disk: usize,
+        disk_id: &DiskIdentity,
+        serial_is_unique: bool,
+        found: &Look,
+        sector_size: usize,
+        is_writable: bool,
+    ) -> NamedVolumes {
         let was_read = self.memory.get(disk).is_some_and(Option::is_some);
         if !was_read
             && found
                 .parts
                 .iter()
                 .filter(|(part, _)| !part.is_esp)
-                .any(|(part, probe)| self.check_late_part(disk, part.part_num, probe.kind()))
+                .any(|(part, probe)| {
+                    let fs_kind = probe.kind();
+                    if self.identity_store_enabled && fs_kind != FsKind::Unknown {
+                        let identity = VolumeIdentity {
+                            disk: disk_id.clone(),
+                            part_num: part.part_num,
+                            byte_start: part.byte_start,
+                            fs_kind,
+                            volume_id: probe.volume_id().to_vec(),
+                        };
+                        if self
+                            .identities
+                            .has_persisted_match(&identity, serial_is_unique)
+                        {
+                            return false;
+                        }
+                    }
+                    self.check_late_part(disk, part.part_num, fs_kind)
+                })
         {
             self.renamed = Some(disk);
-            return Vec::new();
+            return NamedVolumes::default();
         }
-        let mut ext4 = Vec::new();
+        let mut named = NamedVolumes::default();
         for (part, probe) in found
             .parts
             .iter()
             .filter(|(_, probe)| probe.kind() != FsKind::Unknown)
         {
             let fs_kind = probe.kind();
-            // The table keeps the name of a known partition. A disk that answers late gets the next names.
+            let existing = self.entries.iter().any(|e| {
+                e.desc.disk_idx == disk
+                    && ranges_overlap(
+                        e.desc.byte_start,
+                        e.desc.byte_end(),
+                        part.byte_start,
+                        part.byte_start.saturating_add(part.byte_len),
+                    )
+            });
+            if existing {
+                continue;
+            }
+            let vol_id_bytes = probe.volume_id().to_vec();
             let vol_name = if part.is_esp {
                 String::from("esp0")
+            } else if self.identity_store_enabled {
+                let identity = VolumeIdentity {
+                    disk: disk_id.clone(),
+                    part_num: part.part_num,
+                    byte_start: part.byte_start,
+                    fs_kind,
+                    volume_id: vol_id_bytes.clone(),
+                };
+                let entries = &self.entries;
+                self.identities
+                    .resolve_or_assign(&identity, serial_is_unique, |candidate| {
+                        entries.iter().any(|e| e.desc.vol_name == candidate)
+                    })
             } else {
                 self.free_name(fs_kind)
             };
-            let number = vol_name
-                .strip_prefix(FsKind::Ext4.vol_prefix())
-                .and_then(|number| number.parse().ok());
+            let parsed_number = vol_name
+                .strip_prefix(fs_kind.vol_prefix())
+                .and_then(|number| number.parse::<usize>().ok());
             let is_new = self.register_partition(PartitionDesc {
                 vol_name,
                 disk_idx: disk,
@@ -713,18 +1007,31 @@ impl StorageLeaseTable {
                 fs_kind,
                 is_esp: part.is_esp,
                 writable_backing: is_writable,
-                volume_id: probe.volume_id().to_vec(),
+                volume_id: vol_id_bytes,
             });
-            if let (true, Some(number)) = (is_new, number) {
-                ext4.push(Ext4Part {
-                    number,
-                    disk,
-                    part: *part,
-                    superblock: probe.off_1024,
-                });
+            if let (true, Some(number)) = (is_new, parsed_number) {
+                match fs_kind {
+                    FsKind::Ext4 => named.ext4.push(Ext4Part {
+                        number,
+                        disk,
+                        part: *part,
+                        superblock: probe.off_1024,
+                    }),
+                    FsKind::Ntfs => named.ntfs.push(NtfsPart {
+                        number,
+                        disk,
+                        part: *part,
+                    }),
+                    FsKind::Exfat => named.exfat.push(ExfatPart {
+                        number,
+                        disk,
+                        part: *part,
+                    }),
+                    _ => {}
+                }
             }
         }
-        ext4
+        named
     }
 
     /// The disk with this number gives no answer now. An NTFS volume without an earlier look counts as
@@ -759,6 +1066,7 @@ impl StorageLeaseTable {
             return false;
         };
         let may_write = !self.closed.is_closed()
+            && !self.is_disk_acknowledged_faulted(self.entries[at].desc.disk_idx)
             && self
                 .closed_by_windows(&self.entries[at].desc.vol_name)
                 .is_none();
@@ -845,6 +1153,7 @@ impl StorageLeaseTable {
             (desc.disk_idx, desc.part_num) > (disk, part)
                 && desc.fs_kind == kind
                 && desc.vol_name.starts_with(kind.vol_prefix())
+                && !self.identities.is_persisted(&desc.vol_name)
         };
         self.entries.iter().all(|entry| !is_known(&entry.desc))
             && self.entries.iter().any(|entry| took_name(&entry.desc))
@@ -864,6 +1173,7 @@ impl StorageLeaseTable {
             if total <= stack.len() {
                 stack[p_len..total].copy_from_slice(digits.as_bytes());
                 if let Ok(candidate) = core::str::from_utf8(&stack[..total])
+                    && !self.identities.reserves(candidate)
                     && self
                         .entries
                         .iter()
@@ -881,6 +1191,13 @@ impl StorageLeaseTable {
         let mut out = String::new();
         self.free_name_into(kind, &mut out);
         out
+    }
+
+    /// First unused numeric suffix for `kind` (skipping both registered volumes and persisted
+    /// volume-identity reservations).
+    pub fn free_number(&self, kind: FsKind) -> Option<usize> {
+        let name = self.free_name(kind);
+        name.strip_prefix(kind.vol_prefix())?.parse().ok()
     }
 
     /// Registers a discovered physical partition (ignores duplicates or invalid ranges).
@@ -1219,9 +1536,17 @@ impl StorageLeaseTable {
                 continue;
             }
             let by_windows = Self::windows_close_reason(&self.windows, &entry.desc).is_some();
+            let faulted_disk = self.acknowledged_unknown.contains(&entry.desc.disk_idx)
+                && self
+                    .memory
+                    .get(entry.desc.disk_idx)
+                    .copied()
+                    .flatten()
+                    .is_none();
             let rw = entry.desc.writable_backing
                 && entry.desc.fs_kind.supports_rw()
                 && !closed
+                && !faulted_disk
                 && !by_windows;
             let slot = slots.len();
             let claimed = self.files.iter().any(|file| entry.desc.holds(file));

@@ -5,6 +5,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub use cranos_fs::ext4::{
@@ -32,13 +33,12 @@ use crate::sync::SpinMutex;
 
 pub type Ext4Volume = cranos_fs::ext4::Ext4Volume<KernelBlock>;
 
-static mut EXT4_VOLUMES: Vec<Ext4Volume> = Vec::new();
+static EXT4_VOLUMES: SpinMutex<Vec<Arc<Ext4Volume>>> = SpinMutex::new(Vec::new());
 static mut DFLASH_DRAFTERS: Vec<DiscoveredModel> = Vec::new();
 
 #[inline]
-fn volumes() -> &'static [Ext4Volume] {
-    let ptr = &raw const EXT4_VOLUMES;
-    unsafe { &*ptr }
+fn volumes_snapshot() -> Vec<Arc<Ext4Volume>> {
+    EXT4_VOLUMES.lock().clone()
 }
 
 #[inline]
@@ -47,7 +47,7 @@ fn drafters() -> &'static [DiscoveredModel] {
     unsafe { &*ptr }
 }
 
-fn open_volume(found: Ext4Part) -> Option<Ext4Volume> {
+fn open_volume(found: Ext4Part) -> Option<Arc<Ext4Volume>> {
     let Ext4Part {
         number,
         disk,
@@ -62,14 +62,14 @@ fn open_volume(found: Ext4Part) -> Option<Ext4Volume> {
         part.part_num,
         sb.block_size
     );
-    Some(Ext4Volume {
+    Some(Arc::new(Ext4Volume {
         reader: KernelBlock(disk),
         vol_idx: number,
         disk_idx: disk,
         part_byte_start: part.byte_start,
         part_bytes: part.byte_len,
         sb,
-    })
+    }))
 }
 
 /// Takes the ext4 volumes of the first look at the disks. They have the numbers of their names in the table of the
@@ -81,17 +81,53 @@ pub fn init(found: Vec<Ext4Part>) -> usize {
             vols.push(vol);
         }
     }
+    vols.sort_by_key(|v| v.vol_idx);
     let count = vols.len();
-    unsafe {
-        EXT4_VOLUMES = vols;
-    }
+    *EXT4_VOLUMES.lock() = vols;
     count
+}
+
+/// Appends newly discovered ext4 volumes (for example from a late-answering disk) without
+/// renumbering any already-mounted volume.
+pub fn add_volumes(found: Vec<Ext4Part>) -> usize {
+    if found.is_empty() {
+        return 0;
+    }
+    let mut opened = Vec::with_capacity(found.len());
+    for part in found {
+        let already = {
+            let guard = EXT4_VOLUMES.lock();
+            guard.iter().any(|v| {
+                v.vol_idx == part.number
+                    || (v.disk_idx == part.disk && v.part_byte_start == part.part.byte_start)
+            })
+        };
+        if !already && let Some(vol) = open_volume(part) {
+            opened.push(vol);
+        }
+    }
+    if opened.is_empty() {
+        return 0;
+    }
+    let mut guard = EXT4_VOLUMES.lock();
+    let mut added = 0usize;
+    for vol in opened {
+        if !guard.iter().any(|existing| {
+            existing.vol_idx == vol.vol_idx
+                || (existing.disk_idx == vol.disk_idx
+                    && existing.part_byte_start == vol.part_byte_start)
+        }) {
+            guard.push(vol);
+            added += 1;
+        }
+    }
+    guard.sort_by_key(|v| v.vol_idx);
+    added
 }
 
 /// Appends the ext4 volumes of disks that came later, for example USB storage. The first one gets this number.
 pub fn scan_additional_disks(start_disk: usize, mut number: usize) {
-    let vols_ptr = &raw mut EXT4_VOLUMES;
-    let vols = unsafe { &mut *vols_ptr };
+    let mut added = Vec::new();
     for disk in start_disk..block::disk_count() {
         let Some(info) = block::disk_info(disk) else {
             continue;
@@ -121,22 +157,39 @@ pub fn scan_additional_disks(start_disk: usize, mut number: usize) {
                 part,
                 superblock,
             }) {
-                vols.push(volume);
+                added.push(volume);
                 number += 1;
             }
         }
     }
+    if !added.is_empty() {
+        let mut guard = EXT4_VOLUMES.lock();
+        guard.extend(added);
+        guard.sort_by_key(|v| v.vol_idx);
+    }
+}
+
+/// Returns `true` when `vol<number>` is currently mounted by the kernel direct reader.
+pub fn has_volume(number: usize) -> bool {
+    EXT4_VOLUMES.lock().iter().any(|vol| vol.vol_idx == number)
 }
 
 /// Each volume has a smaller number. A number can be without a volume that the kernel can read.
 pub fn volume_count() -> usize {
-    volumes().last().map_or(0, |vol| vol.vol_idx + 1)
+    EXT4_VOLUMES
+        .lock()
+        .iter()
+        .map(|vol| vol.vol_idx + 1)
+        .max()
+        .unwrap_or(0)
 }
 
-fn volume(number: usize) -> Result<&'static Ext4Volume, &'static str> {
-    volumes()
+fn volume(number: usize) -> Result<Arc<Ext4Volume>, &'static str> {
+    EXT4_VOLUMES
+        .lock()
         .iter()
         .find(|vol| vol.vol_idx == number)
+        .cloned()
         .ok_or("invalid ext4 volume")
 }
 
@@ -191,8 +244,8 @@ fn discover_models_raw() -> (Vec<DiscoveredModel>, Vec<DiscoveredModel>) {
     let mut found = Vec::new();
     let mut hdr_scratch = Vec::new();
     let mut home_path = String::with_capacity(64);
-    let vols = volumes();
-    for vol in vols {
+    let vols = volumes_snapshot();
+    for vol in &vols {
         for base in ["/cranos", "/models", "/"] {
             scan_dir_for_gguf(vol, base, &mut hdr_scratch, &mut found);
         }
@@ -234,7 +287,7 @@ fn commit_discovered_models(
     chat_models: Vec<DiscoveredModel>,
     drafters_in: Vec<DiscoveredModel>,
 ) -> Vec<DiscoveredModel> {
-    let vols = volumes();
+    let vol_count = EXT4_VOLUMES.lock().len();
     let d_ptr = &raw mut DFLASH_DRAFTERS;
     unsafe {
         *d_ptr = drafters_in;
@@ -244,7 +297,7 @@ fn commit_discovered_models(
         "[ext4] Discovered {} .gguf model(s) + {} drafter(s) across {} volume(s)",
         chat_models.len(),
         d_ref.len(),
-        vols.len()
+        vol_count
     );
     for m in &chat_models {
         kprintln!(
@@ -329,8 +382,8 @@ pub fn discovered_drafters() -> Vec<DiscoveredModel> {
     drafters().to_vec()
 }
 
-fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, &str), &'static str> {
-    let vols = volumes();
+fn resolve_vol_and_path(raw_path: &str) -> Result<(Arc<Ext4Volume>, &str), &'static str> {
+    let vols = volumes_snapshot();
     if vols.is_empty() {
         return Err("no ext4 NVMe volumes mounted");
     }
@@ -351,8 +404,8 @@ fn resolve_vol_and_path(raw_path: &str) -> Result<(&'static Ext4Volume, &str), &
     Err("path not found on any mounted ext4 volume")
 }
 
-fn resolve_vol_and_inode(raw_path: &str) -> Result<(&'static Ext4Volume, &str, u32), &'static str> {
-    let vols = volumes();
+fn resolve_vol_and_inode(raw_path: &str) -> Result<(Arc<Ext4Volume>, &str, u32), &'static str> {
+    let vols = volumes_snapshot();
     if vols.is_empty() {
         return Err("no ext4 NVMe volumes mounted");
     }
@@ -485,7 +538,7 @@ pub struct OpenFile(Ext4OpenFile);
 impl OpenFile {
     pub fn open(path: &str) -> Result<Self, &'static str> {
         let (vol, _, ino) = resolve_vol_and_inode(path)?;
-        Ok(Self(Ext4OpenFile::open_inode(vol, ino)?))
+        Ok(Self(Ext4OpenFile::open_inode(&vol, ino)?))
     }
 
     pub fn size(&self) -> u64 {
@@ -518,25 +571,23 @@ impl OpenFile {
     /// its last change, as they were at `open`. Each system that writes to the file changes a time.
     pub fn stamp(&self) -> Result<String, &'static str> {
         let vol = volume(self.0.vol_idx)?;
-        self.0.stamp_on(vol)
+        self.0.stamp_on(&vol)
     }
 
     /// The disk of the file repairs itself. The same read can work soon.
     pub fn is_recovering(&self) -> bool {
-        let vols = volumes();
-        vols.get(self.0.vol_idx)
-            .is_some_and(|vol| crate::nvme::is_recovering(vol.disk_idx))
+        volume(self.0.vol_idx).is_ok_and(|vol| crate::nvme::is_recovering(vol.disk_idx))
     }
 
     pub fn read_at(&mut self, offset: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
         let vol = volume(self.0.vol_idx)?;
-        self.0.read_at_on(vol, offset, dst)
+        self.0.read_at_on(&vol, offset, dst)
     }
 
     /// Returns the disk of the file and the places of a range on it. They end at the end of the file.
     pub fn places(&mut self, offset: u64, len: usize) -> Result<Places, &'static str> {
         let vol = volume(self.0.vol_idx)?;
-        self.0.places_on(vol, offset, len)
+        self.0.places_on(&vol, offset, len)
     }
 
     /// Resolves and strictly verifies non-sparse, initialized physical NVMe extents covering
@@ -557,7 +608,7 @@ impl OpenFile {
             return Err("home image is not on an NVMe namespace");
         }
         let info = crate::nvme::disk_info(vol.disk_idx).ok_or("missing NVMe namespace")?;
-        let extents = self.0.verified_physical_extents_on(vol, required_bytes)?;
+        let extents = self.0.verified_physical_extents_on(&vol, required_bytes)?;
         Ok((vol.disk_idx, info.sector_size, extents))
     }
 }
@@ -579,9 +630,9 @@ pub fn is_settled(disk_idx: usize, part_byte_start: u64) -> Result<bool, &'stati
 /// Returns ext4 volume indices backed by writable bare-metal NVMe disks.
 pub fn nvme_vol_indices() -> Vec<usize> {
     let n_nvme = crate::nvme::disk_count();
-    let vols = volumes();
+    let vols = EXT4_VOLUMES.lock();
     let mut out = Vec::with_capacity(vols.len());
-    for v in vols {
+    for v in vols.iter() {
         if v.disk_idx < n_nvme {
             out.push(v.vol_idx);
         }

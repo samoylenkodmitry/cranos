@@ -484,6 +484,17 @@ pub struct StoragePartitionView<'a> {
     pub rw: bool,
 }
 
+/// Borrowed read-only lock status attached to `/storage/service` telemetry.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StorageClosedView<'a> {
+    /// User-facing reason why writes are closed across disks, or `None` when writes are open.
+    pub reason: Option<&'a str>,
+    /// `true` when explicit user confirmation can unlock healthy disks despite an unreadable disk.
+    pub can_allow_writes: bool,
+    /// Disk indices explicitly acknowledged as unreadable/faulted (kept read-only themselves).
+    pub acknowledged_faulted_disks: &'a [usize],
+}
+
 /// Streams `storage_bridge::status_json()` directly into `out` with zero intermediate `String`
 /// allocations.
 #[expect(clippy::too_many_arguments)]
@@ -496,6 +507,58 @@ pub fn write_storage_status_json(
     file_requests_json: &str,
     saving_programs: &[String],
     partitions: &[StoragePartitionView<'_>],
+) {
+    write_storage_status_json_inner(
+        out,
+        state,
+        generation,
+        request,
+        guest_folders,
+        file_requests_json,
+        saving_programs,
+        partitions,
+        None,
+    );
+}
+
+/// Streams `storage_bridge::status_json()` with additional read-only lock and acknowledged-disk
+/// status fields (`closed`, `can_allow_writes`, `acknowledged_faulted_disks`).
+#[expect(clippy::too_many_arguments)]
+pub fn write_storage_status_json_with_closed(
+    out: &mut String,
+    state: &str,
+    generation: u64,
+    request: &str,
+    guest_folders: bool,
+    file_requests_json: &str,
+    saving_programs: &[String],
+    partitions: &[StoragePartitionView<'_>],
+    closed: StorageClosedView<'_>,
+) {
+    write_storage_status_json_inner(
+        out,
+        state,
+        generation,
+        request,
+        guest_folders,
+        file_requests_json,
+        saving_programs,
+        partitions,
+        Some(closed),
+    );
+}
+
+#[expect(clippy::too_many_arguments)]
+fn write_storage_status_json_inner(
+    out: &mut String,
+    state: &str,
+    generation: u64,
+    request: &str,
+    guest_folders: bool,
+    file_requests_json: &str,
+    saving_programs: &[String],
+    partitions: &[StoragePartitionView<'_>],
+    closed: Option<StorageClosedView<'_>>,
 ) {
     out.clear();
     out.push_str("{\"state\":");
@@ -529,7 +592,27 @@ pub fn write_storage_status_json(
         write_json_str(out, p.owner);
         let _ = write!(out, ",\"rw\":{}}}", p.rw);
     }
-    out.push_str("]}");
+    out.push(']');
+    if let Some(c) = closed {
+        out.push_str(",\"closed\":");
+        match c.reason {
+            Some(why) => write_json_str(out, why),
+            None => out.push_str("null"),
+        }
+        let _ = write!(
+            out,
+            ",\"can_allow_writes\":{},\"acknowledged_faulted_disks\":[",
+            c.can_allow_writes
+        );
+        for (idx, &disk) in c.acknowledged_faulted_disks.iter().enumerate() {
+            if idx != 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{disk}");
+        }
+        out.push(']');
+    }
+    out.push('}');
 }
 
 /// Streams `storage_bridge::host_vfs_op("readdir")` JSON directly into `out` (alphabetical keys

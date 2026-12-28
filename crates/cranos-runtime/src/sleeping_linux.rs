@@ -213,12 +213,43 @@ impl Closed {
         disks: &[Option<OnDisk>],
         not_started: Option<Place>,
     ) -> Self {
+        let mut places = [Place {
+            pci: (0, 0, 0),
+            sata_port: None,
+        }; 1];
+        let slice = match not_started {
+            Some(place) => {
+                places[0] = place;
+                &places[..]
+            }
+            None => &[],
+        };
+        Self::new_with_acknowledged(variable, disks, slice, &[], &[])
+    }
+
+    /// Evaluates system-wide write locking while honoring explicit per-disk and per-place user
+    /// acknowledgments for unreadable or unstarted hardware.
+    ///
+    /// An actually detected sleeping Linux (`is_asleep`) or an unrefuted UEFI `HibernateLocation`
+    /// variable can never be bypassed by acknowledgments.
+    pub fn new_with_acknowledged(
+        variable: Option<&str>,
+        disks: &[Option<OnDisk>],
+        not_started: &[Place],
+        acknowledged_unknown: &[usize],
+        acknowledged_not_started: &[Place],
+    ) -> Self {
         let known = || disks.iter().flatten();
         if known().any(|disk| disk.is_asleep) {
             Self::Asleep
-        } else if let Some(place) = not_started {
+        } else if let Some(&place) = not_started
+            .iter()
+            .find(|place| !acknowledged_not_started.contains(place))
+        {
             Self::NotStarted(place)
-        } else if let Some(disk) = disks.iter().position(Option::is_none) {
+        } else if let Some(disk) = disks.iter().enumerate().find_map(|(disk, state)| {
+            (state.is_none() && !acknowledged_unknown.contains(&disk)).then_some(disk)
+        }) {
             Self::Unknown(disk)
         } else if variable.is_some() && !known().any(|disk| disk.is_old) {
             Self::Asleep
@@ -229,6 +260,12 @@ impl Closed {
 
     pub fn is_closed(self) -> bool {
         self != Self::No
+    }
+
+    /// Returns `true` when the user may explicitly acknowledge the unreadable/unstarted disk to
+    /// unlock writes on the remaining healthy disks (never `true` for a detected sleeping Linux).
+    pub const fn can_allow_writes_on_other_disks(self) -> bool {
+        matches!(self, Self::NotStarted(_) | Self::Unknown(_))
     }
 
     /// The reason without the name of a disk.

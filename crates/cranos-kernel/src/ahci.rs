@@ -68,6 +68,9 @@ const ATA_SMART_READ_DATA: u8 = 0xD0;
 
 #[derive(Clone, Debug)]
 pub struct AhciDiskInfo {
+    pub pci_loc: (u8, u8, u8),
+    pub port_num: u8,
+    pub serial: String,
     pub sector_size: usize,
     pub total_sectors: u64,
 }
@@ -80,6 +83,7 @@ struct AhciPort {
     lba48: bool,
     smart_enabled: bool,
     is_ssd: bool,
+    serial: String,
     model: String,
     firmware: String,
     sector_size: usize,
@@ -469,6 +473,7 @@ fn probe_port(
             words[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
         }
     }
+    let serial = ata_swap_string(&words[10..=19]);
     let model = ata_swap_string(&words[27..=46]);
     let firmware = ata_swap_string(&words[23..=26]);
     let lba48 = (words[83] & (1 << 10)) != 0;
@@ -519,6 +524,7 @@ fn probe_port(
         lba48,
         smart_enabled,
         is_ssd,
+        serial,
         model,
         firmware,
         sector_size,
@@ -676,6 +682,9 @@ pub fn disk_info(sata_idx: usize) -> Option<AhciDiskInfo> {
     let state = AHCI_STATE.lock();
     let p = state.ports.get(sata_idx)?;
     Some(AhciDiskInfo {
+        pci_loc: p.pci_loc,
+        port_num: p.port_num,
+        serial: p.serial.clone(),
         sector_size: p.sector_size,
         total_sectors: p.total_sectors,
     })

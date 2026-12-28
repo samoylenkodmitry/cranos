@@ -129,6 +129,15 @@ fn sync_live_volumes(svc: &mut UnifiedVfsService) {
         ),
     ] {
         for idx in 0..count {
+            let mounted = match prefix {
+                "vol" => crate::ext4::has_volume(idx),
+                "ntfs" => crate::ntfs::has_volume(idx),
+                "exfat" => crate::exfat::has_volume(idx),
+                _ => true,
+            };
+            if !mounted {
+                continue;
+            }
             if let Some(name) = format_vol_name_stack(prefix, idx, &mut buf) {
                 let mut root = String::with_capacity(1 + name.len());
                 root.push('/');

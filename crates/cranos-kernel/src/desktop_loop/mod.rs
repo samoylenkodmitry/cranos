@@ -35,7 +35,6 @@ pub(super) struct DesktopLoop {
     pub(super) tsc_source: &'static str,
     pub(super) pci_buses: usize,
     pub(super) max_seq_len: usize,
-    pub(super) load_ctx: usize,
     pub(super) ui_scale: f32,
     pub(super) logical_w: f32,
     pub(super) logical_h: f32,

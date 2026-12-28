@@ -12,6 +12,7 @@ use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
 use cranos_runtime::kernel_zim_config_hotpath::{
     ToolchainScanView, VerifiedToolchainCatalog, write_toolchain_scan_status_json,
 };
+use cranos_runtime::native_llvm_shader_provenance::ToolchainBackendCapabilities;
 use cranos_runtime::source_store::frozen::{ClosureReport, LoadedFrozen, Plan, Volume};
 use cranos_runtime::toolchain::{Catalog, Id, Source, TARGET, digest};
 use cranos_runtime::worker::{
@@ -173,6 +174,16 @@ const CACHE_MIN_FREE_HEAP_BYTES: usize = 512 << 20;
 
 static ACTIVE_READY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: Mutex<Option<ActivePin>> = Mutex::new(None);
+static ACTIVE_CAPS: Mutex<ToolchainBackendCapabilities> =
+    Mutex::new(ToolchainBackendCapabilities {
+        cranelift_present: false,
+        llvm_present: false,
+        cranos_ld_present: false,
+        lld_present: false,
+        kernel_linker_script_present: false,
+        kernel_target_spec_present: false,
+        nak_compiler_present: false,
+    });
 static VERIFIED_CACHE: Mutex<Option<VerifiedVolumeCache>> = Mutex::new(None);
 
 fn cache_lookup(pin: Id, commit: &str, idx: usize, expected_hash: Id) -> Option<Arc<[u8]>> {
@@ -238,6 +249,49 @@ pub fn active_pin() -> Option<(Id, String)> {
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|a| (a.pin, a.commit.clone()))
+}
+
+pub fn active_backend_capabilities() -> ToolchainBackendCapabilities {
+    *ACTIVE_CAPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn record_active_backend_capabilities(caps: ToolchainBackendCapabilities) {
+    *ACTIVE_CAPS.lock().unwrap_or_else(|e| e.into_inner()) = caps;
+}
+
+pub struct OpenCatalog {
+    disk: Disk,
+    catalog: Catalog,
+}
+
+impl OpenCatalog {
+    pub fn capabilities(&self) -> ToolchainBackendCapabilities {
+        self.catalog.backend_capabilities()
+    }
+
+    pub fn commit(&self) -> &str {
+        &self.catalog.commit
+    }
+
+    pub fn release(&self) -> &str {
+        &self.catalog.release
+    }
+
+    pub async fn load_verified_file(
+        &mut self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, Id)> {
+        let entry = self.catalog.find(path).ok_or("missing toolchain tool")?;
+        let hash = entry.hash;
+        let data = entry.load(&mut self.disk, max_bytes).await?;
+        Ok((data, hash))
+    }
+}
+
+pub async fn open_catalog(pin: Id) -> Result<OpenCatalog> {
+    let (disk, catalog) = open(pin).await?;
+    Ok(OpenCatalog { disk, catalog })
 }
 
 pub struct NativeSysroot {
@@ -432,8 +486,10 @@ async fn verify(pin: Id, expected: Option<String>) -> Result<VerifiedToolchainCa
             entry.verify(&mut disk).await?;
             bytes += entry.size;
         }
-        let compiler_present = catalog.find("bin/rustc").is_some();
-        let linker_present = catalog.find("bin/ld").is_some();
+        let caps = catalog.backend_capabilities();
+        let compiler_present = caps.cranelift_present || caps.llvm_present;
+        let linker_present = caps.cranos_ld_present || caps.lld_present;
+        *ACTIVE_CAPS.lock().unwrap_or_else(|e| e.into_inner()) = caps;
         if compiler_present && linker_present {
             cache_invalidate_other_pin(pin, &catalog.commit);
             let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -458,6 +514,8 @@ async fn verify(pin: Id, expected: Option<String>) -> Result<VerifiedToolchainCa
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
         if active.as_ref().is_some_and(|a| a.pin == pin) {
             *active = None;
+            *ACTIVE_CAPS.lock().unwrap_or_else(|e| e.into_inner()) =
+                ToolchainBackendCapabilities::default();
             ACTIVE_READY.store(false, Ordering::Release);
         }
     }

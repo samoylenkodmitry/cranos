@@ -300,6 +300,7 @@ pub mod memory_check;
 pub mod media_codec_arbiter;
 pub mod memory_pressure_policy;
 pub mod mp_table;
+pub mod native_llvm_shader_provenance;
 pub mod net_driver_sdk;
 pub mod net_iface;
 pub mod net_irq;

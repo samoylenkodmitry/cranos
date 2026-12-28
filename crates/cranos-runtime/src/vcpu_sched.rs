@@ -196,6 +196,10 @@ struct VcpuSlot {
     last_ap_idx: u8,
     vruntime: u64,
     halted_at_turn: u64,
+    // TSC when the vCPU entered `Halted` (when known via `yield_vcpu_at` or settled pending slice).
+    halted_tsc: Option<u64>,
+    // Work cost (in `SLICE_UNITS`) charged for the vCPU's most recent run.
+    last_run_cost: i64,
     // An event ended the sleep at this time. The vCPU has no core yet.
     woken_tsc: Option<u64>,
 }
@@ -211,6 +215,8 @@ impl VcpuSlot {
             last_ap_idx: u8::MAX,
             vruntime: 0,
             halted_at_turn: 0,
+            halted_tsc: None,
+            last_run_cost: 0,
             woken_tsc: None,
         }
     }
@@ -251,9 +257,10 @@ pub struct PoolScheduler {
     uefi: PoolVmSlot,
     vm_active_words: [u64; ACTIVE_WORDS],
     active_vm_count: usize,
-    runq: VecDeque<VcpuKey>,
-    // The queue head that already waited for a vCPU with a warm cache.
-    passed_over: Option<VcpuKey>,
+    // Tiered FIFO runqueues: `[0]` boosted sleepers, `[1]` normal foreground, `[2]` background.
+    runq: [VecDeque<VcpuKey>; 3],
+    // Per-tier queue head that already waited once for a vCPU with a warm cache.
+    passed_over: [Option<VcpuKey>; 3],
     // No halted vCPU has an earlier deadline. A wakeup can leave the value too early.
     next_deadline: Option<u64>,
     dedicated_demand: usize,
@@ -268,6 +275,7 @@ pub struct PoolScheduler {
     fair_vtime: u64,
     fg_turns: u64,
     ref_slice_tsc: u64,
+    default_slice_tsc: u64,
     consecutive_boosts: u8,
     running_vcpus: usize,
     preemptions: u64,
@@ -288,8 +296,12 @@ impl PoolScheduler {
             uefi: PoolVmSlot::empty(),
             vm_active_words: [0; ACTIVE_WORDS],
             active_vm_count: 0,
-            runq: VecDeque::with_capacity(SLOT_CHUNK_SIZE * MAX_VM_VCPUS),
-            passed_over: None,
+            runq: [
+                VecDeque::with_capacity(32),
+                VecDeque::with_capacity(SLOT_CHUNK_SIZE * MAX_VM_VCPUS),
+                VecDeque::with_capacity(32),
+            ],
+            passed_over: [None; 3],
             next_deadline: None,
             dedicated_demand: 0,
             compute_demand: 0,
@@ -303,6 +315,7 @@ impl PoolScheduler {
             fair_vtime: 0,
             fg_turns: 0,
             ref_slice_tsc: 0,
+            default_slice_tsc: 0,
             consecutive_boosts: 0,
             running_vcpus: 0,
             preemptions: 0,
@@ -491,6 +504,13 @@ impl PoolScheduler {
         self.demand_window_tsc = window_tsc.max(1);
     }
 
+    /// Configures the calibrated default preemptive time-slice duration in TSC ticks (e.g.
+    /// `2 ms`) used for halt-cost scaling and uncontended sleep accounting before the first
+    /// contended preemption calibrates the observed slice length.
+    pub fn set_default_slice_tsc(&mut self, slice_tsc: u64) {
+        self.default_slice_tsc = slice_tsc;
+    }
+
     /// Number of currently active (non-draining) pool AP workers.
     pub fn active_worker_count(&self) -> usize {
         self.workers
@@ -516,9 +536,10 @@ impl PoolScheduler {
     }
 
     /// Instantaneous guest demand across the pool: currently running vCPUs inside pool workers
-    /// plus runnable vCPUs waiting in `runq` (`busy_workers + runq.len()`).
+    /// plus runnable vCPUs waiting in `runq` (`busy_workers + runnable_count()`).
     pub fn active_demand(&self) -> usize {
-        self.busy_worker_count().saturating_add(self.runq.len())
+        self.busy_worker_count()
+            .saturating_add(self.runnable_total())
     }
 
     fn record_current_demand(&mut self) {
@@ -673,16 +694,45 @@ impl PoolScheduler {
         self.active_vm_count
     }
 
+    #[inline]
+    fn runnable_total(&self) -> usize {
+        self.runq[0].len() + self.runq[1].len() + self.runq[2].len()
+    }
+
+    #[inline]
+    fn runq_is_empty(&self) -> bool {
+        self.runq[0].is_empty() && self.runq[1].is_empty() && self.runq[2].is_empty()
+    }
+
+    #[inline]
+    fn runq_contains(&self, key: VcpuKey) -> bool {
+        self.runq[0].contains(&key) || self.runq[1].contains(&key) || self.runq[2].contains(&key)
+    }
+
+    #[inline]
+    fn push_runq(&mut self, tier: u8, key: VcpuKey) {
+        self.runq[tier as usize].push_back(key);
+    }
+
+    fn remove_slot_from_runq(&mut self, slot: usize) {
+        for t in 0..3 {
+            self.runq[t].retain(|k| k.slot as usize != slot);
+            if self.passed_over[t].is_some_and(|k| k.slot as usize == slot) {
+                self.passed_over[t] = None;
+            }
+        }
+    }
+
     /// Number of vCPUs currently sitting in the runnable queue.
     #[inline]
     pub fn runnable_count(&self) -> usize {
-        self.runq.len()
+        self.runnable_total()
     }
 
     /// A vCPU runs or waits for a worker (O(1) check).
     #[inline]
     pub fn has_work(&self) -> bool {
-        !self.runq.is_empty() || self.running_vcpus > 0
+        !self.runq_is_empty() || self.running_vcpus > 0
     }
 
     /// The time at which a busy worker must return for a halted vCPU. Only [`Self::pick_next`] looks
@@ -725,7 +775,7 @@ impl PoolScheduler {
             busy_workers: self.busy_worker_count(),
             idle_workers: self.idle_worker_count(),
             pooled_vms: self.active_vm_count(),
-            runnable_vcpus: self.runq.len(),
+            runnable_vcpus: self.runnable_total(),
             preemptions: self.preemptions,
             wakeups: self.wakeups,
             migrations: self.migrations,
@@ -750,7 +800,46 @@ impl PoolScheduler {
             if !background {
                 vc.vruntime = fair;
                 vc.halted_at_turn = fg_turns;
+                vc.halted_tsc = None;
+                vc.last_run_cost = 0;
                 vc.boost_tokens = MAX_BOOST_TOKENS;
+            }
+        }
+        let [q0, q1, q2] = &mut self.runq;
+        if background {
+            q0.retain(|&k| {
+                if k.slot as usize == slot {
+                    q2.push_back(k);
+                    false
+                } else {
+                    true
+                }
+            });
+            q1.retain(|&k| {
+                if k.slot as usize == slot {
+                    q2.push_back(k);
+                    false
+                } else {
+                    true
+                }
+            });
+            if self.passed_over[0].is_some_and(|k| k.slot as usize == slot) {
+                self.passed_over[0] = None;
+            }
+            if self.passed_over[1].is_some_and(|k| k.slot as usize == slot) {
+                self.passed_over[1] = None;
+            }
+        } else {
+            q2.retain(|&k| {
+                if k.slot as usize == slot {
+                    q1.push_back(k);
+                    false
+                } else {
+                    true
+                }
+            });
+            if self.passed_over[2].is_some_and(|k| k.slot as usize == slot) {
+                self.passed_over[2] = None;
             }
         }
     }
@@ -782,7 +871,7 @@ impl PoolScheduler {
             let run_state = match init_state {
                 InitialVcpuState::Runnable => {
                     runnable_added += 1;
-                    self.runq.push_back(VcpuKey::new(slot, v));
+                    self.push_runq(1, VcpuKey::new(slot, v));
                     VcpuRunState::Runnable
                 }
                 InitialVcpuState::Halted => VcpuRunState::Halted { deadline_tsc: None },
@@ -797,6 +886,8 @@ impl PoolScheduler {
                 last_ap_idx: u8::MAX,
                 vruntime: self.fair_vtime,
                 halted_at_turn: self.fg_turns,
+                halted_tsc: None,
+                last_run_cost: 0,
                 woken_tsc: None,
             };
         }
@@ -836,10 +927,7 @@ impl PoolScheduler {
             return;
         };
         if frozen {
-            self.runq.retain(|k| k.slot as usize != slot);
-            if self.passed_over.is_some_and(|k| k.slot as usize == slot) {
-                self.passed_over = None;
-            }
+            self.remove_slot_from_runq(slot);
             self.running_apics_for_vm_into(slot, None, out);
             return;
         }
@@ -852,14 +940,15 @@ impl PoolScheduler {
             };
             if state == VcpuRunState::Runnable {
                 let key = VcpuKey::new(slot, v);
-                if !self.runq.contains(&key) {
-                    self.runq.push_back(key);
+                if !self.runq_contains(key) {
+                    let tier = self.vcpu_tier(key);
+                    self.push_runq(tier, key);
                     prefs[n_prefs] = last_ap_idx;
                     n_prefs += 1;
                 }
             } else if let VcpuRunState::Halted { deadline_tsc } = state {
                 if wake_pending {
-                    self.promote_halted_to_runnable(slot, v);
+                    self.promote_halted_to_runnable_at(slot, v, None);
                     prefs[n_prefs] = last_ap_idx;
                     n_prefs += 1;
                 } else {
@@ -917,6 +1006,8 @@ impl PoolScheduler {
                 last_ap_idx: u8::MAX,
                 vruntime: self.fair_vtime,
                 halted_at_turn: self.fg_turns,
+                halted_tsc: None,
+                last_run_cost: 0,
                 woken_tsc: None,
             };
         }
@@ -928,7 +1019,7 @@ impl PoolScheduler {
         vm.waits = CoreWaits::default();
         vm.vcpus = new_vcpus;
         self.set_vm_active_bit(slot, true);
-        self.runq.push_back(VcpuKey::new(slot, 0));
+        self.push_runq(1, VcpuKey::new(slot, 0));
         self.record_current_demand();
         let wake = self.wake_sleeping_worker(u8::MAX, true);
         Some((first_asid, wake))
@@ -944,6 +1035,7 @@ impl PoolScheduler {
             return None;
         }
         let frozen = vm.frozen;
+        let tier = if vm.background { 2 } else { 1 };
         let vc = &mut vm.vcpus[vcpu_id];
         if frozen {
             if matches!(
@@ -963,7 +1055,9 @@ impl PoolScheduler {
         vc.boost_tokens = MAX_BOOST_TOKENS;
         vc.vruntime = fair;
         vc.halted_at_turn = fg_turns;
-        self.runq.push_back(VcpuKey::new(slot, vcpu_id));
+        vc.halted_tsc = None;
+        vc.last_run_cost = 0;
+        self.push_runq(tier, VcpuKey::new(slot, vcpu_id));
         self.record_current_demand();
         self.wakeups = self.wakeups.saturating_add(1);
         self.wake_sleeping_worker(u8::MAX, true)
@@ -972,6 +1066,21 @@ impl PoolScheduler {
     /// Wakes `(slot, vcpu_id)` for an incoming IPI, Venus completion, or device IRQ.
     /// Returns the physical APIC ID to IPI (either the AP running `vcpu_id` or a sleeping pool AP).
     pub fn wake_vcpu(&mut self, slot: usize, vcpu_id: usize) -> Option<u32> {
+        self.wake_vcpu_inner(slot, vcpu_id, None)
+    }
+
+    /// [`Self::wake_vcpu`] at a known time, so [`Self::core_waits`] counts the way to the core
+    /// and any unsettled halt slice is accounted before deciding wake priority.
+    pub fn wake_vcpu_at(&mut self, slot: usize, vcpu_id: usize, now_tsc: u64) -> Option<u32> {
+        self.wake_vcpu_inner(slot, vcpu_id, Some(now_tsc))
+    }
+
+    fn wake_vcpu_inner(
+        &mut self,
+        slot: usize,
+        vcpu_id: usize,
+        now_tsc: Option<u64>,
+    ) -> Option<u32> {
         let (state, frozen, pref) = {
             let vm = self.vm(slot)?;
             if !vm.active || vcpu_id >= vm.vcpu_count as usize {
@@ -1000,7 +1109,15 @@ impl PoolScheduler {
                 w.active.then_some(w.apic_id)
             }
             VcpuRunState::Halted { .. } => {
-                self.promote_halted_to_runnable(slot, vcpu_id);
+                if let Some(now) = now_tsc {
+                    self.settle_pending_for_key(VcpuKey::new(slot, vcpu_id), now);
+                }
+                self.promote_halted_to_runnable_at(slot, vcpu_id, now_tsc);
+                if let Some(now) = now_tsc
+                    && let Some(vm) = self.vm_mut(slot)
+                {
+                    vm.vcpus[vcpu_id].woken_tsc = Some(now);
+                }
                 self.record_current_demand();
                 self.wakeups = self.wakeups.saturating_add(1);
                 self.wake_sleeping_worker(pref, true)
@@ -1009,30 +1126,11 @@ impl PoolScheduler {
                 if let Some(vm) = self.vm_mut(slot) {
                     vm.vcpus[vcpu_id].wake_pending = true;
                 }
-                let prefer_unnotified = self.notified_idle_count() < self.runq.len();
+                let prefer_unnotified = self.notified_idle_count() < self.runnable_total();
                 self.wake_sleeping_worker(pref, prefer_unnotified)
             }
             VcpuRunState::Empty | VcpuRunState::WaitingSipi | VcpuRunState::Exited => None,
         }
-    }
-
-    /// [`Self::wake_vcpu`] at a known time, so [`Self::core_waits`] counts the way to the core.
-    pub fn wake_vcpu_at(&mut self, slot: usize, vcpu_id: usize, now_tsc: u64) -> Option<u32> {
-        let sleeps = |sched: &Self| {
-            sched
-                .vm(slot)
-                .and_then(|vm| vm.vcpus.get(vcpu_id))
-                .is_some_and(|vcpu| matches!(vcpu.state, VcpuRunState::Halted { .. }))
-        };
-        let slept = sleeps(self);
-        let wake = self.wake_vcpu(slot, vcpu_id);
-        if slept
-            && !sleeps(self)
-            && let Some(vm) = self.vm_mut(slot)
-        {
-            vm.vcpus[vcpu_id].woken_tsc = Some(now_tsc);
-        }
-        wake
     }
 
     /// [`Self::wake_vcpu_at`] for a vCPU that looks for its events between two steps. One that runs needs no
@@ -1090,10 +1188,7 @@ impl PoolScheduler {
         if !self.vm(slot).is_some_and(|vm| vm.active) {
             return;
         }
-        self.runq.retain(|k| k.slot as usize != slot);
-        if self.passed_over.is_some_and(|k| k.slot as usize == slot) {
-            self.passed_over = None;
-        }
+        self.remove_slot_from_runq(slot);
         let workers = self.workers;
         let Some(vm) = self.vm_mut(slot) else {
             return;
@@ -1145,10 +1240,7 @@ impl PoolScheduler {
         if slot >= MAX_POOL_SLOTS || !self.is_vm_quiesced(slot) {
             return false;
         }
-        self.runq.retain(|k| k.slot as usize != slot);
-        if self.passed_over.is_some_and(|k| k.slot as usize == slot) {
-            self.passed_over = None;
-        }
+        self.remove_slot_from_runq(slot);
         if let Some(vm) = self.vm_mut(slot) {
             vm.active = false;
             vm.frozen = false;
@@ -1207,7 +1299,8 @@ impl PoolScheduler {
                     if let VcpuRunState::Halted { deadline_tsc } = vc.state {
                         let due = vc.wake_pending || deadline_tsc.is_some_and(|d| now_tsc >= d);
                         if due {
-                            self.promote_halted_to_runnable(slot, v);
+                            self.settle_pending_for_key(VcpuKey::new(slot, v), now_tsc);
+                            self.promote_halted_to_runnable_at(slot, v, Some(now_tsc));
                             if let Some(vm) = self.vm_mut(slot) {
                                 vm.vcpus[v].woken_tsc =
                                     deadline_tsc.filter(|&deadline| now_tsc >= deadline);
@@ -1227,13 +1320,13 @@ impl PoolScheduler {
 
         if let Some((target_tier, key)) = self.select_next_runnable(ap_idx) {
             if target_tier == 0 {
-                if self.runq.iter().any(|k| self.vcpu_tier(*k) == 1) {
+                if !self.runq[1].is_empty() {
                     self.consecutive_boosts = self.consecutive_boosts.saturating_add(1);
                 }
             } else {
                 self.consecutive_boosts = 0;
             }
-            let started_contended = !self.runq.is_empty();
+            let started_contended = !self.runq_is_empty();
             let (migrated, asid) = {
                 let vm = self.vm_mut(key.slot as usize).expect("active VM slot");
                 let vc = &mut vm.vcpus[key.vcpu_id as usize];
@@ -1304,6 +1397,28 @@ impl PoolScheduler {
         key: VcpuKey,
         outcome: YieldOutcome,
     ) -> Option<u32> {
+        self.yield_vcpu_inner(ap_idx, key, outcome, None)
+    }
+
+    /// [`Self::yield_vcpu`] at a known TSC timestamp, immediately settling slice work accounting
+    /// and halt timestamps without deferring to the worker's next [`Self::pick_next`].
+    pub fn yield_vcpu_at(
+        &mut self,
+        ap_idx: usize,
+        key: VcpuKey,
+        outcome: YieldOutcome,
+        now_tsc: u64,
+    ) -> Option<u32> {
+        self.yield_vcpu_inner(ap_idx, key, outcome, Some(now_tsc))
+    }
+
+    fn yield_vcpu_inner(
+        &mut self,
+        ap_idx: usize,
+        key: VcpuKey,
+        outcome: YieldOutcome,
+        now_tsc: Option<u64>,
+    ) -> Option<u32> {
         if ap_idx >= MAX_POOL_APS
             || key.slot as usize >= MAX_POOL_SLOTS
             || key.vcpu_id as usize >= MAX_VM_VCPUS
@@ -1313,7 +1428,6 @@ impl PoolScheduler {
         let start_tsc = self.workers[ap_idx].slice_start_tsc;
         let started_contended = self.workers[ap_idx].started_contended;
         let draining_at_yield = self.workers[ap_idx].draining;
-        self.workers[ap_idx].current = None;
         let slot = key.slot as usize;
         let v = key.vcpu_id as usize;
         let (is_running, background, frozen) = {
@@ -1330,25 +1444,52 @@ impl PoolScheduler {
         if !is_running {
             return None;
         }
+        let contenders = if !background && outcome != YieldOutcome::Exited {
+            self.foreground_contender_count().max(1)
+        } else {
+            1
+        };
+        self.workers[ap_idx].current = None;
         self.running_vcpus = self.running_vcpus.saturating_sub(1);
         if !background && outcome != YieldOutcome::Exited {
-            let contenders = self.foreground_contender_count().max(1);
-            let provisional_cost = match outcome {
-                YieldOutcome::Preempted => SLICE_UNITS,
-                YieldOutcome::Halted { .. } => MIN_HALT_COST_UNITS,
-                YieldOutcome::Exited => 0,
-            };
             self.fg_turns = self.fg_turns.wrapping_add(1);
-            self.charge_vcpu_work(slot, v, provisional_cost, contenders);
-            self.workers[ap_idx].pending_slice = Some(PendingSlice {
-                key,
-                start_tsc,
-                started_contended,
-                draining_at_yield,
-                outcome,
-                provisional_cost,
-                contenders_at_yield: contenders,
-            });
+            if let Some(now) = now_tsc {
+                let dt = now.saturating_sub(start_tsc);
+                let cost = match outcome {
+                    YieldOutcome::Preempted => {
+                        if started_contended && !draining_at_yield {
+                            self.update_ref_slice_tsc(dt);
+                        }
+                        SLICE_UNITS
+                    }
+                    YieldOutcome::Halted { .. } => self.halt_cost_units(dt),
+                    YieldOutcome::Exited => 0,
+                };
+                self.charge_vcpu_work(slot, v, cost, contenders);
+                if let Some(vm) = self.vm_mut(slot) {
+                    vm.vcpus[v].last_run_cost = cost;
+                }
+                self.workers[ap_idx].pending_slice = None;
+            } else {
+                let provisional_cost = match outcome {
+                    YieldOutcome::Preempted => SLICE_UNITS,
+                    YieldOutcome::Halted { .. } => MIN_HALT_COST_UNITS,
+                    YieldOutcome::Exited => 0,
+                };
+                self.charge_vcpu_work(slot, v, provisional_cost, contenders);
+                if let Some(vm) = self.vm_mut(slot) {
+                    vm.vcpus[v].last_run_cost = provisional_cost;
+                }
+                self.workers[ap_idx].pending_slice = Some(PendingSlice {
+                    key,
+                    start_tsc,
+                    started_contended,
+                    draining_at_yield,
+                    outcome,
+                    provisional_cost,
+                    contenders_at_yield: contenders,
+                });
+            }
         }
         match outcome {
             YieldOutcome::Preempted => {
@@ -1357,9 +1498,11 @@ impl PoolScheduler {
                     vc.state = VcpuRunState::Runnable;
                     vc.wake_pending = false;
                     vc.boosted = false;
+                    vc.halted_tsc = None;
                 }
                 if !frozen {
-                    self.runq.push_back(key);
+                    let tier = if background { 2 } else { 1 };
+                    self.push_runq(tier, key);
                 }
                 self.preemptions = self.preemptions.saturating_add(1);
                 if !frozen && draining_at_yield {
@@ -1373,11 +1516,12 @@ impl PoolScheduler {
                 let wake_pending = {
                     let vm = self.vm_mut(slot).expect("active VM slot");
                     vm.vcpus[v].halted_at_turn = fg_turns;
+                    vm.vcpus[v].halted_tsc = now_tsc;
                     vm.vcpus[v].wake_pending
                 };
                 if !frozen && wake_pending {
                     // Concurrent wakeup raced with halt transition: keep runnable so zero wakeups are lost!
-                    self.promote_halted_to_runnable(slot, v);
+                    self.promote_halted_to_runnable_at(slot, v, now_tsc);
                     if draining_at_yield {
                         self.wake_sleeping_worker(u8::MAX, true)
                     } else {
@@ -1399,6 +1543,7 @@ impl PoolScheduler {
                     vc.state = VcpuRunState::Exited;
                     vc.wake_pending = false;
                     vc.boosted = false;
+                    vc.halted_tsc = None;
                 }
                 None
             }
@@ -1411,10 +1556,7 @@ impl PoolScheduler {
     /// pick that does not end in sleep.
     pub fn worker_to_wake(&self) -> Option<u32> {
         if let Some(target_tier) = self.next_target_tier()
-            && let Some(head) = self
-                .runq
-                .iter()
-                .find(|k| self.vcpu_tier(**k) == target_tier)
+            && let Some(&head) = self.runq[target_tier as usize].front()
         {
             let pref = self
                 .vm(head.slot as usize)
@@ -1447,122 +1589,90 @@ impl PoolScheduler {
         }
     }
 
+    #[inline]
     fn next_target_tier(&self) -> Option<u8> {
-        let mut min_tier = u8::MAX;
-        let mut has_normal = false;
-        for &k in &self.runq {
-            let t = self.vcpu_tier(k);
-            if t == 1 {
-                has_normal = true;
+        if !self.runq[0].is_empty() {
+            if !self.runq[1].is_empty() && self.consecutive_boosts >= MAX_CONSECUTIVE_BOOSTS {
+                Some(1)
+            } else {
+                Some(0)
             }
-            if t < min_tier {
-                min_tier = t;
-            }
-        }
-        if min_tier == u8::MAX {
-            None
-        } else if min_tier == 0 && has_normal && self.consecutive_boosts >= MAX_CONSECUTIVE_BOOSTS {
+        } else if !self.runq[1].is_empty() {
             Some(1)
+        } else if !self.runq[2].is_empty() {
+            Some(2)
         } else {
-            Some(min_tier)
+            None
         }
     }
 
     fn select_next_runnable(&mut self, ap_idx: usize) -> Option<(u8, VcpuKey)> {
-        if self.runq.is_empty() {
-            return None;
-        }
-        let others_idle = self
-            .workers
-            .iter()
-            .enumerate()
-            .any(|(i, w)| i != ap_idx && w.is_idle());
-        let mut head_idx = [None::<usize>; 3];
-        let mut warm_idx = [None::<usize>; 3];
-        let mut seen = [0usize; 3];
-        let target_ap = ap_idx as u8;
-
-        for (idx, &k) in self.runq.iter().enumerate() {
-            let t = self.vcpu_tier(k) as usize;
-            if head_idx[t].is_none() {
-                head_idx[t] = Some(idx);
-            }
-            let tier_seen = seen[t];
-            seen[t] = tier_seen + 1;
-            if warm_idx[t].is_none()
-                && (others_idle || tier_seen < 2)
-                && self
-                    .vm(k.slot as usize)
-                    .is_some_and(|vm| vm.vcpus[k.vcpu_id as usize].last_ap_idx == target_ap)
-            {
-                warm_idx[t] = Some(idx);
-            }
-        }
-
-        let min_tier = if head_idx[0].is_some() {
-            0u8
-        } else if head_idx[1].is_some() {
-            1u8
-        } else if head_idx[2].is_some() {
-            2u8
-        } else {
-            return None;
-        };
-        let anti_starvation = min_tier == 0
-            && head_idx[1].is_some()
-            && self.consecutive_boosts >= MAX_CONSECUTIVE_BOOSTS;
-        let target_tier = if anti_starvation { 1 } else { min_tier };
+        let target_tier = self.next_target_tier()?;
         let t_idx = target_tier as usize;
-        let h_idx = head_idx[t_idx]?;
-        let head_key = self.runq[h_idx];
-        let w_idx = if anti_starvation {
-            None
+        let anti_starvation = target_tier == 1
+            && !self.runq[0].is_empty()
+            && self.consecutive_boosts >= MAX_CONSECUTIVE_BOOSTS;
+        let head_key = *self.runq[t_idx].front()?;
+        let picked = if anti_starvation || self.passed_over[t_idx] == Some(head_key) {
+            self.passed_over[t_idx] = None;
+            self.runq[t_idx].pop_front()
         } else {
-            warm_idx[t_idx]
-        };
-        let picked_idx = match w_idx {
-            Some(idx) if idx != h_idx && self.passed_over != Some(head_key) => {
-                self.passed_over = Some(head_key);
-                idx
+            let target_ap = ap_idx as u8;
+            let head_warm = self
+                .vm(head_key.slot as usize)
+                .is_some_and(|vm| vm.vcpus[head_key.vcpu_id as usize].last_ap_idx == target_ap);
+            if head_warm {
+                self.passed_over[t_idx] = None;
+                self.runq[t_idx].pop_front()
+            } else {
+                let others_idle = self
+                    .workers
+                    .iter()
+                    .enumerate()
+                    .any(|(i, w)| i != ap_idx && w.is_idle());
+                let scan_limit = if others_idle {
+                    self.runq[t_idx].len()
+                } else {
+                    self.runq[t_idx].len().min(2)
+                };
+                let warm_pos = (1..scan_limit).find(|&idx| {
+                    let k = self.runq[t_idx][idx];
+                    self.vm(k.slot as usize)
+                        .is_some_and(|vm| vm.vcpus[k.vcpu_id as usize].last_ap_idx == target_ap)
+                });
+                if let Some(idx) = warm_pos {
+                    self.passed_over[t_idx] = Some(head_key);
+                    self.runq[t_idx].remove(idx)
+                } else {
+                    self.passed_over[t_idx] = None;
+                    self.runq[t_idx].pop_front()
+                }
             }
-            _ => {
-                self.passed_over = None;
-                h_idx
-            }
         };
-        self.runq.remove(picked_idx).map(|key| (target_tier, key))
+        picked.map(|key| (target_tier, key))
     }
 
-    fn foreground_contender_count(&self) -> usize {
+    fn running_foreground_count(&self) -> usize {
         let mut total = 0usize;
-        let app_words = self.active_app_words();
-        let uefi_word = UEFI_SLOT / 64;
-        for word_idx in 0..ACTIVE_WORDS {
-            if word_idx >= app_words && word_idx != uefi_word {
+        for w in &self.workers {
+            if !w.active {
                 continue;
             }
-            let mut active_mask = self.vm_active_words[word_idx];
-            while active_mask != 0 {
-                let slot = word_idx * 64 + active_mask.trailing_zeros() as usize;
-                active_mask &= active_mask - 1;
-                let Some(vm) = self.vm(slot) else {
-                    continue;
-                };
-                if vm.frozen || vm.background {
-                    continue;
-                }
-                let count = vm.vcpu_count as usize;
-                for vc in vm.vcpus.iter().take(count) {
-                    if matches!(
-                        vc.state,
-                        VcpuRunState::Runnable | VcpuRunState::Running { .. }
-                    ) {
-                        total += 1;
-                    }
-                }
+            let Some(k) = w.current else {
+                continue;
+            };
+            if self
+                .vm(k.slot as usize)
+                .is_some_and(|vm| vm.active && !vm.frozen && !vm.background)
+            {
+                total += 1;
             }
         }
         total
+    }
+
+    fn foreground_contender_count(&self) -> usize {
+        self.running_foreground_count() + self.runq[0].len() + self.runq[1].len()
     }
 
     fn charge_vcpu_work(&mut self, slot: usize, v: usize, work_units: i64, contenders: usize) {
@@ -1580,29 +1690,60 @@ impl PoolScheduler {
         }
     }
 
+    #[inline]
+    fn effective_slice_tsc(&self) -> u64 {
+        if self.ref_slice_tsc > 0 {
+            self.ref_slice_tsc
+        } else {
+            self.default_slice_tsc
+        }
+    }
+
+    fn update_ref_slice_tsc(&mut self, dt: u64) {
+        if dt == 0 {
+            return;
+        }
+        self.ref_slice_tsc = if self.ref_slice_tsc == 0 {
+            dt
+        } else if dt < self.ref_slice_tsc {
+            (self.ref_slice_tsc * 3 + dt) / 4
+        } else if dt <= self.ref_slice_tsc.saturating_mul(2) {
+            (self.ref_slice_tsc * 7 + dt) / 8
+        } else {
+            self.ref_slice_tsc
+        };
+    }
+
     fn halt_cost_units(&self, dt: u64) -> i64 {
-        if self.ref_slice_tsc == 0 {
+        let slice_tsc = self.effective_slice_tsc();
+        if slice_tsc == 0 {
             return MIN_HALT_COST_UNITS;
         }
-        let scaled =
-            (dt as u128).saturating_mul(SLICE_UNITS as u128) / (self.ref_slice_tsc as u128);
+        let scaled = (dt as u128).saturating_mul(SLICE_UNITS as u128) / (slice_tsc as u128);
         scaled.clamp(MIN_HALT_COST_UNITS as u128, SLICE_UNITS as u128) as i64
+    }
+
+    fn settle_pending_for_key(&mut self, key: VcpuKey, now_tsc: u64) {
+        let last_ap = self
+            .vm(key.slot as usize)
+            .map_or(u8::MAX, |vm| vm.vcpus[key.vcpu_id as usize].last_ap_idx)
+            as usize;
+        if last_ap < MAX_POOL_APS
+            && self.workers[last_ap]
+                .pending_slice
+                .is_some_and(|ps| ps.key == key)
+            && let Some(ps) = self.workers[last_ap].pending_slice.take()
+        {
+            self.settle_pending_slice(ps, now_tsc);
+        }
     }
 
     fn settle_pending_slice(&mut self, ps: PendingSlice, now_tsc: u64) {
         let dt = now_tsc.saturating_sub(ps.start_tsc);
         match ps.outcome {
             YieldOutcome::Preempted => {
-                if ps.started_contended && !ps.draining_at_yield && dt > 0 {
-                    self.ref_slice_tsc = if self.ref_slice_tsc == 0 {
-                        dt
-                    } else if dt < self.ref_slice_tsc {
-                        (self.ref_slice_tsc * 3 + dt) / 4
-                    } else if dt <= self.ref_slice_tsc.saturating_mul(2) {
-                        (self.ref_slice_tsc * 7 + dt) / 8
-                    } else {
-                        self.ref_slice_tsc
-                    };
+                if ps.started_contended && !ps.draining_at_yield {
+                    self.update_ref_slice_tsc(dt);
                 }
             }
             YieldOutcome::Halted { .. } => {
@@ -1625,24 +1766,125 @@ impl PoolScheduler {
                 if delta > 0 {
                     self.charge_vcpu_work(slot, v, delta, ps.contenders_at_yield);
                 }
+                if let Some(vm) = self.vm_mut(slot) {
+                    let vc = &mut vm.vcpus[v];
+                    vc.last_run_cost = actual_cost;
+                    if matches!(vc.state, VcpuRunState::Halted { .. }) && vc.halted_tsc.is_none() {
+                        vc.halted_tsc = Some(now_tsc);
+                    }
+                }
             }
             YieldOutcome::Exited => {}
         }
     }
 
-    fn promote_halted_to_runnable(&mut self, slot: usize, vcpu_id: usize) {
+    // Measures foreground CPU work executed by currently running peers during `[halted_tsc, now_tsc]`
+    // that has not yet been charged via `yield_vcpu*`.
+    // Returns `(total_peer_slices, uncharged_fair_advance, running_fg_count)`.
+    fn uncharged_peer_progress(
+        &self,
+        halted_tsc: u64,
+        now_tsc: u64,
+        slice_tsc: u64,
+    ) -> (u64, u64, usize) {
+        if slice_tsc == 0 || now_tsc <= halted_tsc {
+            return (0, 0, 0);
+        }
+        let sleep_tsc = now_tsc.saturating_sub(halted_tsc);
+        let mut total_overlap_tsc: u128 = 0;
+        let mut total_uncharged_tsc: u128 = 0;
+        let mut running_fg = 0usize;
+        for w in &self.workers {
+            if !w.active {
+                continue;
+            }
+            let Some(k) = w.current else {
+                continue;
+            };
+            if self
+                .vm(k.slot as usize)
+                .is_none_or(|vm| !vm.active || vm.frozen || vm.background)
+            {
+                continue;
+            }
+            running_fg += 1;
+            let overlap = now_tsc.saturating_sub(w.slice_start_tsc.max(halted_tsc));
+            total_overlap_tsc = total_overlap_tsc.saturating_add(overlap as u128);
+            // Any uninterrupted peer run beyond one slice will never be charged by `yield_vcpu*`,
+            // which caps each preemption at `1 * SLICE_UNITS`.
+            let run_tsc = now_tsc.saturating_sub(w.slice_start_tsc);
+            let uncharged = run_tsc.saturating_sub(slice_tsc).min(sleep_tsc);
+            total_uncharged_tsc = total_uncharged_tsc.saturating_add(uncharged as u128);
+        }
+        let peer_slices =
+            (total_overlap_tsc / (slice_tsc as u128)).min(MAX_BOOST_TOKENS as u128) as u64;
+        let uncharged_fair = if total_uncharged_tsc == 0 {
+            0
+        } else {
+            let contenders = (running_fg + self.runq[0].len() + self.runq[1].len() + 1) as u128;
+            let units =
+                total_uncharged_tsc.saturating_mul(SLICE_UNITS as u128) / (slice_tsc as u128);
+            (units / contenders).min(MAX_WAKE_LAG as u128) as u64
+        };
+        (peer_slices, uncharged_fair, running_fg)
+    }
+
+    fn promote_halted_to_runnable_at(
+        &mut self,
+        slot: usize,
+        vcpu_id: usize,
+        wake_tsc: Option<u64>,
+    ) {
         let fair = self.fair_vtime;
         let fg_turns = self.fg_turns;
+        let slice_tsc = self.effective_slice_tsc();
+        let (bg, halted_at_turn, last_run_cost, halted_tsc) = {
+            let Some(vm) = self.vm(slot) else {
+                return;
+            };
+            let vc = vm.vcpus[vcpu_id];
+            (
+                vm.background,
+                vc.halted_at_turn,
+                vc.last_run_cost,
+                vc.halted_tsc,
+            )
+        };
+        let mut token_credit = 0u64;
+        let mut fair_credit = 0u64;
+        if !bg {
+            let turns_slept = fg_turns.saturating_sub(halted_at_turn);
+            token_credit = turns_slept;
+            if slice_tsc > 0
+                && last_run_cost <= SLICE_UNITS / 2
+                && let (Some(now), Some(halted)) = (wake_tsc, halted_tsc)
+                && now > halted
+            {
+                let (peer_slices, uncharged_fair, running_fg) =
+                    self.uncharged_peer_progress(halted, now, slice_tsc);
+                if running_fg > 0 {
+                    token_credit = token_credit.max(peer_slices);
+                    fair_credit = uncharged_fair;
+                } else if turns_slept == 0 {
+                    let idle_slices = now.saturating_sub(halted) / slice_tsc;
+                    if idle_slices > 0 {
+                        token_credit = token_credit.max(idle_slices);
+                        fair_credit = MAX_WAKE_LAG as u64;
+                    }
+                }
+            }
+        }
         let Some(vm) = self.vm_mut(slot) else {
             return;
         };
-        let bg = vm.background;
         let vc = &mut vm.vcpus[vcpu_id];
         if !bg {
-            let turns_slept = fg_turns.saturating_sub(vc.halted_at_turn);
-            if turns_slept > 0 {
-                let add = turns_slept.min(MAX_BOOST_TOKENS as u64) as u8;
+            if token_credit > 0 {
+                let add = token_credit.min(MAX_BOOST_TOKENS as u64) as u8;
                 vc.boost_tokens = vc.boost_tokens.saturating_add(add).min(MAX_BOOST_TOKENS);
+            }
+            if fair_credit > 0 && vc.vruntime > fair {
+                vc.vruntime = vc.vruntime.saturating_sub(fair_credit).max(fair);
             }
             let min_vr = fair.saturating_sub(MAX_WAKE_LAG as u64);
             if vc.vruntime < min_vr {
@@ -1658,9 +1900,17 @@ impl PoolScheduler {
         } else {
             vc.boosted = false;
         }
+        let tier = if bg {
+            2
+        } else if vc.boosted {
+            0
+        } else {
+            1
+        };
         vc.state = VcpuRunState::Runnable;
         vc.wake_pending = false;
-        self.runq.push_back(VcpuKey::new(slot, vcpu_id));
+        vc.halted_tsc = None;
+        self.push_runq(tier, VcpuKey::new(slot, vcpu_id));
     }
 
     fn notified_idle_count(&self) -> usize {

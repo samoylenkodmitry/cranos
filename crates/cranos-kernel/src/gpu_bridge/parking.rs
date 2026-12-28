@@ -3,10 +3,12 @@
 //! The copy of the memory names the card with a token. A copy without its card is worthless, and so is
 //! a card without its copy. [`step`] ends what has lost its other half.
 
-use super::{
-    AcquireGuard, ActiveService, ServiceState, VENUS_SHM_BYTES, VENUS_SHM_GUEST_BASE,
-    VenusClientLease, VenusGuestInfo, close_client_actions, lock_state, lock_state_ro,
-    notify_service_tx_ready, pop_guest_completion_into, release_ref_locked,
+use super::card_rpc::{close_client_actions, release_ref_locked};
+use super::display::pop_guest_completion_into;
+use super::leases::{AcquireGuard, VenusClientLease};
+use super::state::{
+    ActiveService, ServiceState, VENUS_SHM_BYTES, VENUS_SHM_GUEST_BASE, VenusGuestInfo, lock_state,
+    lock_state_ro, notify_service_tx_ready,
 };
 use crate::npt::NptTable;
 use alloc::string::String;
@@ -235,7 +237,7 @@ pub fn end(program: &str) {
                 if end_in(svc, program) {
                     let (_, should_reset) = release_ref_locked(svc);
                     if should_reset {
-                        super::reset_drm_scanout_state();
+                        super::display::reset_drm_scanout_state();
                         *guard = ServiceState::Idle;
                     }
                     true

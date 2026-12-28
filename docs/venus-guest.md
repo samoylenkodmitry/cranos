@@ -465,7 +465,9 @@ name never got its ready device. The renderer removes the file before it
 makes the device. The program writes it again with its own device. So a
 program that makes no device leaves no file, and a driver that ends at a
 parameter does not end at the next start too. A temporary start finds no
-file. The first start after a power-on finds it with the compiled shaders.
+file from an earlier temporary start. It can find the one of a
+[clean start](#a-clean-start). The first start after a power-on finds the file
+with the compiled shaders.
 
 A ready device holds 8 MiB of the card memory until the program takes it.
 The log of the service names the time that the driver needed and how long
@@ -543,7 +545,8 @@ of them.
 
 The kernel names a container by a number when it opens a worker. A temporary
 start and a program that keeps no memory have no number, so they leave
-nothing. Each folder has a user of its own, and the worker of the container
+nothing. They begin with the files of a [clean start](#a-clean-start). Each
+folder has a user of its own, and the worker of the container
 gets this user. No other worker can list, read or change the files. A second
 worker of the same container at the same time gets no files and leaves none.
 
@@ -570,6 +573,38 @@ containers when the person deletes all saved memory.
 
 [This test](../scripts/gpu_service/test_shader_store.py) checks the use, the
 limits and the users with any Vulkan driver.
+
+### A clean start
+
+A temporary start, a new container and a program that keeps no memory have no
+files of their own. With an empty folder a large test program needs 1,514 ms
+for its first picture. With the compiled shaders and the
+[device](#a-ready-device) of an earlier start it needs 1,010 ms. This is the
+median of six starts under Linux on an RTX 2070.
+
+The files of another container are no help here, because a container never
+gets something of another one. So CranOS makes the files itself. It starts
+the program once in a quiet moment, like a
+[prepared program](architecture.md#how-cranos-prepares-a-program). This start
+has an empty home, no folder of the person, no window, no sound and no
+network. After its first complete picture the program ends, and CranOS keeps
+only the files of the driver. One set belongs to one program and one version
+of its image. An update of the image makes the next clean start and removes
+the old set. A clean start that ends early leaves nothing.
+
+A start without files of its own gets this set. A container keeps what the
+driver adds. For a start without a number the kernel gives the files with
+the number 0. The service puts them into the folder of this start and
+empties the folder after its end. An older service refuses these files, and
+the start goes on without them.
+
+CranOS makes a clean start for a program that a person used or that starts
+Temporary by default. It makes none while the graphics service is off or has
+less than two free places. A shared container gets the set of its first
+program. The set goes away with the entry of the program and with all saved
+memory.
+[This test](../scripts/test_clean_start_boot.py) checks the files, an early
+end, the home and a power-off in an emulator.
 
 ### Users in the service
 

@@ -65,7 +65,7 @@ pub(crate) use hypercalls::{
 #[cfg(feature = "wgpu-custom")]
 pub use linux_launch::exec_workspace_in_linux_vm_with_volumes;
 pub use linux_launch::{
-    OpenHandoff, TestCard, boot_linux_bzimage_from_ext4, run_installed_with_handoff,
+    OpenHandoff, Session, TestCard, boot_linux_bzimage_from_ext4, run_installed_with_handoff,
     run_installed_with_handoff_mode,
 };
 pub use probes::{

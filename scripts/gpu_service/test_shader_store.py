@@ -214,6 +214,26 @@ def after_power_off(exe, env, store, saved):
     service.ask(OP_SHADERS_GIVE, 0, u64(5, 4) + b"late", expected=ERR_INVALID)
     service.ask(OP_SHADERS_TAKE, 0, u64(5), expected=ERR_INVALID)
     print("PASS wrong data stays inside the folder")
+
+    # CranOS has files from a clean start of a program. A temporary start gets them and leaves nothing.
+    number = iter(range(5, 1000))
+    give(service, 0, saved)
+    named = Container(service, next(number), 6)
+    assert not files(store / "3"), "a container with a number got the files of a temporary start"
+    named.close()
+    temporary = Container(service, next(number), None).compile()
+    assert temporary.user() == FIRST_USER + 4
+    assert files(store / "4") == files(store / "1"), "the start compiled the same shader again"
+    assert not holds(temporary.worker, "memfd:shaders")
+    second = Container(service, next(number), None)
+    assert second.user() < 31000, "a second temporary start got files"
+    second.close()
+    temporary.close()
+    after = Container(service, next(number), 9)
+    assert after.user() == FIRST_USER + 4 and not files(store / "4"), "a temporary start left files"
+    service.ask(OP_SHADERS_TAKE, 0, u64(0, 0), expected=ERR_INVALID)
+    after.close()
+    print("PASS a temporary start gets the files of a clean start and leaves nothing")
     other.close()
     service.close()
 

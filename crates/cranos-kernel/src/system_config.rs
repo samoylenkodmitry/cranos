@@ -16,6 +16,7 @@ use cranos_runtime::app_model::{
     joins_container, reconcile_promoted_container_config,
 };
 use cranos_runtime::capture_storage::WritableVolumeInfo;
+use cranos_runtime::container_shaders::clean_program;
 use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
 use cranos_runtime::dock::DockItems;
 use cranos_runtime::gpu_startup_policy::GpuModePreference;
@@ -717,11 +718,15 @@ pub fn remove_container_entry(index: usize) -> Result<(), String> {
         return Err(String::from("container index out of range"));
     }
     let entry = next.remove(index);
-    let app = BootApp::Container(container_key(&entry));
+    let key = container_key(&entry);
+    let is_last = next.iter().all(|other| container_key(other) != key);
     let left: Vec<String> = next.iter().flat_map(crate::session_end::memory_names).collect();
     let gone: Vec<String> = crate::session_end::memory_names(&entry).filter(|name| !left.contains(name)).collect();
     live_window::save_catalog_edit(next, Some(index))?;
-    crate::compiled_shaders::retain(|name| gone.iter().all(|gone| gone != name));
+    crate::compiled_shaders::retain(|name| {
+        gone.iter().all(|gone| gone != name) && !(is_last && clean_program(name) == Some(&key))
+    });
+    let app = BootApp::Container(key);
     // The dock shows no icon for a program without a catalog entry, also when this fails.
     if dock().contains(&app)
         && let Err(e) = update_and_save_in_place(|cfg| cfg.dock.keep(&app, false))

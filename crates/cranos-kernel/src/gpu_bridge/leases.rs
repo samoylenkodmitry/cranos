@@ -201,9 +201,11 @@ pub fn waits_for_shaders() -> bool {
 /// it is not already running. When `nvenc` is `true`, also registers the guest on `0xD000_5000`;
 /// when `vrbus` is `true`, also registers it on the `0xD000_6000` `"CVRB"` VR session bus.
 /// The service keeps compiled shaders for the next start of `container`. A temporary start has no name here.
+/// `clean` names the files for a start without files of its own, see [`cranos_runtime::container_shaders::clean_name`].
 pub async fn acquire_venus_client(
     binding: Binding,
     container: Option<&str>,
+    clean: Option<&str>,
     scanout_w: u32,
     scanout_h: u32,
     nvenc: bool,
@@ -300,13 +302,9 @@ pub async fn acquire_venus_client(
         cranos_runtime::checkpoint().await;
     }
     crate::kept_cards::make_place(has_all_clients).await;
-    let (number, shaders) = match container {
-        Some(name) => (
-            container_number(name),
-            crate::compiled_shaders::of(name).await,
-        ),
-        None => (None, None),
-    };
+    let number = container.and_then(container_number);
+    let names: Vec<&str> = container.into_iter().chain(clean).collect();
+    let shaders = crate::compiled_shaders::of(&names).await;
 
     // Register isolated client worker (OP_CLIENT_OPEN) and opt-in NVENC side channel.
     let grant = {
@@ -317,11 +315,12 @@ pub async fn acquire_venus_client(
                     .bridge
                     .as_mut()
                     .ok_or_else(|| String::from("GPU-service bridge missing"))?;
-                if let (Some(name), Some(number), Some(set)) = (container, number, &shaders)
-                    && !bridge.knows_container(number)
+                if let Some((name, set)) = &shaders
+                    && !number.is_some_and(|number| bridge.knows_container(number))
                 {
                     crate::kprintln!(
-                        "[shaders] '{name}' gets back {} KiB of compiled shaders",
+                        "[shaders] '{}' gets {} KiB of compiled shaders from '{name}'",
+                        container.unwrap_or("a temporary start"),
                         set.len() >> 10
                     );
                 }
@@ -330,10 +329,10 @@ pub async fn acquire_venus_client(
                     VENUS_CLIENT_QUOTA_BYTES,
                     scanout_w,
                     scanout_h,
-                    number.map(|number| Container {
+                    Container {
                         number,
-                        shaders: shaders.as_deref(),
-                    }),
+                        shaders: shaders.as_ref().map(|(_, set)| &set[..]),
+                    },
                 )?;
                 if nvenc && let Err(err) = svc.nvenc.register_client(grant) {
                     let _ = bridge.close_client(grant);

@@ -2,7 +2,8 @@
  * the next start reads them. Each container has a folder of its own for these files, with a user of its own.
  * No other container can read or change them.
  *
- * CranOS names a container by a number in CLIENT_OPEN. The number 0 stands for a start that must leave nothing.
+ * CranOS names a container by a number in CLIENT_OPEN. The number 0 stands for a start that must leave nothing. CranOS
+ * can give it files too, and its folder gets empty after its end.
  * The files live in the memory of the service until its end. */
 #ifndef CRANOS_SHADER_STORE_H
 #define CRANOS_SHADER_STORE_H

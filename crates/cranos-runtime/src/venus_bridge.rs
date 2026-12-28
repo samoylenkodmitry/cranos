@@ -535,11 +535,11 @@ struct ClientState {
 }
 
 /// The container of a new worker, for its compiled shaders.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Container<'a> {
-    /// A temporary start has no number.
-    pub number: NonZeroU64,
-    /// The stored files. The service takes them only for the first worker of the container.
+    /// A start that must leave nothing has no number.
+    pub number: Option<NonZeroU64>,
+    /// The stored files. The service takes them only for the first worker of a container with a number.
     pub shaders: Option<&'a [u8]>,
 }
 
@@ -1234,7 +1234,7 @@ impl VenusBridge {
         scanout_w: u32,
         scanout_h: u32,
     ) -> Result<ClientGrant, String> {
-        self.register_container(shm, quota_bytes, scanout_w, scanout_h, None)
+        self.register_container(shm, quota_bytes, scanout_w, scanout_h, Container::default())
     }
 
     /// Asks for the compiled shaders of the next container whose worker ended.
@@ -1262,14 +1262,14 @@ impl VenusBridge {
     }
 
     /// The same for a guest of a known container. The service keeps the compiled shaders of a container for its
-    /// next start. `None` stands for a start that must leave nothing.
+    /// next start.
     pub fn register_container(
         &mut self,
         shm: ShmWindow,
         quota_bytes: u64,
         scanout_w: u32,
         scanout_h: u32,
-        container: Option<Container<'_>>,
+        Container { number, shaders }: Container<'_>,
     ) -> Result<ClientGrant, String> {
         if !matches!(
             self.renderer_drain,
@@ -1306,8 +1306,7 @@ impl VenusBridge {
         };
         let open_flags =
             CLIENT_FLAG_FENCE_READY | CLIENT_FLAG_SUBMIT_FENCED | CLIENT_FLAG_EVENT_FIRST;
-        if let Some(Container { number, shaders }) = container
-            && self.shaders.opens(number)
+        if number.is_none_or(|number| self.shaders.opens(number))
             && let Some(shaders) = shaders
         {
             for (place, bytes) in container_shaders::parts(number, shaders) {
@@ -1316,8 +1315,8 @@ impl VenusBridge {
             }
         }
         let seq = self.alloc_seq();
-        let number = container.map(|container| container.number.get().to_le_bytes());
-        let request = number.as_ref().map_or(&[][..], |bytes| &bytes[..]);
+        let named = number.map(|number| number.get().to_le_bytes());
+        let request = named.as_ref().map_or(&[][..], |bytes| &bytes[..]);
         self.tx_queue
             .write_frame(Opcode::ClientOpen, open_flags, client_gen, seq, &[request])?;
         self.clients.push(ClientState {
@@ -1345,7 +1344,7 @@ impl VenusBridge {
             ready: VecDeque::new(),
             cancel_probe: CancelProbe::Off,
             display_copies: 0,
-            container: container.map(|container| container.number),
+            container: number,
         });
         Ok(grant)
     }

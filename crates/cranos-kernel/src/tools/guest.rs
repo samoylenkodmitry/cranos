@@ -262,7 +262,7 @@ fn start_entry(
     profile_id: Option<String>,
     builder: Option<crate::app_installer::BuilderRun>,
 ) -> String {
-    let ephemeral = cranos_runtime::app_model::is_ephemeral_session(&target, temporary);
+    let session = crate::svm::Session::of(&target, temporary);
     if temporary {
         target.home = None;
         target.home_dir = None;
@@ -337,7 +337,7 @@ fn start_entry(
                 &target,
                 lease.0,
                 handoff.as_ref(),
-                ephemeral,
+                session,
             );
             if let Err(reason) = run.await {
                 crate::ended_programs::log_error(lease.0, &target.label, &reason);
@@ -472,6 +472,7 @@ pub fn start_zygote_group_vm(
 pub fn prepare_guest(
     index: usize,
     target: cranos_runtime::linux_app::Entry,
+    session: crate::svm::Session,
 ) -> Result<(u64, u64), String> {
     let host = target
         .group_host()
@@ -510,10 +511,11 @@ pub fn prepare_guest(
                 if host.is_some() && !has_group_home(&target).await {
                     return Err("The container image is too old for two applications.".into());
                 }
-                crate::svm::run_installed_with_handoff(
+                crate::svm::run_installed_with_handoff_mode(
                     host.as_ref().unwrap_or(&target),
                     binding,
                     None,
+                    session,
                 )
                 .await
             };
@@ -553,7 +555,7 @@ fn start_guest_as(
     let Some(mut target) = crate::live_window::catalog().get(index).cloned() else {
         return "error: unknown Linux application".into();
     };
-    let ephemeral = cranos_runtime::app_model::is_ephemeral_session(&target, temporary);
+    let session = crate::svm::Session::of(&target, temporary);
     if temporary {
         target.home = None;
         target.home_dir = None;
@@ -571,7 +573,7 @@ fn start_guest_as(
             target.mounts.push(mount);
         }
     }
-    if !ephemeral
+    if session == crate::svm::Session::Saved
         && handoff.is_none()
         && profile_id.is_none()
         && catalog_target
@@ -662,7 +664,7 @@ fn start_guest_as(
                 &target,
                 lease.0,
                 handoff.as_ref(),
-                ephemeral,
+                session,
             );
             if let Err(reason) = run.await {
                 crate::ended_programs::log_error(lease.0, &target.label, &reason);

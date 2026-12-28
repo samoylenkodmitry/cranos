@@ -378,14 +378,14 @@ fn a_guest_names_its_container_only_when_the_container_stays() {
         all
     };
     let seven = 7u64.to_le_bytes();
-    let stored = Container { number: core::num::NonZeroU64::new(7).unwrap(), shaders: Some(b"files") };
+    let stored = Container { number: core::num::NonZeroU64::new(7), shaders: Some(b"files") };
 
     // The stored files go before the first worker of the container and never again.
-    let kept = open(&mut bridge, Some(stored));
+    let kept = open(&mut bridge, stored);
     let frames = sent(&mut bridge);
     assert_eq!((frames[0].0, &frames[0].2[..]), (Opcode::ShadersGive, &[&seven[..], &[0; 8], b"files"].concat()[..]));
     assert_eq!((frames[1].0, &frames[1].2[..]), (Opcode::ClientOpen, &seven[..]));
-    let temporary = open(&mut bridge, None);
+    let temporary = open(&mut bridge, Container::default());
     assert_eq!(sent(&mut bridge).iter().map(|frame| (frame.0, frame.2.len())).collect::<Vec<_>>(), [(Opcode::ClientOpen, 0)]);
 
     // A temporary start gives nothing back.
@@ -397,11 +397,24 @@ fn a_guest_names_its_container_only_when_the_container_stays() {
     assert_eq!(frames.iter().map(|frame| frame.0).collect::<Vec<_>>(), [Opcode::ClientClose, Opcode::ShadersTake]);
     let answer = [&3u64.to_le_bytes()[..], b"new"].concat();
     bridge.push_service_rx(&reply_frame(Opcode::ShadersTake, WireStatus::Ok, 0, frames[1].1, answer)).unwrap();
-    assert_eq!(bridge.take_ready_shaders(), Some((stored.number, b"new".to_vec())));
+    assert_eq!(bridge.take_ready_shaders(), Some((stored.number.unwrap(), b"new".to_vec())));
     assert!(!bridge.waits_for_shaders());
 
-    open(&mut bridge, Some(stored));
+    open(&mut bridge, stored);
     assert_eq!(sent(&mut bridge).iter().map(|frame| frame.0).collect::<Vec<_>>(), [Opcode::ClientOpen]);
+
+    // Each temporary start gets the files of a clean start and leaves none.
+    for _ in 0..2 {
+        let temporary = open(&mut bridge, Container { number: None, ..stored });
+        let frames = sent(&mut bridge);
+        assert_eq!((frames[0].0, &frames[0].2[..]), (Opcode::ShadersGive, &[&[0; 16][..], b"files"].concat()[..]));
+        assert_eq!((frames[1].0, frames[1].2.len(), frames.len()), (Opcode::ClientOpen, 0, 2));
+        // An older service takes no files for such a start. The start goes on.
+        let refused = reply_frame(Opcode::ShadersGive, WireStatus::Invalid, 0, frames[0].1, Vec::new());
+        bridge.push_service_rx(&refused).unwrap();
+        bridge.close_client(temporary).unwrap();
+        assert_eq!(sent(&mut bridge).iter().map(|frame| frame.0).collect::<Vec<_>>(), [Opcode::ClientClose]);
+    }
 }
 
 #[test]

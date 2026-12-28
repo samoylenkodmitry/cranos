@@ -398,20 +398,58 @@ pub enum OpenHandoff {
     Link(String),
 }
 
+/// What stays after the end of a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Session {
+    /// Its home and its memory.
+    Saved,
+    /// Nothing.
+    Temporary,
+    /// Only the compiled shaders. CranOS starts the program by itself, see [`crate::prepare`].
+    Clean,
+}
+
+impl Session {
+    /// A program without a home has nothing that a temporary start could leave out.
+    pub fn of(target: &cranos_runtime::linux_app::Entry, temporary: bool) -> Self {
+        match cranos_runtime::app_model::is_ephemeral_session(target, temporary) {
+            true => Self::Temporary,
+            false => Self::Saved,
+        }
+    }
+}
+
 pub async fn run_installed_with_handoff(
     target: &cranos_runtime::linux_app::Entry,
     id: cranos_runtime::surface::Binding,
     handoff: Option<&OpenHandoff>,
 ) -> Result<(), String> {
-    run_installed_with_handoff_mode(target, id, handoff, false).await
+    run_installed_with_handoff_mode(target, id, handoff, Session::Saved).await
+}
+
+/// The name of the files from a clean start of the program. A shared container takes those of its first program.
+fn clean_files(
+    target: &cranos_runtime::linux_app::Entry,
+    id: cranos_runtime::surface::Binding,
+    image: cranos_runtime::vm_snapshot::SnapshotImage,
+) -> Option<String> {
+    use cranos_runtime::{container_shaders::clean_name, system_config::container_key};
+    let catalog = crate::live_window::catalog();
+    let first = crate::zygote_bridge::programs_of(&catalog, id)
+        .into_iter()
+        .find_map(|(_, _, app)| catalog.get(app?));
+    image
+        .has_identity()
+        .then(|| clean_name(&container_key(first.unwrap_or(target)), image.version()))
 }
 
 pub async fn run_installed_with_handoff_mode(
     target: &cranos_runtime::linux_app::Entry,
     id: cranos_runtime::surface::Binding,
     handoff: Option<&OpenHandoff>,
-    ephemeral: bool,
+    session: Session,
 ) -> Result<(), String> {
+    let ephemeral = session != Session::Saved;
     let asked_ns = crate::cpu::now_nanos();
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
@@ -609,12 +647,28 @@ pub async fn run_installed_with_handoff_mode(
     } else {
         None
     };
+    let (mut opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
+        read_later(|| {
+            let mut file = crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok();
+            let image = file.as_mut().and_then(|file| file.snapshot_image());
+            (file, image)
+        })
+        .await
+    } else {
+        (None, None)
+    };
     let wants_card = target.render == Some(cranos_runtime::render::Backend::Venus);
-    let container = (target.keep_memory && !ephemeral).then_some(app_key.as_str());
+    let clean = snapshot_image.and_then(|image| clean_files(target, id, image));
+    let (container, clean) = match session {
+        Session::Clean => (clean.as_deref(), None),
+        Session::Saved if target.keep_memory => (Some(app_key.as_str()), clean.as_deref()),
+        _ => (None, clean.as_deref()),
+    };
     let new_card = || {
         crate::gpu_bridge::acquire_venus_client(
             id,
             container,
+            clean,
             1280,
             720,
             target.nvenc,
@@ -682,16 +736,6 @@ pub async fn run_installed_with_handoff_mode(
         (!ephemeral).then(|| crate::session_end::KeptMemory::new(id.surface, &app_key));
     #[cfg(feature = "wgpu-custom")]
     let _shader_surface_guard = crate::wgpu_custom::SurfaceShaderGuard(id.surface);
-    let (mut opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
-        read_later(|| {
-            let mut file = crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok();
-            let image = file.as_mut().and_then(|file| file.snapshot_image());
-            (file, image)
-        })
-        .await
-    } else {
-        (None, None)
-    };
     // The proof that nobody changed the home since the copy of the memory. 0 never proves it.
     let home_proof = if let Some(home_id) = target.home {
         Some(

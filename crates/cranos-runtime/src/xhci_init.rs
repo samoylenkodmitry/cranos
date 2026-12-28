@@ -465,6 +465,12 @@ impl ParallelXhciInit {
         // When multiple root ports on the same controller are simultaneously ready, offer the
         // full batch to `address_ready_ports` so controllers can overlap USB enumeration across
         // slots; otherwise fall back to addressing one ready port per tick.
+        //
+        // If a sibling port on the same controller is already in `Settling` (guaranteed <= 10 ms
+        // `PORT_SETTLE_NS`), wait briefly so slightly staggered USB2 root ports coalesce into one
+        // parallel batch instead of serializing the earliest port ahead of its siblings. Ports
+        // still in `Resetting` never block ready siblings (so USB3 and healthy ports beside a
+        // stuck port address immediately).
         if allow_address_port {
             for idx in 0..self.stages.len() {
                 if !matches!(self.stages[idx], ControllerStage::ProbingPorts) {
@@ -473,28 +479,35 @@ impl ParallelXhciInit {
                 let mut live_ports = [0u8; INLINE_XHCI_PORTS];
                 let mut live_len = 0usize;
                 let mut live_extra: Vec<u8> = Vec::new();
-                self.port_lists[idx].for_each_mut(|entry| {
-                    if entry.stage != PortStage::Ready {
-                        return;
-                    }
-                    let port = entry.port;
-                    // Re-verify live connection/enable with no pending connect-status change
-                    // before allocating a device slot; leave CSC intact for runtime hotplug.
-                    let sc = ops.read_portsc(idx, port);
-                    if (sc & PORTSC_CCS) != 0 && (sc & PORTSC_PED) != 0 && (sc & PORTSC_CSC) == 0 {
-                        if live_len < live_ports.len() {
-                            live_ports[live_len] = port;
-                            live_len += 1;
+                let mut settling_sibling = false;
+                self.port_lists[idx].for_each_mut(|entry| match entry.stage {
+                    PortStage::Ready => {
+                        let port = entry.port;
+                        // Re-verify live connection/enable with no pending connect-status change
+                        // before allocating a device slot; leave CSC intact for runtime hotplug.
+                        let sc = ops.read_portsc(idx, port);
+                        if (sc & PORTSC_CCS) != 0
+                            && (sc & PORTSC_PED) != 0
+                            && (sc & PORTSC_CSC) == 0
+                        {
+                            if live_len < live_ports.len() {
+                                live_ports[live_len] = port;
+                                live_len += 1;
+                            } else {
+                                live_extra.push(port);
+                            }
                         } else {
-                            live_extra.push(port);
+                            entry.stage = PortStage::Done;
+                            progressed = true;
                         }
-                    } else {
-                        entry.stage = PortStage::Done;
-                        progressed = true;
                     }
+                    PortStage::Settling { .. } => {
+                        settling_sibling = true;
+                    }
+                    PortStage::Resetting { .. } | PortStage::Done => {}
                 });
                 let total_live = live_len + live_extra.len();
-                if total_live == 0 {
+                if total_live == 0 || settling_sibling {
                     continue;
                 }
                 let batched = if total_live >= 2 {

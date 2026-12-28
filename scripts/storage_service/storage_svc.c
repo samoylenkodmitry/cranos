@@ -17,6 +17,7 @@
 #include <limits.h>
 #include <linux/openat2.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1340,6 +1341,69 @@ static int handle_rpc(uint8_t *buf) {
     return 0;
 }
 
+/* Linux keeps each file that it read in memory until the memory is full. The programs keep the same files in their
+ * own guests, so the service gives a large cache back. CranOS takes free memory in pieces of 2 MiB. */
+#ifndef CACHE_KEEPS_MIB
+#define CACHE_KEEPS_MIB 64UL
+#endif
+#ifndef CACHE_REST_S
+#define CACHE_REST_S 60
+#endif
+
+/* The value of one line of /proc/meminfo in MiB. */
+static unsigned long memory_line(const char *text, const char *name) {
+    const char *line = strstr(text, name);
+    return line ? strtoul(line + strlen(name), NULL, 10) >> 10 : 0;
+}
+
+/* The files in memory. `waiting` gets the part that waits for a disk. */
+static unsigned long cached_mib(unsigned long *waiting) {
+    char text[4096];
+    int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    *waiting = 0;
+    ssize_t len = fd < 0 ? -1 : read(fd, text, sizeof(text) - 1);
+    if (fd >= 0) close(fd);
+    if (len <= 0) return 0;
+    text[len] = '\0';
+    *waiting = memory_line(text, "\nDirty:") + memory_line(text, "\nWriteback:");
+    return memory_line(text, "\nBuffers:") + memory_line(text, "\nCached:");
+}
+
+static void write_setting(const char *path, const char *value) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    if (write(fd, value, strlen(value)) < 0) perror(path);
+    close(fd);
+}
+
+/* The first request after a look starts the next one. So a service without requests makes no wakes. */
+static sem_t g_look;
+static int g_looks;
+
+static void plan_look(void) {
+    if (!__atomic_exchange_n(&g_looks, 1, __ATOMIC_ACQ_REL)) sem_post(&g_look);
+}
+
+static void *give_cache_back(void *arg) {
+    (void)arg;
+    for (;;) {
+        while (sem_wait(&g_look) != 0) {}
+        sleep(CACHE_REST_S);
+        __atomic_store_n(&g_looks, 0, __ATOMIC_RELEASE);
+        unsigned long waiting, before = cached_mib(&waiting);
+        if (before <= CACHE_KEEPS_MIB) continue;
+        /* Linux keeps the data that waits for a disk. It is on the disk at the next look. */
+        if (waiting > 0) plan_look();
+        uint64_t began = now_ns();
+        write_setting("/proc/sys/vm/drop_caches", "1\n");
+        write_setting("/proc/sys/vm/compact_memory", "1\n");
+        uint64_t took = (now_ns() - began) / 1000000;
+        fprintf(stderr, "[storage-svc] the file cache had %lu MiB and has %lu MiB after %llu ms\n", before,
+                cached_mib(&waiting), (unsigned long long)took);
+    }
+    return NULL;
+}
+
 /* The desktop writes a byte to this console when a sleeping service gets a request. */
 static int g_bell = -1;
 
@@ -1428,6 +1492,9 @@ int main(void) {
     memset(buf, 0, VFS_BUF_BYTES);
 
     open_bell("/dev/hvc0");
+    pthread_t cache;
+    if (sem_init(&g_look, 0, 0) != 0 || pthread_create(&cache, NULL, give_cache_back, NULL) != 0)
+        fprintf(stderr, "[storage-svc] the file cache keeps its memory\n");
 #ifdef STORAGE_TEST_CRASH_ASLEEP
     signal(SIGALRM, crash_now);
     alarm(STORAGE_TEST_CRASH_ASLEEP);
@@ -1445,6 +1512,7 @@ int main(void) {
             break;
         }
         empty = 0;
+        plan_look();
 #ifdef STORAGE_TEST_EXIT_AFTER
         static unsigned requests;
         if (++requests > STORAGE_TEST_EXIT_AFTER) break;

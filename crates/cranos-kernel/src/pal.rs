@@ -35,6 +35,31 @@ pub struct IoVec {
 }
 
 static KERNEL_FUTEX: FutexTable<128> = FutexTable::new();
+static KERNEL_STD_ENTRY: SpinMutex<Option<fn() -> !>> = SpinMutex::new(None);
+
+#[cfg(target_os = "hermit")]
+pub(crate) fn enter_std_runtime(entry: fn() -> !) -> ! {
+    *KERNEL_STD_ENTRY.lock() = Some(entry);
+    unsafe extern "C" {
+        fn runtime_entry(argc: i32, argv: *const *const c_char, env: *const *const c_char) -> !;
+    }
+    // SAFETY: Heap allocator and BSP `%fs:` TLS are active before this call.
+    // `std`'s Hermit `runtime_entry` initializes `std::sys::env::hermit::ENV`
+    // (avoiding panics on any `std::env::var` / `std::env::vars` call) and
+    // transfers control into our `extern "C" fn main` below.
+    unsafe { runtime_entry(0, core::ptr::null(), core::ptr::null()) }
+}
+
+#[cfg(target_os = "hermit")]
+#[unsafe(no_mangle)]
+pub extern "C" fn main(_argc: isize, _argv: *const *const c_char) -> i32 {
+    if let Some(entry) = KERNEL_STD_ENTRY.lock().take() {
+        entry();
+    }
+    loop {
+        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+    }
+}
 
 pub(crate) fn futex_active_waiters() -> usize {
     KERNEL_FUTEX.active_waiters()

@@ -16,13 +16,28 @@ use cranos_runtime::windows_container::{
 use super::disks::*;
 use crate::kprintln;
 use crate::ntfs::{Disk, Places, places, windows_disk};
+use crate::sync::SpinMutex;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use cranos_runtime::virtual_nvme::CowBudget;
 use cranos_runtime::virtual_nvme::NVME_SECTOR_BYTES;
+use cranos_runtime::win_snapshot::sha256_bytes;
 
 static AGENT: &[u8] = include_bytes!(env!("CRANOS_WINDOWS_AGENT_FILE"));
+static AGENT_DISK_CACHE: SpinMutex<Option<(Arc<Vec<u8>>, [u8; 32])>> = SpinMutex::new(None);
+
+fn cached_agent_disk() -> (Arc<Vec<u8>>, [u8; 32]) {
+    let mut guard = AGENT_DISK_CACHE.lock();
+    if let Some((bytes, sha256)) = guard.as_ref() {
+        return (Arc::clone(bytes), *sha256);
+    }
+    let raw = agent_disk(AGENT);
+    let sha256 = sha256_bytes(&raw);
+    let bytes = Arc::new(raw);
+    *guard = Some((Arc::clone(&bytes), sha256));
+    (bytes, sha256)
+}
 
 impl UefiDiskSet {
     pub(super) fn add_agent_disk(&mut self) -> Result<(), String> {
@@ -31,12 +46,13 @@ impl UefiDiskSet {
                 "this build of CranOS has no agent for Windows",
             ));
         }
-        let bytes = Arc::new(agent_disk(AGENT));
+        let (bytes, sha256) = cached_agent_disk();
         let sectors = bytes.len() as u64 / NVME_SECTOR_BYTES;
         self.namespaces.push(GuestDisk::new(
             DiskSource::Memory {
                 name: "agent",
                 bytes,
+                sha256,
             },
             sectors,
         ));

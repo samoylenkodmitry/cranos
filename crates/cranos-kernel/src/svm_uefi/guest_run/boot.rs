@@ -69,12 +69,22 @@ impl Guest<'_> {
         for _ in 0..self.fw_frame_count {
             let hpa = mem::alloc_sparse_guest_frame(vm_id)
                 .ok_or_else(|| String::from("out of 2 MiB frames for OVMF firmware"))?;
-            unsafe {
-                crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize);
-            }
             flash_frames.push(hpa);
         }
         unsafe {
+            // Only zero any leading flash padding before `fw_start_off`; the remaining range
+            // is overwritten completely by `fw_varstore` + `fw_bytes`.
+            if fw_start_off > 0 {
+                let mut left = fw_start_off;
+                for &hpa in &flash_frames {
+                    let n = left.min(PAGE_2M as usize);
+                    if n == 0 {
+                        break;
+                    }
+                    crate::mem::zero_bytes_fast(hpa as *mut u8, n);
+                    left -= n;
+                }
+            }
             if !self.fw_varstore.is_empty() {
                 write_flash_slice(&flash_frames, fw_start_off, &self.fw_varstore);
             }

@@ -17,7 +17,9 @@ use cranos_runtime::vfs_bridge::MAX_VFS_BULK_PAYLOAD_BYTES;
 
 use crate::nvme::Work;
 use crate::read_later::read_later;
-use crate::storage_bridge::{Direct, active_service_vol, direct_read, read_file_later, write_in_place};
+use crate::storage_bridge::{
+    Direct, active_service_vol, direct_read, read_file_later, write_in_place,
+};
 use crate::svm_mmio::ImageSource;
 use crate::sync::SpinMutex;
 
@@ -61,7 +63,11 @@ fn update(image: &str, program: u64, seen: Reads) -> Option<String> {
         },
         |index| all.remove(index),
     );
-    if known.lists.get(program).is_none_or(|list| seen.differs(list)) {
+    if known
+        .lists
+        .get(program)
+        .is_none_or(|list| seen.differs(list))
+    {
         known.lists.put(program, seen);
         known.is_new = true;
     }
@@ -246,28 +252,7 @@ impl StartReads {
         self.state.lock().ahead.read(at, len)
     }
 
-    /// One step of the desktop core. `picture` is the time of the first picture. Returns true after a piece.
-    pub fn step(&self, picture: Option<u64>) -> bool {
-        if !self.active.load(Ordering::Acquire) {
-            return false;
-        }
-        let mut desk = self.desk.lock();
-        if desk
-            .save
-            .as_mut()
-            .is_some_and(|save| save.poll().is_some())
-        {
-            desk.save = None;
-        }
-        if !self.recording.load(Ordering::Acquire) {
-            if desk.save.is_none() {
-                self.active.store(false, Ordering::Release);
-            }
-            return false;
-        }
-        if crate::cpu::now_nanos() < end_of_start(self.began, picture) {
-            return self.advance(&mut desk);
-        }
+    fn finish_recording(&self, desk: &mut Desk) {
         desk.pieces.clear();
         let (ahead, seen) = {
             let mut state = self.state.lock();
@@ -277,7 +262,10 @@ impl StartReads {
         let (reads, bytes) = ahead.given();
         drop(ahead);
         let Some(seen) = seen else {
-            return false;
+            if desk.save.is_none() {
+                self.active.store(false, Ordering::Release);
+            }
+            return;
         };
         crate::kprintln!(
             "[start] {reads} reads with {} KiB came from the memory. The start used {} KiB in {} parts of its image.",
@@ -306,6 +294,48 @@ impl StartReads {
         } else if desk.save.is_none() {
             self.active.store(false, Ordering::Release);
         }
+    }
+
+    /// One step of the desktop core. `picture` is the time of the first picture. Returns true after a piece.
+    pub fn step(&self, picture: Option<u64>) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut desk = self.desk.lock();
+        if desk.save.as_mut().is_some_and(|save| save.poll().is_some()) {
+            desk.save = None;
+        }
+        if !self.recording.load(Ordering::Acquire) {
+            if desk.save.is_none() {
+                self.active.store(false, Ordering::Release);
+            }
+            return false;
+        }
+        if crate::cpu::now_nanos() < end_of_start(self.began, picture) {
+            return self.advance(&mut desk);
+        }
+        self.finish_recording(&mut desk);
         false
+    }
+
+    /// Completes recording and waits briefly for any background save of the start-read list to finish.
+    pub async fn finish(&self) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut desk = self.desk.lock();
+            if self.recording.load(Ordering::Acquire) {
+                self.finish_recording(&mut desk);
+            }
+        }
+        let deadline = crate::cpu::now_nanos().saturating_add(2_000_000_000);
+        while self.active.load(Ordering::Acquire) && crate::cpu::now_nanos() < deadline {
+            self.step(None);
+            if !self.active.load(Ordering::Acquire) {
+                break;
+            }
+            cranos_runtime::checkpoint().await;
+        }
     }
 }

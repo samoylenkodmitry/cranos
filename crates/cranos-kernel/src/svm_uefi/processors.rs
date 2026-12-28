@@ -549,6 +549,11 @@ impl<'a> PooledRun<'a> {
             wakes.clone().for_each(|other| {
                 UEFI_WAKES[other].fetch_add(1, Ordering::AcqRel);
             });
+            // Record any NVMe reads served directly from RAM via `StartReads` without hitting BSP.
+            run.guest.disk.drain_prefetched_reads(|bytes, ns| {
+                self.start.mark(Step::Read, cpu::now_nanos);
+                self.start.read(bytes, ns);
+            });
             // This processor is outside the guest, so nobody waits for it during the read.
             let fetch = matches!(slice, Some(Slice::Preempted))
                 .then(|| run.guest.disk.take_fetch())

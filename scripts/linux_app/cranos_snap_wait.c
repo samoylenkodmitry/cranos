@@ -628,6 +628,15 @@ static void apply_wake_cookie(const struct cranos_snap_cookie *cookie) {
     apply_clone_cookie(cookie, home_env && strcmp(home_env, "1") == 0, 0);
 }
 
+/* The bridge has the last picture in its own memory. It goes on before the X server and the programs, shows this
+ * picture and then asks the X server for a new one. */
+static void wake_x11_bridge(void) {
+    pid_t pid = read_pid_file("/tmp/cranos-x11.pid");
+    if (!pid_alive(pid)) return;
+    (void)kill(pid, SIGHUP);
+    (void)kill(pid, SIGCONT);
+}
+
 /* CranOS keeps the card with all its pictures and gives it back at the wake. The memory of the guest and the
  * card fit together only when nothing is on its way between them, so all processes stop first. */
 static void save_with_card(struct cranos_snap_cookie *cookie, pid_t wl_pid, uint64_t holder,
@@ -650,14 +659,13 @@ static void save_with_card(struct cranos_snap_cookie *cookie, pid_t wl_pid, uint
         log_serial_line(sent ? "[snap-abort] card_busy=1 the card has work that does not end\n" : FILES_LEFT);
         if (cannot_save(1, holder, stopped, stopped_cnt)) return;
     } else {
-        /* The display server shows its last picture at once. */
+        /* The display server and the X11 bridge show their last picture at once. */
         signal_all(&wl_pid, (size_t)has_display, SIGHUP);
+        wake_x11_bridge();
         if (ret == 1ULL) apply_wake_cookie(cookie);
     }
     signal_all(stopped, stopped_cnt, SIGCONT);
     if (ret != 1ULL) return;
-    pid_t x11_pid = read_pid_file("/tmp/cranos-x11.pid");
-    signal_all(&x11_pid, (size_t)pid_alive(x11_pid), SIGHUP);
     char trace[96];
     snprintf(trace, sizeof(trace), "[snap-wake] ret=1 card=kept total_ms=%lld\n",
              (long long)(mono_ms() - t_wake));
@@ -782,6 +790,7 @@ static void run_live_snapshot_cycle(
     if (pid_alive(wl_pid)) {
         (void)kill(wl_pid, SIGHUP);
     }
+    wake_x11_bridge();
     if (ret == 1ULL) apply_wake_cookie(cookie);
 
     /* 8. Rebind virtio_gpu against the fresh host Venus grant and restore node permissions. */
@@ -820,11 +829,6 @@ static void run_live_snapshot_cycle(
     /* 10. Resume all stopped session processes; Chrome reaps zombie GPU proc & respawns on Venus. */
     for (size_t i = 0; i < stopped_cnt; i++) {
         (void)kill(stopped[i], SIGCONT);
-    }
-    /* For X11 software apps (e.g. Calculator, Ranger), trigger an immediate frame re-present. */
-    pid_t x11_pid = read_pid_file("/tmp/cranos-x11.pid");
-    if (pid_alive(x11_pid)) {
-        (void)kill(x11_pid, SIGHUP);
     }
 
     /* 11. Forward any fresh open_file / open_url requested on this restore generation. */

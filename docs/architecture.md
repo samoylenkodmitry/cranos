@@ -221,6 +221,8 @@ sequenceDiagram
     G->>U: SIGHUP -> HC_PRESENT_XRGB cached frame -> SIGCONT app
 ```
 
+The first picture after the wake is the last one from before the copy. The [Wayland window server](../scripts/linux_app/wl_headless.c) and the [X11 bridge](../scripts/linux_app/x11.c) hold it in their own memory. They go on before the X server and the programs and show it at once. The bridge asks the X server for a new picture after that. A letter that a person types before the program goes on waits in the queue of the window.
+
 The [snapshot manifest](../crates/cranos-runtime/src/vm_snapshot.rs) records the image identity and guest layout. A saved app also depends on its group and the home write history. The [host](../crates/cranos-kernel/src/vm_snapshot_host.rs) must refuse stale app state after an external change to the home. That change leaves the common system independent of the app.
 
 The store packs 2 MiB frames into `CRANDSK3` as eight 256 KiB LZ4 pieces and skips zero pieces. SHA-256 checks detect damaged chunks. Alternating `CRANIDX1` index banks publish completed saves. The [saved memory guide](private-files.md#saved-memory-with-a-password) explains password changes and the limits of encryption.

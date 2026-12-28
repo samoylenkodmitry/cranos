@@ -185,15 +185,10 @@ mod start_reads {
             Arc::new(Self(Mutex::new(ahead)))
         }
         pub fn look(&self, at: u64, len: usize) -> Option<Bytes> {
-            match self.0.try_lock().ok()?.read(at, len) {
+            match self.0.lock().unwrap().read(at, len) {
                 Answer::Data(data) => Some(data),
                 _ => None,
             }
-        }
-        /// The desktop core uses the parts.
-        pub fn hold(&self, work: impl FnOnce()) {
-            let _held = self.0.lock().unwrap();
-            work();
         }
     }
 }
@@ -225,17 +220,17 @@ mod svm_mmio {
         pub fn is_recovering(&self) -> bool {
             self.1
         }
-        pub fn read_later(&self, at: u64, len: usize) -> nvme::Work<Result<Vec<u8>, &'static str>> {
+        pub fn read_later(&self, at: u64, len: usize) -> nvme::Work<Result<start_reads::Bytes, &'static str>> {
             let rest = self.0.get(at as usize..).unwrap_or(&[]);
             let data = rest[..len.min(rest.len())].to_vec();
             nvme::Work(Some(if self.1 {
                 Err("the controller is in recovery")
             } else {
-                Ok(data)
+                Ok(data.into())
             }))
         }
         pub fn read_at(&mut self, at: u64, dst: &mut [u8]) -> Result<usize, &'static str> {
-            let data = self.read_later(at, dst.len()).poll().unwrap()?;
+            let data = self.read_later(at, dst.len()).poll().unwrap()?.slices().collect::<Vec<_>>().concat();
             dst[..data.len()].copy_from_slice(&data);
             Ok(data.len())
         }
@@ -1043,12 +1038,32 @@ fn known_data_needs_no_desktop_core() {
     assert_eq!(guest.data(MIB as u64, 2 * MIB), image[MIB..3 * MIB]);
     assert!(!channel.has_pending() && !channel.has_reply());
     assert_eq!(guest.counters(), (4, 0, 0));
+}
 
-    // The desktop core uses the parts now, so this read takes the usual way.
-    let busy = guest.put(READ, 1, 0, 512);
-    start.hold(|| guest.notify());
-    assert!(channel.has_pending() && channel.service_once(&mut file) && guest.pump(true));
-    assert_eq!(guest.status(busy), 0);
+#[test]
+fn one_read_takes_known_data_from_two_pieces() {
+    let image: Vec<u8> = (0..4 * MIB).map(|i| (i / 7) as u8).collect();
+    let channel = ApBlkChannel::new();
+    let parts = [(0, MIB), (MIB as u64, MIB), (2 * MIB as u64, MIB)];
+    let mut guest = Guest::new(BlkBacking::ApProxy {
+        len: image.len() as u64,
+        channel: &channel,
+        start: Some(StartReads::of(&image, &parts)),
+        waits: false,
+    });
+    // No place of the guest ends where a piece ends.
+    let from = MIB - 6 * SECTOR;
+    let places = [(0, 4 * SECTOR), (8192, 5 * SECTOR), (MIB as u64, MIB), (3 * MIB as u64, SECTOR)];
+    let number = guest.put_parts(0, READ, (from / SECTOR) as u64, &places);
+    guest.notify();
+    assert!(!channel.has_pending());
+    assert_eq!(guest.status(number), 0);
+    let mut at = from;
+    for (place, len) in places {
+        assert_eq!(guest.data(place, len), image[at..][..len]);
+        at += len;
+    }
+    assert_eq!(guest.data(4 * SECTOR as u64, SECTOR), [0; SECTOR]);
 }
 
 #[test]

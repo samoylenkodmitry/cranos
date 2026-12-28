@@ -113,14 +113,14 @@ impl<'a> BlkBacking<'a> {
                     n => done += n,
                 }
             }
-            Ok(data)
+            Ok(data.into())
         };
         let ok = match (self, request) {
             (Self::Slice(disk), Request::Read(offset, len)) => {
-                return Ok(disk[offset as usize..][..len].to_vec());
+                return Ok(disk[offset as usize..][..len].to_vec().into());
             }
             (Self::RamRw(disk), Request::Read(offset, len)) => {
-                return Ok(disk[offset as usize..][..len].to_vec());
+                return Ok(disk[offset as usize..][..len].to_vec().into());
             }
             (Self::RamRw(disk), Request::Write(offset, data)) => {
                 disk[offset as usize..][..data.len()].copy_from_slice(&data);
@@ -148,7 +148,7 @@ impl<'a> BlkBacking<'a> {
             (_, Request::Flush) => true,
             _ => false,
         };
-        ok.then(Vec::new).ok_or(())
+        ok.then(Bytes::new).ok_or(())
     }
 }
 
@@ -340,7 +340,7 @@ impl<'a> BlkDevice<'a> {
                     Step::Identify { len } => {
                         let id = self.id.as_slice_bounded(len);
                         let len = id.len();
-                        let ok = unsafe { put(&active.request, id, mem, ensure_ram, None) };
+                        let ok = unsafe { put(&active.request, [id], mem, ensure_ram, None) };
                         active.request.advance(len, ok);
                         continue;
                     }
@@ -348,7 +348,7 @@ impl<'a> BlkDevice<'a> {
                         let began = crate::cpu::now_nanos();
                         if let Some(data) = self.backing.known(offset, len) {
                             let record = self.record.as_deref();
-                            let ok = unsafe { put(&active.request, &data, mem, ensure_ram, record) };
+                            let ok = unsafe { put(&active.request, data.slices(), mem, ensure_ram, record) };
                             active.request.advance(len, ok);
                             if let Some(record) = record {
                                 let now = crate::cpu::now_nanos();
@@ -404,7 +404,7 @@ impl<'a> BlkDevice<'a> {
                 (Step::Read { len, .. }, Ok(data)) => {
                     let record = self.record.as_deref();
                     let ok = data.len() == len
-                        && unsafe { put(&active.request, &data, mem, ensure_ram, record) };
+                        && unsafe { put(&active.request, data.slices(), mem, ensure_ram, record) };
                     (len, ok)
                 }
                 (Step::Write { len, .. }, reply) => (len, reply.is_ok()),
@@ -453,10 +453,11 @@ impl<'a> BlkDevice<'a> {
     }
 }
 
-/// `record` gets the time of the copy. After the first picture nobody reads the clock.
-unsafe fn put(
+/// Copies the next `data` of a request into its places in the memory of the guest. `record` gets the time of the
+/// copy. After the first picture nobody reads the clock.
+unsafe fn put<'d>(
     request: &virtio_blk::Request,
-    mut data: &[u8],
+    data: impl IntoIterator<Item = &'d [u8]> + Clone,
     mem: &GuestMemTable,
     ensure_ram: &mut impl FnMut(u64, usize),
     record: Option<&StartRecord>,
@@ -464,14 +465,29 @@ unsafe fn put(
     let record = record.filter(|record| !record.is_over());
     let clock = || record.map_or(0, |_| crate::cpu::now_nanos());
     let began = clock();
-    for (addr, len) in request.memory(data.len()) {
+    let len = data.clone().into_iter().map(<[u8]>::len).sum();
+    for (addr, len) in request.memory(len) {
         ensure_ram(addr, len);
     }
     let ready = clock();
-    let ok = request.memory(data.len()).all(|(addr, len)| {
-        let (part, rest) = data.split_at(len);
-        data = rest;
-        unsafe { mem.write_bytes(addr, part) }
+    let mut places = request.memory(len);
+    let mut place = (0, 0);
+    let ok = data.into_iter().all(|mut data| {
+        while !data.is_empty() {
+            if place.1 == 0 {
+                let Some(next) = places.next() else {
+                    return false;
+                };
+                place = next;
+            }
+            let (part, rest) = data.split_at(data.len().min(place.1));
+            if !unsafe { mem.write_bytes(place.0, part) } {
+                return false;
+            }
+            place = (place.0 + part.len() as u64, place.1 - part.len());
+            data = rest;
+        }
+        true
     });
     if let Some(record) = record {
         let room = ready.saturating_sub(began);

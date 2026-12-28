@@ -556,3 +556,45 @@ fn zero_controllers_and_portsc_masks() {
     // Ensure PORT_SETTLE_NS constant matches USB 2.0 TRSTRCY 10 ms recovery time.
     assert_eq!(PORT_SETTLE_NS, 10_000_000);
 }
+
+#[test]
+fn initial_ep0_mps_and_full_speed_update_follow_xhci_spec() {
+    use cranos_runtime::xhci_init::{full_speed_ep0_mps_update, initial_ep0_mps};
+
+    assert_eq!(initial_ep0_mps(1), 64); // Full-Speed (xHCI §4.3.3)
+    assert_eq!(initial_ep0_mps(2), 8); // Low-Speed
+    assert_eq!(initial_ep0_mps(3), 64); // High-Speed
+    assert_eq!(initial_ep0_mps(4), 512); // SuperSpeed
+    assert_eq!(initial_ep0_mps(5), 512); // SuperSpeedPlus
+
+    // Full-Speed 64-byte EP0 matches initial_ep0_mps -> skips Evaluate Context.
+    assert_eq!(
+        full_speed_ep0_mps_update(1, &[18, 1, 0, 2, 0, 0, 0, 64]),
+        None
+    );
+    // Full-Speed 8 / 16 / 32-byte EP0 devices still trigger Evaluate Context.
+    for mps in [8u8, 16, 32] {
+        assert_eq!(
+            full_speed_ep0_mps_update(1, &[18, 1, 0, 2, 0, 0, 0, mps]),
+            Some(u32::from(mps))
+        );
+    }
+    // Non-Full-Speed, malformed descriptor, or invalid bMaxPacketSize0 ignored.
+    assert_eq!(
+        full_speed_ep0_mps_update(3, &[18, 1, 0, 2, 0, 0, 0, 8]),
+        None
+    );
+    assert_eq!(full_speed_ep0_mps_update(1, &[18, 1, 0, 2]), None);
+    assert_eq!(
+        full_speed_ep0_mps_update(1, &[7, 1, 0, 2, 0, 0, 0, 8]),
+        None
+    );
+    assert_eq!(
+        full_speed_ep0_mps_update(1, &[18, 2, 0, 2, 0, 0, 0, 8]),
+        None
+    );
+    assert_eq!(
+        full_speed_ep0_mps_update(1, &[18, 1, 0, 2, 0, 0, 0, 12]),
+        None
+    );
+}

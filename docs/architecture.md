@@ -253,7 +253,7 @@ Two invariants protect a copy-on-write fork. An AMD nested page fault during eve
 
 CranOS executes bare-metal Type-1 VMs natively on both major x86_64 virtualization extensions:
 
-| Feature | AMD SVM + NPT (`svm.rs`, `svm_smp.rs`, `npt.rs`) | Intel VT-x + EPT (`vtx.rs`, `vtx_ept.rs`, `vtx_*.rs`) |
+| Feature | AMD SVM + NPT (`svm/`, `svm_smp/`, `npt.rs`) | Intel VT-x + EPT (`vtx/`, `vtx_ept.rs`, `vtx_*.rs`) |
 | :--- | :--- | :--- |
 | CPU Virtualization | `VMRUN`, `VMCB` state/MSR/IO bitmaps, `VMCB_EXITINTINFO` re-injection | Fault-safe `VMXON`/`VMCS` (`IA32_VMX_TRUE_*`), per-AP `VPID` isolation, preemption timer |
 | Paging & CoW | 4-level Nested Page Tables, 2 MiB leaves, `8–28 us` CoW fork | 4-level `EptTable`, 2 MiB hugepages (`137.1x` setup speedup, lazy 2M->4K CoW split), `103 us` fork |
@@ -261,7 +261,7 @@ CranOS executes bare-metal Type-1 VMs natively on both major x86_64 virtualizati
 | VirtIO & Persistence | VirtIO-MMIO blk/net/console/balloon/vsock, `CRANSNP1`/`CRANDSK3` | `VtxVirtio{Blk,Net,Input,Fs,Snd,Gpu,Balloon}`, `VtxPciEcam`, `CRNVTXP1` cold reload (`9.26x`), `CRNVTXB1` (`16 MiB` reclaim in `256 us`) |
 | IOMMU Passthrough | AMD-Vi (`iommu.rs`) device quarantine & `ReadWindow` guards | VT-d reserved PCI domain validation (`iommu_domain.rs`) |
 
-- **Zero-Poll Interrupt-Driven Networking (`net_irq.rs`, `idt.rs`, `net.rs`, `wifi/ax200.rs`)**:
+- **Zero-Poll Interrupt-Driven Networking (`net_irq.rs`, `idt.rs`, `net.rs`, `wifi/ax200/mod.rs`)**:
   - Wired **Realtek RTL8168**, **Intel E1000e**, and wireless **Intel Wi-Fi 6 AX200** share host IDT vector `0x43` (`NET_RX_IRQ_VECTOR`) via PCI MSI (`cap_id = 0x05`, disabling MSI-X and setting PCI `INTx Disable`).
   - During active traffic and bursts, hardware RX interrupts stay **masked** (`0` IRQ storms). Right before Core 0 sleeps (`HLT`/CC6), `arm_for_idle` unmasks RX (with `64 us` hardware coalescing on AX200) and double-checks RX descriptor/ring state to catch packets arriving inside the race window — cutting idle wakeup deltas to **`-0.075 ms`** (RTL8168) and **`+0.304 ms`** (AX200) with clean ACPI S3 restore.
 
@@ -304,7 +304,7 @@ flowchart LR
 - **Pure-Rust NVMe & Boot Atomics (`nvme.rs`, `fat32.rs`, `write_queue.rs`)**:
   - Direct NVMe writeback (`2.9–3.1 GiB/s` `ext4` read) honors `VIRTIO_BLK_F_FLUSH` barriers, coalesces Core 0 writes, and serializes ESP mutations (data + both FAT tables + flush + directory update + flush) so power loss never leaves half-written boot or settings state.
   - Claimed blocks for `snapshots.img` and loop home images cannot be rewritten through `storage-service` (`fault` read-only protection prevents journal/raw-extent corruption).
-- **Cooperative Storage Service & Folder Homes (`storage_bridge.rs`, `vfs_bridge.rs`, `vfs_ro.c`, `guest_bell.rs`)**:
+- **Cooperative Storage Service & Folder Homes (`storage_bridge/mod.rs`, `vfs_bridge.rs`, `vfs_ro.c`, `guest_bell.rs`)**:
   - Starts on demand without slowing desktop frame readiness; sleeps via `/dev/hvc0` doorbell wakeups (`0` idle spin), waits inside CranOS for at most 1 ms after a reply because the next request often follows at once (`NextRequest`), recovers transparently up to 3 crashes in 10 minutes (`EIO` on un-synced dirty file descriptors), and executes direct guest-core RPCs with Core 0 fallback for slow disks.
   - Folder homes use a bounded `1.5 s` FUSE write cache inside single-writer containers while `fsync`, `close`, hibernate, and app exit (`OP_SYNC_VOLUME`) flush durably to disk (`home_mark` validates directory digests on resume).
   - Unlinked-while-open files persist cleanly via `.cran-save-open` inside homes/mounts without exposing host paths.

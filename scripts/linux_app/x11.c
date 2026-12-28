@@ -22,6 +22,7 @@
 #include "keyboard_event.h"
 #include "session_end.h"
 #include "x11_randr.h"
+#include "x11_xsettings.h"
 
 /* Image.base() writes etc/cran-x11-randr-v1 only when this marker is present in the binary. */
 __attribute__((used)) static const char X11_RANDR_MARKER[] = "cran-x11-randr-v1";
@@ -37,20 +38,28 @@ static int is_app_window(const XWindowAttributes *attr) {
     return is_visible(attr) && !attr->override_redirect;
 }
 
-/* Sleep before the next question to the host. An event of the display ends a longer sleep. A display that
- * sends events all the time still leaves a millisecond for the other programs of the guest. */
-static void x11_rest(Display *d, uint64_t quiet_ms) {
+/* Sleep before the next question to the host. An event of the display or a watched settings file
+ * ends a longer sleep. A display that sends events all the time still leaves a millisecond for
+ * the other programs of the guest. */
+static void x11_rest(Display *d, int extra_fd, uint64_t quiet_ms) {
     int wait = cranos_idle_wait_ms(quiet_ms);
-    struct pollfd events = {.fd = ConnectionNumber(d), .events = POLLIN};
+    struct pollfd events[2] = {
+        {.fd = ConnectionNumber(d), .events = POLLIN},
+        {.fd = extra_fd, .events = POLLIN},
+    };
+    nfds_t nfds = extra_fd >= 0 ? 2 : 1;
     if (wait == 1 || XPending(d))
         usleep(1000);
     else
-        (void)poll(&events, 1, wait);
+        (void)poll(events, nfds, wait);
 }
 
 #ifndef CRANOS_X11_TEST
 #include "clipboard_wire.h"
 #include "open_inbox.h"
+#define HC_CLOCK 0xc4a00005ULL
+#define CLOCK_ASKS_LOOK 2ULL
+#define CLOCK_ASKS_SCALE 3ULL
 #define HC_SURFACE_META 0xc4a00021ULL
 // This program takes event 9. The number of windows is exact, also zero.
 #define SURFACE_META_ASKS 8ULL
@@ -61,6 +70,36 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     return op;
 }
 #endif
+
+static unsigned x11_query_host_look(void) {
+    const char *test_look = getenv("CRANOS_TEST_LOOK");
+    if (test_look && test_look[0])
+        return X11_XSETTINGS_LOOK_UNKNOWN;
+    uint64_t answer = call(HC_CLOCK, 0, CLOCK_ASKS_LOOK, 0);
+    return (answer == X11_XSETTINGS_LOOK_DARK || answer == X11_XSETTINGS_LOOK_LIGHT) ? (unsigned)answer
+                                                                                     : X11_XSETTINGS_LOOK_UNKNOWN;
+}
+
+static unsigned x11_query_host_scale(void) {
+    const char *test_scale = getenv("CRANOS_TEST_SCALE");
+    if (test_scale && test_scale[0])
+        return X11_XSETTINGS_SCALE_UNKNOWN;
+    uint64_t answer = call(HC_CLOCK, 0, CLOCK_ASKS_SCALE, 0);
+    return (answer >= X11_XSETTINGS_SCALE_ONE && answer <= X11_XSETTINGS_SCALE_MAX)
+               ? (unsigned)answer
+               : X11_XSETTINGS_SCALE_UNKNOWN;
+}
+#else
+static unsigned x11_query_host_look(void) {
+    return X11_XSETTINGS_LOOK_UNKNOWN;
+}
+
+static unsigned x11_query_host_scale(void) {
+    return X11_XSETTINGS_SCALE_UNKNOWN;
+}
+#endif
+
+#ifndef CRANOS_X11_TEST
 
 /* The last picture of the display. After a click the bridge goes on before the X server and the programs, so it
  * shows this picture at once. The signal can come at any moment, also in a request to the X server. */
@@ -959,6 +998,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     unsigned init_w = 0, init_h = 0;
     if (x11_randr_parse_mode(getenv("CRANOS_X11_INIT_MODE"), &init_w, &init_h))
         (void)x11_randr_resize(&rr, d, root, init_w, init_h, &c.w, &c.h);
+    struct x11_xsettings xset;
+    x11_xsettings_init(&xset, d, root, x11_query_host_look(), x11_query_host_scale());
+    xset.scale_poll_ms = probe_clock() / 1000000;
     const char *ready_path = getenv("CRANOS_X11_READY");
     if (ready_path && ready_path[0]) {
         int rfd = open(ready_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
@@ -1020,6 +1062,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             last_meta_wins = UINT_MAX;
             more_meta |= SURFACE_META_WOKE;
             meta_ticks = 0;
+            x11_xsettings_tick(&xset, probe_clock() / 1000000, 1,
+                               x11_query_host_look(), x11_query_host_scale());
         }
 #endif
         // Keep polling input when the display is idle. A periodic refresh
@@ -1041,6 +1085,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                 // The next program can get the same window ID.
                 if (ev.type == DestroyNotify)
                     placed_remove(&c.placed, ev.xdestroywindow.window);
+            } else if (ev.type == SelectionClear) {
+                x11_xsettings_on_selection_clear(&xset, &ev.xselectionclear);
             }
 #ifndef CRANOS_X11_TEST
             else if (ev.type == ClientMessage && ev.xclient.window == root)
@@ -1056,9 +1102,18 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             place_windows(d, root, (int)c.w, (int)c.h, &c.placed, 0);
             XFlush(d);
         }
-        front_tick(&front, probe_clock() / 1000000);
+        const uint64_t tick_ms = probe_clock() / 1000000;
+        front_tick(&front, tick_ms);
+        unsigned live_scale = X11_XSETTINGS_SCALE_UNKNOWN;
+        unsigned live_look = X11_XSETTINGS_LOOK_UNKNOWN;
+        if (!xset.use_test_scale && cranos_is_due(&xset.scale_poll_ms, tick_ms, 1000)) {
+            live_scale = x11_query_host_scale();
+            if (live_scale != X11_XSETTINGS_SCALE_UNKNOWN && live_scale != xset.last_scale_120)
+                live_look = x11_query_host_look();
+        }
+        x11_xsettings_tick(&xset, tick_ms, 0, live_look, live_scale);
 #ifndef CRANOS_X11_TEST
-        const uint64_t now_ms = probe_clock() / 1000000;
+        const uint64_t now_ms = tick_ms;
         xclip_tick(d, &xclip, now_ms);
         // The desktop leaves a file or a link here that the person opened in this program.
         if (cranos_is_due(&inbox_ms, now_ms, 100))
@@ -1146,12 +1201,14 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     if (apply_x11_resize(d, root, &rr, &c, &probe, pending_rw, pending_rh)) {
                         dirty = 1;
                         resize_present = 1;
+                        x11_xsettings_tick(&xset, probe_clock() / 1000000, 0,
+                                           X11_XSETTINGS_LOOK_UNKNOWN, x11_query_host_scale());
                     }
                     pending_rw = 0;
                     pending_rh = 0;
                     break;
                 }
-                x11_rest(d, dirty ? 0 : probe_clock() / 1000000 - busy_ms);
+                x11_rest(d, x11_xsettings_poll_fd(&xset), dirty ? 0 : probe_clock() / 1000000 - busy_ms);
                 break;
             }
             busy_ms = probe_clock() / 1000000;
@@ -1241,6 +1298,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     pinged = 1;
 #endif
                 } else if (!ask_session_to_end()) {
+                    x11_xsettings_fini(&xset);
                     x11_randr_fini(&rr);
                     return 0;
                 }

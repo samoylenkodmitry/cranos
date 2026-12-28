@@ -2683,6 +2683,153 @@ impl SnapshotStoreIndex {
         self.clean.push(used);
     }
 
+    /// Read-only, zero-allocation probe (for `<= 64` slots) matching
+    /// [`Self::single_pass_place_into`] bit-for-bit without mutating the index.
+    pub fn can_single_pass_place(
+        &self,
+        capacity_bytes: u64,
+        most_bytes: u64,
+        key: &str,
+        system: bool,
+        evict_prepared: bool,
+    ) -> bool {
+        if key == crate::linux_base::KEY && self.slots.iter().any(is_image_base) {
+            return false;
+        }
+        if self.slots.len() <= PLANNER_STACK_LIMIT {
+            let (metas, n, all_mask) = self.build_plan_metas();
+            let (alive_after_key, key_mask) = self.alive_after_remove(all_mask, key);
+            let (alive, clean_len) = if system {
+                (all_mask, self.clean_len_with_system(key))
+            } else {
+                (alive_after_key, self.clean_len_after_replace(key))
+            };
+            if has_entry_masked(&metas[..n], alive, clean_len)
+                && find_place_masked(&metas[..n], alive, capacity_bytes, most_bytes, 0).is_some()
+            {
+                return true;
+            }
+            if !evict_prepared {
+                return false;
+            }
+            return plan_take_place_masked(
+                &metas[..n],
+                alive,
+                clean_len,
+                capacity_bytes,
+                most_bytes,
+                0,
+                |m| m.is_prepared && !m.is_held && (!system || (m.same_key_mask & key_mask) == 0),
+            )
+            .is_some();
+        }
+        let mut copy = self.clone();
+        let mut removed = Vec::new();
+        copy.single_pass_place_into(
+            capacity_bytes,
+            most_bytes,
+            key,
+            system,
+            evict_prepared,
+            &mut removed,
+        )
+        .is_some()
+    }
+
+    /// Reserves a contiguous region of at least `most_bytes` (conservative uncompressed upper
+    /// bound) for a single-pass pack-and-write save without evicting any kept user program,
+    /// stored base container, or held slot.
+    ///
+    /// First tries pure free space (zero evictions, matching [`Self::free_place`]). When
+    /// `evict_prepared` is `true` and free space alone is insufficient, evicts reproducible
+    /// [`SnapshotTier::Prepared`] slots (lowest `used`, oldest `generation`) while keeping
+    /// existing `system` copies intact (`keeps_old = true`) for power-cut atomicity. On failure,
+    /// leaves the index unchanged and returns `None` so the caller can fall back to the exact-size
+    /// path without needless evictions.
+    pub fn single_pass_place_into(
+        &mut self,
+        capacity_bytes: u64,
+        most_bytes: u64,
+        key: &str,
+        system: bool,
+        evict_prepared: bool,
+        removed_out: &mut Vec<String>,
+    ) -> Option<u64> {
+        removed_out.clear();
+        if let Some(place) = self.free_place(capacity_bytes, most_bytes, key, system) {
+            return Some(place);
+        }
+        if !evict_prepared
+            || (key == crate::linux_base::KEY && self.slots.iter().any(is_image_base))
+        {
+            return None;
+        }
+        if self.slots.len() <= PLANNER_STACK_LIMIT {
+            let (metas, n, all_mask) = self.build_plan_metas();
+            let (alive_after_key, key_mask) = self.alive_after_remove(all_mask, key);
+            let (alive, replace_mask, clean_len) = if system {
+                (all_mask, 0, self.clean_len_with_system(key))
+            } else {
+                (alive_after_key, key_mask, self.clean_len_after_replace(key))
+            };
+            let (at, evicted, evicted_len) = plan_take_place_masked(
+                &metas[..n],
+                alive,
+                clean_len,
+                capacity_bytes,
+                most_bytes,
+                0,
+                |m| m.is_prepared && !m.is_held && (!system || (m.same_key_mask & key_mask) == 0),
+            )?;
+            self.commit_evictions_opt(
+                &metas[..n],
+                (!system).then_some(key),
+                replace_mask,
+                &evicted[..evicted_len],
+                Some(removed_out),
+            );
+            if system {
+                self.note_system(key);
+            }
+            return Some(at);
+        }
+        let mut next = self.clone();
+        match system {
+            true => next.note_system(key),
+            false => next.replace(key),
+        }
+        let (at, removed) = next.take_place(capacity_bytes, most_bytes, 0, |index, slot| {
+            index.is_prepared(&slot.app_key)
+                && !index.is_held(&slot.app_key)
+                && (!system || slot.app_key != key)
+        })?;
+        *self = next;
+        *removed_out = removed;
+        Some(at)
+    }
+
+    /// Convenience wrapper around [`Self::single_pass_place_into`] returning the reserved offset
+    /// and any evicted [`SnapshotTier::Prepared`] keys.
+    pub fn single_pass_place(
+        &mut self,
+        capacity_bytes: u64,
+        most_bytes: u64,
+        key: &str,
+        system: bool,
+        evict_prepared: bool,
+    ) -> Option<(u64, Vec<String>)> {
+        let mut removed = Vec::new();
+        let at = self.single_pass_place_into(
+            capacity_bytes,
+            most_bytes,
+            key,
+            system,
+            evict_prepared,
+            &mut removed,
+        )?;
+        Some((at, removed))
+    }
+
     /// Finds free space for a new copy of `key` with at most `most_bytes`. No other entry leaves for it. The
     /// caller must not write there before this index is on the disk. Without free space the index does not
     /// change.

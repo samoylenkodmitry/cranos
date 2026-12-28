@@ -48,17 +48,23 @@ use crate::svm::SAVE_RIP;
 use crate::svm::SAVE_RSP;
 use crate::svm::SAVE_SS;
 use crate::svm::SAVE_TR;
+use crate::svm::VMCB_CLEAN;
 use crate::svm::VMCB_CLEAN_ALL;
 use crate::svm::VMCB_EVENTINJ;
 use crate::svm::VMCB_EXITCODE;
+use crate::svm::VMCB_EXITINFO1;
 use crate::svm::VMCB_EXITINFO2;
+use crate::svm::VMCB_EXITINTINFO;
 use crate::svm::VMCB_GUEST_ASID;
 use crate::svm::VMCB_INT_CTL;
 use crate::svm::VMCB_INT_SHADOW;
 use crate::svm::VMCB_INTERCEPT_MISC1;
+use crate::svm::VMCB_NEXT_RIP;
 use crate::svm::VMCB_TLB_CONTROL;
 use crate::svm::VMEXIT_INTR;
+use crate::svm::VMEXIT_MSR;
 use crate::svm::VMEXIT_NMI;
+use crate::svm::VMEXIT_PAUSE;
 use crate::svm::XsaveState;
 use crate::svm::rd_u64;
 use crate::svm::run_vmrun_with_state;
@@ -179,6 +185,7 @@ pub(super) struct Processor {
     pub(super) flushed_moves: u64,
     known_change: u64,
     pub(super) slice_exits: u32,
+    pub(super) fast_exits: u64,
     pub(super) slice_start_ns: u64,
     pub(super) gives_way: bool,
     pub(super) wakes: u64,
@@ -205,6 +212,7 @@ impl Processor {
             flushed_moves: 0,
             known_change: 0,
             slice_exits: 0,
+            fast_exits: 0,
             slice_start_ns: cpu::now_nanos(),
             gives_way: false,
             wakes: 0,
@@ -364,6 +372,11 @@ impl Processors {
         inside.enter(&self.in_guest.changes, &mut p.known_change)
     }
 
+    #[inline]
+    pub(super) fn has_no_pending_change(&self, p: &Processor) -> bool {
+        self.in_guest.changes.newest() == p.known_change
+    }
+
     fn left(&self, id: usize) {
         self.in_guest.places[id].0.leave();
     }
@@ -440,6 +453,13 @@ impl Run<'_> {
         boot.apics.set_holder(id);
         // SAFETY: this core runs the processor.
         let p = unsafe { all.at(id) };
+        if p.fast_exits > 0 {
+            self.guest.exits = self
+                .guest
+                .exits
+                .saturating_add(core::mem::take(&mut p.fast_exits));
+            boot.draws = true;
+        }
         match came {
             // INIT came while the processor was inside the guest. Then its last step does not count.
             CameFrom::Guest(_) if boot.apics[id].start == Start::Runs => {
@@ -467,6 +487,8 @@ pub(super) struct PooledRun<'a> {
     run: SpinMutex<Run<'a>>,
     all: Processors,
     host_xsave: Option<HostXsaveCaps>,
+    vmcb_clean_supported: bool,
+    host_ucode_rev: u64,
     tsc_hz: u64,
     start: Arc<StartRecord>,
     stop: AtomicBool,
@@ -483,6 +505,8 @@ impl<'a> PooledRun<'a> {
         }
         Self {
             host_xsave: run.guest.host_xsave,
+            vmcb_clean_supported: run.guest.vmcb_clean_supported,
+            host_ucode_rev: run.guest.host_ucode_rev,
             tsc_hz: run.guest.tsc_hz,
             start,
             run: SpinMutex::new(run),
@@ -540,6 +564,52 @@ impl<'a> PooledRun<'a> {
         slice
     }
 
+    // Handles processor-private MSRs and `PAUSE` without leaving `in_guest` or taking `self.run`.
+    fn try_handle_fast_in_guest_exit(&self, p: &mut Processor, code: u64) -> bool {
+        match code {
+            VMEXIT_PAUSE => true,
+            VMEXIT_MSR => {
+                let vmcb = p.vmcb;
+                let is_write = (unsafe { rd_u64(vmcb, VMCB_EXITINFO1) } & 1) != 0;
+                let msr = p.regs.rcx as u32;
+                if is_write {
+                    let val = (unsafe { rd_u64(vmcb, SAVE_RAX) } & 0xFFFF_FFFF)
+                        | ((p.regs.rdx & 0xFFFF_FFFF) << 32);
+                    match msr {
+                        0x0048 => p.spec_ctrl = val & 0x7,
+                        0x0049 => {}
+                        0xC000_0103 => p.tsc_aux = val & 0xFFFF_FFFF,
+                        _ => return false,
+                    }
+                } else {
+                    let val = match msr {
+                        0x0048 => p.spec_ctrl,
+                        0x0049 => 0,
+                        0xC000_0103 => p.tsc_aux,
+                        0x008B => self.host_ucode_rev,
+                        0xC001_0114 => 0x0000_0010,
+                        0x01A0 => 0x0000_0001,
+                        _ => return false,
+                    };
+                    unsafe { wr_u64(vmcb, SAVE_RAX, val & 0xFFFF_FFFF) };
+                    p.regs.rdx = val >> 32;
+                }
+                unsafe {
+                    let rip = rd_u64(vmcb, SAVE_RIP);
+                    let next_rip = rd_u64(vmcb, VMCB_NEXT_RIP);
+                    let adv = if next_rip != 0 && next_rip != rip {
+                        next_rip
+                    } else {
+                        rip.wrapping_add(2)
+                    };
+                    wr_u64(vmcb, SAVE_RIP, adv);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn work(&self, id: usize, core: &mut Turn) -> Slice {
         let mut came = CameFrom::Outside;
         let mut stopped: Option<(Stop, u64)> = None;
@@ -567,6 +637,61 @@ impl<'a> PooledRun<'a> {
                 self.start.mark(Step::Read, cpu::now_nanos);
                 self.start.read(bytes, ns);
             });
+            // Compute the earliest timer/peripheral/slice deadline before releasing `self.run`
+            // so processor-private MSR exits (`0x48`/`0x49`/`0xC000_0103`) can loop lock-free
+            // inside `in_guest` without delaying LAPIC, HPET, e1000, or peripheral polling.
+            let fast_deadline_tsc = if slice.is_none() && core.worker.is_some() {
+                run.now.as_ref().map_or(0, |boot| {
+                    if boot.wants_still
+                        || boot.periph_dirty
+                        || run.guest.cfg.role == Role::Preparation
+                        || boot.exec.eth_bridge.has_local_rx()
+                        || UEFI_STORE_REQ.load(Ordering::Acquire)
+                    {
+                        0
+                    } else {
+                        let p_ref = unsafe { self.all.at(id) };
+                        let now_ns = cpu::now_nanos();
+                        let slice_rem_ns = SLICE_BUDGET_NS
+                            .saturating_sub(now_ns.saturating_sub(p_ref.slice_start_ns));
+                        let hpet_rem_ns = boot
+                            .exec
+                            .hpet
+                            .next_irq_ns()
+                            .map_or(u64::MAX, |due| due.saturating_sub(now_ns));
+                        let e1000_rem_ns = boot
+                            .exec
+                            .e1000
+                            .irq_due_ns()
+                            .map_or(u64::MAX, |due| due.saturating_sub(now_ns));
+                        let periph_rem_ns = PERIPH_POLL_INTERVAL_NS
+                            .saturating_sub(now_ns.saturating_sub(boot.last_periph_poll_ns));
+                        let deadline_rem_ns = run
+                            .guest
+                            .deadline_ns
+                            .map_or(u64::MAX, |dl| dl.saturating_sub(now_ns));
+                        let cap_ns = slice_rem_ns
+                            .min(hpet_rem_ns)
+                            .min(e1000_rem_ns)
+                            .min(periph_rem_ns)
+                            .min(deadline_rem_ns);
+                        if cap_ns == 0 {
+                            0
+                        } else {
+                            let cap_ticks = (u128::from(cap_ns) * u128::from(self.tsc_hz)
+                                / 1_000_000_000) as u64;
+                            let now_tsc = unsafe { _rdtsc() };
+                            let lapic_due = boot.apics[id]
+                                .lapic
+                                .next_timer_deadline()
+                                .unwrap_or(u64::MAX);
+                            now_tsc.saturating_add(cap_ticks).min(lapic_due)
+                        }
+                    }
+                })
+            } else {
+                0
+            };
             // This processor is outside the guest, so nobody waits for it during the read.
             let fetch = matches!(slice, Some(Slice::Preempted))
                 .then(|| run.guest.disk.take_fetch())
@@ -589,36 +714,89 @@ impl<'a> PooledRun<'a> {
             if let Some(slice) = slice {
                 return slice;
             }
-            // SAFETY: this core runs the processor, and `before` made it ready.
-            let (p, entered) = unsafe {
-                let p = self.all.at(id);
-                let event = || {
-                    Some(rd_u64(p.vmcb, VMCB_EVENTINJ))
-                        .filter(|event| event & (1 << 31) != 0)
-                        .map(|event| event as u8)
+            // SAFETY: this core runs the processor, and `before` made it ready inside `in_guest`.
+            let p = unsafe { self.all.at(id) };
+            let mut fast_burst = 0u32;
+            let (code, timing) = loop {
+                let entered = unsafe {
+                    if fast_burst == 0 {
+                        let event = || {
+                            Some(rd_u64(p.vmcb, VMCB_EVENTINJ))
+                                .filter(|event| event & (1 << 31) != 0)
+                                .map(|event| event as u8)
+                        };
+                        self.start.mark(Step::Runs, cpu::now_nanos);
+                        self.start.works(id as u8, event, cpu::now_nanos);
+                    }
+                    let entered = _rdtsc();
+                    run_vmrun_with_state(
+                        p.vmcb,
+                        core.host_vmcb_pa,
+                        &mut p.regs,
+                        &mut p.host_xs,
+                        &mut p.guest_xs,
+                        self.host_xsave,
+                        p.xcr0,
+                    );
+                    wr_u8(p.vmcb, VMCB_TLB_CONTROL, 0);
+                    if core.worker.is_some() {
+                        p.vmcb_clean = VMCB_CLEAN_ALL;
+                    }
+                    entered
                 };
-                self.start.mark(Step::Runs, cpu::now_nanos);
-                self.start.works(id as u8, event, cpu::now_nanos);
-                let entered = _rdtsc();
-                run_vmrun_with_state(
-                    p.vmcb,
-                    core.host_vmcb_pa,
-                    &mut p.regs,
-                    &mut p.host_xs,
-                    &mut p.guest_xs,
-                    self.host_xsave,
-                    p.xcr0,
-                );
-                wr_u8(p.vmcb, VMCB_TLB_CONTROL, 0);
-                if core.worker.is_some() {
-                    p.vmcb_clean = VMCB_CLEAN_ALL;
+                // SAFETY: the memory of the processor stays until the end of the guest.
+                let code = unsafe { rd_u64(p.vmcb, VMCB_EXITCODE) };
+                let record_start = !self.start.is_over();
+                let is_fast_kind = matches!(code, VMEXIT_MSR | VMEXIT_PAUSE);
+                let now_tsc = if record_start || (is_fast_kind && fast_deadline_tsc != 0) {
+                    unsafe { _rdtsc() }
+                } else {
+                    0
+                };
+                if is_fast_kind
+                    && fast_deadline_tsc != 0
+                    && fast_burst < 64
+                    && now_tsc < fast_deadline_tsc
+                    && p.slice_exits.saturating_add(1) < SLICE_MAX_EXITS
+                    && self.all.has_no_pending_change(p)
+                    && !self.stop.load(Ordering::Relaxed)
+                    && !UEFI_STOP_REQ.load(Ordering::Relaxed)
+                    && !UEFI_GIVES_MEMORY.load(Ordering::Relaxed)
+                    && !UEFI_STORE_REQ.load(Ordering::Relaxed)
+                    && UEFI_WAKES[id].load(Ordering::Acquire) == p.wakes
+                    && unsafe { (rd_u64(p.vmcb, VMCB_EXITINTINFO) & (1 << 31)) == 0 }
+                    && self.try_handle_fast_in_guest_exit(p, code)
+                {
+                    p.slice_exits = p.slice_exits.saturating_add(1);
+                    p.fast_exits = p.fast_exits.saturating_add(1);
+                    fast_burst += 1;
+                    if record_start {
+                        let msr = p.regs.rcx as u32;
+                        self.start
+                            .part(Part::Inside, || self.ns(now_tsc.saturating_sub(entered)));
+                        let done_tsc = unsafe { _rdtsc() };
+                        self.start.answered(
+                            Stop::of(code, 0, msr),
+                            self.ns(done_tsc.saturating_sub(now_tsc)),
+                        );
+                    }
+                    unsafe {
+                        wr_u64(p.vmcb, VMCB_EVENTINJ, 0);
+                        wr_u32(
+                            p.vmcb,
+                            VMCB_CLEAN,
+                            if self.vmcb_clean_supported {
+                                VMCB_CLEAN_ALL
+                            } else {
+                                0
+                            },
+                        );
+                    }
+                    continue;
                 }
-                (p, entered)
+                self.all.left(id);
+                break (code, record_start.then_some((entered, now_tsc)));
             };
-            self.all.left(id);
-            // SAFETY: the memory of the processor stays until the end of the guest.
-            let code = unsafe { rd_u64(p.vmcb, VMCB_EXITCODE) };
-            let left = (!self.start.is_over()).then(|| unsafe { _rdtsc() });
             if matches!(code, VMEXIT_INTR | VMEXIT_NMI) {
                 // Open the host interrupt window OUTSIDE `self.run` so physical LAPIC timer,
                 // IPI, and device IRQ handlers run lock-free without stalling sibling vCPUs.
@@ -632,7 +810,7 @@ impl<'a> PooledRun<'a> {
                     }
                 }
             }
-            if let Some(left) = left {
+            if let Some((entered, left)) = timing {
                 let address = unsafe { rd_u64(p.vmcb, VMCB_EXITINFO2) };
                 self.start
                     .part(Part::Inside, || self.ns(left.saturating_sub(entered)));

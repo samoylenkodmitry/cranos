@@ -242,7 +242,7 @@ Two invariants protect a copy-on-write fork. An AMD nested page fault during eve
 | A changed Windows disk or incompatible guest devices require a new copy. Only one Windows container runs at once. Its changed blocks disappear when it ends. The overnight test and the measurement of two virtual processors on hardware remain open. | 2, 3, 5, 8 | 102, 133 |
 | [Automatic growth](../crates/cranos-kernel/src/vm_snapshot_store/grow.rs) can expand an older store in 128 MiB steps up to 8 GiB. A full store can still lose the Windows base to a kept app. A RAM-only copy cannot survive power loss. | 3, 4 | 103, 112 |
 | The graphics service and direct GPU guests still depend on an installed Linux kernel in some configurations. [Managed app guests](guest-kernel.md) use the kernel in the EFI. | 6 | 104 |
-| The development scripts `build.py` and `arch_pkg.py` can copy packages from an installed Arch system. The CranOS App Installer can build images from packages without that installation. | 6 | 105 |
+| `build.py` and `arch_pkg.py` now share the mirror-sysroot pipeline ([mirror_sysroot.py](../scripts/linux_app/mirror_sysroot.py), `--mirror` / `--sysroot`) alongside the CranOS App Installer; host-filesystem copying (`--from-host-for-tests`) stays for tests only. | 6 | 105 |
 | A granted folder can prevent a saved session. Some folder homes on Btrfs, XFS or F2FS lack the change tracking needed for restore after power-off. | 3, 5 | 87 |
 | An app can end itself through its own close button before CranOS keeps the session. | 5, 9 | 108 |
 | The page for VR games finds its running container by words in the title. | 9 | 109 |

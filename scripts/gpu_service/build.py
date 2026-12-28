@@ -99,7 +99,7 @@ def prepare_virgl(build_dir: Path, archive: Path | None) -> Path:
         tar.extractall(build_dir, filter="data")
     src = build_dir / VIRGL_SOURCE
     for change in ("virgl-queue-fences.patch", "virgl-ready-instance.patch", "virgl-ready-device.patch",
-                   "virgl-ready-contexts.patch"):
+                   "virgl-ready-contexts.patch", "virgl-end-thread.patch"):
         subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", HERE / change], cwd=src, check=True)
     if hashlib.sha256((src / "src/venus/vkr_queue.c").read_bytes()).hexdigest() != QUEUE_SHA256:
         raise ValueError("Unexpected virglrenderer queue implementation after patch")

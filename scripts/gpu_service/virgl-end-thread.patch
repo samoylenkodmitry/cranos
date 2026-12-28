@@ -1,0 +1,224 @@
+The driver of the card takes 26 to 30 ms to end a device, and 22 to 34 ms to end the last instance of a process. A
+program that ends its instance waits for both. A large program does so twice in its start, because it checks the card
+in two short processes. A thread of the renderer ends them now, and the program goes on at once. The next instance or
+device of the context waits for this thread.
+Apply this after virgl-ready-contexts.patch.
+Copyright 2021 Google LLC
+SPDX-License-Identifier: MIT
+
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -72,6 +72,7 @@ venus_sources = [
+    'venus/vkr_descriptor_set.c',
+    'venus/vkr_device.c',
+    'venus/vkr_device_memory.c',
++   'venus/vkr_end.c',
+    'venus/vkr_host_copy.c',
+    'venus/vkr_image.c',
+    'venus/vkr_instance.c',
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -23,6 +23,7 @@
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device.h"
+ #include "vkr_device_memory.h"
++#include "vkr_end.h"
+ #include "vkr_host_copy.h"
+ #include "vkr_image.h"
+ #include "vkr_instance.h"
+@@ -625,6 +626,9 @@ vkr_context_destroy(struct vkr_context *ctx)
+       vkr_instance_destroy(ctx, ctx->instance, false);
+    }
+ 
++   /* The driver must stay in the process until then. */
++   vkr_end_wait();
++
+    _mesa_hash_table_destroy(ctx->resource_table, vkr_context_free_resource);
+    mtx_destroy(&ctx->resource_mutex);
+ 
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -12,6 +12,7 @@
+ #include "vkr_context.h"
+ #include "vkr_descriptor_set.h"
+ #include "vkr_device_memory.h"
++#include "vkr_end.h"
+ #include "vkr_instance.h"
+ #include "vkr_physical_device.h"
+ #include "vkr_queue.h"
+@@ -198,6 +199,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+       index++;
+ 
+    vn_replace_vkCreateDevice_args_handle(args);
++   vkr_end_wait();
+    if (vkr_ahead_take_device(args->physicalDevice, index, extensions, info, info_size,
+                              &dev->base.handle.device))
+       args->ret = VK_SUCCESS;
+@@ -383,7 +385,7 @@ vkr_device_destroy(struct vkr_context *ctx, struct vkr_device *dev, bool destroy
+    mtx_destroy(&dev->free_sync_mutex);
+ 
+    if (destroy_vk || ctx->on_worker_thread)
+-      vk->DestroyDevice(device, NULL);
++      vkr_end_device(device, vk->DestroyDevice);
+ 
+    list_del(&dev->base.track_head);
+ 
+--- /dev/null
++++ b/src/venus/vkr_end.c
+@@ -0,0 +1,96 @@
++/*
++ * Copyright 2021 Google LLC
++ * SPDX-License-Identifier: MIT
++ */
++
++#include "vkr_end.h"
++
++#include <pthread.h>
++
++#include "util/u_thread.h"
++
++#include "vkr_ahead.h"
++
++struct vkr_end_job {
++   pthread_t before;
++   bool has_before;
++
++   VkDevice device;
++   PFN_vkDestroyDevice destroy_device;
++   VkInstance instance;
++   PFN_vkDestroyInstance destroy_instance;
++};
++
++/* the thread of the last job */
++static struct {
++   pthread_mutex_t mutex;
++   pthread_t thread;
++   bool running;
++} last = { .mutex = PTHREAD_MUTEX_INITIALIZER };
++
++static void
++vkr_end_run(const struct vkr_end_job *job)
++{
++   if (job->has_before)
++      pthread_join(job->before, NULL);
++
++   if (job->device)
++      job->destroy_device(job->device, NULL);
++
++   if (job->instance) {
++      vkr_ahead_drop();
++      job->destroy_instance(job->instance, NULL);
++   }
++}
++
++static void *
++vkr_end_thread(void *data)
++{
++   struct vkr_end_job *job = data;
++
++   u_thread_setname("virgl-end");
++   vkr_end_run(job);
++   free(job);
++   return NULL;
++}
++
++static void
++vkr_end_start(struct vkr_end_job job)
++{
++   struct vkr_end_job *copy = malloc(sizeof(*copy));
++
++   pthread_mutex_lock(&last.mutex);
++   job.before = last.thread;
++   job.has_before = last.running;
++   if (copy)
++      *copy = job;
++   last.running = copy && !pthread_create(&last.thread, NULL, vkr_end_thread, copy);
++   if (!last.running) {
++      free(copy);
++      vkr_end_run(&job);
++   }
++   pthread_mutex_unlock(&last.mutex);
++}
++
++void
++vkr_end_device(VkDevice device, PFN_vkDestroyDevice destroy_device)
++{
++   vkr_end_start((struct vkr_end_job){ .device = device, .destroy_device = destroy_device });
++}
++
++void
++vkr_end_instance(VkInstance instance, PFN_vkDestroyInstance destroy_instance)
++{
++   vkr_end_start(
++      (struct vkr_end_job){ .instance = instance, .destroy_instance = destroy_instance });
++}
++
++void
++vkr_end_wait(void)
++{
++   pthread_mutex_lock(&last.mutex);
++   if (last.running)
++      pthread_join(last.thread, NULL);
++   last.running = false;
++   pthread_mutex_unlock(&last.mutex);
++}
+--- /dev/null
++++ b/src/venus/vkr_end.h
+@@ -0,0 +1,26 @@
++/*
++ * Copyright 2021 Google LLC
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef VKR_END_H
++#define VKR_END_H
++
++#include "vkr_common.h"
++
++/* The driver of a card can take 50 ms to end a device and its instance.  A program that ends
++ * waits for its last command, so a thread ends them.  It does this one after the other.
++ */
++void
++vkr_end_device(VkDevice device, PFN_vkDestroyDevice destroy_device);
++
++void
++vkr_end_instance(VkInstance instance, PFN_vkDestroyInstance destroy_instance);
++
++/* Returns when the driver has ended all of them.  A new instance or device waits for this,
++ * because it can need their memory.  So does the end of the process.
++ */
++void
++vkr_end_wait(void);
++
++#endif /* VKR_END_H */
+--- a/src/venus/vkr_instance.c
++++ b/src/venus/vkr_instance.c
+@@ -9,6 +9,7 @@
+ 
+ #include "vkr_ahead.h"
+ #include "vkr_context.h"
++#include "vkr_end.h"
+ #include "vkr_library.h"
+ #include "vkr_physical_device.h"
+ 
+@@ -210,6 +211,7 @@ vkr_dispatch_vkCreateInstance(struct vn_dispatch_context *dispatch,
+    const size_t info_size = dec->cur - 24 - info;
+ 
+    vn_replace_vkCreateInstance_args_handle(args);
++   vkr_end_wait();
+    if (ctx->validate_level != VKR_CONTEXT_VALIDATE_NONE ||
+        !vkr_ahead_take_instance(info, info_size, &instance->base.handle.instance))
+       args->ret = vk->CreateInstance(create_info, NULL, &instance->base.handle.instance);
+@@ -263,10 +265,8 @@ vkr_instance_destroy(struct vkr_context *ctx,
+                                               instance->validation_messenger, NULL);
+    }
+ 
+-   if (destroy_vk || ctx->on_worker_thread) {
+-      vkr_ahead_drop();
+-      vk->DestroyInstance(instance->base.handle.instance, NULL);
+-   }
++   if (destroy_vk || ctx->on_worker_thread)
++      vkr_end_instance(instance->base.handle.instance, vk->DestroyInstance);
+ 
+    free(instance->physical_device_handles);
+    free(instance->physical_devices);

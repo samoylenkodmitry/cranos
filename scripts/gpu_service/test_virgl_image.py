@@ -104,6 +104,7 @@ def check(archive: Path | None):
                              ("test_ready_worker.py", []),
                              ("test_ready_device.py", []),
                              ("test_ready_contexts.py", []),
+                             ("test_end_thread.py", []),
                              ("test_worker_users.py", [])):
             subprocess.run([sys.executable, HERE / script, daemon, *args], env=env, check=True, timeout=90)
 

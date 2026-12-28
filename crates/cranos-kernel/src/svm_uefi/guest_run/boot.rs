@@ -170,7 +170,11 @@ impl Guest<'_> {
         let mut exec = Box::new(UefiExecBox {
             pci: VirtualPciBus::new(),
             vbe: BochsVbe::new(),
-            nvme: VirtualNvme::new_namespace_specs(self.disk.namespace_specs()),
+            nvme: if copy.is_some() {
+                VirtualNvme::new(0)
+            } else {
+                VirtualNvme::new_namespace_specs(self.disk.namespace_specs())
+            },
             xhci: VirtualXhci::new(),
             e1000: VirtualE1000::new(self.net_lease.is_some() || cfg.agent_mode),
             eth_bridge: GuestEthBridge::new(GUEST_MAC),

@@ -246,11 +246,23 @@ pub(super) fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
+static MANAGED_REV_TAG_CACHE: SpinMutex<Option<(String, String)>> = SpinMutex::new(None);
+
 pub(super) fn managed_image_rev_tag(file: &mut crate::ext4::OpenFile) -> String {
+    let stamp = file.stamp().ok();
+    if let Some(stamp) = stamp.as_deref()
+        && let Some((cached_stamp, cached_tag)) = MANAGED_REV_TAG_CACHE.lock().as_ref()
+        && cached_stamp == stamp
+    {
+        return cached_tag.clone();
+    }
     let mut hdr = [0u8; 4096];
     let _ = read_ext4_range(file, 0, &mut hdr);
     let mut out = String::with_capacity(48);
     write_managed_image_rev_tag_into(&mut out, file.size(), fnv1a_64_bytes(&hdr));
+    if let Some(stamp) = stamp {
+        *MANAGED_REV_TAG_CACHE.lock() = Some((stamp, out.clone()));
+    }
     out
 }
 

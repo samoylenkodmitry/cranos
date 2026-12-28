@@ -265,6 +265,9 @@ mod mem {
     pub fn free_guest_ram_bytes() -> usize {
         FREE.load(std::sync::atomic::Ordering::Relaxed)
     }
+    pub fn heap_free_bytes() -> usize {
+        FREE.load(std::sync::atomic::Ordering::Relaxed)
+    }
     pub fn next_sparse_vm_id() -> SparseVmId {
         let mut ram = RAM.lock().unwrap();
         ram.last += 1;
@@ -3980,8 +3983,16 @@ fn a_power_cut_leaves_the_old_system_or_the_new_one() {
 
 #[test]
 fn a_save_with_free_space_packs_the_memory_once() {
-    for (has_space, wanted) in [(true, 1), (false, 2)] {
+    // 1. Pure free space -> single-pass streaming (1x collect).
+    // 2. Tight store with ample heap -> cached exact-size path avoids double-packing (1x collect).
+    // 3. Tight store with low heap (<= 512 MiB reserve) -> OOM-safe fallback repacks (2x collect).
+    for (has_space, heap_free, wanted) in [
+        (true, 4usize << 30, 1),
+        (false, 4usize << 30, 1),
+        (false, 256usize << 20, 2),
+    ] {
         let _lock = boot();
+        mem::FREE.store(heap_free, Ordering::Relaxed);
         mine_and_system(has_space);
         let before = COLLECTED.load(Ordering::Relaxed);
         start_system(2);
@@ -3989,10 +4000,11 @@ fn a_save_with_free_space_packs_the_memory_once() {
         while pass() {
             done.extend(save::busy().first().map(|copy| copy.done_mib));
         }
+        mem::FREE.store(4 << 30, Ordering::Relaxed);
         assert_eq!(
             COLLECTED.load(Ordering::Relaxed) - before,
             wanted,
-            "space: {has_space}"
+            "space={has_space} heap_free={heap_free}"
         );
         assert!(done.is_sorted() && done.contains(&6), "{done:?}");
         assert_eq!(load_system(), Ok(2));
@@ -4004,6 +4016,41 @@ fn a_save_with_free_space_packs_the_memory_once() {
                 .count(),
             1
         );
+    }
+
+    // 4. Store whose free space is occupied by a reproducible Prepared slot >= most_bytes:
+    //    single-pass reserves by evicting only the Prepared slot, packs/collects once (even with
+    //    low heap budget = 0!), preserves old SYSTEM across power cuts, and releases the unused
+    //    compressed tail back to free space.
+    {
+        let _lock = boot();
+        mem::FREE.store(256 << 20, Ordering::Relaxed);
+        full_store_after(|| {
+            save("mine", 9).unwrap();
+            assert!(save_system(1));
+            start_copy("spare", 5, 8, true);
+            while pass() {}
+            assert!(vm_snapshot_store::is_prepared("spare"));
+        });
+        let before = COLLECTED.load(Ordering::Relaxed);
+        start_system(2);
+        while pass() {}
+        mem::FREE.store(4 << 30, Ordering::Relaxed);
+        assert_eq!(
+            COLLECTED.load(Ordering::Relaxed) - before,
+            1,
+            "prepared-backed single-pass must pack once even when cache budget is 0"
+        );
+        assert_eq!(load_system(), Ok(2));
+        assert_eq!(load("mine"), Some(9));
+        assert!(!vm_snapshot_store::is_prepared("spare"));
+        // Unused tail of the 8 MiB single-pass reservation (SYSTEM compressed to 4 MiB) is now free
+        // for a new prepared program without evicting `mine` or `SYSTEM`.
+        start_copy("tail_fit", 6, 2, true);
+        while pass() {}
+        assert!(vm_snapshot_store::is_prepared("tail_fit"));
+        assert_eq!(load("mine"), Some(9));
+        assert_eq!(load_system(), Ok(2));
     }
 }
 

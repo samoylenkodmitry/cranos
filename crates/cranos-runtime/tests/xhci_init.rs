@@ -598,3 +598,69 @@ fn initial_ep0_mps_and_full_speed_update_follow_xhci_spec() {
         None
     );
 }
+
+#[test]
+fn pre_frame_step_with_false_overlaps_resets_without_addressing_ports() {
+    let ms = 1_000_000u64;
+    let usb2_port = || MockPort {
+        sc: PORTSC_CCS | (1 << 9),
+        reset_duration_ns: Some(50 * ms),
+        ..MockPort::default()
+    };
+    let mut bus = MockBus::new(vec![
+        MockController::fast(vec![usb2_port(), MockPort::default()]),
+        MockController::fast(vec![MockPort::default()]),
+    ]);
+    let mut init = ParallelXhciInit::new(2);
+
+    // Pre-frame ticks (`allow_address_port = false`): advance BIOS handoff, HCRST reset,
+    // controller settle, and port reset/settle without invoking blocking `address_port`.
+    bus.now_ns = 0;
+    assert_eq!(init.step_with(0, &mut bus, false), StepOutcome::Progressed);
+    assert!(bus.ctrls[0].configured && bus.ctrls[1].configured);
+    assert!(bus.addressed.is_empty());
+
+    let c_settle = CONTROLLER_SETTLE_NS;
+    bus.now_ns = c_settle;
+    assert_eq!(
+        init.step_with(c_settle, &mut bus, false),
+        StepOutcome::Progressed
+    );
+    assert!(init.is_controller_ready(1)); // empty controller finishes cleanly
+    assert_eq!(bus.ctrls[0].ports[0].reset_writes, 1);
+    assert!(bus.addressed.is_empty());
+
+    let t_pr_done = c_settle + 50 * ms;
+    bus.now_ns = t_pr_done;
+    assert_eq!(
+        init.step_with(t_pr_done, &mut bus, false),
+        StepOutcome::Progressed
+    );
+    assert!(bus.addressed.is_empty());
+
+    let t_settled = t_pr_done + PORT_SETTLE_NS;
+    bus.now_ns = t_settled;
+    assert_eq!(
+        init.step_with(t_settled, &mut bus, false),
+        StepOutcome::Progressed
+    );
+    assert!(bus.addressed.is_empty());
+    // Further pre-frame ticks wait without addressing any port.
+    assert_eq!(
+        init.step_with(t_settled + ms, &mut bus, false),
+        StepOutcome::Waiting {
+            earliest_deadline_ns: None,
+        }
+    );
+    assert!(bus.addressed.is_empty());
+    assert!(!init.is_controller_ready(0));
+
+    // Once post-frame addressing is allowed, the already-settled port addresses immediately.
+    bus.now_ns = t_settled + 2 * ms;
+    assert_eq!(
+        init.step_with(bus.now_ns, &mut bus, true),
+        StepOutcome::Done
+    );
+    assert_eq!(bus.addressed, vec![(t_settled + 2 * ms, 0, 1)]);
+    assert!(init.is_controller_ready(0));
+}

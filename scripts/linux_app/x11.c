@@ -742,17 +742,147 @@ static int program_takes_close_request(Display *d, Window w, const Window *windo
     return 0;
 }
 
+// Resolves a child/modal dialog in `windows[0..n]` to its live owner window index, or -1 if
+// `windows[idx]` is a normal window or a standalone dialog with no live parent/main window.
+// Sets `*out_app_modal` when the dialog blocks all windows of its client (group-transient or
+// `_NET_WM_STATE_MODAL` without a specific parent window).
+static int close_dialog_owner(Display *d, Window root, const Window *windows, unsigned long n,
+                              unsigned long idx, int *out_app_modal) {
+    Window w = windows[idx];
+    Window trans = None;
+    int has_trans = XGetTransientForHint(d, w, &trans) && trans != None;
+    Atom type = None;
+    int is_dlg_type = has_property(d, w, "_NET_WM_WINDOW_TYPE", &type) &&
+                      type == XInternAtom(d, "_NET_WM_WINDOW_TYPE_DIALOG", False);
+    int is_modal = front_has_atom(d, w, "_NET_WM_STATE", "_NET_WM_STATE_MODAL");
+    if (!has_trans && !is_dlg_type && !is_modal)
+        return -1;
+
+    if (has_trans && trans == root)
+        *out_app_modal = 1;
+
+    if (has_trans && trans != root) {
+        for (unsigned long j = 0; j < n; ++j)
+            if (j != idx && windows[j] == trans)
+                return (int)j;
+    }
+
+    Window leader = window_leader(d, w);
+    if (leader != None) {
+        for (unsigned long j = 0; j < n; ++j) {
+            if (j != idx && is_main_window(d, windows[j]) && window_leader(d, windows[j]) == leader) {
+                if (is_modal)
+                    *out_app_modal = 1;
+                return (int)j;
+            }
+        }
+    }
+
+    for (unsigned long j = 0; j < n; ++j) {
+        if (j != idx && is_main_window(d, windows[j]) && same_program(d, w, windows[j])) {
+            if (is_modal)
+                *out_app_modal = 1;
+            return (int)j;
+        }
+    }
+    return -1;
+}
+
 // Closes these windows of all programs. A program that takes the close request for one of its windows can
 // show a question and stay. Another program cannot, so its connection ends, as a window manager does it.
+// Open child/modal dialogs (such as unsaved-work prompts) and their blocked owner windows are preserved
+// instead of being dismissed, and the topmost preserved dialog is returned in `*raised_dialog`.
 // `all` also has the windows that nobody sees, because such a window can take the request too.
-static void close_list(Display *d, const Window *windows, unsigned long n, const Window *all, unsigned all_n,
-                       int may_end) {
+static void close_list(Display *d, Window root, const Window *windows, unsigned long n, const Window *all,
+                       unsigned all_n, int may_end, Window *raised_dialog) {
+    if (raised_dialog)
+        *raised_dialog = None;
+    if (!n)
+        return;
+
+    int owner_stack[64];
+    unsigned char modal_stack[64];
+    unsigned char blocked_stack[64];
+    int *owner_of = n <= 64 ? owner_stack : malloc(n * sizeof(*owner_of));
+    unsigned char *app_modal = n <= 64 ? modal_stack : calloc(n, sizeof(*app_modal));
+    unsigned char *blocked = n <= 64 ? blocked_stack : calloc(n, sizeof(*blocked));
+    if (!owner_of || !app_modal || !blocked) {
+        if (owner_of != owner_stack)
+            free(owner_of);
+        if (app_modal != modal_stack)
+            free(app_modal);
+        if (blocked != blocked_stack)
+            free(blocked);
+        return;
+    }
+    if (n <= 64) {
+        memset(app_modal, 0, n);
+        memset(blocked, 0, n);
+    }
+
     for (unsigned long i = 0; i < n; ++i) {
+        int is_app_modal = 0;
+        owner_of[i] = close_dialog_owner(d, root, windows, n, i, &is_app_modal);
+        app_modal[i] = (unsigned char)is_app_modal;
+    }
+
+    // Break any cycle in WM_TRANSIENT_FOR chains so cyclic dialogs never deadlock each other.
+    for (unsigned long i = 0; i < n; ++i) {
+        int cur = owner_of[i];
+        unsigned long hops = 0;
+        while (cur >= 0 && hops < n) {
+            if ((unsigned long)cur == i) {
+                owner_of[i] = -1;
+                break;
+            }
+            cur = owner_of[cur];
+            ++hops;
+        }
+        if (hops == n)
+            owner_of[i] = -1;
+    }
+
+    for (unsigned long i = 0; i < n; ++i) {
+        if (owner_of[i] < 0)
+            continue;
+        int cur = owner_of[i];
+        unsigned long hops = 0;
+        while (cur >= 0 && hops < n) {
+            blocked[cur] = 1;
+            cur = owner_of[cur];
+            ++hops;
+        }
+        if (app_modal[i]) {
+            Window leader = window_leader(d, windows[i]);
+            for (unsigned long k = 0; k < n; ++k) {
+                if (k == i)
+                    continue;
+                if ((leader != None && window_leader(d, windows[k]) == leader) ||
+                    same_program(d, windows[i], windows[k]))
+                    blocked[k] = 1;
+            }
+        }
+        if (raised_dialog)
+            *raised_dialog = windows[i];
+    }
+
+    for (unsigned long i = 0; i < n; ++i) {
+        if (owner_of[i] >= 0 || blocked[i])
+            continue;
         if (takes_close_request(d, windows[i])) {
             ask_window_to_close(d, windows[i]);
             continue;
         }
         if (!may_end)
+            continue;
+        int has_protected = 0;
+        for (unsigned long k = 0; k < n; ++k) {
+            if (same_program(d, windows[k], windows[i]) && (owner_of[k] >= 0 || blocked[k])) {
+                has_protected = 1;
+                break;
+            }
+        }
+        if (has_protected)
             continue;
         unsigned long first = 0;
         while (!same_program(d, windows[first], windows[i]))
@@ -761,6 +891,13 @@ static void close_list(Display *d, const Window *windows, unsigned long n, const
             !program_takes_close_request(d, windows[i], all, all_n))
             XKillClient(d, windows[i]);
     }
+
+    if (owner_of != owner_stack)
+        free(owner_of);
+    if (app_modal != modal_stack)
+        free(app_modal);
+    if (blocked != blocked_stack)
+        free(blocked);
 }
 
 // A window manager puts each window into a frame, so its own list has the windows. The caller frees a list
@@ -833,15 +970,17 @@ static int all_answered(Display *d) {
 }
 #endif
 
-static void close_windows(Display *d, Window root) {
+static void close_windows(Display *d, Window root, struct x11_front *front) {
     Window r, p, *children = NULL;
     unsigned child_count = 0, shown = 0;
     if (!XQueryTree(d, root, &r, &p, &children, &child_count))
         children = NULL, child_count = 0;
     unsigned long count = 0;
     unsigned char *list = managed_windows(d, root, &count);
+    Window raised_dialog = None;
+    int managed = count > 0;
     if (count) {
-        close_list(d, (const Window *)list, count, children, child_count, 1);
+        close_list(d, root, (const Window *)list, count, children, child_count, 1, &raised_dialog);
     } else if (child_count) {
         Window *apps = malloc(child_count * sizeof(*apps));
         for (unsigned i = 0; apps && i < child_count; ++i) {
@@ -851,9 +990,24 @@ static void close_windows(Display *d, Window root) {
         }
         // Below a window manager without a list these windows are its own frames. It must not end.
         XWindowAttributes attr;
-        int managed = !XGetWindowAttributes(d, root, &attr) || (attr.all_event_masks & SubstructureRedirectMask);
-        close_list(d, apps, shown, children, child_count, !managed);
+        managed = !XGetWindowAttributes(d, root, &attr) || (attr.all_event_masks & SubstructureRedirectMask);
+        close_list(d, root, apps, shown, children, child_count, !managed, &raised_dialog);
         free(apps);
+    }
+    if (raised_dialog != None) {
+        XRaiseWindow(d, raised_dialog);
+        if (managed || has_property(d, root, "_NET_SUPPORTING_WM_CHECK", NULL)) {
+            XEvent ev = {.xclient = {.type = ClientMessage, .window = raised_dialog, .format = 32}};
+            ev.xclient.message_type = XInternAtom(d, "_NET_ACTIVE_WINDOW", False);
+            ev.xclient.data.l[0] = 2; // The user asks, not an application.
+            XSendEvent(d, root, False, SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+        }
+        XFlush(d);
+        if (front && !front->managed) {
+            front_lock(front);
+            front_arrange(front, raised_dialog, 0);
+            front_unlock(front);
+        }
     }
     if (list)
         XFree(list);
@@ -1291,7 +1445,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                 break;
             case 9:
                 if (!a)
-                    close_windows(d, root);
+                    close_windows(d, root, &front);
                 else if (a == 2) {
                     ping_programs(d, root);
 #ifndef CRANOS_X11_TEST

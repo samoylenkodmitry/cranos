@@ -116,6 +116,11 @@ impl<H: WifiHardware> WifiController<H> {
         &self.mlme
     }
 
+    /// Returns the currently targeted or connected [`WifiProfile`], if any.
+    pub fn target_profile(&self) -> Option<&WifiProfile> {
+        self.mlme.target_profile()
+    }
+
     pub fn is_data_port_open(&self) -> bool {
         if !self.mlme.is_data_port_open() {
             return false;

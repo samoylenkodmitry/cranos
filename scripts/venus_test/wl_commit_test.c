@@ -933,6 +933,65 @@ static void check_v2_modal_sibling_and_cancelled_close(void) {
     assert(sibling->v2_mapped && owner->v2_mapped && modal->v2_mapped);
     assert(recorded_meta_count == 5);
 
+    // Session/program-wide close (CRANOS_CLOSE_SESSION) on child dialog MUST NOT send xdg_toplevel.close;
+    // it surfaces/focuses the dialog instead so the user can answer the question.
+    drain_wire();
+    uint64_t session_close_ev = (((uint64_t)CRANOS_EV_CLOSE_REQUEST) << 48) |
+                                (((uint64_t)CRANOS_CLOSE_SESSION) << 24);
+    srv.focused_surface = sibling;
+    wm_v2_dispatch_event(&srv, session_close_ev, modal->local_win_id, modal->host_token, 1000, 0);
+    wl_client_flush(client);
+    {
+        uint32_t buf[64];
+        ssize_t got = recv(wire, buf, sizeof(buf), MSG_DONTWAIT);
+        for (ssize_t off = 0; got > 0 && off + 8 <= got;) {
+            uint32_t obj = buf[off / 4];
+            uint32_t op = buf[off / 4 + 1] & 0xffffU;
+            uint32_t sz = (buf[off / 4 + 1] >> 16) & 0xffffU;
+            assert(sz >= 8 && !(obj == wl_resource_get_id(modal->xdg_toplevel) && op == XDG_TOPLEVEL_CLOSE));
+            off += sz;
+        }
+        assert(srv.focused_surface == modal && modal->is_activated == 1);
+    }
+
+    // Close request on owner while child modal dialog is mapped MUST NOT send xdg_toplevel.close
+    // to owner (neither explicit nor session-wide); it focuses modal instead.
+    for (int mode = 0; mode < 2; ++mode) {
+        drain_wire();
+        srv.focused_surface = owner;
+        uint64_t ev = mode == 0 ? close_ev : session_close_ev;
+        wm_v2_dispatch_event(&srv, ev, owner->local_win_id, owner->host_token, 1000, 0);
+        wl_client_flush(client);
+        uint32_t buf[64];
+        ssize_t got = recv(wire, buf, sizeof(buf), MSG_DONTWAIT);
+        for (ssize_t off = 0; got > 0 && off + 8 <= got;) {
+            uint32_t obj = buf[off / 4];
+            uint32_t op = buf[off / 4 + 1] & 0xffffU;
+            uint32_t sz = (buf[off / 4 + 1] >> 16) & 0xffffU;
+            assert(sz >= 8 && !(obj == wl_resource_get_id(owner->xdg_toplevel) && op == XDG_TOPLEVEL_CLOSE));
+            off += sz;
+        }
+        assert(srv.focused_surface == modal && modal->is_activated == 1);
+    }
+
+    // Explicit user close (a == 0) directly on modal DOES send xdg_toplevel.close to modal.
+    drain_wire();
+    wm_v2_dispatch_event(&srv, close_ev, modal->local_win_id, modal->host_token, 1000, 0);
+    wl_client_flush(client);
+    memset(msg, 0, sizeof(msg));
+    n = recv(wire, msg, sizeof(msg), MSG_DONTWAIT);
+    assert(n == 8 && msg[0] == wl_resource_get_id(modal->xdg_toplevel) &&
+           (msg[1] & 0xffff) == XDG_TOPLEVEL_CLOSE);
+
+    // Session close on unblocked sibling DOES send xdg_toplevel.close to sibling.
+    drain_wire();
+    wm_v2_dispatch_event(&srv, session_close_ev, sibling->local_win_id, sibling->host_token, 1000, 0);
+    wl_client_flush(client);
+    memset(msg, 0, sizeof(msg));
+    n = recv(wire, msg, sizeof(msg), MSG_DONTWAIT);
+    assert(n == 8 && msg[0] == wl_resource_get_id(sibling->xdg_toplevel) &&
+           (msg[1] & 0xffff) == XDG_TOPLEVEL_CLOSE);
+
     // Closing modal emits OP_UNMAP for modal ONLY; owner and sibling stay mapped.
     uint32_t modal_id = modal->local_win_id;
     uint64_t modal_tok = modal->host_token;
@@ -942,6 +1001,15 @@ static void check_v2_modal_sibling_and_cancelled_close(void) {
            recorded_metas[5].op == CRANOS_META_OP_UNMAP &&
            recorded_metas[5].local_win_id == modal_id &&
            recorded_metas[5].host_token == modal_tok);
+
+    // Once modal is gone, session close on owner DOES send xdg_toplevel.close to owner.
+    drain_wire();
+    wm_v2_dispatch_event(&srv, session_close_ev, owner->local_win_id, owner->host_token, 1000, 0);
+    wl_client_flush(client);
+    memset(msg, 0, sizeof(msg));
+    n = recv(wire, msg, sizeof(msg), MSG_DONTWAIT);
+    assert(n == 8 && msg[0] == wl_resource_get_id(owner->xdg_toplevel) &&
+           (msg[1] & 0xffff) == XDG_TOPLEVEL_CLOSE);
 
     // Closing sibling individually unmaps sibling ONLY; owner stays mapped.
     uint32_t sib_id = sibling->local_win_id;

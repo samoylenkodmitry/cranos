@@ -1469,3 +1469,79 @@ fn fullscreen_state_flag_blocks_focus_size_correction() {
         "fullscreen window must not emit corrective RESIZE on FOCUS"
     );
 }
+
+#[test]
+fn session_close_targets_preserves_open_child_and_run_modal_dialogs() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let mut next_id = 100u64;
+    let mut map_win = |table: &mut WindowSurfaceTableV2,
+                       local: u32,
+                       parent: u32,
+                       launch: u32,
+                       kind: WindowKind,
+                       modal_wire: u32|
+     -> (HostWindowId, u64) {
+        let mut meta = zero_meta(MetaOpV2::Map, local);
+        meta.parent_local_id = parent;
+        meta.launch_id = launch;
+        meta.kind = kind as u32;
+        meta.modal_scope = modal_wire;
+        match table.handle_meta(&meta, || {
+            let h = HostWindowId(next_id);
+            next_id += 1;
+            h
+        }) {
+            MetaResultV2::Mapped {
+                host_id,
+                host_token,
+            } => (host_id, host_token),
+            other => panic!("map failed: {other:?}"),
+        }
+    };
+
+    let (main1, _t1) = map_win(&mut table, 1, 0, 7, WindowKind::Normal, 0);
+    let (main2, _t2) = map_win(&mut table, 2, 0, 7, WindowKind::Normal, 0);
+    let (other_app, _t3) = map_win(&mut table, 3, 0, 8, WindowKind::Normal, 0);
+    let (standalone_dlg, _t4) = map_win(&mut table, 4, 0, 9, WindowKind::Dialog, 0);
+
+    // 1. With no child dialogs, all normal windows and standalone dialogs receive close.
+    let mut targets = Vec::new();
+    let preserved = table.session_close_targets(|h| targets.push(h));
+    assert_eq!(preserved, None);
+    assert_eq!(targets, vec![main1, main2, other_app, standalone_dlg]);
+
+    // 2. Parent-scoped child dialog on main1 protects both main1 and dlg; sibling main2 + other_app still close.
+    let (dlg1, dlg1_tok) = map_win(&mut table, 5, 1, 7, WindowKind::Dialog, 1);
+    targets.clear();
+    let preserved = table.session_close_targets(|h| targets.push(h));
+    assert_eq!(preserved, Some(dlg1));
+    assert_eq!(targets, vec![main2, other_app, standalone_dlg]);
+
+    // 3. Nested child dialog on dlg1 keeps main1, dlg1, and dlg2 protected and surfaces dlg2.
+    let (dlg2, dlg2_tok) = map_win(&mut table, 6, 5, 7, WindowKind::Dialog, 1);
+    targets.clear();
+    let preserved = table.session_close_targets(|h| targets.push(h));
+    assert_eq!(preserved, Some(dlg2));
+    assert_eq!(targets, vec![main2, other_app, standalone_dlg]);
+
+    // 4. Run-modal dialog for launch 7 blocks main2 as well, while launch 8 and standalone launch 9 still close.
+    let (run_dlg, run_tok) = map_win(&mut table, 7, 1, 7, WindowKind::Dialog, 2);
+    targets.clear();
+    let preserved = table.session_close_targets(|h| targets.push(h));
+    assert_eq!(preserved, Some(run_dlg));
+    assert_eq!(targets, vec![other_app, standalone_dlg]);
+
+    // 5. After all child dialogs unmap, main1 and main2 close normally again.
+    for (local, tok) in [(7, run_tok), (6, dlg2_tok), (5, dlg1_tok)] {
+        let mut unmap = zero_meta(MetaOpV2::Unmap, local);
+        unmap.host_token = tok;
+        assert!(matches!(
+            table.handle_meta(&unmap, || unreachable!()),
+            MetaResultV2::Unmapped { .. }
+        ));
+    }
+    targets.clear();
+    let preserved = table.session_close_targets(|h| targets.push(h));
+    assert_eq!(preserved, None);
+    assert_eq!(targets, vec![main1, main2, other_app, standalone_dlg]);
+}

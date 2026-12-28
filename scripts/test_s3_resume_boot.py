@@ -284,6 +284,16 @@ def run_test(efi: Path, cycles: int, cpus: int, memory_mib: int, force_tcg: bool
                 health_after = wait_http_json(client, "/health", timeout=20.0)
                 wall_resume_ms = int((time.monotonic() - t_wake) * 1000)
                 assert health_after.get("status") == "ok", health_after
+                assert len(health_after.get("interfaces", [])) == len(
+                    health0.get("interfaces", [])
+                ), (
+                    f"interface count changed across S3 cycle {cycle}: "
+                    f"before={health0.get('interfaces')} after={health_after.get('interfaces')}"
+                )
+                wifi_after = wait_http_json(client, "/wifi/status", timeout=10.0)
+                assert wifi_after.get("last_error") is None, (
+                    f"Wi-Fi reported stale stop error after S3 cycle {cycle}: {wifi_after}"
+                )
                 now_ns = int(health_after["clock"]["now_ns"])
                 assert now_ns >= prev_now_ns, (
                     f"monotonic clock regressed across S3 cycle {cycle}: {now_ns} < {prev_now_ns}"

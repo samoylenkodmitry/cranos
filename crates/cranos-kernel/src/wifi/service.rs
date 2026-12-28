@@ -11,13 +11,14 @@ use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::{
     RedactedWifiProfileDisplay, fnv1a64_opt_nz,
 };
 use cranos_runtime::net_iface::LinkKind;
-use cranos_runtime::net_irq::{ArmOutcome, NicIrqStats};
+use cranos_runtime::net_irq::{ArmOutcome, IrqMode, NicIrqStats};
 use cranos_runtime::wifi::controller::WifiController;
 use cranos_runtime::wifi::crypto::hmac_sha1;
 use cranos_runtime::wifi::init::{FirmwareStep, WifiInitOps, WifiInitOutcome, WifiInitScheduler};
 use cranos_runtime::wifi::mlme::WifiStatusSnapshot;
 use cranos_runtime::wifi::notice::WifiLiveStatus;
 use cranos_runtime::wifi::profile::{WifiCredentials, WifiProfile, WifiProfileStore};
+use cranos_runtime::wifi::s3::{WifiS3ReconnectPlan, WifiS3ResumeDecision, WifiS3State};
 
 use crate::net::{self, NetDevice};
 use crate::sync::SpinMutex;
@@ -276,9 +277,14 @@ struct WifiInitState {
 static WIFI_STATE: SpinMutex<Option<WifiService>> = SpinMutex::new(None);
 static WIFI_INIT: SpinMutex<Option<WifiInitState>> = SpinMutex::new(None);
 static WIFI_INIT_ERROR: SpinMutex<Option<String>> = SpinMutex::new(None);
+static WIFI_S3_STATE: SpinMutex<WifiS3State> = SpinMutex::new(WifiS3State::new());
+static WIFI_S3_STORE: SpinMutex<Option<WifiProfileStore>> = SpinMutex::new(None);
 static WIFI_AIRGAP_BLOCKED: AtomicBool = AtomicBool::new(false);
 static WIFI_STOPPED: AtomicBool = AtomicBool::new(false);
 static WIFI_DMA_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static WIFI_NET_REGISTERED: AtomicBool = AtomicBool::new(false);
+static WIFI_S3_RESUME_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WIFI_S3_RESUME_PROGRESSED: AtomicBool = AtomicBool::new(false);
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static WIFI_UI_REV: AtomicU64 = AtomicU64::new(1);
 static WIFI_LINK_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -628,28 +634,61 @@ fn publish_ready_hw(mut hw: Ax200Hw) -> bool {
         return false;
     }
 
+    let hw_mac = hw.mac();
+    let msi_enabled = hw.irq_stats().mode == IrqMode::Msi;
     let dev = Ax200NetDevice {
         pci_loc: hw.pci_loc(),
         pci_ids: hw.pci_ids(),
         mmio_base: hw.mmio_base(),
-        mac: hw.mac(),
+        mac: hw_mac,
     };
-    let profile_store = store::restore_profiles();
+    let profile_store = WIFI_S3_STORE
+        .lock()
+        .take()
+        .unwrap_or_else(store::restore_profiles);
     let has_autoconnect = profile_store.profiles().iter().any(|p| p.auto_connect);
+    let reconnect_plan = WIFI_S3_STATE.lock().on_init_ready(has_autoconnect);
     let mut svc = WifiService {
         ctrl: WifiController::new(hw),
         store: profile_store,
-        pending_autoconnect: has_autoconnect,
+        pending_autoconnect: false,
         last_ui_sig: WifiUiSig::default(),
         status_scratch: WifiStatusSnapshot::default(),
     };
 
-    if has_autoconnect {
-        svc.ctrl.start_scan(cpu::now_nanos());
+    let now_ns = cpu::now_nanos();
+    match reconnect_plan {
+        WifiS3ReconnectPlan::DirectProfile(profile) => match snonce_for_profile(&profile, hw_mac) {
+            Ok(snonce) => {
+                kprintln!(
+                    "[wifi] Reconnecting pre-S3 profile: {}",
+                    RedactedWifiProfileDisplay {
+                        ssid: &profile.ssid,
+                        security: profile.credentials.kind_str(),
+                        auto_connect: profile.auto_connect,
+                        priority: profile.priority,
+                    }
+                );
+                WIFI_LINK_EPOCH.fetch_add(1, Ordering::Release);
+                svc.ctrl.connect(profile, snonce, now_ns);
+            }
+            Err(err) => {
+                kprintln!("[wifi] Pre-S3 reconnect aborted: {err}");
+                if has_autoconnect {
+                    svc.pending_autoconnect = true;
+                    svc.ctrl.start_scan(now_ns);
+                }
+            }
+        },
+        WifiS3ReconnectPlan::SavedAutoConnect => {
+            svc.pending_autoconnect = true;
+            svc.ctrl.start_scan(now_ns);
+        }
+        WifiS3ReconnectPlan::None => {}
     }
     svc.note_ui_change();
 
-    // Store WifiService and drop WIFI_STATE lock BEFORE registering into net::NET_STATE
+    // Store WifiService and drop WIFI_STATE lock BEFORE registering or refreshing net::NET_STATE
     // to uphold the strict NET_STATE -> WIFI_STATE lock hierarchy.
     {
         let mut guard = WIFI_STATE.lock();
@@ -662,7 +701,18 @@ fn publish_ready_hw(mut hw: Ax200Hw) -> bool {
         *guard = Some(svc);
     }
 
+    if WIFI_NET_REGISTERED.load(Ordering::Acquire) {
+        WIFI_LINK_EPOCH.fetch_add(1, Ordering::Release);
+        net::refresh_irq_capable();
+        kprintln!(
+            "[wifi] Restored Intel AX200 on existing wlan0 interface (msi={})",
+            msi_enabled
+        );
+        return true;
+    }
+
     if let Some(iface_id) = net::register_device(Box::new(dev)) {
+        WIFI_NET_REGISTERED.store(true, Ordering::Release);
         kprintln!(
             "[wifi] Registered Intel AX200 as network interface {:?}",
             iface_id
@@ -716,6 +766,8 @@ pub fn begin_init(pml4_phys: u64, airgap_mode: bool) -> bool {
 /// Advances non-blocking AX200 initialization by one tick.
 pub fn step_init(volumes_ready: bool, blocking_settle: bool) -> WifiInitOutcome {
     if WIFI_STOPPED.load(Ordering::Acquire) {
+        WIFI_S3_RESUME_ACTIVE.store(false, Ordering::Release);
+        WIFI_S3_RESUME_PROGRESSED.store(false, Ordering::Release);
         if let Some(mut init) = WIFI_INIT.lock().take()
             && let Some(mut hw) = init.ops.hw.take()
         {
@@ -729,6 +781,8 @@ pub fn step_init(volumes_ready: bool, blocking_settle: bool) -> WifiInitOutcome 
     let (outcome, ready_hw) = {
         let mut guard = WIFI_INIT.lock();
         let Some(state) = guard.as_mut() else {
+            WIFI_S3_RESUME_ACTIVE.store(false, Ordering::Release);
+            WIFI_S3_RESUME_PROGRESSED.store(false, Ordering::Release);
             return WifiInitOutcome::Done { ready: false };
         };
         let outcome = state.scheduler.step(now_ns, volumes_ready, &mut state.ops);
@@ -748,12 +802,32 @@ pub fn step_init(volumes_ready: bool, blocking_settle: bool) -> WifiInitOutcome 
 
     match outcome {
         WifiInitOutcome::Done { ready: true } => {
+            WIFI_S3_RESUME_ACTIVE.store(false, Ordering::Release);
+            WIFI_S3_RESUME_PROGRESSED.store(false, Ordering::Release);
             let published = ready_hw.is_some_and(publish_ready_hw);
+            if !published {
+                WIFI_S3_STATE.lock().on_resume_failed();
+                WIFI_UI_REV.fetch_add(1, Ordering::Release);
+            }
             WifiInitOutcome::Done { ready: published }
+        }
+        WifiInitOutcome::Done { ready: false } => {
+            WIFI_S3_RESUME_ACTIVE.store(false, Ordering::Release);
+            WIFI_S3_RESUME_PROGRESSED.store(false, Ordering::Release);
+            WIFI_S3_STATE.lock().on_resume_failed();
+            WIFI_UI_REV.fetch_add(1, Ordering::Release);
+            outcome
+        }
+        WifiInitOutcome::Progressed => {
+            if WIFI_S3_RESUME_ACTIVE.load(Ordering::Acquire) {
+                WIFI_S3_RESUME_PROGRESSED.store(true, Ordering::Release);
+            }
+            outcome
         }
         WifiInitOutcome::Waiting {
             earliest_deadline_ns,
         } => {
+            WIFI_S3_RESUME_PROGRESSED.store(false, Ordering::Release);
             if blocking_settle {
                 let wait_us = earliest_deadline_ns
                     .map(|dl| dl.saturating_sub(now_ns) / 1000)
@@ -763,12 +837,19 @@ pub fn step_init(volumes_ready: bool, blocking_settle: bool) -> WifiInitOutcome 
             }
             outcome
         }
-        other => other,
     }
+}
+
+pub(crate) fn wants_immediate_poll() -> bool {
+    !WIFI_STOPPED.load(Ordering::Acquire) && WIFI_S3_RESUME_PROGRESSED.load(Ordering::Acquire)
 }
 
 pub fn poll_tick() {
     if WIFI_STOPPED.load(Ordering::Acquire) {
+        return;
+    }
+    if WIFI_S3_RESUME_ACTIVE.load(Ordering::Acquire) {
+        let _ = step_init(true, false);
         return;
     }
     let mut guard = WIFI_STATE.lock();
@@ -1101,11 +1182,108 @@ pub fn status_json() -> String {
     out
 }
 
+/// Quiesces Intel AX200 DMA, masks RX MSI interrupts, and preserves the active connection
+/// profile and saved profile store so [`resume_after_s3`] can restore Wi-Fi non-blockingly.
+pub fn suspend_for_s3() {
+    let airgap = WIFI_AIRGAP_BLOCKED.load(Ordering::Acquire);
+    let was_stopped = WIFI_STOPPED.swap(true, Ordering::AcqRel);
+    WIFI_S3_RESUME_ACTIVE.store(false, Ordering::Release);
+    WIFI_S3_RESUME_PROGRESSED.store(false, Ordering::Release);
+
+    let mut had_ready_or_init = false;
+    let mut active_profile: Option<WifiProfile> = None;
+    let mut pending_autoconnect = false;
+    let mut saved_store: Option<WifiProfileStore> = None;
+    let mut quiesced = false;
+
+    if let Some(mut svc) = WIFI_STATE.lock().take() {
+        had_ready_or_init = true;
+        active_profile = svc.ctrl.target_profile().cloned();
+        pending_autoconnect = svc.pending_autoconnect;
+        saved_store = Some(svc.store);
+        if !WIFI_DMA_SHUTDOWN.swap(true, Ordering::AcqRel) {
+            svc.ctrl.hw_mut().teardown_bss();
+            svc.ctrl.hw_mut().suspend_rx_irq();
+            svc.ctrl.hw_mut().shutdown_dma();
+        }
+        quiesced = true;
+    }
+
+    if let Some(mut init) = WIFI_INIT.lock().take() {
+        had_ready_or_init = true;
+        if !quiesced
+            && let Some(mut hw) = init.ops.hw.take()
+            && !WIFI_DMA_SHUTDOWN.swap(true, Ordering::AcqRel)
+        {
+            hw.suspend_rx_irq();
+            hw.shutdown_dma();
+        }
+    }
+
+    if !had_ready_or_init && !was_stopped && WIFI_NET_REGISTERED.load(Ordering::Acquire) {
+        had_ready_or_init = true;
+    }
+
+    if let Some(store) = saved_store {
+        *WIFI_S3_STORE.lock() = Some(store);
+    }
+
+    WIFI_S3_STATE.lock().on_suspend(
+        had_ready_or_init,
+        airgap,
+        active_profile,
+        pending_autoconnect,
+    );
+    WIFI_LINK_EPOCH.fetch_add(1, Ordering::Release);
+    WIFI_UI_REV.fetch_add(1, Ordering::Release);
+}
+
+/// Kicks off non-blocking Intel AX200 Wi-Fi re-initialization after ACPI S3 resume so firmware
+/// reload, PCI MSI restoration, and saved/active profile reconnection finish incrementally via
+/// [`poll_tick`] without delaying desktop interactivity.
+pub fn resume_after_s3(pml4_phys: u64) -> bool {
+    let airgap = WIFI_AIRGAP_BLOCKED.load(Ordering::Acquire);
+    match WIFI_S3_STATE.lock().begin_resume(airgap) {
+        WifiS3ResumeDecision::SkipAirgap | WifiS3ResumeDecision::SkipNoPriorHardware => {
+            WIFI_STOPPED.store(false, Ordering::Release);
+            WIFI_DMA_SHUTDOWN.store(false, Ordering::Release);
+            WIFI_S3_RESUME_ACTIVE.store(false, Ordering::Release);
+            WIFI_S3_RESUME_PROGRESSED.store(false, Ordering::Release);
+            WIFI_UI_REV.fetch_add(1, Ordering::Release);
+            false
+        }
+        WifiS3ResumeDecision::StartNonBlockingInit => {
+            kprintln!("[wifi] Starting non-blocking Intel AX200 S3 resume");
+            WIFI_S3_RESUME_ACTIVE.store(true, Ordering::Release);
+            let done_immediately = begin_init(pml4_phys, false);
+            if done_immediately {
+                WIFI_S3_RESUME_ACTIVE.store(false, Ordering::Release);
+                WIFI_S3_RESUME_PROGRESSED.store(false, Ordering::Release);
+                WIFI_S3_STATE.lock().on_resume_failed();
+                WIFI_UI_REV.fetch_add(1, Ordering::Release);
+                false
+            } else {
+                let _ = step_init(true, false);
+                WIFI_UI_REV.fetch_add(1, Ordering::Release);
+                true
+            }
+        }
+    }
+}
+
 /// Single idempotent, bounded, non-blocking shutdown path for AX200 DMA quiesce.
 /// Marks the Wi-Fi device stopped first so `poll_tick` and `Ax200NetDevice` can never touch
 /// hardware afterward, and uses `try_lock` so a panic/fault reboot can never deadlock.
 pub fn shutdown_for_reboot() {
     WIFI_STOPPED.store(true, Ordering::Release);
+    WIFI_S3_RESUME_ACTIVE.store(false, Ordering::Release);
+    WIFI_S3_RESUME_PROGRESSED.store(false, Ordering::Release);
+    if let Some(mut s3) = WIFI_S3_STATE.try_lock() {
+        s3.on_reboot_shutdown();
+    }
+    if let Some(mut store) = WIFI_S3_STORE.try_lock() {
+        *store = None;
+    }
     if WIFI_DMA_SHUTDOWN.load(Ordering::Acquire) {
         return;
     }

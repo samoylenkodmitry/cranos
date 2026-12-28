@@ -18,19 +18,13 @@ impl Ax200Hw {
             fw.version_str
         );
 
-        let ctxt_info_phys = mem::alloc_dma_zeroed(4096, 4096)
-            .ok_or_else(|| String::from("DMA alloc failed for AX200 context info"))?;
-        let rx_free_desc_phys = mem::alloc_dma_zeroed(4096, 4096)
-            .ok_or_else(|| String::from("DMA alloc failed for AX200 RX free ring"))?;
-        let rx_used_desc_phys = mem::alloc_dma_zeroed(4096, 4096)
-            .ok_or_else(|| String::from("DMA alloc failed for AX200 RX used ring"))?;
-        let rx_stat_phys = mem::alloc_dma_zeroed(4096, 4096)
-            .ok_or_else(|| String::from("DMA alloc failed for AX200 RX status"))?;
-        let rx_bufs_phys = mem::alloc_dma_zeroed(RX_RING_COUNT * RX_BUF_SIZE, 4096)
-            .ok_or_else(|| String::from("DMA alloc failed for AX200 RX buffers"))?;
-
-        let txq0 = TxRing::alloc(CMD_QUEUE_ID)?;
-        let txq1 = TxRing::alloc(MGMT_DATA_QUEUE_ID)?;
+        let dma = acquire_ring_dma_pool()?;
+        let ctxt_info_phys = dma.ctxt_info_phys;
+        let rx_free_desc_phys = dma.rx_free_desc_phys;
+        let rx_used_desc_phys = dma.rx_used_desc_phys;
+        let rx_stat_phys = dma.rx_stat_phys;
+        let rx_bufs_phys = dma.rx_bufs_phys;
+        let [txq0, txq1] = dma.txq;
 
         let tx_ant = (((fw.phy_sku >> FW_PHY_CFG_TX_CHAIN_POS) & 0x0F) as u8).max(1);
         let rx_ant = (((fw.phy_sku >> FW_PHY_CFG_RX_CHAIN_POS) & 0x0F) as u8).max(1);
@@ -180,8 +174,8 @@ impl Ax200Hw {
         self.irq.on_suspend(&view);
     }
 
-    /// Enables PCI MSI on AX200 after firmware ALIVE & MVM initialization completes, keeping
-    /// `CSR_INT_MASK = 0` during active polling and arming only for BSP idle sleeps.
+    // Enables PCI MSI on AX200 after firmware ALIVE & MVM initialization completes, keeping
+    // `CSR_INT_MASK = 0` during active polling and arming only for BSP idle sleeps.
     pub fn enable_rx_msi(&mut self) {
         if !self.alive_ok || !self.init_complete || !self.rfh_primed {
             return;

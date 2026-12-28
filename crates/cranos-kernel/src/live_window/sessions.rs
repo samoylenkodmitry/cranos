@@ -12,7 +12,9 @@ use cranos_runtime::silence::{self, Why};
 use cranos_runtime::surface::{Binding, CLOSE, Channel, FOCUS, SHOW};
 use cranos_runtime::vr_livewin_gpucomp_hotpath::write_numbered_label_into;
 use cranos_runtime::win_platform::FixedGuestFit;
-use cranos_runtime::window_protocol_v2::{CLOSE_REQUEST, SCALE_1X_MILLI, WindowSurfaceTableV2};
+use cranos_runtime::window_protocol_v2::{
+    CLOSE_REQUEST, CLOSE_REQUEST_SESSION, SCALE_1X_MILLI, WindowSurfaceTableV2,
+};
 use cranpose_ui::ImageBitmap;
 
 /// Updates the number of windows, the program in front and the interactive move requests from `wl_headless` /
@@ -264,7 +266,8 @@ pub fn window_place(id: HostWindowId) -> Option<[f32; 4]> {
     Some([x, y, window.rect.w, window.rect.h])
 }
 
-/// Asks each window of a guest to close. The program can show a question and stay.
+/// Asks each unblocked window of a guest to close without dismissing open confirmation dialogs.
+/// The program can show a question and stay; any already-open child dialog is focused instead.
 pub fn ask_to_close(id: Binding) {
     let mut slot = windows();
     let Some(w) = slot.find(id) else { return };
@@ -272,13 +275,23 @@ pub fn ask_to_close(id: Binding) {
         w.channel.push(id, CLOSE, 0, 0, cpu::now_nanos());
     }
     let mut ids: SmallCopyBatch<HostWindowId, 32> = SmallCopyBatch::new();
-    for host_id in w.asked_windows() {
+    let preserved_dialog = w.v2.session_close_targets(|host_id| {
         ids.push(host_id);
-    }
+    });
     ids.for_each(|host_id| {
-        w.v2.push_event(host_id, CLOSE_REQUEST, 0, 0, SCALE_1X_MILLI, 0);
+        w.v2.push_event(
+            host_id,
+            CLOSE_REQUEST,
+            CLOSE_REQUEST_SESSION,
+            0,
+            SCALE_1X_MILLI,
+            0,
+        );
     });
     drop(slot);
+    if let Some(dialog_id) = preserved_dialog {
+        let _ = focus_v2_window(dialog_id);
+    }
     wake_guests();
 }
 

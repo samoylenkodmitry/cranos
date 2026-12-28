@@ -138,21 +138,12 @@ pub(super) fn init(ctx: KernelMainAfterStd) -> DesktopLoop {
     trace.mark("i2c");
     let (devices, pci_buses) = pci::discover(roots);
     trace.mark("pci");
-    // Kick off non-blocking xHCI BIOS handoff / HCRST reset immediately after PCI discovery so
-    // slow controller resets (~60 ms) overlap with NVMe, ESP, SMP, catalog, and first-frame paint.
-    let early_xhci_none = xhci::begin_init(devices);
-    if !early_xhci_none {
-        xhci::step_init_pre_frame(boot_info.pml4_phys_addr);
-    }
     nvme::init(
         boot_info.pml4_phys_addr,
         devices,
         extended.map_or([0; 16], |b| b.esp_guid),
     );
     trace.mark("nvme");
-    if !early_xhci_none {
-        xhci::step_init_pre_frame(boot_info.pml4_phys_addr);
-    }
     ring0::init(boot_info.pml4_phys_addr);
     let is_trial_boot = update.is_some_and(|u| u.trial_boot != 0);
     hw_watchdog::init(boot_info.watchdog_secs, trial_watchdog_secs, is_trial_boot);
@@ -169,9 +160,6 @@ pub(super) fn init(ctx: KernelMainAfterStd) -> DesktopLoop {
 
     smp::finish_init(pending_smp, boot_info.pml4_phys_addr);
     trace.mark("smp");
-    if !early_xhci_none {
-        xhci::step_init_pre_frame(boot_info.pml4_phys_addr);
-    }
 
     let worker_mask = AtomicU64::new(0);
     let t0 = cpu::now_nanos();
@@ -190,6 +178,13 @@ pub(super) fn init(ctx: KernelMainAfterStd) -> DesktopLoop {
     );
 
     trace.mark("barriers");
+    // Start non-blocking xHCI BIOS handoff and HCRST reset strictly after SMP bringup and the
+    // barrier check: writing USBLEGSUP OS-owned triggers UEFI SMM handoff SMIs, which stalled
+    // AP SIPI wakeups by ~389 ms on bare metal when fired during the INIT->SIPI window.
+    let early_xhci_none = xhci::begin_init(devices);
+    if !early_xhci_none {
+        xhci::step_init_pre_frame(boot_info.pml4_phys_addr);
+    }
     sandbox::init(boot_info.pml4_phys_addr, diagnostics);
     trace.mark("sandbox");
     if esp_vols > 0 {

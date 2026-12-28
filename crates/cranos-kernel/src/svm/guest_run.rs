@@ -307,7 +307,7 @@ pub(super) async unsafe fn run_guest_sliced_ex(
     };
     // The arena may have held a different guest or model. For IOMMU passthrough guests, clear
     // every byte upfront before granting device DMA access. For non-IOMMU demand-paged guests,
-    // allocate and zero only the initial 128 MiB boot window upfront (~5 ms) from `FramePool`
+    // allocate and zero only the first 2 MiB frame upfront from `FramePool`
     // and lazily claim/zero each remaining 2 MiB frame on first VMEXIT_NPF or host DMA write.
     // For CoW snapshot restores, zero bytes are scrubbed (0 ms).
     let scrub_start_ns = crate::cpu::now_nanos();

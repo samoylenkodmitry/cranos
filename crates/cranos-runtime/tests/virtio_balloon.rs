@@ -7,9 +7,10 @@ fn free_page_reporting_reclaims_aligned_2m_chunks_above_boot_floor() {
     let mut tracker = BalloonTracker::new(4096usize << 20, DEMAND_INIT_MAPPED_BYTES);
     let mut reclaimed = Vec::new();
 
-    // Protected low RAM (< 128 MiB) must never be reclaimed.
-    tracker.report_free_range(0, 64 << 20, &mut reclaimed);
-    assert!(reclaimed.is_empty());
+    // The start tables stay. The memory behind them comes back.
+    tracker.report_free_range(0, 6 << 20, &mut reclaimed);
+    assert_eq!(reclaimed, vec![2 << 20, 4 << 20]);
+    reclaimed.clear();
 
     // Unaligned span covering 127 MiB .. 133 MiB contains complete chunks [128..130) and [130..132).
     tracker.report_free_range(127 << 20, 6 << 20, &mut reclaimed);
@@ -25,8 +26,8 @@ fn free_page_reporting_reclaims_aligned_2m_chunks_above_boot_floor() {
         reclaimed,
         vec![HIGH_RAM_GPA_BASE + (4 << 20), HIGH_RAM_GPA_BASE + (6 << 20)]
     );
-    assert_eq!(tracker.reported_2m_chunks(), 4);
-    assert_eq!(tracker.reclaimed_2m_chunks(), 4);
+    assert_eq!(tracker.reported_2m_chunks(), 6);
+    assert_eq!(tracker.reclaimed_2m_chunks(), 6);
 }
 
 #[test]

@@ -284,8 +284,7 @@ jobs:
     env:
       CARGO_UNSTABLE_CHECKSUM_FRESHNESS: "true"
       CARGO_BUILD_FINGERPRINT: content
-      # A stalled Git dependency download once consumed the full kernel job.
-      # Use Git's HTTP progress check so the build can retry the fetch.
+      # Git ends a slow download itself, and the download step then repeats it.
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       GIT_HTTP_LOW_SPEED_LIMIT: "1024"
       GIT_HTTP_LOW_SPEED_TIME: "60"
@@ -333,15 +332,16 @@ jobs:
             echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             cat dist/guest-kernel/manifest.json
           } > dist/linux-source.txt
-      - name: Build the kernel and retry a stalled Git download once
-        shell: bash
+      # A server can take a Git request and then send nothing. The check of Git did not end such a download, and it
+      # used the whole time of the job. A normal download takes 20 s. Each try has a longer limit than the last one.
+      - name: Download the sources of the kernel and repeat a stalled download
         run: |
-          set -o pipefail
-          log="$RUNNER_TEMP/kernel-build.log"
-          if ! bash scripts/build.sh 2>&1 | tee "$log"; then
-            grep -Eq '^fatal: .*Operation too slow\.' "$log" || exit 1
-            bash scripts/build.sh
-          fi
+          for limit in 90 180 600; do
+            timeout -k 10 "$limit" cargo "+$CRANOS_BUILD_TOOLCHAIN" tree --locked -p cranos-kernel --target all >/dev/null && exit 0
+            echo "The download ended with status $? (limit $limit s)."
+          done
+          exit 1
+      - run: bash scripts/build.sh
       - run: python3 scripts/check_kernel_atomics.py
       # Keep the full feature switch on one runner to exercise Cargo's cached default.
       # It takes longer than the default build. The boot jobs of a pull request do not wait for it.

@@ -7,6 +7,7 @@ pub mod pci;
 pub mod slots;
 pub mod timing;
 pub mod watchdog;
+pub mod wdat;
 
 pub const BOOT_INFO_MAGIC: u64 = 0x4352_414E_4F53_3031; // "CRANOS01"
 pub const KERNEL_VIRT_BASE: u64 = 0xFFFF_FFFF_8000_0000;

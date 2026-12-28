@@ -278,7 +278,7 @@ fn legacy_boot_guard_status_json(
     selftest_runs: u64,
     last_selftest: Option<&BootGuardSelftestReport>,
 ) -> String {
-    let wd_present = hw.watchdog_bdf.is_some();
+    let wd_present = hw.watchdog_present();
     let wd_bdf_json = match hw.watchdog_bdf {
         Some((bus, dev, func)) => format!("\"{bus:02x}:{dev:02x}.{func}\""),
         None => String::from("null"),
@@ -1564,6 +1564,16 @@ fn parity_all_eight_kernel_policy_endpoints() {
             legacy_boot_guard_report(&fx.boot_report),
         )
     );
+    let wdat_hw = BootGuardHardwareView {
+        watchdog_kind: "acpi-wdat",
+        watchdog_bdf: None,
+        watchdog_armed: true,
+        ..fx.boot_hw
+    };
+    assert!(wdat_hw.watchdog_present());
+    out.clear();
+    write_boot_driver_guard_selftest_json_into(&mut out, &fx.boot_report, 4, &wdat_hw);
+    assert!(out.contains("\"watchdog_present\":true,\"watchdog_armed\":true"));
 
     // 2. measured_boot_policy
     let mb_view = MeasuredBootStatusView {

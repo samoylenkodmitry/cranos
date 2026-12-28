@@ -1079,9 +1079,9 @@ pub const fn nvme_io_is_slow(started_ns: u64, now_ns: u64, slow_limit_ns: u64) -
 /// Pure-safe hardware watchdog status projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HwWatchdogStatusView {
-    /// Hardware watchdog driver kind (`"i6300esb"` or `"none"`).
+    /// Hardware watchdog driver kind (`"i6300esb"`, `"acpi-wdat"`, or `"none"`).
     pub kind: &'static str,
-    /// PCI `(bus, device, function)` tuple when a hardware device is bound.
+    /// PCI `(bus, device, function)` tuple when a PCI-backed hardware device is bound.
     pub bdf: Option<(u8, u8, u8)>,
     /// Whether the hardware timer is currently armed.
     pub armed: bool,
@@ -1102,7 +1102,7 @@ pub struct HwWatchdogStatusView {
 /// Raw kernel watchdog state passed to [`project_hw_watchdog_status`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HwWatchdogStateSnapshot {
-    /// PCI `(bus, device, function)` tuple when a hardware device is bound.
+    /// PCI `(bus, device, function)` tuple when a PCI-backed hardware device is bound.
     pub bdf: Option<(u8, u8, u8)>,
     /// Whether the hardware timer is currently armed.
     pub armed: bool,
@@ -1120,15 +1120,17 @@ pub struct HwWatchdogStateSnapshot {
     pub pets: u64,
 }
 
-/// Projects kernel watchdog state into a [`HwWatchdogStatusView`], masking
+/// Projects kernel watchdog state into a [`HwWatchdogStatusView`] using an explicit
+/// hardware driver `kind` (`Some("i6300esb")`, `Some("acpi-wdat")`, or `None`), masking
 /// device-backed fields to inactive defaults when no hardware device is present.
-pub const fn project_hw_watchdog_status(
+pub const fn project_hw_watchdog_status_with_kind(
+    kind: Option<&'static str>,
     snapshot: &HwWatchdogStateSnapshot,
 ) -> HwWatchdogStatusView {
-    match snapshot.bdf {
-        Some(loc) => HwWatchdogStatusView {
-            kind: "i6300esb",
-            bdf: Some(loc),
+    match kind {
+        Some(driver_kind) => HwWatchdogStatusView {
+            kind: driver_kind,
+            bdf: snapshot.bdf,
             armed: snapshot.armed,
             fired_prev: snapshot.fired_prev,
             hw_timeout_secs: snapshot.hw_timeout_secs,
@@ -1149,6 +1151,21 @@ pub const fn project_hw_watchdog_status(
             pets: 0,
         },
     }
+}
+
+/// Projects kernel watchdog state into a [`HwWatchdogStatusView`], masking
+/// device-backed fields to inactive defaults when no PCI hardware device is present.
+pub const fn project_hw_watchdog_status(
+    snapshot: &HwWatchdogStateSnapshot,
+) -> HwWatchdogStatusView {
+    project_hw_watchdog_status_with_kind(
+        if snapshot.bdf.is_some() {
+            Some("i6300esb")
+        } else {
+            None
+        },
+        snapshot,
+    )
 }
 
 /// Returns `true` when `hw_watchdog::resume_after_s3` must re-arm and pet the

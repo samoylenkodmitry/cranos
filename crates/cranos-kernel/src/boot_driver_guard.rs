@@ -172,7 +172,7 @@ pub fn evaluate_json(body: &str) -> Result<String, String> {
             .unwrap_or_else(crate::boot_slots::mounted),
         recovery_intact: extract_json_bool(body, "recovery_intact")
             .unwrap_or_else(crate::boot_slots::mounted),
-        hardware_watchdog_present: wd.bdf.is_some(),
+        hardware_watchdog_present: wd.is_present(),
         hardware_watchdog_armed: wd.armed,
         iommu_available,
         iommu_active_for_target: iommu_available

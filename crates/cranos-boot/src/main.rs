@@ -1006,16 +1006,17 @@ pub unsafe extern "efiapi" fn efi_main(
         update.trial_boot != 0,
     )
     .effective_secs();
-    let mut hw_wdt = watchdog::discover();
+    let mut hw_wdt = watchdog::discover(acpi_rsdp);
     if let Some(ref mut wdt) = hw_wdt {
-        print_ascii(st, "[cranos-boot] Hardware watchdog i6300esb detected\n");
+        print_ascii(st, "[cranos-boot] Hardware watchdog ");
+        print_ascii(st, wdt.kind());
+        print_ascii(st, " detected\n");
         if let Ok(status) = watchdog::probe(wdt)
             && status.fired_prev
         {
-            print_ascii(
-                st,
-                "[cranos-boot] Hardware watchdog i6300esb: previous timeout reset detected\n",
-            );
+            print_ascii(st, "[cranos-boot] Hardware watchdog ");
+            print_ascii(st, wdt.kind());
+            print_ascii(st, ": previous timeout reset detected\n");
         }
     }
     let (pci_tag, pci_roots) = pci::roots(bs);
@@ -1043,8 +1044,8 @@ pub unsafe extern "efiapi" fn efi_main(
     // Only probe max physical address via GetMemoryMap when 1 GiB pages are unavailable
     // (1 GiB huge-page identity mapping always covers the full 512 GiB slot 0).
     let mut max_phys = fb.phys_addr.saturating_add(fb.size);
-    if let Some(wdt) = hw_wdt {
-        let wdt_end = wdt.mmio_base.saturating_add(4096);
+    if let Some(ref wdt) = hw_wdt {
+        let wdt_end = wdt.max_mmio_end();
         if wdt_end > max_phys {
             max_phys = wdt_end;
         }
@@ -1094,12 +1095,16 @@ pub unsafe extern "efiapi" fn efi_main(
     {
         match watchdog::arm(wdt, effective_watchdog_secs) {
             Ok(_) => {
-                print_ascii(st, "[cranos-boot] Hardware watchdog i6300esb armed: ");
+                print_ascii(st, "[cranos-boot] Hardware watchdog ");
+                print_ascii(st, wdt.kind());
+                print_ascii(st, " armed: ");
                 print_u64(st, effective_watchdog_secs as u64);
                 print_ascii(st, "s\n");
             }
             Err(_) => {
-                print_ascii(st, "[cranos-boot] Hardware watchdog i6300esb arm failed\n");
+                print_ascii(st, "[cranos-boot] Hardware watchdog ");
+                print_ascii(st, wdt.kind());
+                print_ascii(st, " arm failed\n");
             }
         }
     }

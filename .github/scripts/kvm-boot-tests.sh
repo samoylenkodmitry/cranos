@@ -287,6 +287,7 @@ workers() {
   queue_boot gpu_bridge_bar1_race "${efi[@]}"
   queue_boot ring3_services "${efi[@]}"
   queue_boot pv_vulkan_vsock "${efi[@]}"
+  queue_boot ring3_vmm "${efi[@]}"
   queue_boot system_config "${efi[@]}"
   queue_boot intents "${efi[@]}"
   queue_boot known_images "${efi[@]}"

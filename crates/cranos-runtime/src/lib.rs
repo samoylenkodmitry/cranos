@@ -171,6 +171,7 @@ pub mod vtx_autonomous_loop_updates_tray;
 pub mod vtx_bootstrap_driver_sandbox;
 pub mod ring3_services;
 pub mod ring3_shader_compiler;
+pub mod ring3_vmm;
 pub mod vtx_devices;
 pub mod vtx_direct_blk_eject_glx_gpuidle_gate;
 pub mod vtx_ept;

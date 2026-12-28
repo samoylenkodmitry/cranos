@@ -4914,6 +4914,21 @@ impl NetStack {
                 _ => "503 Service Unavailable",
             };
             self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "GET" && path_base == "/vmm/ring3/status" {
+            let body = crate::ring3_vmm::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/vmm/ring3/verify" {
+            let (code, body) = crate::ring3_vmm::verify_json(body_part);
+            let status = match code {
+                200 => "200 OK",
+                400 => "400 Bad Request",
+                500 => "500 Internal Server Error",
+                _ => "503 Service Unavailable",
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vmm/ring3/stop" {
+            let body = crate::ring3_vmm::stop_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "POST" && path_base == "/gpu/service/stop" {
             let force = query_param_cow(path, "force")
                 .is_some_and(|v| matches!(v.as_ref(), "1" | "true" | "yes"))

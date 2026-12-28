@@ -10,6 +10,7 @@
 pub const MSRPM_BYTES: usize = 8192;
 
 const MSR_IA32_TSC: u32 = 0x0000_0010;
+const MSR_IA32_SPEC_CTRL: u32 = 0x0000_0048;
 const MSR_SYSENTER_CS: u32 = 0x0000_0174;
 const MSR_SYSENTER_ESP: u32 = 0x0000_0175;
 const MSR_SYSENTER_EIP: u32 = 0x0000_0176;
@@ -84,4 +85,11 @@ pub fn init_guest_msrpm(msrpm: &mut [u8; MSRPM_BYTES]) {
     ] {
         allow_msr(msrpm, msr, true, true);
     }
+}
+
+/// Clears read and write intercepts for `IA32_SPEC_CTRL` (`0x48`) when the host CPU
+/// supports AMD `V_SPEC_CTRL` (`CPUID 0x8000_000A` EDX bit 20), which hardware-switches
+/// guest `SPEC_CTRL` via the VMCB save area (`0x6E0`) on every `VMRUN`/`VMEXIT`.
+pub fn allow_spec_ctrl(msrpm: &mut [u8; MSRPM_BYTES]) {
+    allow_msr(msrpm, MSR_IA32_SPEC_CTRL, true, true);
 }

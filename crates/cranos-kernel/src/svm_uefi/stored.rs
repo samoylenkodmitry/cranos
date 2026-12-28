@@ -54,10 +54,12 @@ use crate::svm::GuestRegs;
 use crate::svm::SAVE_ES;
 use crate::svm::SAVE_RAX;
 use crate::svm::SAVE_RSP;
+use crate::svm::SAVE_SPEC_CTRL;
 use crate::svm::VMCB_INT_CTL;
 use crate::svm::rd_u32;
 use crate::svm::rd_u64;
 use crate::svm::wr_u32;
+use crate::svm::wr_u64;
 use crate::sync::SpinMutex;
 use cranos_runtime::guest_apics::Apic;
 use cranos_runtime::guest_apics::Apics;
@@ -355,8 +357,18 @@ pub(super) fn keep(
     Ok(())
 }
 
+#[inline]
+fn host_has_v_spec_ctrl() -> bool {
+    (core::arch::x86_64::__cpuid(0x8000_000A).edx & (1 << 20)) != 0
+}
+
 unsafe fn registers(p: &Processor, apic: &Apic) -> WinVcpuState {
     let (vmcb, regs) = (p.vmcb, &p.regs);
+    let spec_ctrl = if host_has_v_spec_ctrl() {
+        unsafe { rd_u64(vmcb, SAVE_SPEC_CTRL) }
+    } else {
+        p.spec_ctrl
+    };
     WinVcpuState {
         rax: unsafe { rd_u64(vmcb, SAVE_RAX) },
         rbx: regs.rbx,
@@ -378,7 +390,7 @@ unsafe fn registers(p: &Processor, apic: &Apic) -> WinVcpuState {
         xcr0: p.xcr0,
         xsave: p.guest_xs.as_bytes().to_vec(),
         tsc_aux: p.tsc_aux,
-        spec_ctrl: p.spec_ctrl,
+        spec_ctrl,
         apic_base_msr: apic.base,
         lapic_irr: apic.irr,
         halted: p.hlt.is_halted(),
@@ -521,6 +533,9 @@ impl StoredGuest {
         processor.guest_xs.load_bytes(&cpu.xsave);
         unsafe {
             save_area(vmcb).copy_from_slice(&cpu.vmcb_save);
+            if host_has_v_spec_ctrl() && rd_u64(vmcb, SAVE_SPEC_CTRL) == 0 && cpu.spec_ctrl != 0 {
+                wr_u64(vmcb, SAVE_SPEC_CTRL, cpu.spec_ctrl);
+            }
             // The loop takes the task priority from the control block before each entry.
             let priority = (lapic.tpr >> 4) & 0xF;
             wr_u32(

@@ -270,6 +270,9 @@ impl Guest<'_> {
             // NEVER overwrite the physical host Ryzen TSC!
             let msrpm = &mut *(pages.msrpm_pa as *mut [u8; cranos_runtime::svm_msrpm::MSRPM_BYTES]);
             cranos_runtime::svm_msrpm::init_guest_msrpm(msrpm);
+            if self.v_spec_ctrl {
+                cranos_runtime::svm_msrpm::allow_spec_ctrl(msrpm);
+            }
         }
         // All processors have the same clock.
         let tsc_offset = 0u64.wrapping_sub(unsafe { _rdtsc() });

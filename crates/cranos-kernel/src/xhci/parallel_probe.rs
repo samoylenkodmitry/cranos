@@ -54,6 +54,10 @@ enum AfterReset {
 
 #[derive(Clone, Copy)]
 enum PortEp0Stage {
+    WaitAddress {
+        cmd_trb: u64,
+        deadline_ns: u64,
+    },
     WaitAddrRecovery {
         until_ns: u64,
     },
@@ -308,10 +312,15 @@ impl XhciController {
     }
 
     // Probes a batch of simultaneously settled root ports on this controller by pipelining
-    // EnableSlot and AddressDevice commands and executing all EP0 descriptor transfers
-    // (GET_DESCRIPTOR(Device) + GET_DESCRIPTOR(Config)) concurrently across slots, then
-    // binding ready devices in deterministic ascending port order.
-    pub(super) fn probe_enabled_ports_parallel(&mut self, ports: &[u8]) {
+    // EnableSlot and AddressDevice commands, overlapping each slot's EP0 descriptor pipeline
+    // (GET_DESCRIPTOR(Device) + GET_DESCRIPTOR(Config)) immediately as its AddressDevice
+    // finishes while remaining slots are still being addressed, and invoking `on_idle` during
+    // hardware polling waits so independent boot work (e.g. Wi-Fi bringup) overlaps cleanly.
+    pub(super) fn probe_enabled_ports_parallel<'a>(
+        &mut self,
+        ports: &[u8],
+        mut on_idle: Option<&mut (dyn FnMut() + 'a)>,
+    ) {
         if ports.len() < 2 {
             for &port in ports {
                 let (outcome, _) = self.probe_enabled_port_timed(port);
@@ -409,13 +418,20 @@ impl XhciController {
                     self.pass_on(ev);
                 }
             } else {
+                if let Some(idle) = on_idle.as_deref_mut() {
+                    idle();
+                }
                 core::hint::spin_loop();
             }
         }
 
-        // Phase B: Pipeline `AddressDevice` for all enabled slots in one command-ring doorbell.
-        let mut addr_cmds: Vec<(usize, u64, bool)> = Vec::with_capacity(probes.len());
-        for (idx, p) in probes.iter_mut().enumerate() {
+        // Phase B + C (overlapped): Queue all `AddressDevice` commands onto the command ring
+        // in one doorbell, then run ONE unified event loop so each slot enters its 2 ms
+        // SetAddress recovery and EP0 GET_DESCRIPTOR(Device/Config) pipeline immediately as
+        // soon as its own AddressDevice completes — without waiting for slower sibling slots
+        // still queued on the xHCI command ring.
+        let mut addr_queued = 0u64;
+        for p in &mut probes {
             if p.slot_id == 0 {
                 continue;
             }
@@ -429,53 +445,32 @@ impl XhciController {
             );
             let address = (TRB_TYPE_ADDRESS_DEVICE << 10) | ((p.slot_id as u32) << 24);
             let cmd_trb = self.cmd_ring.push(p.in_ctx, 0, address);
-            addr_cmds.push((idx, cmd_trb, false));
+            addr_queued += 1;
+            p.stage = PortEp0Stage::WaitAddress {
+                cmd_trb,
+                deadline_ns: 0,
+            };
         }
-        if !addr_cmds.is_empty() {
+        let addr_deadline =
+            cpu::now_nanos().saturating_add(PARALLEL_CMD_TIMEOUT_NS * addr_queued.max(1));
+        for p in &mut probes {
+            if let PortEp0Stage::WaitAddress { deadline_ns, .. } = &mut p.stage {
+                *deadline_ns = addr_deadline;
+            }
+        }
+        if addr_queued > 0 {
             self.ring_doorbell(0, 0);
         }
 
-        // Allow up to 500 ms per queued AddressDevice so slow Full-Speed devices never starve.
-        let addr_deadline = cpu::now_nanos()
-            .saturating_add(PARALLEL_CMD_TIMEOUT_NS * (addr_cmds.len().max(1) as u64));
-        let mut addr_left = addr_cmds.len();
-        while addr_left > 0 && cpu::now_nanos() < addr_deadline {
-            if let Some(ev) = self.pop_event() {
-                let ty = (ev.control >> 10) & 0x3F;
-                if ty == TRB_TYPE_CMD_COMPLETION
-                    && let Some(entry) = addr_cmds
-                        .iter_mut()
-                        .find(|(_, trb, done)| !*done && *trb == ev.param)
-                {
-                    entry.2 = true;
-                    addr_left -= 1;
-                    let now = cpu::now_nanos();
-                    let cc = (ev.status >> 24) & 0xFF;
-                    let p = &mut probes[entry.0];
-                    p.timing.addr_ms = now.saturating_sub(t_addr) / 1_000_000;
-                    if cc == 1 {
-                        p.stage = PortEp0Stage::WaitAddrRecovery {
-                            until_ns: now.saturating_add(SET_ADDRESS_RECOVERY_NS),
-                        };
-                    } else {
-                        p.stage = PortEp0Stage::Failed(ProbeOutcome::Retryable);
-                    }
-                } else {
-                    self.pass_on(ev);
-                }
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-
-        // Phase C: Concurrent multi-slot EP0 descriptor pipeline (Device -> Config 9B -> Full).
-        let t_ep0 = cpu::now_nanos();
-        let addr_wall_ms = t_ep0.saturating_sub(t_addr) / 1_000_000;
+        let mut addr_done_ns = t_addr;
         while probes.iter().any(ParallelPortProbe::is_active_ep0) {
             let now = cpu::now_nanos();
             // Advance slots whose SetAddress recovery expired or whose in-flight op timed out.
             for p in &mut probes {
                 match p.stage {
+                    PortEp0Stage::WaitAddress { deadline_ns, .. } if now >= deadline_ns => {
+                        p.stage = PortEp0Stage::Failed(ProbeOutcome::Retryable);
+                    }
                     PortEp0Stage::WaitAddrRecovery { until_ns } if now >= until_ns => {
                         self.start_ep0_op(p, Ep0Op::DevDesc18, now);
                     }
@@ -494,6 +489,9 @@ impl XhciController {
             }
 
             let Some(ev) = self.pop_event() else {
+                if let Some(idle) = on_idle.as_deref_mut() {
+                    idle();
+                }
                 core::hint::spin_loop();
                 continue;
             };
@@ -542,6 +540,20 @@ impl XhciController {
                 let mut handled = false;
                 for p in &mut probes {
                     match p.stage {
+                        PortEp0Stage::WaitAddress { cmd_trb, .. } if ev.param == cmd_trb => {
+                            handled = true;
+                            addr_done_ns = addr_done_ns.max(now);
+                            p.timing.addr_ms = now.saturating_sub(t_addr) / 1_000_000;
+                            let cc = (ev.status >> 24) & 0xFF;
+                            if cc == 1 {
+                                p.stage = PortEp0Stage::WaitAddrRecovery {
+                                    until_ns: now.saturating_add(SET_ADDRESS_RECOVERY_NS),
+                                };
+                            } else {
+                                p.stage = PortEp0Stage::Failed(ProbeOutcome::Retryable);
+                            }
+                            break;
+                        }
                         PortEp0Stage::EvalCtx { cmd_trb, after, .. } if ev.param == cmd_trb => {
                             handled = true;
                             let next_op = match after {
@@ -595,7 +607,8 @@ impl XhciController {
 
         // Phase D: Clean up failed slots and bind ready devices in ascending port order.
         let t_bind = cpu::now_nanos();
-        let ep0_wall_ms = t_bind.saturating_sub(t_ep0) / 1_000_000;
+        let addr_wall_ms = addr_done_ns.saturating_sub(t_addr) / 1_000_000;
+        let ep0_wall_ms = t_bind.saturating_sub(t_addr) / 1_000_000;
         let port_count = probes.len();
         for mut p in probes {
             let outcome = match p.stage {
@@ -636,7 +649,7 @@ impl XhciController {
         let bind_wall_ms = now_end.saturating_sub(t_bind) / 1_000_000;
         let total_wall_ms = now_end.saturating_sub(t_total) / 1_000_000;
         kprintln!(
-            "[xhci] {:02x}:{:02x}.{} parallel-probed {} port(s) in {}ms (addr={}ms ep0={}ms bind={}ms)",
+            "[xhci] {:02x}:{:02x}.{} parallel-probed {} port(s) in {}ms (addr_done={}ms addr+ep0={}ms bind={}ms)",
             self.pci_loc.0,
             self.pci_loc.1,
             self.pci_loc.2,

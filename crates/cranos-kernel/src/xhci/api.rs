@@ -71,13 +71,14 @@ fn xhci_init_mut() -> &'static mut Option<XhciInit> {
     unsafe { &mut *ptr }
 }
 
-struct KernelXhciInitOps<'a> {
+struct KernelXhciInitOps<'a, 'b, 'c> {
     slots: &'a mut [ControllerSlot],
     has_intel_ehci: bool,
     pml4_phys: u64,
+    on_idle: Option<&'b mut (dyn FnMut() + 'c)>,
 }
 
-impl XhciInitOps for KernelXhciInitOps<'_> {
+impl XhciInitOps for KernelXhciInitOps<'_, '_, '_> {
     fn begin_controller(&mut self, idx: usize) -> ControllerStart {
         let now_ns = cpu::now_nanos();
         let slot = &mut self.slots[idx];
@@ -401,7 +402,7 @@ impl XhciInitOps for KernelXhciInitOps<'_> {
 
     fn address_ready_ports(&mut self, idx: usize, ports: &[u8]) -> bool {
         if let Some(ctrl) = self.slots[idx].ctrl.as_mut() {
-            ctrl.probe_enabled_ports_parallel(ports);
+            ctrl.probe_enabled_ports_parallel(ports, self.on_idle.as_deref_mut());
             true
         } else {
             false
@@ -485,11 +486,19 @@ pub fn begin_init(devices: &[pci::Device]) -> bool {
     false
 }
 
-/// Advances parallel non-blocking xHCI startup across all controllers and connected
-/// root ports so desktop input stays live while hardware resets and settles.
-/// Returns `true` once all controllers have been initialized and published.
-pub fn step_init(pml4_phys: u64, blocking_settle: bool) -> bool {
-    step_init_deferred(pml4_phys, blocking_settle, true)
+fn step_init(pml4_phys: u64, blocking_settle: bool) -> bool {
+    step_init_deferred_with_idle(pml4_phys, blocking_settle, true, None)
+}
+
+/// Advances parallel xHCI startup while invoking `on_idle` during hardware polling waits so
+/// independent boot subsystems (such as Wi-Fi firmware decode and hardware bringup) overlap
+/// with USB device enumeration.
+pub fn step_init_with_idle<'a>(
+    pml4_phys: u64,
+    blocking_settle: bool,
+    on_idle: &mut (dyn FnMut() + 'a),
+) -> bool {
+    step_init_deferred_with_idle(pml4_phys, blocking_settle, true, Some(on_idle))
 }
 
 fn publish_ready_controllers(state: &mut XhciInit) {
@@ -518,6 +527,7 @@ pub fn step_init_pre_frame(pml4_phys: u64) {
         slots: &mut state.slots,
         has_intel_ehci: state.has_intel_ehci,
         pml4_phys,
+        on_idle: None,
     };
     let _ = state.scheduler.step_with(now_ns, &mut ops, false);
 }
@@ -525,8 +535,14 @@ pub fn step_init_pre_frame(pml4_phys: u64) {
 /// Advances parallel non-blocking xHCI hardware startup (BIOS handoff, controller
 /// reset/settle, and parallel port enumeration), deferring controller publication to
 /// `XHCI_CONTROLLERS` while `allow_publish` is `false` so early boot steps can overlap
-/// slow xHCI bringup without shifting `block` indices during core volume discovery.
-pub fn step_init_deferred(pml4_phys: u64, blocking_settle: bool, allow_publish: bool) -> bool {
+/// slow xHCI bringup without shifting `block` indices during core volume discovery, and
+/// invoking `on_idle` during hardware polling waits.
+pub fn step_init_deferred_with_idle<'a>(
+    pml4_phys: u64,
+    blocking_settle: bool,
+    allow_publish: bool,
+    on_idle: Option<&mut (dyn FnMut() + 'a)>,
+) -> bool {
     let done = {
         let Some(state) = xhci_init_mut().as_mut() else {
             return true;
@@ -544,6 +560,7 @@ pub fn step_init_deferred(pml4_phys: u64, blocking_settle: bool, allow_publish: 
                     slots: &mut state.slots,
                     has_intel_ehci: state.has_intel_ehci,
                     pml4_phys,
+                    on_idle,
                 };
                 state.scheduler.step(now_ns, &mut ops)
             };

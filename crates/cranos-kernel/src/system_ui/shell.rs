@@ -228,6 +228,17 @@ impl Rows {
             text(palette().label_secondary, size::CAPTION),
         );
     }
+
+    pub(super) fn warning_note(&self, value: impl Into<String>) {
+        self.next();
+        Text(
+            value.into(),
+            Modifier::empty()
+                .fill_max_width()
+                .padding_symmetric(0.0, space::S),
+            text(palette().orange, size::CAPTION),
+        );
+    }
 }
 
 pub(super) fn is_narrow() -> bool {

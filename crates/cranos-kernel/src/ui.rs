@@ -397,6 +397,10 @@ impl ContainerEditorDraft {
         let mut label =
             String::with_capacity(ui_discovered_label_capacity(program.len(), image.len()));
         write_discovered_label_into(&mut label, &program, &image);
+        let home_dir = cranos_runtime::home_volume::plan_ui_home_volumes(
+            &crate::system_config::home_volume_candidates(),
+        )
+        .default_ext4_home_dir(&program);
         Self {
             index: None,
             image,
@@ -420,7 +424,7 @@ impl ContainerEditorDraft {
             vrbus: false,
             openvr: None,
             home: None,
-            home_dir: None,
+            home_dir,
             extra: None,
             vr_grant: None,
             keep_memory: true,

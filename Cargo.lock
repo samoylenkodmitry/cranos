@@ -690,6 +690,7 @@ dependencies = [
  "crangram-ui",
  "cranos-boot-info",
  "cranos-llm",
+ "cranos-nv",
  "cranos-runtime",
  "cranos-shell",
  "cranos-window",
@@ -737,6 +738,13 @@ dependencies = [
 [[package]]
 name = "cranos-llm"
 version = "0.22.0"
+
+[[package]]
+name = "cranos-nv"
+version = "0.22.0"
+dependencies = [
+ "cranos-runtime",
+]
 
 [[package]]
 name = "cranos-runtime"

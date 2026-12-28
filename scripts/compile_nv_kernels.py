@@ -2,7 +2,7 @@
 """Offline PTX -> NVIDIA Turing (sm_75) SASS compiler & CUDA parity verifier.
 
 Run on a host with `/usr/lib/libnvidia-ptxjitcompiler.so` (and optionally `/usr/lib/libcuda.so`
-for numerical parity & GDDR6 bandwidth checks). Emits `crates/cranos-kernel/src/nvgpu_kernels.rs`
+for numerical parity & GDDR6 bandwidth checks). Emits `crates/cranos-nv/src/kernels.rs`
 containing raw `.text` SASS machine code bytes + register/shared-mem/cbuf0 metadata for bare-metal
 execution on CranOS's TU106M (GeForce RTX 2070 Mobile) with zero drivers or CUDA runtime.
 """
@@ -1430,7 +1430,7 @@ def emit_rust(kernels: dict[str, dict], out_path: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", type=Path, default=Path("crates/cranos-kernel/src/nvgpu_kernels.rs"))
+    ap.add_argument("--out", type=Path, default=Path("crates/cranos-nv/src/kernels.rs"))
     ap.add_argument("--no-verify", action="store_true")
     args = ap.parse_args()
     elf = compile_ptx_to_cubin(PTX_SOURCE.encode(), "sm_75")

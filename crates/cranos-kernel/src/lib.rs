@@ -149,18 +149,18 @@ mod npt;
 mod ntfs;
 mod nvgpu;
 mod nvgpu_3d;
-mod nvgpu_3d_shaders;
 mod nvgpu_card;
 mod nvgpu_dflash2;
 mod nvgpu_exec;
-mod nvgpu_kernels;
 mod nvgpu_llm;
 mod nvgpu_qwen4;
-mod nvgpu_qwen4_b_kernels;
 mod nvgpu_qwen4_cache;
-mod nvgpu_qwen4_v2_kernels;
 mod nvgpu_ui;
-mod nvgpu_ui_kernels;
+pub(crate) use cranos_nv::{
+    kernels as nvgpu_kernels, qwen4_b_kernels as nvgpu_qwen4_b_kernels,
+    qwen4_v2_kernels as nvgpu_qwen4_v2_kernels, shaders_3d as nvgpu_3d_shaders,
+    ui_kernels as nvgpu_ui_kernels,
+};
 mod nvme;
 mod nvme_health_policy;
 mod old_memory;

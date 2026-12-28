@@ -494,6 +494,24 @@ fn publish_ready_controllers(state: &mut XhciInit) {
     }
 }
 
+/// Advances only non-blocking controller and port reset/settle transitions before the first
+/// desktop frame is presented (never runs blocking USB port addressing or publishes controllers).
+pub fn step_init_pre_frame(pml4_phys: u64) {
+    let Some(state) = xhci_init_mut().as_mut() else {
+        return;
+    };
+    if state.scheduler.is_done() {
+        return;
+    }
+    let now_ns = cpu::now_nanos();
+    let mut ops = KernelXhciInitOps {
+        slots: &mut state.slots,
+        has_intel_ehci: state.has_intel_ehci,
+        pml4_phys,
+    };
+    let _ = state.scheduler.step_with(now_ns, &mut ops, false);
+}
+
 /// Advances parallel non-blocking xHCI hardware startup (BIOS handoff, controller
 /// reset/settle, and parallel port enumeration), deferring controller publication to
 /// `XHCI_CONTROLLERS` while `allow_publish` is `false` so early boot steps can overlap

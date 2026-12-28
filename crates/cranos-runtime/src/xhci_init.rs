@@ -317,6 +317,20 @@ impl ParallelXhciInit {
     /// At most one settled root port is addressed per call so the desktop loop
     /// keeps polling input and presenting frames between USB device probes.
     pub fn step(&mut self, now_ns: u64, ops: &mut impl XhciInitOps) -> StepOutcome {
+        self.step_with(now_ns, ops, true)
+    }
+
+    /// Advances controller and port reset/settle stages at timestamp `now_ns`.
+    ///
+    /// When `allow_address_port` is `false`, Phase 3 (`address_port`) is skipped so
+    /// early pre-frame boot steps overlap BIOS handoff, HCRST reset, controller settle,
+    /// and port resets with NVMe/SMP/UI bringup without any blocking USB control transfers.
+    pub fn step_with(
+        &mut self,
+        now_ns: u64,
+        ops: &mut impl XhciInitOps,
+        allow_address_port: bool,
+    ) -> StepOutcome {
         let mut progressed = false;
         let mut earliest_deadline: Option<u64> = None;
 
@@ -382,28 +396,30 @@ impl ParallelXhciInit {
         }
 
         // 3. Address at most ONE ready port per tick across all controllers (PCI order).
-        for idx in 0..self.stages.len() {
-            if !matches!(self.stages[idx], ControllerStage::ProbingPorts) {
-                continue;
-            }
-            let addressed_now = self.port_lists[idx].find_map_mut(|entry| {
-                if entry.stage != PortStage::Ready {
-                    return None;
+        if allow_address_port {
+            for idx in 0..self.stages.len() {
+                if !matches!(self.stages[idx], ControllerStage::ProbingPorts) {
+                    continue;
                 }
-                let port = entry.port;
-                entry.stage = PortStage::Done;
-                progressed = true;
-                // Re-verify live connection/enable with no pending connect-status change
-                // before allocating a device slot; leave CSC intact for runtime hotplug.
-                let sc = ops.read_portsc(idx, port);
-                if (sc & PORTSC_CCS) != 0 && (sc & PORTSC_PED) != 0 && (sc & PORTSC_CSC) == 0 {
-                    ops.address_port(idx, port);
-                    return Some(());
+                let addressed_now = self.port_lists[idx].find_map_mut(|entry| {
+                    if entry.stage != PortStage::Ready {
+                        return None;
+                    }
+                    let port = entry.port;
+                    entry.stage = PortStage::Done;
+                    progressed = true;
+                    // Re-verify live connection/enable with no pending connect-status change
+                    // before allocating a device slot; leave CSC intact for runtime hotplug.
+                    let sc = ops.read_portsc(idx, port);
+                    if (sc & PORTSC_CCS) != 0 && (sc & PORTSC_PED) != 0 && (sc & PORTSC_CSC) == 0 {
+                        ops.address_port(idx, port);
+                        return Some(());
+                    }
+                    None
+                });
+                if addressed_now.is_some() {
+                    break;
                 }
-                None
-            });
-            if addressed_now.is_some() {
-                break;
             }
         }
 

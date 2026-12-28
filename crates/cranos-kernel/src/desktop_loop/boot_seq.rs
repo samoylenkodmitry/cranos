@@ -138,12 +138,21 @@ pub(super) fn init(ctx: KernelMainAfterStd) -> DesktopLoop {
     trace.mark("i2c");
     let (devices, pci_buses) = pci::discover(roots);
     trace.mark("pci");
+    // Kick off non-blocking xHCI BIOS handoff / HCRST reset immediately after PCI discovery so
+    // slow controller resets (~60 ms) overlap with NVMe, ESP, SMP, catalog, and first-frame paint.
+    let early_xhci_none = xhci::begin_init(devices);
+    if !early_xhci_none {
+        xhci::step_init_pre_frame(boot_info.pml4_phys_addr);
+    }
     nvme::init(
         boot_info.pml4_phys_addr,
         devices,
         extended.map_or([0; 16], |b| b.esp_guid),
     );
     trace.mark("nvme");
+    if !early_xhci_none {
+        xhci::step_init_pre_frame(boot_info.pml4_phys_addr);
+    }
     ring0::init(boot_info.pml4_phys_addr);
     let is_trial_boot = update.is_some_and(|u| u.trial_boot != 0);
     hw_watchdog::init(boot_info.watchdog_secs, trial_watchdog_secs, is_trial_boot);
@@ -160,6 +169,9 @@ pub(super) fn init(ctx: KernelMainAfterStd) -> DesktopLoop {
 
     smp::finish_init(pending_smp, boot_info.pml4_phys_addr);
     trace.mark("smp");
+    if !early_xhci_none {
+        xhci::step_init_pre_frame(boot_info.pml4_phys_addr);
+    }
 
     let worker_mask = AtomicU64::new(0);
     let t0 = cpu::now_nanos();
@@ -194,6 +206,9 @@ pub(super) fn init(ctx: KernelMainAfterStd) -> DesktopLoop {
         live_window::restore_catalog();
     }
     trace.mark("catalog");
+    if !early_xhci_none {
+        xhci::step_init_pre_frame(boot_info.pml4_phys_addr);
+    }
     // The ESP and its application manifests use NVMe directly. Only a
     // configured boot, an external app or diagnostics need other devices
     // before the first desktop pass. Apply a requested air gap immediately.
@@ -216,7 +231,7 @@ pub(super) fn init(ctx: KernelMainAfterStd) -> DesktopLoop {
         },
     );
     net::record_zero_block_boot_plan(zero_block_plan);
-    let mut startup = startup::Startup::new(zero_block_plan.scan_models_at_boot);
+    let mut startup = startup::Startup::new(zero_block_plan.scan_models_at_boot, early_xhci_none);
     if zero_block_plan.drain_startup_before_desktop {
         startup.drain(boot_info, &mut trace);
     }
@@ -490,6 +505,9 @@ pub(super) fn init(ctx: KernelMainAfterStd) -> DesktopLoop {
     let desktop_ms = desktop_ready_ns / 1_000_000;
     net::record_desktop_interactive(desktop_ms);
     kprintln!("[DESKTOP_FRAME] boot_ms={}", desktop_ms);
+    if !early_xhci_none {
+        xhci::step_init_pre_frame(boot_info.pml4_phys_addr);
+    }
     // Configured boot models respect the capability-based GPU startup policy: prewarm the shared
     // GPU service asynchronously on >= 16 GiB hosts with `gpu-service` assets, or initialize
     // bare-metal native GSP when low-RAM / Linux-free / explicit native-only mode selects it.

@@ -1,150 +1,23 @@
-use alloc::string::String;
 use core::arch::{asm, naked_asm};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::gdt::{KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
 use crate::kprintln;
 use cranos_runtime::kernel_core_npt_fat32_hotpath::{
-    ExceptionBannerInput, FaultShortInput, format_exception_banner_stack, format_fault_short,
+    ExceptionBannerInput, format_exception_banner_stack,
 };
+use cranos_x86::descriptors::DescriptorTablePointer as IdtPointer;
+pub use cranos_x86::idt::{ExceptionFrame, FaultInfo};
+use cranos_x86::idt::{IdtEntry, exception_name};
 
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-struct IdtEntry {
-    offset_lo: u16,
-    selector: u16,
-    ist: u8,
-    type_attr: u8,
-    offset_mid: u16,
-    offset_hi: u32,
-    zero: u32,
+#[inline]
+const fn kernel_interrupt_gate(handler: u64, ist: u8) -> IdtEntry {
+    IdtEntry::interrupt_gate(KERNEL_CS, handler, ist)
 }
 
-impl IdtEntry {
-    const fn missing() -> Self {
-        Self {
-            offset_lo: 0,
-            selector: 0,
-            ist: 0,
-            type_attr: 0,
-            offset_mid: 0,
-            offset_hi: 0,
-            zero: 0,
-        }
-    }
-
-    fn interrupt_gate(handler: u64, ist: u8) -> Self {
-        Self {
-            offset_lo: handler as u16,
-            selector: KERNEL_CS,
-            ist,
-            type_attr: 0x8E, // Present, DPL=0, 64-bit Interrupt Gate
-            offset_mid: (handler >> 16) as u16,
-            offset_hi: (handler >> 32) as u32,
-            zero: 0,
-        }
-    }
-
-    fn user_interrupt_gate(handler: u64, ist: u8) -> Self {
-        Self {
-            offset_lo: handler as u16,
-            selector: KERNEL_CS,
-            ist,
-            type_attr: 0xEE, // Present, DPL=3, 64-bit Interrupt Gate (callable from Ring 3)
-            offset_mid: (handler >> 16) as u16,
-            offset_hi: (handler >> 32) as u32,
-            zero: 0,
-        }
-    }
-}
-
-#[repr(C, packed)]
-struct IdtPointer {
-    limit: u16,
-    base: u64,
-}
-
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-pub struct ExceptionFrame {
-    pub r15: u64,
-    pub r14: u64,
-    pub r13: u64,
-    pub r12: u64,
-    pub r11: u64,
-    pub r10: u64,
-    pub r9: u64,
-    pub r8: u64,
-    pub rbp: u64,
-    pub rdi: u64,
-    pub rsi: u64,
-    pub rdx: u64,
-    pub rcx: u64,
-    pub rbx: u64,
-    pub rax: u64,
-    pub vector: u64,
-    pub error_code: u64,
-    pub rip: u64,
-    pub cs: u64,
-    pub rflags: u64,
-    pub rsp: u64,
-    pub ss: u64,
-}
-
-/// Captured CPU exception state returned cleanly to Ring-0 sandbox callers instead of rebooting.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FaultInfo {
-    pub vector: u64,
-    pub error_code: u64,
-    pub rip: u64,
-    pub cr2: u64,
-    pub rsp: u64,
-    pub rax: u64,
-    pub rbx: u64,
-    pub rcx: u64,
-    pub rdx: u64,
-    pub rsi: u64,
-    pub rdi: u64,
-}
-
-impl FaultInfo {
-    pub fn vector_name(&self) -> &'static str {
-        exception_name(self.vector)
-    }
-
-    pub fn format_short(&self) -> String {
-        format_fault_short(&FaultShortInput {
-            vector_name: self.vector_name(),
-            vector: self.vector,
-            error_code: self.error_code,
-            rip: self.rip,
-            cr2: self.cr2,
-            rax: self.rax,
-            rdi: self.rdi,
-            rsi: self.rsi,
-        })
-    }
-}
-
-fn exception_name(vec: u64) -> &'static str {
-    match vec {
-        0 => "#DE Divide Error",
-        1 => "#DB Debug",
-        2 => "NMI",
-        3 => "#BP Breakpoint",
-        6 => "#UD Invalid Opcode",
-        7 => "#NM Device Not Available",
-        8 => "#DF Double Fault",
-        10 => "#TS Invalid TSS",
-        11 => "#NP Segment Not Present",
-        12 => "#SS Stack-Segment Fault",
-        13 => "#GP General Protection Fault",
-        14 => "#PF Page Fault",
-        16 => "#MF x87 FPU Error",
-        19 => "#XM SIMD Floating-Point",
-        0x40 => "#TIMEOUT Preemptive Time-Slice Limit",
-        _ => "Exception",
-    }
+#[inline]
+const fn user_interrupt_gate(handler: u64, ist: u8) -> IdtEntry {
+    IdtEntry::user_interrupt_gate(KERNEL_CS, handler, ist)
 }
 
 static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
@@ -1469,45 +1342,45 @@ pub fn init() {
         crate::serial::outb(0x21, 0xFF);
         crate::serial::outb(0xA1, 0xFF);
 
-        IDT[0] = IdtEntry::interrupt_gate(isr_de as *const () as u64, 0);
-        IDT[1] = IdtEntry::interrupt_gate(isr_db as *const () as u64, 0);
-        IDT[2] = IdtEntry::interrupt_gate(isr_nmi as *const () as u64, 0);
-        IDT[3] = IdtEntry::interrupt_gate(isr_bp as *const () as u64, 0);
-        IDT[6] = IdtEntry::interrupt_gate(isr_ud as *const () as u64, 0);
-        IDT[7] = IdtEntry::interrupt_gate(isr_nm as *const () as u64, 0);
-        IDT[8] = IdtEntry::interrupt_gate(isr_df as *const () as u64, 1); // IST1
-        IDT[10] = IdtEntry::interrupt_gate(isr_ts as *const () as u64, 0);
-        IDT[11] = IdtEntry::interrupt_gate(isr_np as *const () as u64, 0);
-        IDT[12] = IdtEntry::interrupt_gate(isr_ss as *const () as u64, 0);
-        IDT[13] = IdtEntry::interrupt_gate(isr_gp as *const () as u64, 0);
-        IDT[14] = IdtEntry::interrupt_gate(isr_pf as *const () as u64, 0);
-        IDT[16] = IdtEntry::interrupt_gate(isr_mf as *const () as u64, 0);
-        IDT[19] = IdtEntry::interrupt_gate(isr_xm as *const () as u64, 0);
+        IDT[0] = kernel_interrupt_gate(isr_de as *const () as u64, 0);
+        IDT[1] = kernel_interrupt_gate(isr_db as *const () as u64, 0);
+        IDT[2] = kernel_interrupt_gate(isr_nmi as *const () as u64, 0);
+        IDT[3] = kernel_interrupt_gate(isr_bp as *const () as u64, 0);
+        IDT[6] = kernel_interrupt_gate(isr_ud as *const () as u64, 0);
+        IDT[7] = kernel_interrupt_gate(isr_nm as *const () as u64, 0);
+        IDT[8] = kernel_interrupt_gate(isr_df as *const () as u64, 1); // IST1
+        IDT[10] = kernel_interrupt_gate(isr_ts as *const () as u64, 0);
+        IDT[11] = kernel_interrupt_gate(isr_np as *const () as u64, 0);
+        IDT[12] = kernel_interrupt_gate(isr_ss as *const () as u64, 0);
+        IDT[13] = kernel_interrupt_gate(isr_gp as *const () as u64, 0);
+        IDT[14] = kernel_interrupt_gate(isr_pf as *const () as u64, 0);
+        IDT[16] = kernel_interrupt_gate(isr_mf as *const () as u64, 0);
+        IDT[19] = kernel_interrupt_gate(isr_xm as *const () as u64, 0);
 
-        let eoi_entry = IdtEntry::interrupt_gate(isr_lapic_eoi as *const () as u64, 0);
+        let eoi_entry = kernel_interrupt_gate(isr_lapic_eoi as *const () as u64, 0);
         let idt_ptr = &raw mut IDT;
         let idt = &mut *idt_ptr;
         idt[32..=254].fill(eoi_entry);
         // Preemptive 250 Hz LAPIC timer tick (DPL=0; used for idle HLT wakeup + Ring-3 timeouts)
-        IDT[0x40] = IdtEntry::interrupt_gate(isr_lapic_timer as *const () as u64, 0);
+        IDT[0x40] = kernel_interrupt_gate(isr_lapic_timer as *const () as u64, 0);
         // Wired NIC RX MSI wakeup gate (0x43; wakes BSP immediately out of idle HLT / CC6)
         IDT[NET_RX_IRQ_VECTOR as usize] =
-            IdtEntry::interrupt_gate(isr_net_rx_irq as *const () as u64, 0);
+            kernel_interrupt_gate(isr_net_rx_irq as *const () as u64, 0);
         // Passthrough GPU physical MSI/MSI-X delivery slots (0x50..=0x5F)
         for (slot, handler) in GPU_MSI_HANDLERS.iter().enumerate() {
             let vec = GPU_MSI_VECTOR_BASE as usize + slot;
-            IDT[vec] = IdtEntry::interrupt_gate(*handler as *const () as u64, 0);
+            IDT[vec] = kernel_interrupt_gate(*handler as *const () as u64, 0);
         }
         // Isolated Ring-3 PCI driver physical MSI delivery slots (0x60..=0x6F)
         for (slot, handler) in DRIVER_MSI_HANDLERS.iter().enumerate() {
             let vec = DRIVER_MSI_VECTOR_BASE as usize + slot;
-            IDT[vec] = IdtEntry::interrupt_gate(*handler as *const () as u64, 0);
+            IDT[vec] = kernel_interrupt_gate(*handler as *const () as u64, 0);
         }
         // Clean Ring-3 sandbox exit gate (DPL=3)
-        IDT[0x80] = IdtEntry::user_interrupt_gate(isr_ring3_exit as *const () as u64, 0);
+        IDT[0x80] = user_interrupt_gate(isr_ring3_exit as *const () as u64, 0);
         // Headless Ring-3 worker syscall gate (DPL=3)
-        IDT[0x81] = IdtEntry::user_interrupt_gate(isr_ring3_syscall as *const () as u64, 0);
-        IDT[0xFF] = IdtEntry::interrupt_gate(isr_spurious as *const () as u64, 0);
+        IDT[0x81] = user_interrupt_gate(isr_ring3_syscall as *const () as u64, 0);
+        IDT[0xFF] = kernel_interrupt_gate(isr_spurious as *const () as u64, 0);
         load();
     }
 }

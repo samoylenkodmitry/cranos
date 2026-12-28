@@ -1,67 +1,36 @@
 use core::arch::asm;
 
-pub const KERNEL_CS: u16 = 0x08;
-pub const KERNEL_DS: u16 = 0x10;
-const TSS_SELECTOR: u16 = 0x18;
-pub const USER_DS: u16 = 0x28 | 3; // 0x2B (DPL=3 data/stack segment)
-pub const USER_CS: u16 = 0x30 | 3; // 0x33 (DPL=3 64-bit code segment)
-
-#[repr(C, packed)]
-struct DescriptorTablePointer {
-    limit: u16,
-    base: u64,
-}
-
-#[repr(C, packed)]
-struct TaskStateSegment {
-    reserved1: u32,
-    rsp: [u64; 3],
-    reserved2: u64,
-    ist: [u64; 7],
-    reserved3: u64,
-    reserved4: u16,
-    iomap_base: u16,
-}
+use cranos_x86::descriptors::{
+    DescriptorTablePointer, GDT_KERNEL_CODE64, GDT_KERNEL_DATA64, GDT_USER_CODE64, GDT_USER_DATA64,
+    TSS_SELECTOR, TaskStateSegment, aligned_stack_top, encode_tss_descriptor,
+};
+pub use cranos_x86::descriptors::{KERNEL_CS, KERNEL_DS, USER_CS, USER_DS};
 
 static mut DOUBLE_FAULT_STACK: [u8; 32 * 1024] = [0; 32 * 1024];
 static mut RING3_TRAP_STACK: [u8; 32 * 1024] = [0; 32 * 1024];
 
-static mut TSS: TaskStateSegment = TaskStateSegment {
-    reserved1: 0,
-    rsp: [0; 3],
-    reserved2: 0,
-    ist: [0; 7],
-    reserved3: 0,
-    reserved4: 0,
-    iomap_base: core::mem::size_of::<TaskStateSegment>() as u16,
-};
+static mut TSS: TaskStateSegment = TaskStateSegment::empty();
 
 // Null, Kernel Code 64, Kernel Data 64, TSS (16 bytes = 2 slots), User Data 64 (DPL=3), User Code 64 (DPL=3)
 static mut GDT: [u64; 7] = [
     0,
-    0x00AF_9A00_0000_FFFF, // 0x08: 64-bit kernel code (L=1, P=1, DPL=0, S=1, Type=0xA)
-    0x00CF_9200_0000_FFFF, // 0x10: 64-bit kernel data (P=1, DPL=0, S=1, Type=0x2)
-    0,                     // 0x18: TSS low
-    0,                     // 0x20: TSS high
-    0x00CF_F200_0000_FFFF, // 0x28: 64-bit user data   (P=1, DPL=3, S=1, Type=0x2)
-    0x00AF_FA00_0000_FFFF, // 0x30: 64-bit user code   (L=1, P=1, DPL=3, S=1, Type=0xA)
+    GDT_KERNEL_CODE64,
+    GDT_KERNEL_DATA64,
+    0,
+    0,
+    GDT_USER_DATA64,
+    GDT_USER_CODE64,
 ];
 
 pub fn init() {
     unsafe {
-        let df_top = ((&raw const DOUBLE_FAULT_STACK as *const u8 as u64) + 32 * 1024) & !0xFu64;
-        let r3_top = ((&raw const RING3_TRAP_STACK as *const u8 as u64) + 32 * 1024) & !0xFu64;
-        TSS.rsp[0] = r3_top;
-        TSS.ist[0] = df_top;
+        TSS.rsp[0] = aligned_stack_top(&raw const RING3_TRAP_STACK as *const u8 as u64, 32 * 1024);
+        TSS.ist[0] =
+            aligned_stack_top(&raw const DOUBLE_FAULT_STACK as *const u8 as u64, 32 * 1024);
 
         let tss_addr = &raw const TSS as u64;
         let tss_limit = (core::mem::size_of::<TaskStateSegment>() - 1) as u64;
-        let low = (tss_limit & 0xFFFF)
-            | ((tss_addr & 0x00FF_FFFF) << 16)
-            | (0x89u64 << 40) // Present, 64-bit available TSS
-            | (((tss_limit >> 16) & 0xF) << 48)
-            | (((tss_addr >> 24) & 0xFF) << 56);
-        let high = tss_addr >> 32;
+        let (low, high) = encode_tss_descriptor(tss_addr, tss_limit);
         GDT[3] = low;
         GDT[4] = high;
 

@@ -6,14 +6,12 @@ use core::arch::asm;
 pub use scan::Device;
 
 use crate::sync::SpinMutex;
-use cranos_runtime::acpi_sleep::{PCI_CAP_ID_PM, PciS3DeviceState};
-use cranos_runtime::kernel_hda_i2c_pci_boot_hotpath::{
-    pci_class_name, pci_cmd_disable_bus_master, pci_config_address, pci_next_cap_offset,
+use cranos_x86::pci::{
+    MsiAddrData, PCI_CAP_ID_MSI, PCI_CAP_ID_MSIX, PCI_CAP_ID_PM, PCI_CONFIG_ADDR, PCI_CONFIG_DATA,
+    PCI_HEADER_BRIDGE, PciMsiInfo, PciMsiLayout, PciS3DeviceState, pci_class_name,
+    pci_cmd_disable_bus_master, pci_config_address, pci_next_cap_offset,
     pci_status_has_capabilities,
 };
-
-const PCI_CONFIG_ADDR: u16 = 0xCF8;
-const PCI_CONFIG_DATA: u16 = 0xCFC;
 
 impl Device {
     pub fn class_name(&self) -> &'static str {
@@ -155,11 +153,7 @@ pub(crate) fn enable_msi(
     func: u8,
     vector: u8,
     dest_apic_id: u32,
-) -> Option<cranos_runtime::net_irq::PciMsiInfo> {
-    use cranos_runtime::net_irq::{
-        MsiAddrData, PCI_CAP_ID_MSI, PCI_CAP_ID_MSIX, PciMsiInfo, PciMsiLayout,
-    };
-
+) -> Option<PciMsiInfo> {
     let addr_data = MsiAddrData::for_bsp_physical(vector, dest_apic_id)?;
     let cap_offset = find_capability(bus, dev, func, PCI_CAP_ID_MSI)?;
     let raw_ctrl = pci_read16(bus, dev, func, cap_offset + 2);
@@ -218,8 +212,6 @@ pub(crate) fn enable_msi(
 }
 
 pub(crate) fn disable_msi(bus: u8, dev: u8, func: u8) {
-    use cranos_runtime::net_irq::{PCI_CAP_ID_MSI, PciMsiLayout};
-
     if let Some(cap_offset) = find_capability(bus, dev, func, PCI_CAP_ID_MSI) {
         let raw_ctrl = pci_read16(bus, dev, func, cap_offset + 2);
         pci_write16(
@@ -260,7 +252,7 @@ pub(crate) fn save_state_for_s3() -> usize {
         }
         let command = pci_read16(d.bus, d.dev, d.func, 0x04);
         let cache_latency = pci_read16(d.bus, d.dev, d.func, 0x0C);
-        let is_bridge = (header_type & 0x7F) == cranos_runtime::acpi_sleep::PCI_HEADER_BRIDGE;
+        let is_bridge = (header_type & 0x7F) == PCI_HEADER_BRIDGE;
         let mut regs_10_to_30 = [0u32; 9];
         let reg_count = if is_bridge { 9 } else { 6 };
         for (idx, slot) in regs_10_to_30.iter_mut().enumerate().take(reg_count) {

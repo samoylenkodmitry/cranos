@@ -705,6 +705,7 @@ dependencies = [
  "cranos-runtime",
  "cranos-shell",
  "cranos-window",
+ "cranos-x86",
  "cranpose",
  "cranpose-app-shell",
  "cranpose-audio",
@@ -811,6 +812,14 @@ name = "cranos-window"
 version = "0.22.0"
 dependencies = [
  "cranpose-ui",
+]
+
+[[package]]
+name = "cranos-x86"
+version = "0.22.0"
+dependencies = [
+ "cranos-boot-info",
+ "cranos-runtime",
 ]
 
 [[package]]

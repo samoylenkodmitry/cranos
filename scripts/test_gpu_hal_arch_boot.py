@@ -15,7 +15,7 @@ def exercise(port: int) -> None:
 
     raw_hal, _ = client.get("/gpu/hal")
     hal = json.loads(raw_hal.decode())
-    assert hal.get("gsp_rm_version") == "570.144", hal
+    assert hal.get("gsp_rm") == "570.144", hal
 
     code, raw_self = client.post_json("/gpu/hal/arch_selftest", {})
     assert code == 200, (code, raw_self)

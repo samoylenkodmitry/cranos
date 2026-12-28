@@ -276,6 +276,11 @@ impl WifiMlme {
         self.active_bss.as_ref()
     }
 
+    /// Returns the currently targeted or connected [`WifiProfile`], if any.
+    pub fn target_profile(&self) -> Option<&WifiProfile> {
+        self.target.as_ref()
+    }
+
     pub fn current_ssid(&self) -> Option<&str> {
         self.active_bss
             .as_ref()

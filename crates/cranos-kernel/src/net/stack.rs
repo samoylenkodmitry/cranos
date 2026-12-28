@@ -636,6 +636,25 @@ pub(crate) fn register_device(dev: Box<dyn NetDevice>) -> Option<IfaceId> {
     Some(id)
 }
 
+pub(crate) fn refresh_irq_capable() {
+    if is_airgap() {
+        return;
+    }
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return;
+    };
+    let now = cpu::now_nanos();
+    st.poll_interfaces(now);
+    let irq_capable = st
+        .engine
+        .ifaces
+        .iter()
+        .any(|ki| ki.hw.irq_stats().mode == IrqMode::Msi);
+    NET_IRQ_CAPABLE.store(irq_capable, Ordering::Release);
+    NET_READY.store(st.engine.router.is_ready(), Ordering::Release);
+}
+
 pub fn is_ready() -> bool {
     NET_READY.load(Ordering::Acquire)
 }
@@ -669,6 +688,9 @@ pub fn summary_line() -> String {
 /// Returns true when any HTTP or VNC TCP connection has queued/in-flight TX data so the
 /// main loop avoids halting between ACKs and sustains full Gigabit transfer throughput.
 pub fn has_pending_tx() -> bool {
+    if crate::wifi::wants_immediate_poll() {
+        return true;
+    }
     if !is_ready() {
         return false;
     }

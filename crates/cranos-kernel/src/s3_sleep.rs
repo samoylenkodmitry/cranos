@@ -535,7 +535,7 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
 
     // 7. Quiesce I/O DMA controllers in reverse dependency order.
     crate::input::keys_lost();
-    wifi::shutdown_for_reboot();
+    wifi::suspend_for_s3();
     net::suspend_for_s3();
     hda::suspend_for_s3();
     xhci::shutdown();
@@ -644,7 +644,7 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
     };
 
     kprintln!(
-        "[s3] Resume complete: woke_trampoline={} quiesce={}ms resume={}ms cores={} pci={} nvme={} nics={} stages_us[smp={} pci={} nvme={} ahci={} net={} fb={}] cycles={}",
+        "[s3] Resume complete: woke_trampoline={} quiesce={}ms resume={}ms cores={} pci={} nvme={} nics={} wifi_resuming={} stages_us[smp={} pci={} nvme={} ahci={} net={} fb={}] cycles={}",
         woke_via_trampoline,
         quiesce_ms,
         resume_ms,
@@ -652,6 +652,7 @@ fn enter_s3_inner(pf: S3Preflight) -> Result<(), String> {
         resumed.pci_restored,
         resumed.nvme_resumed,
         resumed.nics_resumed,
+        resumed.wifi_resuming,
         resumed.smp_us,
         resumed.pci_us,
         resumed.nvme_us,
@@ -669,6 +670,7 @@ struct ResumeStats {
     pci_restored: usize,
     nvme_resumed: usize,
     nics_resumed: usize,
+    wifi_resuming: bool,
     smp_us: u64,
     pci_us: u64,
     nvme_us: u64,
@@ -720,6 +722,7 @@ fn resume_hardware(
 
     let t_net = cpu::now_nanos();
     let nics_resumed = net::resume_after_s3(pml4_phys);
+    let wifi_resuming = wifi::resume_after_s3(pml4_phys);
     let net_us = cpu::now_nanos().saturating_sub(t_net) / 1_000;
 
     let t_fb = cpu::now_nanos();
@@ -733,6 +736,7 @@ fn resume_hardware(
         pci_restored,
         nvme_resumed,
         nics_resumed,
+        wifi_resuming,
         smp_us,
         pci_us,
         nvme_us,

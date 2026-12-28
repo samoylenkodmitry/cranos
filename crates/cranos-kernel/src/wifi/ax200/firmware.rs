@@ -2,6 +2,7 @@ use super::*;
 
 impl Ax200Hw {
     pub(super) fn load_fw_sections(
+        bank: FwSectionBank,
         sections: &[FwSection],
         target: &mut [u64; MAX_DRAM_ENTRY],
     ) -> Result<(), String> {
@@ -11,9 +12,7 @@ impl Ax200Hw {
             return Err(msg);
         }
         for (i, sec) in sections.iter().enumerate() {
-            let alloc_sz = sec.data.len().max(4096);
-            let phys = mem::alloc_dma_zeroed(alloc_sz, 4096)
-                .ok_or_else(|| String::from("DMA alloc failed for AX200 firmware section"))?;
+            let phys = acquire_fw_section_dma(bank, i, sec.data.len())?;
             if !sec.data.is_empty() {
                 unsafe {
                     core::ptr::copy_nonoverlapping(
@@ -101,9 +100,9 @@ impl Ax200Hw {
         let mut lmac_img = [0u64; MAX_DRAM_ENTRY];
         let mut umac_img = [0u64; MAX_DRAM_ENTRY];
         let mut virtual_img = [0u64; MAX_DRAM_ENTRY];
-        Self::load_fw_sections(&fw.lmac_sections, &mut lmac_img)?;
-        Self::load_fw_sections(&fw.umac_sections, &mut umac_img)?;
-        Self::load_fw_sections(&fw.paging_sections, &mut virtual_img)?;
+        Self::load_fw_sections(FwSectionBank::Lmac, &fw.lmac_sections, &mut lmac_img)?;
+        Self::load_fw_sections(FwSectionBank::Umac, &fw.umac_sections, &mut umac_img)?;
+        Self::load_fw_sections(FwSectionBank::Paging, &fw.paging_sections, &mut virtual_img)?;
         ctxt.dram = ContextInfoDram {
             umac_img,
             lmac_img,

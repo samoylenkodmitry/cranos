@@ -49,7 +49,7 @@ use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     write_storage_text_parts_into,
 };
 use cranos_runtime::sticks;
-use cranos_runtime::storage_cache::CacheRequests;
+use cranos_runtime::storage_cache::{CacheLimit, CacheRequests};
 use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
 };
@@ -110,6 +110,7 @@ pub struct Service {
     syncs_volumes: AtomicBool,
     opens_volumes: AtomicBool,
     gives_cache: AtomicBool,
+    limits_cache: AtomicBool,
     stopping: AtomicBool,
     eject_received: AtomicBool,
     slow: AtomicBool,
@@ -136,6 +137,7 @@ pub struct Service {
     /// The memory of the guest that runs this service, see [`guest_ram_bytes`]. No guest has the number 0.
     ram: AtomicU64,
     cache: SpinMutex<CacheRequests>,
+    cache_limit: SpinMutex<CacheLimit>,
     /// The time limits of the requests use this clock. It stops while the service has no memory.
     pub(crate) clock: PausedClock,
     /// One processor at a time changes the pause and its clock.

@@ -18,6 +18,9 @@ full    The first program reads a file while a second one holds all free memory.
         and the first program gets its whole file.
 eject   The same, and the person ejects the disks while the service stands still. It writes its last changes with the
         memory that it leaves to the programs that end, so the second program stays open.
+limit   The same with the limit for the file cache, so the service never stands still. The first program gets its whole
+        file while the second one holds all free memory, or it needs a block for itself and stands still until the
+        second one ends. The cases full and eject have a service without this limit.
 crash   The guest of the service ends during a rest. CranOS starts it again, and the next request works.
 end     The service ends at the first request after a rest. The request fails at once.
 
@@ -30,6 +33,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -318,7 +322,7 @@ def times(args, tmp, service, case, memory_mib=8192, big_mib=BIG_MIB, start_free
     """Run the program of this case with `beside`, and `then` after its work. Return what the program measured, the memory of the
     service in MiB for each look and the messages of CranOS."""
     build_initrd(tmp / "CRANOSBL.CPO")
-    build_guest(tmp / "guest.img", {case: PROGRAM.replace("CASE", "full" if case == "eject" else case), "second": second}, ())
+    build_guest(tmp / "guest.img", {case: PROGRAM.replace("CASE", "full" if case in ("eject", "limit") else case), "second": second}, ())
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-static", f"-DBIG_MIB={big_mib}",
                     f"-DTAKES_MIB={TAKES_MIB}", f"-DHOLDS_AFTER={HOLDS_AFTER}", "-x", "c", "-", "-o", tmp / "times"],
                    input=TIMES, text=True, check=True)
@@ -385,15 +389,20 @@ def cache(args, tmp, service):
         assert measured["work"] < 500_000, measured
 
 
+def most_at_request(text):
+    """The memory of the service when CranOS asked for its cache. The limit then keeps the cache small."""
+    return max(int(mib) for mib in re.findall(r"asks a storage service with (\d+) MiB", text))
+
+
 def ask(args, tmp, service):
     measured, memory, text = times(args, tmp, service, "ask", ASK_MEMORY_MIB, ASK_BIG_MIB, START_FREE_MIB)
     said = [line for line in text.splitlines() if "for its file cache" in line or "stands still" in line]
     print(f"  the service had {memory} MiB", *said, sep="\n  ", flush=True)
     if not args.no_check:
-        assert max(memory) > ASK_BIG_MIB, "the service kept no files, so the test shows nothing"
         assert said and "stands still" not in " ".join(said), "the person got a question"
+        assert most_at_request(text) > ASK_BIG_MIB // 2, "the service kept no files, so the test shows nothing"
         assert measured["take"] < 5_000_000, "the program waited for its memory"
-        assert min(memory[memory.index(max(memory)):]) < max(memory) - ASK_BIG_MIB * 3 // 4, "the cache stayed"
+        assert memory[-1] < AT_REST_MIB, "the cache stayed"
 
 
 def room(args, tmp, service):
@@ -410,10 +419,11 @@ def room(args, tmp, service):
     print(f"  the service had {memory} MiB", flush=True)
     if not args.no_check:
         assert "for its file cache" in text, "the second program had room beside the cache, so the test shows nothing"
-        assert memory[-1] < max(memory) - ASK_BIG_MIB * 3 // 4, "the cache stayed"
+        assert most_at_request(text) > ASK_BIG_MIB // 2, "the service kept no files, so the test shows nothing"
+        assert memory[-1] < AT_REST_MIB, "the cache stayed"
 
 
-def full(args, tmp, service, ejects=False):
+def full(args, tmp, service, case="full"):
     def answer(desktop, longest):
         began = time.monotonic()
         state = desktop.get("/storage/service")
@@ -444,14 +454,32 @@ def full(args, tmp, service, ejects=False):
         time.sleep(3)
         print(f"  the service has {memory(desktop)[0]} MiB, {memory(desktop)[1]} MiB are free", flush=True)
         assert vfs(client, "write", "/vol0/homes/times/go", "")["ok"]
+        if case == "limit":
+            before_read, began = memory(desktop)[0], time.monotonic()
+            done = lambda: vfs(client, "stat", "/vol0/homes/times/times")["ok"]
+            # The reader can need a block for itself. It then stands still like each other program.
+            waits = lambda: said("'Times' stands still")
+            wait("the file of the reader", lambda: done() or waits(), 60)
+            held, _ = memory(desktop)
+            print(f"  the reader {'ended' if done() else 'needs memory of its own'} after {time.monotonic() - began:.1f} s. "
+                  f"The service had {before_read} MiB and has {held} MiB. The desktop answers after {longest[0]:.3f} s at "
+                  "most", flush=True)
+            assert holder in surfaces(desktop.get("/vm/window")), "the second program ended"
+            assert not said("[storage] the service stands still") and held <= before_read + 16, "the cache still grows"
+            desktop.press(window=desktop.control(label="Second stands still", reachable=True)["window"], label="End It")
+            wait("the file of the reader", done, 60)
+            wait("the end of the limit", lambda: log.read_text(errors="replace").rfind("CranOS ends the limit") >
+                 log.read_text(errors="replace").rfind("CranOS asks for the limit"), 60)
+            ends.append((before, lambda: answer(desktop, longest)["generation"]))
+            return
         wait("the pause", lambda: said("the service stands still") or said("ended without an unmount"), 30)
         longest[0], pause = 0, time.monotonic()
         with ThreadPoolExecutor(2) as pool:
             # A request in the pause waits for its end.
             waits = pool.submit(client.post_json, "/storage/vfs", dict(action="stat", path="/vol0/homes/times/ready", text=""),
                                 timeout=90)
-            stop = pool.submit(client.post_json, "/storage/service/stop", {}, timeout=90) if ejects else None
-            if ejects:
+            stop = pool.submit(client.post_json, "/storage/service/stop", {}, timeout=90) if case == "eject" else None
+            if case == "eject":
                 code, reply = stop.result()
                 print(f"  the eject ended after {time.monotonic() - pause:.1f} s: {code} {reply}", flush=True)
                 if not args.no_check:
@@ -482,20 +510,23 @@ def full(args, tmp, service, ejects=False):
     ends = []
     same = []
     try:
-        _, _, text = times(args, tmp, service, "eject" if ejects else "full", FULL_MEMORY_MIB, ASK_BIG_MIB, START_FREE_MIB,
+        _, _, text = times(args, tmp, service, case, FULL_MEMORY_MIB, ASK_BIG_MIB, START_FREE_MIB,
                            then=lambda _: same.extend(before == now() for before, now in ends),
                            second=HOLDS, beside=beside)
     except Ejected:
         return
-    print(*[f"  {line}" for line in text.splitlines() if "[storage] the service" in line], sep="\n", flush=True)
+    print(*[f"  {line}" for line in text.splitlines()
+            if "[storage] the service" in line or "the limit of the file cache" in line], sep="\n", flush=True)
     assert same == [True], "another service read the end of the file"
 
 
 CASES = {"rest": (rest, ()), "time": (lambda args, tmp, service: times(args, tmp, service, "time"), ()),
          "cache": (cache, ()), "ask": (ask, ("-DCACHE_REST_S=3600",)),
          "room": (room, ("-DCACHE_REST_S=3600",)),
-         "full": (full, ("-DCACHE_REST_S=5",)),
-         "eject": (lambda args, tmp, service: full(args, tmp, service, ejects=True), ("-DCACHE_REST_S=5",)),
+         "full": (full, ("-DCACHE_REST_S=5", "-DSTORAGE_TEST_NO_LIMIT")),
+         "eject": (lambda args, tmp, service: full(args, tmp, service, "eject"),
+                   ("-DCACHE_REST_S=5", "-DSTORAGE_TEST_NO_LIMIT")),
+         "limit": (lambda args, tmp, service: full(args, tmp, service, "limit"), ("-DCACHE_REST_S=5",)),
          "crash": (crash, (f"-DSTORAGE_TEST_CRASH_ASLEEP={CRASH_AFTER}",)),
          "end": (end, (f"-DSTORAGE_TEST_EXIT_AFTER={REQUESTS}",))}
 
@@ -519,7 +550,7 @@ def main():
                 shutil.copyfile(args.service, service)
             else:
                 subprocess.run(["bash", BUILD, service, *flags], check=True, stdout=subprocess.DEVNULL)
-            if case in ("time", "cache", "ask", "room", "full", "eject"):
+            if case in ("time", "cache", "ask", "room", "full", "eject", "limit"):
                 exercise(args, tmp, service)
                 print(f"PASS {case}", flush=True)
                 continue

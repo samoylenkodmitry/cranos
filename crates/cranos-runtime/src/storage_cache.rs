@@ -3,11 +3,18 @@
 //!
 //! The memory comes back some seconds after the request. Linux first writes its changes to the disk. Then it reports its
 //! free memory in parts of about 256 MiB, one part each two seconds.
+//!
+//! A program that reads files would fill the cache again. So the cache also gets a limit until much memory is free. Linux
+//! then drops old files for new ones, and the service takes no new memory for them.
 
 #![forbid(unsafe_code)]
 
 /// With less free memory CranOS asks before somebody needs it.
 pub const SHORT: usize = 512 << 20;
+
+/// With this much free memory the limit of the cache ends. The distance to [`SHORT`] keeps it from a change with each
+/// block.
+pub const PLENTY: usize = 2 * SHORT;
 
 /// A service with less memory has nothing to give. It holds about 70 MiB after its start, and it keeps 64 MiB of files.
 pub const NOTHING_TO_GIVE: usize = 192 << 20;
@@ -40,6 +47,23 @@ impl Asked {
             self.least = held;
             self.came_ns = Some(now_ns);
         }
+    }
+}
+
+/// The generation of the service with a limit for its cache. A service starts without a limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheLimit(Option<u64>);
+
+impl CacheLimit {
+    pub const fn new() -> Self {
+        Self(None)
+    }
+
+    /// The new state and whether it has a limit. None: nothing changes with this much free memory.
+    pub fn follow(self, generation: u64, free: usize) -> Option<(Self, bool)> {
+        let has = self.0 == Some(generation);
+        let wants = free < if has { PLENTY } else { SHORT };
+        (wants != has).then(|| (Self(wants.then_some(generation)), wants))
     }
 }
 

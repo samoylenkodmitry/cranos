@@ -72,8 +72,15 @@ pub const OP_SYNC_VOLUME: u16 = 21;
 /// Asks the storage service to mount a partition after its start, because its disk gave no answer before.
 /// The payload is the serial text of the partition. `aux0` of the answer is 1 for a writable volume.
 pub const OP_OPEN_VOLUME: u16 = 22;
-/// Only the desktop sends this request, see [`crate::storage_cache`]. The answer comes before the memory.
+/// Only the desktop sends this request, see [`crate::storage_cache`]. The answer comes before the memory. `arg0` is
+/// [`CACHE_ONCE`], [`CACHE_LIMIT`] or [`CACHE_GROWS`].
 pub const OP_GIVE_CACHE: u16 = 23;
+/// The file cache gives its memory back and can grow again.
+pub const CACHE_ONCE: u64 = 0;
+/// The file cache also stays below a limit from now on. Only for a service with `limit-cache-v1`.
+pub const CACHE_LIMIT: u64 = 1;
+/// The limit ends. Only for a service with `limit-cache-v1`.
+pub const CACHE_GROWS: u64 = 2;
 /// `OP_STAT`: the bridge in the guest can save a document. It says so in each request, because a
 /// program from kept memory can come back with an older bridge.
 pub const STAT_CAN_SAVE: u64 = 1;

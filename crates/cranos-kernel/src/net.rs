@@ -3742,6 +3742,17 @@ impl NetStack {
                 "application/json",
                 "{\"ok\":false,\"error\":\"built without wgpu-custom feature\"}\n",
             );
+        } else if method == "GET" && path_base == "/gpu/compiler/status" {
+            let body = crate::shader_compiler_ring3::status_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
+        } else if method == "POST" && path_base == "/gpu/compiler/selftest" {
+            let (ok, body) = crate::shader_compiler_ring3::run_fault_recovery_selftest_json();
+            let status = if ok {
+                "200 OK"
+            } else {
+                "500 Internal Server Error"
+            };
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/gpu/revoke_surface" {
             #[cfg(feature = "wgpu-custom")]
             {

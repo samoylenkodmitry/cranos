@@ -200,6 +200,7 @@ mod service_supervisor;
 mod services;
 mod session_end;
 mod session_idle_policy;
+mod shader_compiler_ring3;
 mod shader_pack_store;
 mod shell_ui;
 mod smp;

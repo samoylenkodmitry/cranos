@@ -645,7 +645,7 @@ pub fn write_u64_dec_into(out: &mut String, mut v: u64) {
 }
 
 #[inline]
-fn push_hex_u64_0x16(out: &mut String, mut v: u64) {
+pub(crate) fn push_hex_u64_0x16(out: &mut String, mut v: u64) {
     let mut buf = [b'0'; 18];
     buf[0] = b'0';
     buf[1] = b'x';
@@ -770,8 +770,8 @@ pub fn write_wgsl_http_response_into(out: &mut String, v: &WgslHttpResponseView<
     append_wgsl_http_response_into(out, v);
 }
 
-/// Borrowed view for `POST /gpu/compile_wgsl` session shader compilation including opaque handle
-/// and ephemeral builder-guest teardown proof fields.
+/// Borrowed view for `POST /gpu/compile_wgsl` session shader compilation including opaque handle,
+/// standalone Ring-3 / builder backend proof, zero-leak memory accounting, and `CRNV`/`CRNP` hashes.
 #[derive(Clone, Copy, Debug)]
 pub struct WgslSessionCompileResponseView<'a> {
     pub base: WgslHttpResponseView<'a>,
@@ -781,13 +781,18 @@ pub struct WgslSessionCompileResponseView<'a> {
     pub guest_arena_before: u64,
     pub guest_arena_after: u64,
     pub active_builders_after: usize,
+    pub linux_guest_boots: u64,
+    pub ring3_bytes_before: u64,
+    pub ring3_bytes_after: u64,
+    pub crnv_fnv1a64: u64,
+    pub crnp_fnv1a64: u64,
 }
 
 /// Appends the extended `POST /gpu/compile_wgsl` HTTP 200 JSON line onto `out`.
 pub fn append_wgsl_session_response_into(out: &mut String, v: &WgslSessionCompileResponseView<'_>) {
     let b = &v.base;
     out.reserve(
-        420 + b.stage_arg.len() + b.entry.len() + b.policy_str.len() + v.guest_backend.len(),
+        560 + b.stage_arg.len() + b.entry.len() + b.policy_str.len() + v.guest_backend.len(),
     );
     out.push_str("{\"ok\":true,\"pack_id\":");
     write_u64_dec_into(out, b.pack_id);
@@ -813,7 +818,11 @@ pub fn append_wgsl_session_response_into(out: &mut String, v: &WgslSessionCompil
     write_u64_dec_into(out, b.spirv_bytes as u64);
     out.push_str(",\"crnv_bytes\":");
     write_u64_dec_into(out, b.crnv_bytes as u64);
-    out.push_str(",\"guest_backend\":\"");
+    out.push_str(",\"crnv_fnv1a64\":\"");
+    push_hex_u64_0x16(out, v.crnv_fnv1a64);
+    out.push_str("\",\"crnp_fnv1a64\":\"");
+    push_hex_u64_0x16(out, v.crnp_fnv1a64);
+    out.push_str("\",\"guest_backend\":\"");
     out.push_str(v.guest_backend);
     out.push_str("\",\"guest_reclaimed\":");
     push_bool(out, v.guest_reclaimed);
@@ -823,6 +832,12 @@ pub fn append_wgsl_session_response_into(out: &mut String, v: &WgslSessionCompil
     write_u64_dec_into(out, v.guest_arena_after);
     out.push_str(",\"active_builders_after\":");
     write_u64_dec_into(out, v.active_builders_after as u64);
+    out.push_str(",\"linux_guest_boots\":");
+    write_u64_dec_into(out, v.linux_guest_boots);
+    out.push_str(",\"ring3_bytes_before\":");
+    write_u64_dec_into(out, v.ring3_bytes_before);
+    out.push_str(",\"ring3_bytes_after\":");
+    write_u64_dec_into(out, v.ring3_bytes_after);
     out.push_str("}\n");
 }
 
@@ -933,7 +948,7 @@ fn push_rgba_u8_array(out: &mut String, px: [u8; 4]) {
 }
 
 #[inline]
-fn push_bool(out: &mut String, v: bool) {
+pub(crate) fn push_bool(out: &mut String, v: bool) {
     out.push_str(if v { "true" } else { "false" });
 }
 

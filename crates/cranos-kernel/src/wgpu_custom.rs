@@ -72,10 +72,11 @@ use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::{
     write_surface_revoke_json_into, write_wgpu_ext_probe_json_into, write_wgpu_probe_json_into,
     write_wgsl_session_response_into,
 };
+use cranos_runtime::ring3_shader_compiler::Ring3CompilerPolicy;
 use cranos_runtime::shader_handles::{
     CrnpHeader, OpaqueShaderHandle, ResolveStageError, ShaderHandleAttribution,
     ShaderHandleRegistry, ShaderRegistryError, ShaderSourceKind, StageLookupResult, SurfaceId,
-    SurfaceScope, TrustedShaderOrigin, UnifiedShaderKey, wgsl_source_hash,
+    SurfaceScope, TrustedShaderOrigin, UnifiedShaderKey, fnv1a64, wgsl_source_hash,
 };
 pub use cranos_runtime::shader_handles::{ShaderPackId, ShaderPackScope};
 use cranos_runtime::vr_livewin_gpucomp_hotpath::{
@@ -89,9 +90,9 @@ use cranos_runtime::wgpu_batch::{
     TEX_POOL_BYTES, encode_spirv_words_le, resolve_buffer_binding,
 };
 use cranos_runtime::wgsl_pipeline::{
-    ShaderCompilePolicy, ShaderStage, WgslCompileRequest, WgslPipelineError, bind_session_shader,
-    parse_compile_wgsl_http_input, resolve_target_sm, validate_entry_identifier,
-    validate_spirv_binary, validate_wgsl_request,
+    ShaderCompilePolicy, ShaderStage, WgslCompileRequest, WgslPipelineError,
+    bind_session_shader_into, parse_compile_wgsl_http_input, resolve_target_sm,
+    validate_entry_identifier, validate_spirv_binary, validate_wgsl_request,
 };
 
 #[derive(Debug, Default)]
@@ -468,6 +469,8 @@ pub struct CompiledWgslSessionShader {
     pub compiler_id: u64,
     pub spirv_bytes: usize,
     pub crnv_bytes: usize,
+    pub crnv_fnv1a64: u64,
+    pub crnp_fnv1a64: u64,
     pub stage: ShaderStage,
     pub entry: String,
     pub policy: ShaderCompilePolicy,
@@ -476,6 +479,78 @@ pub struct CompiledWgslSessionShader {
     pub guest_arena_before: u64,
     pub guest_arena_after: u64,
     pub active_builders_after: usize,
+    pub linux_guest_boots: u64,
+    pub ring3_bytes_before: u64,
+    pub ring3_bytes_after: u64,
+}
+
+struct TrustedCompilerResult {
+    crnv: Vec<u8>,
+    backend: &'static str,
+    guest_arena_before: u64,
+    guest_arena_after: u64,
+    active_builders_after: usize,
+    linux_guest_boots: u64,
+    ring3_bytes_before: u64,
+    ring3_bytes_after: u64,
+    reclaimed: bool,
+}
+
+fn compile_spirv_via_trusted_backend(
+    target_sm: u32,
+    stage: ShaderStage,
+    entry: &str,
+    spirv: &[u8],
+) -> Result<TrustedCompilerResult, WgslPipelineError> {
+    if crate::shader_compiler_ring3::is_installed() {
+        let guest_arena_before = crate::mem::vm_arena_used_bytes() as u64;
+        let boots_before = crate::build_service::linux_guest_boots();
+        let ring3 = crate::shader_compiler_ring3::compile_spirv_ring3(
+            target_sm,
+            stage,
+            entry,
+            spirv,
+            Ring3CompilerPolicy::default(),
+        )?;
+        let guest_arena_after = crate::mem::vm_arena_used_bytes() as u64;
+        let active_builders_after = crate::build_service::active_linux_builders();
+        let linux_guest_boots = crate::build_service::linux_guest_boots();
+        let reclaimed = ring3.ring3_bytes_after == ring3.ring3_bytes_before
+            && guest_arena_after == guest_arena_before
+            && active_builders_after == 0
+            && linux_guest_boots == boots_before;
+        return Ok(TrustedCompilerResult {
+            crnv: ring3.crnv,
+            backend: "ring3_nak",
+            guest_arena_before,
+            guest_arena_after,
+            active_builders_after,
+            linux_guest_boots,
+            ring3_bytes_before: ring3.ring3_bytes_before,
+            ring3_bytes_after: ring3.ring3_bytes_after,
+            reclaimed,
+        });
+    }
+    let guest_arena_before = crate::mem::vm_arena_used_bytes() as u64;
+    let ring3_bytes_before = crate::process::allocated() as u64;
+    let backend = crate::build_service::active_linux_guest_backend().unwrap_or("none");
+    let crnv = run_nak_builder_guest(target_sm, stage, entry, spirv)?;
+    let guest_arena_after = crate::mem::vm_arena_used_bytes() as u64;
+    let ring3_bytes_after = crate::process::allocated() as u64;
+    let active_builders_after = crate::build_service::active_linux_builders();
+    let linux_guest_boots = crate::build_service::linux_guest_boots();
+    let reclaimed = guest_arena_after == guest_arena_before && active_builders_after == 0;
+    Ok(TrustedCompilerResult {
+        crnv,
+        backend,
+        guest_arena_before,
+        guest_arena_after,
+        active_builders_after,
+        linux_guest_boots,
+        ring3_bytes_before,
+        ring3_bytes_after,
+        reclaimed,
+    })
 }
 
 fn run_nak_builder_guest(
@@ -519,7 +594,7 @@ fn bind_crnv_session_stage(
     naga_hash: Option<u64>,
     crnv: &[u8],
     shadow_frag: Option<wgsl_compiler::CompiledFragmentShadow>,
-) -> Result<(u64, u64, u64), WgslPipelineError> {
+) -> Result<(u64, u64, u64, u64), WgslPipelineError> {
     let parsed = nvgpu_3d::parse_crnv(crnv).ok_or(WgslPipelineError::Registry(
         ShaderRegistryError::InvalidCrnvBlob,
     ))?;
@@ -535,8 +610,9 @@ fn bind_crnv_session_stage(
         source: "",
         ..*validated
     };
+    let mut pack_scratch = Vec::new();
     let bind_res = with_shader_registry(|reg| {
-        bind_session_shader(reg, &validated, naga_hash, crnv, |_| {
+        bind_session_shader_into(reg, &validated, naga_hash, crnv, &mut pack_scratch, |_| {
             Ok::<RegistryStagePayload, WgslPipelineError>(RegistryStagePayload {
                 uploaded: stage_slot.take().flatten(),
                 shadow_frag: shadow_slot.take(),
@@ -557,10 +633,12 @@ fn bind_crnv_session_stage(
         }
     };
     reclaim_uploaded_stages(reclaimed);
+    let crnp_fnv1a64 = fnv1a64(&pack_scratch);
     Ok((
         binding.pack_id.raw(),
         binding.handle.id(),
         binding.compiler_id,
+        crnp_fnv1a64,
     ))
 }
 
@@ -603,14 +681,15 @@ pub fn compile_wgsl_in_builder_guest(
     )?;
     let lowering =
         wgsl_compiler::compile_wgsl_to_spirv(req.source, req.stage, req.entry, req.policy)?;
-    let guest_arena_before = crate::mem::vm_arena_used_bytes() as u64;
-    let guest_backend = crate::build_service::active_linux_guest_backend().unwrap_or("none");
-    let crnv = run_nak_builder_guest(req.target_sm, req.stage, req.entry, &lowering.spirv)?;
-    let guest_arena_after = crate::mem::vm_arena_used_bytes() as u64;
-    let active_builders_after = crate::build_service::active_linux_builders();
-    let guest_reclaimed = guest_arena_after == guest_arena_before && active_builders_after == 0;
-    let (pack_id, handle_id, compiler_id) =
-        bind_crnv_session_stage(&req, Some(lowering.naga_hash), &crnv, lowering.shadow_frag)?;
+    let compiled =
+        compile_spirv_via_trusted_backend(req.target_sm, req.stage, req.entry, &lowering.spirv)?;
+    let crnv_fnv1a64 = fnv1a64(&compiled.crnv);
+    let (pack_id, handle_id, compiler_id, crnp_fnv1a64) = bind_crnv_session_stage(
+        &req,
+        Some(lowering.naga_hash),
+        &compiled.crnv,
+        lowering.shadow_frag,
+    )?;
     Ok(CompiledWgslSessionShader {
         pack_id,
         handle_id,
@@ -620,15 +699,20 @@ pub fn compile_wgsl_in_builder_guest(
         naga_hash: lowering.naga_hash,
         compiler_id,
         spirv_bytes: lowering.spirv.len(),
-        crnv_bytes: crnv.len(),
+        crnv_bytes: compiled.crnv.len(),
+        crnv_fnv1a64,
+        crnp_fnv1a64,
         stage: req.stage,
         entry: String::from(req.entry),
         policy: req.policy,
-        guest_backend,
-        guest_reclaimed,
-        guest_arena_before,
-        guest_arena_after,
-        active_builders_after,
+        guest_backend: compiled.backend,
+        guest_reclaimed: compiled.reclaimed,
+        guest_arena_before: compiled.guest_arena_before,
+        guest_arena_after: compiled.guest_arena_after,
+        active_builders_after: compiled.active_builders_after,
+        linux_guest_boots: compiled.linux_guest_boots,
+        ring3_bytes_before: compiled.ring3_bytes_before,
+        ring3_bytes_after: compiled.ring3_bytes_after,
     })
 }
 
@@ -647,7 +731,7 @@ pub fn compile_wgsl_http_request(
         input.sm,
         input.policy,
     )?;
-    let mut out = String::with_capacity(420);
+    let mut out = String::with_capacity(560);
     write_wgsl_session_response_into(
         &mut out,
         &WgslSessionCompileResponseView {
@@ -670,15 +754,21 @@ pub fn compile_wgsl_http_request(
             guest_arena_before: compiled.guest_arena_before,
             guest_arena_after: compiled.guest_arena_after,
             active_builders_after: compiled.active_builders_after,
+            linux_guest_boots: compiled.linux_guest_boots,
+            ring3_bytes_before: compiled.ring3_bytes_before,
+            ring3_bytes_after: compiled.ring3_bytes_after,
+            crnv_fnv1a64: compiled.crnv_fnv1a64,
+            crnp_fnv1a64: compiled.crnp_fnv1a64,
         },
     );
     Ok(out)
 }
 
-/// Compiles one SPIR-V shader binary inside an ephemeral Linux SVM guest via
-/// `cranos-nak-compile`, verifies the returned `CRNV` header and SM target,
-/// wraps it into a `CRNP` v2 archive bound to `expected_compiler_id()`, and registers it
-/// strictly in `ShaderPackScope::Session` owned by `surface_id`.
+/// Compiles one SPIR-V shader binary via the standalone Ring-3 NAK compiler process
+/// (falling back to the ephemeral Linux guest only when no Ring-3 compiler ELF is installed),
+/// verifies the returned `CRNV` header and SM target, wraps it into a `CRNP` v2 archive bound to
+/// `expected_compiler_id()`, and registers it strictly in `ShaderPackScope::Session` owned by
+/// `surface_id`.
 pub fn compile_spirv_in_builder_guest(
     surface_id: u64,
     wgsl_hash: u64,
@@ -695,7 +785,7 @@ pub fn compile_spirv_in_builder_guest(
         .map_err(|e| format_display_err("", &e))?;
     validate_spirv_binary(spirv, None, None, ShaderCompilePolicy::Standard)
         .map_err(|e| format_display_err("", &e))?;
-    let crnv = run_nak_builder_guest(target_sm, parsed_stage, entry, spirv)
+    let compiled = compile_spirv_via_trusted_backend(target_sm, parsed_stage, entry, spirv)
         .map_err(|e| format_display_err("", &e))?;
     let validated = cranos_runtime::wgsl_pipeline::ValidatedWgslRequest {
         owner,
@@ -706,9 +796,9 @@ pub fn compile_spirv_in_builder_guest(
         target_sm,
         policy: ShaderCompilePolicy::Standard,
     };
-    let (pack_id, _, _) = bind_crnv_session_stage(&validated, None, &crnv, None)
+    let (pack_id, _, _, _) = bind_crnv_session_stage(&validated, None, &compiled.crnv, None)
         .map_err(|e| format_display_err("", &e))?;
-    Ok((pack_id, target_sm, crnv.len()))
+    Ok((pack_id, target_sm, compiled.crnv.len()))
 }
 
 /// Reads a SPIR-V shader file from ext4 or ESP and compiles it for `surface_id` in the

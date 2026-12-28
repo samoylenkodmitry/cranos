@@ -63,6 +63,8 @@
 #define SNAP_CARD_BUSY               2ULL
 /* A program can wait for a picture that never comes. */
 #define CARD_WAIT_MS                 3000
+/* A thread can wait for a slow disk before it stops. */
+#define STOP_WAIT_MS                 500
 #define FILES_LEFT                   "[snap-abort] files_left=1 a disk does not take the files of the programs\n"
 #define SNAP_FLAG_EXIT_AFTER_CAPTURE (1ULL << 0)
 #define SNAP_FLAG_LIVE_SESSION       (1ULL << 1)
@@ -604,6 +606,33 @@ static void signal_all(const pid_t *pids, size_t count, int number) {
     for (size_t i = 0; i < count; i++) (void)kill(pids[i], number);
 }
 
+/* A thread that ended counts as stopped. */
+static int all_threads_stopped(pid_t pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
+    DIR *dir = opendir(path);
+    if (!dir) return 1;
+    int stopped = 1;
+    struct dirent *de;
+    while (stopped && (de = readdir(dir)) != NULL) {
+        char state = '\0';
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        if (parse_proc_stat((pid_t)atoi(de->d_name), &state, NULL, NULL) == 0) {
+            stopped = strchr("TtZX", state) != NULL;
+        }
+    }
+    closedir(dir);
+    return stopped;
+}
+
+/* `kill` returns before another processor has stopped the threads of the process. A thread that waits for a disk
+ * stops after its request, so this wait has an end. */
+static void wait_stopped(const pid_t *pids, size_t count, int64_t end) {
+    for (size_t i = 0; i < count; i++) {
+        while (!all_threads_stopped(pids[i]) && mono_ms() < end) usleep(200);
+    }
+}
+
 /* Reports that a process is in the way. A program can have unsaved work, so the desktop asks it to close.
  * An older CranOS does not know this report and waits for the end. Returns 1 when the programs end. */
 static int cannot_save(int exit_after, uint64_t holder, const pid_t *stopped, size_t stopped_cnt) {
@@ -644,8 +673,12 @@ static void save_with_card(struct cranos_snap_cookie *cookie, pid_t wl_pid, uint
     int has_display = pid_alive(wl_pid);
     signal_all(gpu, gpu_cnt, SIGSTOP);
     signal_all(&wl_pid, (size_t)has_display, SIGSTOP);
+    int64_t end = mono_ms() + STOP_WAIT_MS;
+    wait_stopped(stopped, stopped_cnt, end);
+    wait_stopped(gpu, gpu_cnt, end);
+    wait_stopped(&wl_pid, (size_t)has_display, end);
     int sent = send_all_writes();
-    int64_t end = mono_ms() + CARD_WAIT_MS;
+    end = mono_ms() + CARD_WAIT_MS;
     uint64_t ret = SNAP_CARD_BUSY;
     while (sent && (ret = ask_for_copy(cookie, SNAP_FLAG_LIVE_SESSION | SNAP_FLAG_EXIT_AFTER_CAPTURE |
                                                    SNAP_FLAG_CARD)) == SNAP_CARD_BUSY &&

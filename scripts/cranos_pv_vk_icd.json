@@ -1,0 +1,7 @@
+{
+    "file_format_version": "1.0.0",
+    "ICD": {
+        "library_path": "/usr/lib/libcranos_pv_vk.so",
+        "api_version": "1.0.0"
+    }
+}

@@ -656,6 +656,7 @@ pub fn write_snapshot_host_status_json(
     sparse_guest_ram_bytes: usize,
     vm_arena_used_bytes: usize,
     snapshot_bytes: usize,
+    storage_service_bytes: usize,
     free_bytes: usize,
     snapshots: &[SnapshotHostEntryView<'_>],
     saving: &[SnapshotSavingView<'_>],
@@ -667,7 +668,7 @@ pub fn write_snapshot_host_status_json(
     out.clear();
     let _ = write!(
         out,
-        "{{\"count\":{},\"sparse_guest_ram_bytes\":{sparse_guest_ram_bytes},\"vm_arena_used_bytes\":{vm_arena_used_bytes},\"snapshot_bytes\":{snapshot_bytes},\"free_bytes\":{free_bytes},\"snapshots\":[",
+        "{{\"count\":{},\"sparse_guest_ram_bytes\":{sparse_guest_ram_bytes},\"vm_arena_used_bytes\":{vm_arena_used_bytes},\"snapshot_bytes\":{snapshot_bytes},\"storage_service_bytes\":{storage_service_bytes},\"free_bytes\":{free_bytes},\"snapshots\":[",
         snapshots.len()
     );
     for (idx, s) in snapshots.iter().enumerate() {

@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use alloc::string::String;
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use crate::venus_bridge::{
     VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB, VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB, VIRTIO_GPU_CMD_SUBMIT_3D,
@@ -214,6 +214,11 @@ const ENDS: [&str; 21] = [
     "device 15:",
 ];
 
+/// The requests without an answer at the begin of a wait. No processor of the guest can make a request in a wait.
+const OPEN: [&str; 4] = ["nothing:", "the card:", "a disk:", "the card and a disk:"];
+const OPEN_CARD: u8 = 1;
+const OPEN_DISK: u8 = 2;
+
 /// The place of `end` in [`ENDS`].
 fn kind_of_end(end: u8, numbers: Numbers) -> usize {
     match end {
@@ -259,22 +264,24 @@ fn push_hex_u8_prefixed(out: &mut String, v: u8) {
     }
 }
 
-/// The time in us, the begin in ms, the pieces and the event that ended most of the time.
+/// The time in us, the begin in ms, the open requests of most of the time, the pieces and the event that ended most of
+/// the time.
 #[derive(Clone, Copy)]
 struct Wait(u64);
 
 impl Wait {
-    fn new(from_ms: u64, us: u64, pieces: u64, end: u8) -> Self {
+    fn new(from_ms: u64, us: u64, pieces: u64, open: u8, end: u8) -> Self {
         Self(
-            us.min(0xFF_FFFF) << 40
-                | from_ms.min(0xFFFF) << 24
+            us.min(0x3F_FFFF) << 42
+                | from_ms.min(0xFFFF) << 26
+                | u64::from(open & 3) << 24
                 | pieces.min(0xFFFF) << 8
                 | u64::from(end),
         )
     }
 
     fn write_into(self, out: &mut String, numbers: Numbers) {
-        let (ms, from, pieces) = ((self.0 >> 40) / 1000, self.0 >> 24 & 0xFFFF, self.0 >> 8 & 0xFFFF);
+        let (ms, from, pieces) = ((self.0 >> 42) / 1000, self.0 >> 26 & 0xFFFF, self.0 >> 8 & 0xFFFF);
         push_u64_dec(out, ms);
         out.push_str(" ms");
         if pieces != 1 {
@@ -293,11 +300,20 @@ impl Wait {
                 out.push_str("device ");
                 push_u64_dec(out, u64::from(line - LINUX_DEVICES.start()));
             }
+            call if numbers == Numbers::Linux && LINUX_CALLS.contains(&call) => {
+                out.push_str("another processor");
+            }
             other => {
                 out.push_str("interrupt ");
                 push_hex_u8_prefixed(out, other);
             }
         }
+        out.push_str(match (self.0 >> 24) as u8 & 3 {
+            OPEN_CARD => " with a request to the card",
+            OPEN_DISK => " with a request to a disk",
+            0 => "",
+            _ => " with requests to the card and a disk",
+        });
     }
 }
 
@@ -327,10 +343,13 @@ pub struct StartRecord {
     answers: [Counts; STOPS.len()],
     requests: [Counts; REQUESTS.len()],
     card_ns: AtomicU64,
+    card_open: AtomicBool,
     awake: AtomicU64,
     asleep_since: AtomicU64,
+    asleep_open: AtomicU8,
     waited_ns: AtomicU64,
     ends: [Counts; ENDS.len()],
+    open: [Counts; OPEN.len()],
     waits: [AtomicU64; WAITS],
     last: LastWait,
 }
@@ -373,6 +392,7 @@ struct LastWait {
     pieces: AtomicU64,
     /// The time and the last number of each kind of event that ended a piece.
     ends: [(AtomicU64, AtomicU8); ENDS.len()],
+    open: [AtomicU64; OPEN.len()],
 }
 
 impl LastWait {
@@ -380,6 +400,12 @@ impl LastWait {
     fn end(&self) -> u8 {
         let most = self.ends.iter().max_by_key(|(ns, _)| ns.load(Relaxed));
         most.map_or(NO_VECTOR, |(_, end)| end.load(Relaxed))
+    }
+
+    /// The requests that were open for most of the time.
+    fn open(&self) -> u8 {
+        let most = (0..OPEN.len() as u8).max_by_key(|&open| self.open[usize::from(open)].load(Relaxed));
+        most.unwrap_or(0)
     }
 }
 
@@ -425,14 +451,16 @@ impl StartRecord {
         Some(self.steps[Step::Picture as usize].load(Relaxed)).filter(|&at| at != 0)
     }
 
-    /// The processor `cpu` of the guest has no work from now on.
+    /// The processor `cpu` of the guest has no work from now on. `disk` tells whether a disk works for the guest.
     #[inline]
-    pub fn sleeps(&self, cpu: u8, now: impl FnOnce() -> u64) {
+    pub fn sleeps(&self, cpu: u8, disk: impl FnOnce() -> bool, now: impl FnOnce() -> u64) {
         let bit = 1 << (cpu & 63);
         if !self.is_over()
             && self.awake.load(Relaxed) & bit != 0
             && self.awake.fetch_and(!bit, Relaxed) == bit
         {
+            let card = if self.card_open.load(Relaxed) { OPEN_CARD } else { 0 };
+            self.asleep_open.store(card | if disk() { OPEN_DISK } else { 0 }, Relaxed);
             self.asleep_since.store(now().max(1), Relaxed);
         }
     }
@@ -460,6 +488,10 @@ impl StartRecord {
         let (count, time) = &self.ends[kind];
         count.fetch_add(1, Relaxed);
         time.fetch_add(ns, Relaxed);
+        let open = usize::from(self.asleep_open.load(Relaxed) & 3);
+        let (count, time) = &self.open[open];
+        count.fetch_add(1, Relaxed);
+        time.fetch_add(ns, Relaxed);
         if since.saturating_sub(last.until.load(Relaxed)) / 1000 >= SHORT_WORK_US {
             if let (Some(wait), Some(least)) = (
                 self.last_wait(),
@@ -471,19 +503,21 @@ impl StartRecord {
             last.ns.store(0, Relaxed);
             last.pieces.store(0, Relaxed);
             last.ends.iter().for_each(|(ns, _)| ns.store(0, Relaxed));
+            last.open.iter().for_each(|ns| ns.store(0, Relaxed));
         }
         last.until.store(now, Relaxed);
         last.ns.fetch_add(ns, Relaxed);
         last.pieces.fetch_add(1, Relaxed);
         last.ends[kind].0.fetch_add(ns, Relaxed);
         last.ends[kind].1.store(end, Relaxed);
+        last.open[open].fetch_add(ns, Relaxed);
     }
 
     fn last_wait(&self) -> Option<u64> {
         let (last, us) = (&self.last, self.last.ns.load(Relaxed) / 1000);
         let from = last.from.load(Relaxed).saturating_sub(self.asked) / 1_000_000;
         (us >= LONG_WAIT_US)
-            .then(|| Wait::new(from, us, last.pieces.load(Relaxed), last.end()).0)
+            .then(|| Wait::new(from, us, last.pieces.load(Relaxed), last.open(), last.end()).0)
     }
 
     /// Describes the times in which no processor of the guest worked. The longest one comes first.
@@ -506,7 +540,9 @@ impl StartRecord {
         Some(line)
     }
 
-    /// Sums all waits of [`Self::waits`] by the event that ended them, also the short ones. An event from another
+    /// Sums all waits of [`Self::waits`] by the event that ended them and by the open requests, also the short ones.
+    /// A helper that looks for work each millisecond cuts a long wait into pieces, so the open requests show what
+    /// the program waits for. An event from another
     /// processor means that this processor went to sleep before the woken one ran, so nobody worked on the way. The
     /// numbers of another system have no known meaning, so it has no such line.
     pub fn ends(&self) -> Option<String> {
@@ -520,6 +556,8 @@ impl StartRecord {
         push_u64_dec(&mut line, count);
         line.push_str(" waits by their end:");
         push_counts(&mut line, &self.ends, ENDS);
+        line.push_str(". Open requests in them:");
+        push_counts(&mut line, &self.open, OPEN);
         Some(line)
     }
 
@@ -640,8 +678,14 @@ impl StartRecord {
         time.fetch_add(ns, Relaxed);
     }
 
-    /// The program had at least one request without an answer for the last `ns`.
+    /// The program made a request to the card, and no other one was open.
+    pub fn card_asked(&self) {
+        self.card_open.store(true, Relaxed);
+    }
+
+    /// The program had at least one request without an answer for the last `ns`. Now it has none.
     pub fn card_worked(&self, ns: u64) {
+        self.card_open.store(false, Relaxed);
         if !self.is_over() {
             self.card_ns.fetch_add(ns, Relaxed);
         }

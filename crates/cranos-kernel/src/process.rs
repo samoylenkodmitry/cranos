@@ -14,14 +14,25 @@ use cranos_runtime::{audio, files, service, service_ipc};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+static CORE_SERVICE_ALLOCATED: AtomicUsize = AtomicUsize::new(0);
 static PAGE_ALLOCS: AtomicU64 = AtomicU64::new(0);
 
 pub fn allocated() -> usize {
     ALLOCATED.load(Ordering::Relaxed)
 }
 
+pub fn core_service_allocated() -> usize {
+    CORE_SERVICE_ALLOCATED.load(Ordering::Relaxed)
+}
+
 pub fn page_alloc_count() -> u64 {
     PAGE_ALLOCS.load(Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PagePool {
+    User,
+    CoreService,
 }
 
 pub(crate) const PAGE: usize = 4096;
@@ -39,21 +50,30 @@ const MASK: u64 = 0x000f_ffff_ffff_f000;
 pub(crate) struct Pages {
     address: usize,
     len: usize,
+    pool: PagePool,
 }
 
 impl Pages {
-    fn new(bytes: usize) -> Result<Self, String> {
+    fn new_in(bytes: usize, pool: PagePool) -> Result<Self, String> {
         let len = bytes.next_multiple_of(PAGE);
         let layout = Layout::from_size_align(len, PAGE).map_err(|_| "invalid page count")?;
         let ptr = unsafe { alloc_zeroed(layout) };
         if ptr.is_null() {
             return Err("insufficient process memory".into());
         }
-        ALLOCATED.fetch_add(len, Ordering::Relaxed);
-        PAGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        match pool {
+            PagePool::User => {
+                ALLOCATED.fetch_add(len, Ordering::Relaxed);
+                PAGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
+            }
+            PagePool::CoreService => {
+                CORE_SERVICE_ALLOCATED.fetch_add(len, Ordering::Relaxed);
+            }
+        }
         Ok(Self {
             address: ptr as usize,
             len,
+            pool,
         })
     }
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
@@ -75,7 +95,14 @@ impl Drop for Pages {
         unsafe {
             let layout = Layout::from_size_align_unchecked(self.len, PAGE);
             dealloc(self.address as *mut u8, layout);
-            ALLOCATED.fetch_sub(self.len, Ordering::Relaxed);
+        }
+        match self.pool {
+            PagePool::User => {
+                ALLOCATED.fetch_sub(self.len, Ordering::Relaxed);
+            }
+            PagePool::CoreService => {
+                CORE_SERVICE_ALLOCATED.fetch_sub(self.len, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -88,6 +115,7 @@ struct Region {
 }
 
 pub(crate) struct Space {
+    pool: PagePool,
     root: Pages,
     directory: Pages,
     pds: Vec<Pages>,
@@ -110,10 +138,23 @@ impl Space {
         self.root.address as u64
     }
 
+    #[inline]
+    pub(crate) fn pool(&self) -> PagePool {
+        self.pool
+    }
+
     pub(crate) fn new() -> Result<Self, String> {
-        let mut root = Pages::new(PAGE)?;
-        let mut directory = Pages::new(PAGE)?;
-        let pd0 = Pages::new(PAGE)?;
+        Self::new_in(PagePool::User)
+    }
+
+    pub(crate) fn new_core_service() -> Result<Self, String> {
+        Self::new_in(PagePool::CoreService)
+    }
+
+    fn new_in(pool: PagePool) -> Result<Self, String> {
+        let mut root = Pages::new_in(PAGE, pool)?;
+        let mut directory = Pages::new_in(PAGE, pool)?;
+        let pd0 = Pages::new_in(PAGE, pool)?;
         // Share supervisor mappings only. The process cannot address the
         // bootstrap sandbox or any other process.
         let host = (current_root() & MASK) as *const u64;
@@ -123,6 +164,7 @@ impl Space {
         root.page()[1] = directory.address as u64 | TABLE;
         directory.page()[0] = pd0.address as u64 | TABLE;
         Ok(Self {
+            pool,
             root,
             directory,
             pds: alloc::vec![pd0],
@@ -148,7 +190,7 @@ impl Space {
             if !allocate {
                 return Ok(None);
             }
-            let pd = Pages::new(PAGE)?;
+            let pd = Pages::new_in(PAGE, self.pool)?;
             *pd_entry = pd.address as u64 | TABLE;
             self.pds.push(pd);
         }
@@ -158,7 +200,7 @@ impl Space {
             if !allocate {
                 return Ok(None);
             }
-            let table = Pages::new(PAGE)?;
+            let table = Pages::new_in(PAGE, self.pool)?;
             *pd_link = table.address as u64 | TABLE;
             self.tables.push(table);
         }
@@ -180,7 +222,7 @@ impl Space {
         if !va.is_multiple_of(PAGE as u64) || len == 0 {
             return Err("invalid mapping alignment or length".into());
         }
-        let region = Pages::new(len)?;
+        let region = Pages::new_in(len, self.pool)?;
         // Validate the entire range is free before installing any PTEs so partial failures never leak mappings.
         for offset in (0..region.len).step_by(PAGE) {
             let page_va = va

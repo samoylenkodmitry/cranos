@@ -210,10 +210,15 @@ pub struct DriverRunOutcome {
 
 impl HeadlessProcess {
     pub fn load(elf: &[u8], cfg: WorkerConfig) -> Result<Self, String> {
-        Self::load_inner(elf, cfg, WORKER_STACK_LEN)
+        Self::load_inner(elf, cfg, WORKER_STACK_LEN, process::PagePool::User)
     }
 
-    fn load_inner(elf: &[u8], cfg: WorkerConfig, min_stack_len: usize) -> Result<Self, String> {
+    fn load_inner(
+        elf: &[u8],
+        cfg: WorkerConfig,
+        min_stack_len: usize,
+        pool: process::PagePool,
+    ) -> Result<Self, String> {
         if !smp::lapic_timer_ready() || !sandbox::process_ready() {
             return Err("worker requires NX and the preemption timer".into());
         }
@@ -239,7 +244,10 @@ impl HeadlessProcess {
             write_worker_mem_limit_err_into(required, cfg.memory_limit, &mut msg);
             return Err(msg);
         }
-        let mut space = Space::new()?;
+        let mut space = match pool {
+            process::PagePool::User => Space::new()?,
+            process::PagePool::CoreService => Space::new_core_service()?,
+        };
         let exit = space.map(EXIT_TRAMPOLINE_VA, PAGE, 0)?;
         space.region_bytes_mut(exit)[..4].copy_from_slice(&[0xcd, 0x80, 0x0f, 0x0b]);
         for s in &image.segments {
@@ -333,7 +341,12 @@ impl HeadlessProcess {
         service_ipc: ServiceChannel,
         readonly: bool,
     ) -> Result<Self, String> {
-        let mut proc = Self::load_inner(elf, cfg, COMPACT_SERVICE_STACK_LEN)?;
+        let mut proc = Self::load_inner(
+            elf,
+            cfg,
+            COMPACT_SERVICE_STACK_LEN,
+            process::PagePool::CoreService,
+        )?;
         proc.driver_grants = Some(grants);
         proc.budget = ExecutionBudget::PersistentService;
         proc.service_ipc = Some(service_ipc);
@@ -501,9 +514,19 @@ impl HeadlessProcess {
                 )
             });
         let owned_bytes = self.bytes();
-        let global_before = process::allocated();
+        let is_core_service = self.space.pool() == process::PagePool::CoreService;
+        let global_before = if is_core_service {
+            process::core_service_allocated()
+        } else {
+            process::allocated()
+        };
         let worker = self.finish(exit_code, fault_vector, fault_rip);
-        let released_bytes = global_before.saturating_sub(process::allocated());
+        let global_after = if is_core_service {
+            process::core_service_allocated()
+        } else {
+            process::allocated()
+        };
+        let released_bytes = global_before.saturating_sub(global_after);
         let leaked_bytes = owned_bytes.saturating_sub(released_bytes);
         DriverRunOutcome {
             worker,

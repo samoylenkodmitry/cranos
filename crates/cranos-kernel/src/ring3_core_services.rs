@@ -54,11 +54,11 @@ struct ServiceSlot {
 }
 
 impl ServiceSlot {
-    const fn new(kind: CoreRing3ServiceKind) -> Self {
+    const fn new(kind: CoreRing3ServiceKind, persistent_by_default: bool) -> Self {
         Self {
             kind,
             elf: None,
-            persistent: false,
+            persistent: persistent_by_default,
             running: None,
             sup: CoreServiceRestartSupervisor::new(kind),
             req_scratch: Vec::new(),
@@ -345,12 +345,13 @@ enum ServiceCallError {
     },
 }
 
+// HTTP parser stays persistent by default so steady-state HTTP traffic incurs 0 page allocations.
 static HTTP_SVC: SpinMutex<ServiceSlot> =
-    SpinMutex::new(ServiceSlot::new(CoreRing3ServiceKind::Http));
+    SpinMutex::new(ServiceSlot::new(CoreRing3ServiceKind::Http, true));
 static XAPIAN_SVC: SpinMutex<ServiceSlot> =
-    SpinMutex::new(ServiceSlot::new(CoreRing3ServiceKind::Xapian));
+    SpinMutex::new(ServiceSlot::new(CoreRing3ServiceKind::Xapian, false));
 static QWEN_SVC: SpinMutex<ServiceSlot> =
-    SpinMutex::new(ServiceSlot::new(CoreRing3ServiceKind::Qwen));
+    SpinMutex::new(ServiceSlot::new(CoreRing3ServiceKind::Qwen, false));
 static GPU_SUBMITTER: SpinMutex<ChunkedGpuSubmitter> =
     SpinMutex::new(ChunkedGpuSubmitter::new(GpuChunkPolicy {
         max_work_units_per_chunk: 8,
@@ -599,6 +600,8 @@ pub(crate) fn start_persistent_services_json() -> String {
     push_hex_u64_0x16(&mut out, qcr3);
     out.push_str("\"},\"ring3_allocated_bytes\":");
     write_u64_dec_into(&mut out, process::allocated() as u64);
+    out.push_str(",\"core_service_allocated_bytes\":");
+    write_u64_dec_into(&mut out, process::core_service_allocated() as u64);
     out.push_str("}\n");
     out
 }
@@ -609,13 +612,15 @@ pub(crate) fn stop_persistent_services_json() -> String {
     let (ql, qg) = QWEN_SVC.lock().stop_persistent();
     let total_leaked = hl + xl + ql;
     let total_grants_after = hg + xg + qg;
-    let mut out = String::with_capacity(224);
+    let mut out = String::with_capacity(256);
     out.push_str("{\"ok\":true,\"persistent\":false,\"leaked_bytes\":");
     write_u64_dec_into(&mut out, total_leaked as u64);
     out.push_str(",\"active_grants_after\":");
     write_u64_dec_into(&mut out, total_grants_after as u64);
     out.push_str(",\"ring3_allocated_bytes\":");
     write_u64_dec_into(&mut out, process::allocated() as u64);
+    out.push_str(",\"core_service_allocated_bytes\":");
+    write_u64_dec_into(&mut out, process::core_service_allocated() as u64);
     out.push_str("}\n");
     out
 }
@@ -649,6 +654,8 @@ pub(crate) fn status_json() -> String {
     push_bool(&mut out, distinct_cr3s);
     out.push_str(",\"ring3_allocated_bytes\":");
     write_u64_dec_into(&mut out, process::allocated() as u64);
+    out.push_str(",\"core_service_allocated_bytes\":");
+    write_u64_dec_into(&mut out, process::core_service_allocated() as u64);
     out.push_str(",\"services\":{\"http\":");
     push_core_service_status_json_into(&mut out, &h);
     out.push_str(",\"xapian\":");

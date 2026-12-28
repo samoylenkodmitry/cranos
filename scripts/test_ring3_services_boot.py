@@ -21,13 +21,14 @@ def exercise(port):
         code, text = client.post_json(path, body)
         return code, json.loads(text)
 
-    # 1. Verify live production HTTP requests ALREADY parsed in Ring 3 (CPL=3) in zero-resident
-    #    scoped mode so process::allocated() stays 0 at idle.
+    # 1. Verify live production HTTP requests ALREADY parsed in a persistent Ring-3 (CPL=3)
+    #    HTTP daemon with 0 user-process page allocations (`ring3_allocated_bytes == 0`).
     health0 = get_json("/health")
     assert health0.get("status") == "ok", health0
     st0 = get_json("/services/ring3/status")
     assert st0["ok"] is True and st0["ring3_ready"] is True, st0
     assert st0["ring3_allocated_bytes"] == 0, st0
+    assert st0["core_service_allocated_bytes"] > 0, st0
     assert st0["services"]["http"]["requests_served"] >= 2, st0
     assert st0["services"]["http"]["cpl_verified"] is True, st0
     assert st0["services"]["http"]["leaked_bytes_total"] == 0, st0
@@ -38,7 +39,8 @@ def exercise(port):
     assert code == 200 and started["ok"] is True, (code, started)
     assert started["persistent"] is True, started
     assert started["distinct_cr3s"] is True, started
-    assert started["ring3_allocated_bytes"] > 0, started
+    assert started["ring3_allocated_bytes"] == 0, started
+    assert started["core_service_allocated_bytes"] > 0, started
     cr3s = {
         started["kernel_cr3"],
         started["http"]["cr3"],
@@ -174,20 +176,21 @@ def exercise(port):
     assert g["unchunked_rejected"] >= 1 and g["oversized_rejected"] >= 2, g
     assert g["chunks_revoked"] >= 5 and g["active_jobs"] == 0 and g["active_inflight_chunks"] == 0, g
 
-    # 7. Stop persistent services and prove 0 leaked bytes + exact 0 Ring-3 resident allocation.
+    # 7. Stop persistent services and prove 0 leaked bytes + exact 0 resident core/user allocations.
     code, stopped = post_json("/services/ring3/stop", {})
     assert code == 200 and stopped["ok"] is True and stopped["persistent"] is False, (code, stopped)
     assert stopped["leaked_bytes"] == 0 and stopped["active_grants_after"] == 0, stopped
-    assert stopped["ring3_allocated_bytes"] == 0, stopped
+    assert stopped["ring3_allocated_bytes"] == 0 and stopped["core_service_allocated_bytes"] == 0, stopped
 
     st_end = get_json("/services/ring3/status")
-    assert st_end["ring3_allocated_bytes"] == 0, st_end
+    assert st_end["ring3_allocated_bytes"] == 0 and st_end["core_service_allocated_bytes"] == 0, st_end
     print(
         f"PASS Ring-3 core services gate: http_reqs={st_end['services']['http']['requests_served']} "
         f"xapian_reqs={st_end['services']['xapian']['requests_served']} "
         f"qwen_reqs={st_end['services']['qwen']['requests_served']} "
         f"faults_recovered=12 gpu_chunks={g['chunks_completed']} yields={g['compositor_yields']} "
-        f"revoked={g['chunks_revoked']} leaked=0 alloc_after={st_end['ring3_allocated_bytes']}",
+        f"revoked={g['chunks_revoked']} leaked=0 user_alloc={st_end['ring3_allocated_bytes']} "
+        f"core_alloc={st_end['core_service_allocated_bytes']}",
         flush=True,
     )
 

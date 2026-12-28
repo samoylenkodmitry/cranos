@@ -601,3 +601,83 @@ fn exhaustive_10000_step_multi_actor_interleaving_and_kernel_selftest_never_stra
         }
     }
 }
+
+#[test]
+fn bare_metal_shifted_bar1_and_resident_service_selftest_health() {
+    use cranos_runtime::bar1_console::{Bar1SelftestLiveProbe, evaluate_bar1_selftest_live_health};
+
+    // Unshifted QEMU idle path: both top and mid pixels must match and slot must be free.
+    let qemu_ok = evaluate_bar1_selftest_live_health(&Bar1SelftestLiveProbe {
+        selftest_ok: true,
+        writes_allowed: true,
+        teardown_suspended: false,
+        slot_busy: false,
+        service_resident_alive: false,
+        shift_bytes: 0,
+        top_shadow: Some(0x0011_2233),
+        top_pixel: Some(0x0011_2233),
+        mid_shadow: Some(0x0044_5566),
+        mid_pixel: Some(0x0044_5566),
+    });
+    assert!(qemu_ok.ok && qemu_ok.pixels_match && qemu_ok.slot_healthy);
+
+    // Real NVIDIA GSP bare-metal path: 64 KiB BAR1 shift puts top scanline out of BAR1 window
+    // (`top_pixel = None`) while mid pixel matches and resident display-owning service holds slot.
+    let bare_metal_ok = evaluate_bar1_selftest_live_health(&Bar1SelftestLiveProbe {
+        selftest_ok: true,
+        writes_allowed: true,
+        teardown_suspended: false,
+        slot_busy: true,
+        service_resident_alive: true,
+        shift_bytes: 65536,
+        top_shadow: Some(13032698),
+        top_pixel: None,
+        mid_shadow: Some(15908785),
+        mid_pixel: Some(15908785),
+    });
+    assert!(bare_metal_ok.ok && bare_metal_ok.pixels_match && bare_metal_ok.slot_healthy);
+
+    // Fail-closed: leaked slot_busy with no live service must fail.
+    let leaked_slot = evaluate_bar1_selftest_live_health(&Bar1SelftestLiveProbe {
+        selftest_ok: true,
+        writes_allowed: true,
+        teardown_suspended: false,
+        slot_busy: true,
+        service_resident_alive: false,
+        shift_bytes: 65536,
+        top_shadow: Some(13032698),
+        top_pixel: None,
+        mid_shadow: Some(15908785),
+        mid_pixel: Some(15908785),
+    });
+    assert!(!leaked_slot.ok && !leaked_slot.slot_healthy);
+
+    // Fail-closed: unshifted missing top pixel or mismatched mid pixel must fail.
+    let missing_top = evaluate_bar1_selftest_live_health(&Bar1SelftestLiveProbe {
+        selftest_ok: true,
+        writes_allowed: true,
+        teardown_suspended: false,
+        slot_busy: false,
+        service_resident_alive: false,
+        shift_bytes: 0,
+        top_shadow: Some(1),
+        top_pixel: None,
+        mid_shadow: Some(2),
+        mid_pixel: Some(2),
+    });
+    assert!(!missing_top.ok && !missing_top.pixels_match);
+
+    let bad_mid = evaluate_bar1_selftest_live_health(&Bar1SelftestLiveProbe {
+        selftest_ok: true,
+        writes_allowed: true,
+        teardown_suspended: false,
+        slot_busy: true,
+        service_resident_alive: true,
+        shift_bytes: 65536,
+        top_shadow: Some(1),
+        top_pixel: None,
+        mid_shadow: Some(2),
+        mid_pixel: Some(3),
+    });
+    assert!(!bad_mid.ok && !bad_mid.pixels_match);
+}

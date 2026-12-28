@@ -3894,17 +3894,29 @@ pub fn bar1_race_selftest_json() -> String {
     let bar1 = crate::fb::bar1_console_diag();
     let teardown_suspended = crate::fb::is_bar1_teardown_suspended();
     let slot_busy = crate::tools::is_gpu_service_slot_busy();
-    let pixels_match = bar1.writes_allowed
-        && bar1.top_shadow.is_some()
-        && bar1.top_pixel == bar1.top_shadow
-        && bar1.mid_shadow.is_some()
-        && bar1.mid_pixel == bar1.mid_shadow;
-    let ok = report.ok && !teardown_suspended && !slot_busy && bar1.writes_allowed && pixels_match;
-    let mut out = String::with_capacity(384);
+    let service_resident_alive = matches!(
+        &*lock_state(),
+        ServiceState::Active(svc) if svc.service_vm_alive && !svc.stopping && svc.failed.is_none()
+    );
+    let verdict = cranos_runtime::bar1_console::evaluate_bar1_selftest_live_health(
+        &cranos_runtime::bar1_console::Bar1SelftestLiveProbe {
+            selftest_ok: report.ok,
+            writes_allowed: bar1.writes_allowed,
+            teardown_suspended,
+            slot_busy,
+            service_resident_alive,
+            shift_bytes: bar1.shift_bytes,
+            top_shadow: bar1.top_shadow,
+            top_pixel: bar1.top_pixel,
+            mid_shadow: bar1.mid_shadow,
+            mid_pixel: bar1.mid_pixel,
+        },
+    );
+    let mut out = String::with_capacity(416);
     let _ = write!(
         out,
-        "{{\"ok\":{},\"selftest_ok\":{},\"directed_cases_passed\":{},\"interleaving_steps\":{},\"spawn_cycles\":{},\"stale_releases_ignored\":{},\"wait_yields_enforced\":{},\"stranded_teardown_count\":{},\"bar1_writes_allowed\":{},\"bar1_teardown_suspended\":{},\"slot_busy\":{},\"pixels_match\":{}}}",
-        ok,
+        "{{\"ok\":{},\"selftest_ok\":{},\"directed_cases_passed\":{},\"interleaving_steps\":{},\"spawn_cycles\":{},\"stale_releases_ignored\":{},\"wait_yields_enforced\":{},\"stranded_teardown_count\":{},\"bar1_writes_allowed\":{},\"bar1_teardown_suspended\":{},\"bar1_shift_bytes\":{},\"slot_busy\":{},\"service_alive\":{},\"pixels_match\":{}}}",
+        verdict.ok,
         report.ok,
         report.directed_cases_passed,
         report.interleaving_steps,
@@ -3914,8 +3926,10 @@ pub fn bar1_race_selftest_json() -> String {
         report.stranded_teardown_count,
         bar1.writes_allowed,
         teardown_suspended,
+        bar1.shift_bytes,
         slot_busy,
-        pixels_match,
+        service_resident_alive,
+        verdict.pixels_match,
     );
     out
 }
@@ -4024,7 +4038,7 @@ fn begin_service_stop(svc: &mut ActiveService) -> bool {
     true
 }
 
-pub(super) fn release_ref_locked(svc: &mut ActiveService) -> (bool, bool) {
+fn release_ref_locked(svc: &mut ActiveService) -> (bool, bool) {
     svc.refcount = svc.refcount.saturating_sub(1);
     let mut started_stopping = false;
     if svc.refcount == 0 {

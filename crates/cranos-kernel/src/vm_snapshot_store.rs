@@ -790,7 +790,7 @@ pub fn status_json() -> String {
     let Some(store) = ensure_store_open(&mut guard) else {
         return create::unmounted_status_json();
     };
-    let est = 128 + store.index.slots.len().saturating_mul(160);
+    let est = 256 + store.index.slots.len().saturating_mul(176);
     let mut out = String::with_capacity(est);
     write_snapshot_store_status_json(&mut out, store.capacity, &store.index, wipes, open);
     out

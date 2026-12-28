@@ -81,7 +81,7 @@ fn reject_an_attached_disk_a_home_or_an_incompatible_guest() {
 }
 
 #[test]
-fn no_space_for_a_template_keeps_a_saved_draft() {
+fn common_linux_evicts_oldest_kept_app_when_tight_and_uses_free_space_first() {
     let unit = SnapshotStoreIndex::SLOT_ALIGN;
     let draft = SnapshotStoreSlot {
         app_key: "office/editor".into(),
@@ -94,8 +94,15 @@ fn no_space_for_a_template_keeps_a_saved_draft() {
         seq: 1,
         ..Default::default()
     };
-    assert_eq!(index.make_room(3 * unit, unit, KEY), None);
-    assert_eq!(index.slots, std::slice::from_ref(&draft));
+    // When free space is insufficient, the base container evicts the kept app rather than failing.
+    let mut tight = index.clone();
+    assert_eq!(
+        tight.make_room(3 * unit, unit, KEY),
+        Some((unit, vec!["office/editor".into()]))
+    );
+    assert!(tight.slots.is_empty());
+
+    // When free space fits both, the kept app stays intact.
     let (offset, gone) = index.make_room(4 * unit, unit, KEY).unwrap();
     assert!(gone.is_empty());
     assert_eq!(offset, 3 * unit);
@@ -107,8 +114,12 @@ fn no_space_for_a_template_keeps_a_saved_draft() {
     });
     let mut reboot = decode_store_index(&encode_store_index(&index).unwrap()).unwrap();
     assert_eq!(reboot, index);
-    assert_eq!(reboot.make_room(4 * unit, 2 * unit, KEY), None);
-    assert_eq!(reboot, index);
+    // Replacing `base:@linux` with a larger copy evicts the kept app instead of failing.
+    assert_eq!(
+        reboot.clone().make_room(4 * unit, 2 * unit, KEY),
+        Some((unit, vec!["office/editor".into()]))
+    );
+    // Replacing `base:@linux` with the same size reuses its own slot without touching `draft`.
     assert_eq!(
         reboot.make_room(4 * unit, unit, KEY),
         Some((offset, vec![]))
@@ -117,7 +128,7 @@ fn no_space_for_a_template_keeps_a_saved_draft() {
 }
 
 #[test]
-fn migrate_per_image_bases_without_losing_older_work() {
+fn migrate_per_image_bases_and_protect_common_linux_from_kept_apps() {
     let unit = SnapshotStoreIndex::SLOT_ALIGN;
     let slot = |name: &str, position| SnapshotStoreSlot {
         app_key: name.into(),
@@ -133,20 +144,24 @@ fn migrate_per_image_bases_without_losing_older_work() {
         seq: 1,
         ..Default::default()
     };
-    let before = index.clone();
-    assert_eq!(index.make_room(3 * unit, 2 * unit, KEY), None);
-    assert_eq!(index, before);
+    // Retiring legacy per-image `base:office` is enough for a 1-unit `base:@linux` without touching `draft`.
     assert_eq!(
         index.make_room(3 * unit, unit, KEY),
         Some((2 * unit, vec!["base:office".into()]))
     );
     assert_eq!(index.slots, std::slice::from_ref(&draft));
     index.add(slot(KEY, 2));
+    // A kept app ("office/notes") evicts the oldest kept app (`draft`), never `base:@linux`.
     assert_eq!(
         index.make_room(3 * unit, unit, "office/notes"),
-        Some((2 * unit, vec![KEY.into()]))
+        Some((unit, vec!["office/editor".into()]))
     );
-    assert_eq!(index.slots, [draft]);
+    assert_eq!(index.slots.len(), 1);
+    assert_eq!(index.slots[0].app_key, KEY);
+    // Asking for more than the non-base capacity fails rather than evicting `base:@linux`.
+    assert_eq!(index.make_room(3 * unit, 2 * unit, "office/notes"), None);
+    assert_eq!(index.slots.len(), 1);
+    assert_eq!(index.slots[0].app_key, KEY);
 }
 
 #[test]

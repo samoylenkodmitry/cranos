@@ -4043,19 +4043,18 @@ fn a_save_that_starts_again_never_uses_its_key_again() {
 }
 
 #[test]
-fn a_person_takes_the_place_of_the_system_at_any_time() {
+fn a_kept_program_never_evicts_a_stored_system_even_during_a_load() {
     let base_snap = {
         let _lock = boot();
         assert!(save_system(1));
         capture_flushed_snapshot(true)
     };
     let mut passes = 0;
-    let mut results = std::collections::BTreeSet::new();
     loop {
         let _lock = boot();
         restore_flushed_snapshot(&base_snap);
         disk().read_ns = 3_000_000;
-        // The copy of a person needs the whole store.
+        // A kept program requesting the entire store must fail closed rather than evict SYSTEM.
         let mut load = Box::pin(vm_snapshot_store::system::load(
             SYSTEM,
             async |_, _| Ok(()),
@@ -4074,15 +4073,13 @@ fn a_person_takes_the_place_of_the_system_at_any_time() {
             loop {
                 let answer = poll();
                 if let std::task::Poll::Ready(answer) = answer {
-                    early = answer.is_ok();
-                    results.insert(early);
-                    if let Ok(loaded) = answer {
-                        let first = unsafe {
-                            std::slice::from_raw_parts(loaded.frames[0] as *const u8, 2 * MIB)
-                        };
-                        assert!(first == System(1).wanted(0));
-                        mem::release_all_sparse_guest_frames(loaded.owner);
-                    }
+                    let loaded = answer.expect("base container must remain readable");
+                    let first = unsafe {
+                        std::slice::from_raw_parts(loaded.frames[0] as *const u8, 2 * MIB)
+                    };
+                    assert!(first == System(1).wanted(0));
+                    mem::release_all_sparse_guest_frames(loaded.owner);
+                    early = true;
                     break;
                 }
                 pass();
@@ -4090,14 +4087,14 @@ fn a_person_takes_the_place_of_the_system_at_any_time() {
         }
         drop(load);
         while pass() {}
-        assert_eq!(self::load("mine"), Some(9));
-        assert_eq!(disk().removed, [SYSTEM]);
-        if early {
+        assert_eq!(self::load("mine"), None);
+        assert_eq!(load_system(), Ok(1));
+        assert!(disk().removed.is_empty());
+        if early && passes >= 4 {
             break;
         }
         passes += 1;
     }
-    assert!(results.contains(&false));
 }
 
 #[test]

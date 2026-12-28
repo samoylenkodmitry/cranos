@@ -19,12 +19,27 @@ pub const SLOT_ALIGN: u64 = SnapshotStoreIndex::SLOT_ALIGN;
 pub const MIN_FREE_RESERVE_BYTES: u64 = 256 << 20;
 /// Upper bound on the percentage free-space reserve so large disks do not demand excessive slack (2 GiB).
 pub const MAX_FREE_RESERVE_BYTES: u64 = 2 << 30;
+/// Estimated stored size of the common Linux base container (`base:@linux`, ~390 MiB).
+pub const ESTIMATED_LINUX_BASE_BYTES: u64 = 400 << 20;
+/// Estimated stored size of the stored Windows base container (`base:@windows`, ~2.4 GiB).
+pub const ESTIMATED_WINDOWS_BASE_BYTES: u64 = 2_458 << 20;
+/// Estimated stored size of auxiliary base slots (`base:@shaders`, `base:@windows-pages`).
+pub const ESTIMATED_AUX_BASE_BYTES: u64 = 256 << 20;
+/// Upper-end stored size of one kept user program (600–900 MiB).
+pub const ESTIMATED_KEPT_PROGRAM_BYTES: u64 = 900 << 20;
+/// Baseline number of installed/kept programs sized alongside stored base containers.
+pub const TARGET_KEPT_PROGRAMS: u64 = 10;
 /// Minimum automatic upper cap on created store size when host RAM is small (1 GiB).
 pub const MIN_AUTO_CAP_BYTES: u64 = 1 << 30;
-/// Maximum automatic upper cap on created store size (8 GiB).
-pub const MAX_AUTO_CAP_BYTES: u64 = 8 << 30;
-/// Default automatic cap when host RAM is unknown (4 GiB).
-pub const DEFAULT_AUTO_CAP_BYTES: u64 = 4 << 30;
+/// Maximum automatic upper cap for initial store creation (16 GiB): holds stored Linux/Windows
+/// containers (~3.1 GiB) plus ten 600–900 MiB kept programs (~6–9 GiB) with update headroom.
+pub const MAX_AUTO_CAP_BYTES: u64 = 16 << 30;
+/// Maximum automatic upper cap when an existing store expands on demand under capacity pressure (32 GiB).
+pub const MAX_GROWTH_CAP_BYTES: u64 = 32 << 30;
+/// Default automatic cap when host RAM is unknown (16 GiB).
+pub const DEFAULT_AUTO_CAP_BYTES: u64 = 16 << 30;
+/// Increment by which a pressured store expands on demand (4 GiB).
+pub const DEMAND_GROWTH_STEP_BYTES: u64 = 4 << 30;
 /// Real zero-fill write size per non-blocking `storage-service` RPC when idle (512 KiB).
 pub const WRITE_CHUNK_BYTES: usize = 512 << 10;
 /// Periodic `fsync` cadence when idle so a sudden program launch never inherits a large dirty backlog (8 MiB).
@@ -436,12 +451,46 @@ pub fn free_space_reserve(total_bytes: u64) -> u64 {
     (total_bytes / 10).clamp(MIN_FREE_RESERVE_BYTES, MAX_FREE_RESERVE_BYTES)
 }
 
+/// Estimates the 2 MiB-aligned store capacity needed to keep stored base containers alongside
+/// `kept_programs` user programs (at 900 MiB upper bound plus 1/16 in-place update reserve).
+pub const fn recommended_store_bytes(include_windows: bool, kept_programs: u64) -> u64 {
+    let bases = ESTIMATED_LINUX_BASE_BYTES.saturating_add(if include_windows {
+        ESTIMATED_WINDOWS_BASE_BYTES.saturating_add(ESTIMATED_AUX_BASE_BYTES)
+    } else {
+        ESTIMATED_AUX_BASE_BYTES
+    });
+    let kept = kept_programs.saturating_mul(ESTIMATED_KEPT_PROGRAM_BYTES);
+    let kept_with_reserve = kept.saturating_add(kept / 16);
+    let raw = SnapshotStoreIndex::DATA_BASE_OFFSET
+        .saturating_add(bases)
+        .saturating_add(kept_with_reserve);
+    let mask = SLOT_ALIGN - 1;
+    raw.saturating_add(mask) & !mask
+}
+
+const fn auto_cap_bytes(host_ram_bytes: u64) -> u64 {
+    if host_ram_bytes == 0 {
+        DEFAULT_AUTO_CAP_BYTES
+    } else if host_ram_bytes <= 4 << 30 {
+        MIN_AUTO_CAP_BYTES
+    } else {
+        let half = host_ram_bytes / 2;
+        if half < MIN_AUTO_CAP_BYTES {
+            MIN_AUTO_CAP_BYTES
+        } else if half > MAX_AUTO_CAP_BYTES {
+            MAX_AUTO_CAP_BYTES
+        } else {
+            half
+        }
+    }
+}
+
 /// Computes the target size in bytes for a newly created `/cranos/snapshots.img`.
 ///
 /// The result is always a multiple of [`SLOT_ALIGN`] (`2 MiB`), at least [`MIN_STORE_BYTES`]
 /// (`64 MiB`), leaves at least [`free_space_reserve`] untouched on the partition, uses at most
 /// half of the remaining usable space (unless clamping up to `64 MiB` still fits within usable
-/// space), and caps automatically based on physical RAM (`[1 GiB, 8 GiB]`).
+/// space), and caps automatically based on physical RAM (`[1 GiB, 16 GiB]`).
 pub fn plan_store_size(
     free_bytes: u64,
     total_bytes: u64,
@@ -456,11 +505,7 @@ pub fn plan_store_size(
             needed_free_bytes,
         });
     }
-    let auto_cap = if host_ram_bytes == 0 {
-        DEFAULT_AUTO_CAP_BYTES
-    } else {
-        (host_ram_bytes / 4).clamp(MIN_AUTO_CAP_BYTES, MAX_AUTO_CAP_BYTES)
-    };
+    let auto_cap = auto_cap_bytes(host_ram_bytes);
     let desired = (usable / 2).max(MIN_STORE_BYTES).min(usable).min(auto_cap);
     let aligned = desired & !(SLOT_ALIGN - 1);
     if aligned < MIN_STORE_BYTES {
@@ -477,9 +522,9 @@ pub const MIN_GROWTH_BYTES: u64 = 512 << 20;
 
 /// The size for an existing store of `size_bytes`, or `None` when it stays as it is.
 ///
-/// An older CranOS or a full disk can leave a small file. A stored Windows needs more than half of 4 GiB,
-/// so a few closed programs then push it out. The file gets the size of a new one, but it takes at most
-/// half of the usable free space.
+/// An older CranOS (for example an 8 GiB or 4 GiB store) or a previously tight disk can leave a
+/// file smaller than what stored containers plus ten kept programs need. The file grows to the
+/// baseline size of a new store while taking at most half of the remaining usable free space.
 pub fn plan_growth(
     size_bytes: u64,
     free_bytes: u64,
@@ -494,6 +539,48 @@ pub fn plan_growth(
     )
     .ok()?;
     let target = wanted.min(size_bytes.saturating_add(usable / 2)) & !(SLOT_ALIGN - 1);
+    (target >= size_bytes.saturating_add(MIN_GROWTH_BYTES)).then_some(target)
+}
+
+/// Computes an expanded target size when an existing store experiences eviction or cannot fit
+/// `needed_bytes` alongside `used_bytes`, growing smoothly beyond [`MAX_AUTO_CAP_BYTES`] up to
+/// [`MAX_GROWTH_CAP_BYTES`] while leaving [`free_space_reserve`] untouched and taking at most
+/// half of remaining usable free space.
+pub fn plan_demand_growth(
+    size_bytes: u64,
+    used_bytes: u64,
+    needed_bytes: u64,
+    free_bytes: u64,
+    total_bytes: u64,
+    host_ram_bytes: u64,
+) -> Option<u64> {
+    if let Some(baseline) = plan_growth(size_bytes, free_bytes, total_bytes, host_ram_bytes) {
+        return Some(baseline);
+    }
+    let growth_cap = if host_ram_bytes != 0 && host_ram_bytes <= 4 << 30 {
+        (4 << 30).min(MAX_GROWTH_CAP_BYTES)
+    } else {
+        MAX_GROWTH_CAP_BYTES
+    };
+    if size_bytes >= growth_cap {
+        return None;
+    }
+    let usable = free_bytes.saturating_sub(free_space_reserve(total_bytes));
+    let max_add = usable / 2;
+    if max_add < MIN_GROWTH_BYTES {
+        return None;
+    }
+    let need_with_headroom = needed_bytes
+        .saturating_add(needed_bytes / 8)
+        .max(MIN_GROWTH_BYTES);
+    let desired_total = used_bytes
+        .saturating_add(SnapshotStoreIndex::DATA_BASE_OFFSET)
+        .saturating_add(need_with_headroom)
+        .max(size_bytes.saturating_add(DEMAND_GROWTH_STEP_BYTES));
+    let target = desired_total
+        .min(growth_cap)
+        .min(size_bytes.saturating_add(max_add))
+        & !(SLOT_ALIGN - 1);
     (target >= size_bytes.saturating_add(MIN_GROWTH_BYTES)).then_some(target)
 }
 

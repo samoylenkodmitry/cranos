@@ -117,7 +117,7 @@ impl FramePool {
             base_hpa,
             frames: vec![FrameState::Free; count],
             free_words,
-            contiguous_slots: Vec::new(),
+            contiguous_slots: vec![None; SLOT_CHUNK_SIZE],
             guests: Vec::new(),
             generation: 0,
             contiguous_count: 0,

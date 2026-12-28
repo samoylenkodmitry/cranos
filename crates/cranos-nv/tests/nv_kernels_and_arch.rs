@@ -179,3 +179,49 @@ fn nv_arch_matrix_matches_gpu_hal_arch_and_passes_hal_self_check() {
     assert_eq!(report.sm89_sass_version, 0x89);
     assert!(report.compute_pushbuf_dwords > 0 && report.dma_pushbuf_dwords > 0);
 }
+
+#[test]
+fn pmc_boot0_gsp_firmware_profiles_spa_and_pcas_cover_turing_ampere_ada() {
+    assert_eq!(NvArch::from_pmc_boot0(0x1660_00A1), NvArch::TuringSm75);
+    assert_eq!(NvArch::from_pmc_boot0(0x1720_00A1), NvArch::AmpereSm86);
+    assert_eq!(NvArch::from_pmc_boot0(0x1760_00A1), NvArch::AmpereSm86);
+    assert_eq!(NvArch::from_pmc_boot0(0x1920_00A1), NvArch::AdaSm89);
+    assert_eq!(NvArch::from_pmc_boot0(0x1940_00A1), NvArch::AdaSm89);
+    assert_eq!(NvArch::from_pmc_boot0(0x1400_00A1), NvArch::Other);
+
+    let tu = NvArch::TuringSm75.classes().unwrap();
+    let am = NvArch::AmpereSm86.classes().unwrap();
+    let ad = NvArch::AdaSm89.classes().unwrap();
+
+    assert_eq!(tu.spa_version(), 0x0705);
+    assert_eq!(am.spa_version(), 0x0806);
+    assert_eq!(ad.spa_version(), 0x0809);
+
+    assert_eq!(tu.pcas_signaling_method(), 0x02BC);
+    assert_eq!(am.pcas_signaling_method(), 0x02C0);
+    assert_eq!(ad.pcas_signaling_method(), 0x02C0);
+
+    assert_eq!(NvArch::Other.active_classes_or_turing(), tu);
+    assert_eq!(NvArch::AmpereSm86.active_classes_or_turing(), am);
+    assert_eq!(NvArch::AdaSm89.active_classes_or_turing(), ad);
+
+    let fw_tu = NvArch::TuringSm75.gsp_firmware_profile().unwrap();
+    assert_eq!(fw_tu.family, "tu10x");
+    assert_eq!(fw_tu.gsp_sig_section, ".fwsignature_tu10x");
+    assert_eq!(fw_tu.max_sm_shared_mem_kib, 64);
+    assert!(!fw_tu.uses_libos3);
+
+    let fw_am = NvArch::AmpereSm86.gsp_firmware_profile().unwrap();
+    assert_eq!(fw_am.family, "ga10x");
+    assert_eq!(fw_am.gsp_sig_section, ".fwsignature_ga10x");
+    assert_eq!(fw_am.max_sm_shared_mem_kib, 100);
+    assert!(fw_am.uses_libos3);
+
+    let fw_ad = NvArch::AdaSm89.gsp_firmware_profile().unwrap();
+    assert_eq!(fw_ad.family, "ad10x");
+    assert_eq!(fw_ad.gsp_sig_section, ".fwsignature_ad10x");
+    assert_eq!(fw_ad.max_sm_shared_mem_kib, 100);
+    assert!(fw_ad.uses_libos3);
+
+    assert!(NvArch::Other.gsp_firmware_profile().is_none());
+}

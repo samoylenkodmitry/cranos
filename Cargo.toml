@@ -5,6 +5,7 @@ members = [
     "crates/cranos-boot",
     "crates/cranos-fs",
     "crates/cranos-llm",
+    "crates/cranos-net",
     "crates/cranos-nv",
     "crates/cranos-runtime",
     "crates/cranos-kernel",
@@ -15,7 +16,7 @@ members = [
 ]
 # cranos-boot and cranos-kernel compile for different targets, so scripts/build.sh
 # builds each member with its own target.
-default-members = ["crates/cranos-boot-info", "crates/cranos-fs", "crates/cranos-llm", "crates/cranos-nv"]
+default-members = ["crates/cranos-boot-info", "crates/cranos-fs", "crates/cranos-llm", "crates/cranos-net", "crates/cranos-nv"]
 
 # Cargo vendors each Git package separately. These build inputs live outside
 # their package directories. Paths start at the package's Cargo.toml.

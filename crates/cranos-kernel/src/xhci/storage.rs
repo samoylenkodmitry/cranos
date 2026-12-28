@@ -3,7 +3,19 @@
 //!
 //! The work on a stick is one future. It leaves an order for the controller, and a later turn of the
 //! desktop core brings the answer. So a slow or broken stick does not stop the desktop.
-use super::*;
+use alloc::vec::Vec;
+use core::sync::atomic::{Ordering, fence};
+
+use cranos_runtime::usb_hub::Position;
+use cranos_runtime::xhci_init::PORTSC_CCS;
+
+use crate::cpu;
+use crate::kprintln;
+use crate::mem;
+
+use super::api::{XHCI_CONTROLLERS, poll_transfers_only};
+use super::trb::Trb;
+use super::types::*;
 use crate::sync::SpinMutex;
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;

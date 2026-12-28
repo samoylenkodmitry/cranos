@@ -57,6 +57,9 @@
 
 /* Additional POLL_V2 event kinds (1..8 match v1 surface.rs) */
 #define CRANOS_EV_CLOSE_REQUEST      9U
+/* Optional `a` payload flag on CRANOS_EV_CLOSE_REQUEST:
+ * 0 = explicit close of this window; 1 = session/program-wide quit/reboot (preserve child dialogs). */
+#define CRANOS_CLOSE_SESSION         1U
 #define CRANOS_EV_POINTER_LEAVE      10U
 /* Place of the picture of a window in the work area of the desktop. a and b hold the left and the
  * upper distance plus CRANOS_PLACE_ZERO, because a window can lie partly outside. r10 holds the

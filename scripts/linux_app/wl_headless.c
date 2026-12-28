@@ -2661,6 +2661,44 @@ static void poll_open_inbox(struct server_state *srv) {
 
 static void ping_programs(struct server_state *srv);
 
+static int surface_is_shown(const struct surface_state *s) {
+    return s && s->xdg_toplevel && (s->mapped || s->v2_mapped);
+}
+
+// Returns the deepest mapped child dialog (`xdg_toplevel.set_parent`) belonging to `owner`, or NULL.
+static struct surface_state *find_mapped_child_dialog(struct server_state *srv,
+                                                      const struct surface_state *owner) {
+    const struct surface_state *cur = owner;
+    struct surface_state *found = NULL;
+    for (unsigned depth = 0; depth < 16; ++depth) {
+        struct surface_state *next = NULL;
+        struct surface_state *s;
+        wl_list_for_each(s, &srv->surfaces, all_link) {
+            if (s != cur && surface_is_shown(s) && s->toplevel_parent == cur)
+                next = s;
+        }
+        if (!next || next == owner)
+            break;
+        found = next;
+        cur = next;
+    }
+    return found;
+}
+
+static int is_child_dialog_of_mapped_parent(const struct surface_state *s) {
+    return surface_is_shown(s) && s->toplevel_parent && surface_is_shown(s->toplevel_parent);
+}
+
+static void surface_dialog_to_front(struct server_state *srv, struct surface_state *dlg) {
+    if (!dlg)
+        return;
+    srv->seat_focused = 1;
+    dlg->is_activated = 1;
+    set_focused_surface(srv, dlg);
+    if (dlg->xdg_toplevel)
+        send_xdg_configure(dlg);
+}
+
 static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
                                  uint64_t local_win_id, uint64_t serial_r8,
                                  uint64_t scale_r9, uint64_t state_r10) {
@@ -2816,10 +2854,21 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
         }
         break;
     case CRANOS_EV_CLOSE_REQUEST:
-        if (target->xdg_toplevel)
-            xdg_toplevel_send_close(target->xdg_toplevel);
-        else if (target->xdg_popup)
+        if (target->xdg_toplevel) {
+            struct surface_state *child = find_mapped_child_dialog(srv, target);
+            if (child) {
+                /* This toplevel already has an open child dialog (e.g. unsaved-work prompt):
+                 * focus the dialog instead of re-sending close to the blocked parent. */
+                surface_dialog_to_front(srv, child);
+            } else if ((a & CRANOS_CLOSE_SESSION) && is_child_dialog_of_mapped_parent(target)) {
+                /* Quit/reboot must preserve open child dialogs instead of dismissing them as Cancel. */
+                surface_dialog_to_front(srv, target);
+            } else {
+                xdg_toplevel_send_close(target->xdg_toplevel);
+            }
+        } else if (target->xdg_popup) {
             xdg_popup_send_popup_done(target->xdg_popup);
+        }
         break;
     case CRANOS_EV_PLACE: {
         int32_t w = (int32_t)(state_r10 & 0xffff), h = (int32_t)(state_r10 >> 16 & 0xffff);

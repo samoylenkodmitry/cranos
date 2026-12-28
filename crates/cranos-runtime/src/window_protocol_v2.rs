@@ -26,6 +26,9 @@ pub const HC_WINDOW_PRESENT_V2: u64 = 0xC4A0_0024;
 
 /// Additional `POLL_V2` event kinds extending v1 `surface::MOTION..CTL`.
 pub const CLOSE_REQUEST: u16 = 9;
+/// Optional `a` payload flag on [`CLOSE_REQUEST`] marking a program/session-wide quit or reboot
+/// so guest compositors preserve open child confirmation dialogs.
+pub const CLOSE_REQUEST_SESSION: u32 = 1;
 pub const POINTER_LEAVE: u16 = 10;
 /// Place of a window in the work area of the desktop. See [`place_event`].
 pub const PLACE: u16 = 12;
@@ -1590,6 +1593,86 @@ impl WindowSurfaceTableV2 {
             }
         }
         self.poll_queue.push_back(ev);
+    }
+
+    /// Selects which mapped windows should receive a session/program-wide [`CLOSE_REQUEST`]
+    /// during Quit or Reboot without dismissing open child/modal confirmation dialogs.
+    ///
+    /// Emits every mapped `Normal` window (or standalone `Dialog` with no mapped parent) that is
+    /// not currently blocked by an open child dialog or run-modal dialog of the same launch.
+    /// Returns the topmost preserved open child/modal dialog, if any, so the desktop can focus it.
+    pub fn session_close_targets(
+        &self,
+        mut emit: impl FnMut(HostWindowId),
+    ) -> Option<HostWindowId> {
+        const { assert!(MAX_WINDOWS_PER_SESSION <= 64) };
+        let len = self.windows.len();
+        if len == 0 {
+            return None;
+        }
+        let is_closeable =
+            |w: &MappedSurfaceV2| matches!(w.kind, WindowKind::Normal | WindowKind::Dialog);
+        let parent_index = |w: &MappedSurfaceV2| -> Option<usize> {
+            let pid = w.parent_host_id?;
+            self.windows
+                .iter()
+                .position(|cand| cand.host_id == pid && is_closeable(cand))
+        };
+
+        // Pass 1: identify open child dialogs and mark blocked ancestors + run-modal peers in u64 bitsets.
+        let mut child_dialog_mask = 0u64;
+        let mut blocked_mask = 0u64;
+        let mut preserved_dialog: Option<HostWindowId> = None;
+
+        for (i, w) in self.windows.iter().enumerate() {
+            if w.kind != WindowKind::Dialog {
+                continue;
+            }
+            let Some(mut cur) = parent_index(w) else {
+                continue;
+            };
+            // Guard against any parent cycle.
+            let mut cyclic = false;
+            let mut check = cur;
+            for _ in 0..len {
+                if check == i {
+                    cyclic = true;
+                    break;
+                }
+                let Some(next) = parent_index(&self.windows[check]) else {
+                    break;
+                };
+                check = next;
+            }
+            if cyclic {
+                continue;
+            }
+            child_dialog_mask |= 1u64 << i;
+            preserved_dialog = Some(w.host_id);
+            for _ in 0..len {
+                blocked_mask |= 1u64 << cur;
+                let Some(next) = parent_index(&self.windows[cur]) else {
+                    break;
+                };
+                cur = next;
+            }
+            if matches!(w.modal_scope, ModalScope::Run(_)) && w.launch_id != 0 {
+                for (k, peer) in self.windows.iter().enumerate() {
+                    if k != i && is_closeable(peer) && peer.launch_id == w.launch_id {
+                        blocked_mask |= 1u64 << k;
+                    }
+                }
+            }
+        }
+
+        let skip_mask = child_dialog_mask | blocked_mask;
+        for (i, w) in self.windows.iter().enumerate() {
+            if !is_closeable(w) || (skip_mask & (1u64 << i)) != 0 {
+                continue;
+            }
+            emit(w.host_id);
+        }
+        preserved_dialog
     }
 
     /// Pops the next targeted `POLL_V2` event (or [`PollEventV2::EMPTY`] when idle).

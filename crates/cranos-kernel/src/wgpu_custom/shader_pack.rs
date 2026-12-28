@@ -10,6 +10,7 @@ use crate::nvgpu_3d;
 use crate::nvgpu_exec;
 use crate::vram_arbiter;
 use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::write_surface_revoke_json_into;
+use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::SHADER_PACK_AUTO_PATHS;
 use cranos_runtime::shader_handles::{
     CrnpHeader, OpaqueShaderHandle, ResolveStageError, ShaderHandleAttribution,
     ShaderHandleRegistry, ShaderPackId, ShaderPackScope, ShaderRegistryError, ShaderSourceKind,
@@ -313,7 +314,7 @@ pub fn load_shader_pack_from_path(path: &str) -> Result<usize, String> {
     load_shader_pack(&bytes).map_err(String::from)
 }
 
-/// Ensures a `CRNP` v1/v2 shader pack is loaded, probing ESP then ext4 defaults when empty.
+/// Ensures a `CRNP` v1/v2 shader pack is loaded, probing CranOS ESP then `/cranos/` ext4 paths when empty.
 #[cfg_attr(not(feature = "desktop-demo"), allow(dead_code))]
 pub fn load_shader_pack_auto() -> Result<(usize, &'static str), String> {
     if let Ok((_, entries)) = with_shader_registry(|reg| reg.pack_stats())
@@ -321,10 +322,7 @@ pub fn load_shader_pack_auto() -> Result<(usize, &'static str), String> {
     {
         return Ok((entries, "cached"));
     }
-    for (src, path) in [
-        ("esp", "/EFI/cranos/SHADERS.CRNP"),
-        ("ext4", "vol0:/boot/cranpose_sm75_pack.crnp"),
-    ] {
+    for &(src, path) in SHADER_PACK_AUTO_PATHS {
         if let Ok(count) = load_shader_pack_from_path(path) {
             return Ok((count, src));
         }

@@ -1,6 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use cranos_runtime::kernel_io_drivers_hotpath::{CRANOS_WIFI_ESP_DIRS, CRANOS_WIFI_EXT4_DIRS};
+use cranos_runtime::kernel_policy_sdk_arbiter_hotpath::{
+    HWIDS_MEDIA_DIRS, PCI_IDS_ESP_PATHS, PCI_IDS_EXT4_PATHS, SHADER_PACK_AUTO_PATHS,
+    USB_IDS_ESP_PATHS, USB_IDS_EXT4_PATHS,
+};
+
 const PLACES: [&str; 9] = [
     "/boot/",
     "vmlinuz",
@@ -13,7 +19,7 @@ const PLACES: [&str; 9] = [
     "/home/s",
 ];
 
-const LEFT: [(&str, &str); 5] = [
+const LEFT: [(&str, &str); 3] = [
     // This folder is inside the image with the graphics driver.
     ("cranos-kernel/src/ring0.rs", "usr/lib/firmware/nvidia"),
     // Until the image with the graphics driver has its own kernel (steps B and C).
@@ -21,13 +27,10 @@ const LEFT: [(&str, &str); 5] = [
         "cranos-kernel/src/svm/services.rs",
         "vol0:/boot/vmlinuz-linux-lts",
     ),
-    // Until CranOS brings the firmware of the Wi-Fi card, the names of devices and the shaders (step D).
+    // CranOS searches `/cranos/firmware` and `/esp/EFI/cranos/firmware` first; this last-resort
+    // fallback stays until deployed dual-boot machines mirror `iwlwifi-cc-a0-*.ucode[.zst]` into
+    // CranOS storage (step D hardware transition).
     ("cranos-kernel/src/wifi/firmware.rs", "/lib/firmware"),
-    ("cranos-kernel/src/hwids.rs", "/usr/share/"),
-    (
-        "cranos-kernel/src/wgpu_custom/shader_pack.rs",
-        "vol0:/boot/cranpose_sm75_pack.crnp",
-    ),
 ];
 
 fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
@@ -122,6 +125,9 @@ fn the_search_finds_a_path_of_a_linux_system() {
         r#"let path = format!("/usr/lib/firmware/nvidia/{}", sub);"#,
         r#"OpenFile::open("vol1:/lib/modules/6.18/tun.ko")"#,
         r#".or_else(|_| read("vol0:/home/s/stage/CRANOSBL.CPO"))"#,
+        r#"const IDS: &str = "/usr/share/hwdata/pci.ids";"#,
+        r#"const USB: &str = "/usr/share/hwdata/usb.ids";"#,
+        r#"const PACK: &str = "vol0:/boot/cranpose_sm75_pack.crnp";"#,
     ] {
         assert_eq!(places(line).len(), 1, "{line}");
     }
@@ -129,8 +135,56 @@ fn the_search_finds_a_path_of_a_linux_system() {
         r##"let script = "#!/usr/bin/bash\necho""##,
         r#"path_base == "/boot/slots""#,
         r#"open("vol0:/cranos/gpu-service.img")"#,
+        r#"open("/cranos/hwdata/pci.ids")"#,
+        r#"open("/esp/EFI/cranos/hwdata/usb.ids")"#,
+        r#"open("/EFI/cranos/SHADERS.CRNP")"#,
+        r#"open("vol0:/cranos/SHADERS.CRNP")"#,
+        r#"open("/cranos/firmware/intel/iwlwifi")"#,
+        r#"open("/esp/EFI/cranos/firmware/intel/iwlwifi")"#,
         "a / b /usr/ c",
     ] {
         assert!(places(line).is_empty(), "{line}");
     }
+}
+
+#[test]
+fn cranos_asset_search_paths_are_self_contained_and_ordered() {
+    for list in [
+        PCI_IDS_EXT4_PATHS,
+        PCI_IDS_ESP_PATHS,
+        USB_IDS_EXT4_PATHS,
+        USB_IDS_ESP_PATHS,
+        HWIDS_MEDIA_DIRS,
+        CRANOS_WIFI_EXT4_DIRS,
+        CRANOS_WIFI_ESP_DIRS,
+    ] {
+        assert!(!list.is_empty());
+        for &entry in list {
+            let quoted = format!("\"{entry}\"");
+            assert!(
+                places(&quoted).is_empty(),
+                "CranOS-owned search path must not reference host Linux: {entry}"
+            );
+        }
+    }
+    assert!(!SHADER_PACK_AUTO_PATHS.is_empty());
+    assert_eq!(
+        SHADER_PACK_AUTO_PATHS[0],
+        ("esp", "/EFI/cranos/SHADERS.CRNP")
+    );
+    for &(src, path) in SHADER_PACK_AUTO_PATHS {
+        assert!(matches!(src, "esp" | "ext4"), "unexpected source {src}");
+        let quoted = format!("\"{path}\"");
+        assert!(
+            places(&quoted).is_empty(),
+            "shader pack search path must not reference host Linux: {path}"
+        );
+    }
+    assert_eq!(PCI_IDS_EXT4_PATHS[0], "/cranos/hwdata/pci.ids");
+    assert_eq!(USB_IDS_EXT4_PATHS[0], "/cranos/hwdata/usb.ids");
+    assert_eq!(CRANOS_WIFI_EXT4_DIRS[0], "/cranos/firmware/intel/iwlwifi");
+    assert_eq!(
+        CRANOS_WIFI_ESP_DIRS[0],
+        "/esp/EFI/cranos/firmware/intel/iwlwifi"
+    );
 }

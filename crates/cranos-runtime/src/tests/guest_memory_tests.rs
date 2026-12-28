@@ -140,3 +140,30 @@ fn scrub_worker_slice_partitions_every_byte_disjointly_across_cores() {
         );
     }
 }
+
+#[test]
+fn plan_async_ap_scrub_workers_bounds_and_disjoint_coverage() {
+    assert_eq!(plan_async_ap_scrub_workers(1, 3072 << 20), 0);
+    assert_eq!(plan_async_ap_scrub_workers(2, 3072 << 20), 0);
+    assert_eq!(plan_async_ap_scrub_workers(3, 3072 << 20), 0);
+    assert_eq!(
+        plan_async_ap_scrub_workers(16, ASYNC_AP_SCRUB_MIN_BYTES - 4096),
+        0
+    );
+    assert_eq!(plan_async_ap_scrub_workers(4, ASYNC_AP_SCRUB_MIN_BYTES), 2);
+    assert_eq!(plan_async_ap_scrub_workers(8, 3072 << 20), 4);
+    assert_eq!(plan_async_ap_scrub_workers(16, 3072 << 20), 8);
+    assert_eq!(plan_async_ap_scrub_workers(32, 3072 << 20), 8);
+
+    let total = 3072 << 20;
+    let workers = plan_async_ap_scrub_workers(16, total);
+    let mut covered = 0usize;
+    for w in 0..workers {
+        let r = scrub_worker_slice(total, w, workers);
+        assert_eq!(r.start, covered);
+        assert_eq!(r.start % 4096, 0);
+        assert_eq!(r.end % 4096, 0);
+        covered = r.end;
+    }
+    assert_eq!(covered, total);
+}

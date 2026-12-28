@@ -235,7 +235,7 @@ Two invariants protect a copy-on-write fork. An AMD nested page fault during eve
 
 | Current limit | Rule | Point |
 | --- | --- | --- |
-| Direct GPU passthrough, a single virtual CPU or missing managed boot files can bypass the [common Linux path](../crates/cranos-kernel/src/svm.rs). Accelerated games need their own power-cycle tests. | 3, 8 | 101, 112 |
+| Direct GPU passthrough, a single virtual CPU or missing managed boot files can bypass the [common Linux path](../crates/cranos-kernel/src/svm/mod.rs). Accelerated games need their own power-cycle tests. | 3, 8 | 101, 112 |
 | An early click can wait for a disk read or base preparation. A hot CPU can prevent app preparation. The app still needs time to draw after a fork. | 3, 4 | 106, 112 |
 | A changed Windows disk or incompatible guest devices require a new copy. Only one Windows container runs at once. Its changed blocks disappear when it ends. The overnight test and the measurement of two virtual processors on hardware remain open. | 2, 3, 5, 8 | 102, 133 |
 | [Automatic growth](../crates/cranos-kernel/src/vm_snapshot_store/grow.rs) can expand an older store in 128 MiB steps up to 8 GiB. A full store can still lose the Windows base to a kept app. A RAM-only copy cannot survive power loss. | 3, 4 | 103, 112 |

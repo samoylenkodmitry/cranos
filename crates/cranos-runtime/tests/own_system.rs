@@ -17,7 +17,10 @@ const LEFT: [(&str, &str); 5] = [
     // This folder is inside the image with the graphics driver.
     ("cranos-kernel/src/ring0.rs", "usr/lib/firmware/nvidia"),
     // Until the image with the graphics driver has its own kernel (steps B and C).
-    ("cranos-kernel/src/svm.rs", "vol0:/boot/vmlinuz-linux-lts"),
+    (
+        "cranos-kernel/src/svm/services.rs",
+        "vol0:/boot/vmlinuz-linux-lts",
+    ),
     // Until CranOS brings the firmware of the Wi-Fi card, the names of devices and the shaders (step D).
     ("cranos-kernel/src/wifi/firmware.rs", "/lib/firmware"),
     ("cranos-kernel/src/hwids.rs", "/usr/share/"),

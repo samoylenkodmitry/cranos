@@ -3,7 +3,7 @@ use core::sync::atomic::Ordering;
 
 use cranos_runtime::start_record::{Part, Step, Stop};
 use cranos_runtime::vcpu_sched::UEFI_SLOT;
-use cranos_runtime::win_platform::HV_X64_MSR_TPR;
+use cranos_runtime::win_platform::{HV_X64_MSR_EOI, HV_X64_MSR_TPR};
 
 use super::super::api::{
     SLICE_MAX_EXITS, Slice, UEFI_GIVES_MEMORY, UEFI_STOP_REQ, UEFI_STORE_REQ, UEFI_WAKES,
@@ -39,13 +39,14 @@ fn service_host_interrupt() {
 }
 
 impl PooledRun<'_> {
-    // Handles processor-private MSRs, safe Hyper-V TPR accesses, and `PAUSE` without leaving
+    // Handles processor-private MSRs, safe Hyper-V TPR/EOI accesses, and `PAUSE` without leaving
     // `in_guest` or taking `self.run`.
     fn try_handle_fast_in_guest_exit(
         &self,
         p: &mut Processor,
         code: u64,
-        tpr_drop_safe: bool,
+        irr_unmask_prio: u8,
+        fast_eoi_safe: bool,
     ) -> FastExitOutcome {
         match code {
             VMEXIT_PAUSE => FastExitOutcome::Handled { dirty_clean: 0 },
@@ -61,11 +62,17 @@ impl PooledRun<'_> {
                         0x0048 => p.spec_ctrl = val & 0x7,
                         0x0049 => {}
                         0xC000_0103 => p.tsc_aux = val & 0xFFFF_FFFF,
+                        HV_X64_MSR_EOI => {
+                            if !fast_eoi_safe || p.pending_fast_eois != 0 {
+                                return FastExitOutcome::Unhandled;
+                            }
+                            p.pending_fast_eois = 1;
+                        }
                         HV_X64_MSR_TPR => {
                             let cur = unsafe { rd_u32(vmcb, VMCB_INT_CTL) };
                             let old_v_tpr = cur & 0xF;
                             let new_v_tpr = ((val as u32) >> 4) & 0xF;
-                            if new_v_tpr < old_v_tpr && !tpr_drop_safe {
+                            if new_v_tpr < old_v_tpr && (new_v_tpr as u8) < irr_unmask_prio {
                                 return FastExitOutcome::Unhandled;
                             }
                             if new_v_tpr != old_v_tpr {
@@ -83,6 +90,7 @@ impl PooledRun<'_> {
                         0x008B => self.host_ucode_rev,
                         0xC001_0114 => 0x0000_0010,
                         0x01A0 => 0x0000_0001,
+                        HV_X64_MSR_EOI => 0,
                         HV_X64_MSR_TPR => {
                             u64::from((unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF) << 4)
                         }
@@ -272,7 +280,12 @@ impl PooledRun<'_> {
                     }
                     stay_fast
                 } else {
-                    match self.try_handle_fast_in_guest_exit(p, code, fast.tpr_drop_safe) {
+                    match self.try_handle_fast_in_guest_exit(
+                        p,
+                        code,
+                        fast.irr_unmask_prio,
+                        fast.fast_eoi_safe,
+                    ) {
                         FastExitOutcome::Unhandled => false,
                         FastExitOutcome::Handled { dirty_clean } => {
                             dirty_clean_mask = dirty_clean;

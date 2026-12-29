@@ -53,6 +53,13 @@ impl Drop for SparseVmFramesGuard {
     }
 }
 
+// Field drop order: `npt` frees 4 KiB PT slab pages before `frames` releases sparse 2 MiB frames.
+pub(in crate::svm_uefi) struct PrebuiltMemory {
+    pub(in crate::svm_uefi) vm_id: SparseVmId,
+    pub(in crate::svm_uefi) npt: NptTable,
+    pub(in crate::svm_uefi) frames: SparseVmFramesGuard,
+}
+
 pub(in crate::svm_uefi) struct RunningFlagGuard;
 
 impl Drop for RunningFlagGuard {

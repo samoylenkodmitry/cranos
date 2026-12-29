@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 
 use cranos_runtime::guest_apics::Start;
 
-use super::super::api::{Boot, Guest, Slice};
+use super::super::api::{Boot, Guest, PrebuiltMemory, Slice};
 use super::super::stored;
 use super::vcpu::Processors;
 use crate::cpu;
@@ -19,6 +19,7 @@ pub(super) enum CameFrom {
 pub(in crate::svm_uefi) struct Run<'a> {
     pub(in crate::svm_uefi) guest: Guest<'a>,
     pub(in crate::svm_uefi) copy: Option<Arc<stored::StoredGuest>>,
+    pub(in crate::svm_uefi) prebuilt: Option<PrebuiltMemory>,
     pub(in crate::svm_uefi) now: Option<Boot>,
     pub(in crate::svm_uefi) starts: u64,
     pub(in crate::svm_uefi) result: Option<Result<String, String>>,
@@ -73,7 +74,10 @@ impl Run<'_> {
     ) -> Result<Option<Slice>, String> {
         if self.now.is_none() {
             // A container of a stored guest goes on from the copy. A reset inside it starts the firmware.
-            self.now = Some(self.guest.start(self.copy.take(), all)?);
+            self.now = Some(
+                self.guest
+                    .start(self.copy.take(), self.prebuilt.take(), all)?,
+            );
             self.starts += 1;
         }
         let boot = self.now.as_mut().expect("the guest has a start");
@@ -86,6 +90,14 @@ impl Run<'_> {
                 .exits
                 .saturating_add(core::mem::take(&mut p.fast_exits));
             boot.draws = true;
+        }
+        if p.pending_fast_eois > 0 {
+            let count = core::mem::take(&mut p.pending_fast_eois);
+            if boot.apics[id].start == Start::Runs {
+                for _ in 0..count {
+                    boot.apics[id].lapic.eoi();
+                }
+            }
         }
         match came {
             // INIT came while the processor was inside the guest. Then its last step does not count.

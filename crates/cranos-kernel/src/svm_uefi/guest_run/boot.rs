@@ -38,12 +38,9 @@ impl Guest<'_> {
     pub(in crate::svm_uefi) fn start(
         &mut self,
         copy: Option<Arc<stored::StoredGuest>>,
+        prebuilt: Option<PrebuiltMemory>,
         all: &Processors,
     ) -> Result<Boot, String> {
-        // Fresh sparse VM ID per boot generation. An error below frees the frames last, because the guard is
-        // the first one here.
-        let vm_id = mem::next_sparse_vm_id();
-        let frames_guard = SparseVmFramesGuard(vm_id);
         let pages = self.pages;
         let (host_vmcb, hsave) = (pages.host_vmcb_pa, pages.hsave_pa);
         let (cfg, flash_gpa, fw_start_off, started_from) = (
@@ -53,12 +50,21 @@ impl Guest<'_> {
             self.started_from,
         );
 
-        // 1. Build sparse 2 MiB demand-paged NPT (only 16 MiB pre-mapped upfront).
-        let mut npt = match &copy {
-            Some(copy) => copy.memory(vm_id)?,
-            None => NptTable::new_guest_ram_sparse(self.ram_bytes, 16 << 20, || {
-                mem::alloc_sparse_guest_frame(vm_id)
-            })?,
+        // 1. Reuse BSP-parallelized CoW NPT if prebuilt, else build sparse 2 MiB demand-paged NPT
+        //    (fresh sparse VM ID per boot generation; guard stays live so errors free all frames).
+        let (vm_id, frames_guard, mut npt) = match prebuilt {
+            Some(PrebuiltMemory { vm_id, npt, frames }) => (vm_id, frames, npt),
+            None => {
+                let vm_id = mem::next_sparse_vm_id();
+                let frames_guard = SparseVmFramesGuard(vm_id);
+                let npt = match &copy {
+                    Some(copy) => copy.memory(vm_id)?,
+                    None => NptTable::new_guest_ram_sparse(self.ram_bytes, 16 << 20, || {
+                        mem::alloc_sparse_guest_frame(vm_id)
+                    })?,
+                };
+                (vm_id, frames_guard, npt)
+            }
         };
         let guest_mem: Arc<GuestMemTable> = npt.mem_table();
 

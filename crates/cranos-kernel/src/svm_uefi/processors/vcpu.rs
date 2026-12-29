@@ -45,6 +45,7 @@ pub(in crate::svm_uefi) struct Processor {
     known_change: u64,
     pub(in crate::svm_uefi) slice_exits: u32,
     pub(in crate::svm_uefi) fast_exits: u64,
+    pub(in crate::svm_uefi) pending_fast_eois: u32,
     pub(in crate::svm_uefi) slice_start_ns: u64,
     pub(in crate::svm_uefi) slice_deadline_tsc: u64,
     pub(in crate::svm_uefi) gives_way: bool,
@@ -74,6 +75,7 @@ impl Processor {
             known_change: 0,
             slice_exits: 0,
             fast_exits: 0,
+            pending_fast_eois: 0,
             slice_start_ns: cpu::now_nanos(),
             slice_deadline_tsc: 0,
             gives_way: false,
@@ -108,6 +110,7 @@ impl Processor {
         };
         self.hlt = VcpuHltController::new();
         self.lazy_eoi_active = false;
+        self.pending_fast_eois = 0;
         unsafe {
             wr_u64(vmcb, VMCB_EVENTINJ, 0);
             wr_u64(vmcb, VMCB_INT_SHADOW, 0);

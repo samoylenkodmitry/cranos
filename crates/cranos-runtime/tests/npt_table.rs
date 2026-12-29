@@ -1442,3 +1442,100 @@ fn copy_before_start_coalesces_contiguous_and_sparse_runs_across_pieces() {
     pool.release_all_sparse(src_vm);
     unsafe { std::alloc::dealloc(raw, layout) };
 }
+
+#[test]
+fn prepare_copy_before_start_runs_execute_disjointly_in_parallel() {
+    use crate::npt::{NptTable, copy_run_nt_unfenced};
+    use cranos_runtime::frame_pool::{FRAME_2M, FramePool, SparseVmId};
+    use cranos_runtime::page_copies::{PageCopies, PageSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let layout = std::alloc::Layout::from_size_align(12 * FRAME_2M, FRAME_2M).unwrap();
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null());
+    let base = raw as u64;
+    let mut pool = FramePool::new(base, 12 * FRAME_2M);
+    let src_vm = SparseVmId(811);
+    let dst_vm = SparseVmId(812);
+
+    let mut stored = Vec::new();
+    for piece in 0..4usize {
+        let frame = pool.alloc_sparse_frame(src_vm, 0).unwrap();
+        let slice = unsafe { std::slice::from_raw_parts_mut(frame as *mut u8, FRAME_2M) };
+        for (i, b) in slice.iter_mut().enumerate() {
+            *b = ((piece * 53) ^ (i >> 12).wrapping_mul(29) ^ (i & 0xFF)) as u8;
+        }
+        stored.push((piece, frame));
+    }
+
+    let mut known = PageSet::default();
+    for p in 4..24 {
+        known.insert(0, p);
+    }
+    known.insert(0, 200);
+    for p in 0..(PageCopies::MANY + 8) {
+        known.insert(1, p);
+    }
+    for p in 62..72 {
+        known.insert(2, p);
+    }
+
+    let mut npt = NptTable::new_guest_ram_cow_snapshot(4 * FRAME_2M, &stored)
+        .unwrap()
+        .with_small_copies();
+    let runs = npt.prepare_copy_before_start(&known, || pool.alloc_sparse_frame(dst_vm, 0));
+    assert!(runs.len() >= 4, "expected coalesced 4 KiB + 2 MiB runs");
+
+    // Verify all destination ranges are strictly disjoint.
+    let mut ranges: Vec<(u64, u64)> = runs.iter().map(|r| (r.dst, r.dst + r.len as u64)).collect();
+    ranges.sort_unstable();
+    for w in ranges.windows(2) {
+        assert!(
+            w[0].1 <= w[1].0,
+            "overlapping dst ranges: {:?} vs {:?}",
+            w[0],
+            w[1]
+        );
+    }
+
+    // Execute runs concurrently across 4 OS threads using the same atomic work-stealing loop.
+    let cursor = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                loop {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    if idx >= runs.len() {
+                        break;
+                    }
+                    unsafe { copy_run_nt_unfenced(runs[idx]) };
+                }
+            });
+        }
+    });
+    std::sync::atomic::fence(Ordering::SeqCst);
+
+    let mem = npt.mem_table();
+    for (piece, pages) in known.pieces() {
+        let src_base = stored[piece].1;
+        for page in pages {
+            let gpa = (piece as u64) * PAGE_2M + (page as u64) * PAGE_4K;
+            let (entry, hpa) = leaf_of(npt.root_pa(), gpa);
+            assert_eq!(entry & 2, 2);
+            assert_eq!(mem.page_hpa(piece, page), Some(hpa));
+            let got = unsafe { std::slice::from_raw_parts(hpa as *const u8, PAGE_4K as usize) };
+            let expect = unsafe {
+                std::slice::from_raw_parts(
+                    (src_base + (page as u64) * PAGE_4K) as *const u8,
+                    PAGE_4K as usize,
+                )
+            };
+            assert_eq!(got, expect);
+        }
+    }
+
+    drop((npt, mem));
+    pool.release_all_sparse(dst_vm);
+    pool.release_all_sparse(src_vm);
+    unsafe { std::alloc::dealloc(raw, layout) };
+}

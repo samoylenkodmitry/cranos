@@ -19,7 +19,8 @@ pub(super) struct FastWindow {
     pub(super) fast_deadline_tsc: u64,
     pub(super) host_timer_deadline_tsc: Option<u64>,
     pub(super) host_timer_cap_ms: u32,
-    pub(super) tpr_drop_safe: bool,
+    pub(super) irr_unmask_prio: u8,
+    pub(super) fast_eoi_safe: bool,
 }
 
 impl Default for FastWindow {
@@ -28,7 +29,8 @@ impl Default for FastWindow {
             fast_deadline_tsc: 0,
             host_timer_deadline_tsc: None,
             host_timer_cap_ms: 4,
-            tpr_drop_safe: false,
+            irr_unmask_prio: 16,
+            fast_eoi_safe: false,
         }
     }
 }
@@ -170,11 +172,18 @@ impl<'a> PooledRun<'a> {
                 let dl = earliest_hw_tsc.min(periph_dl);
                 if dl <= now_tsc { 0 } else { dl }
             };
+            let apic = &boot.apics[id];
             FastWindow {
                 fast_deadline_tsc,
                 host_timer_deadline_tsc,
                 host_timer_cap_ms,
-                tpr_drop_safe: boot.apics[id].irr == [0; 4],
+                irr_unmask_prio: apic.lapic.tpr_drop_unmask_prio(&apic.irr),
+                fast_eoi_safe: !p_ref.lazy_eoi_active
+                    && apic.irr == [0; 4]
+                    && apic
+                        .lapic
+                        .highest_isr()
+                        .is_some_and(|vec| !boot.exec.ioapic.needs_eoi(vec)),
             }
         })
     }

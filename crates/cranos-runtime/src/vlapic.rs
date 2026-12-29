@@ -501,6 +501,25 @@ impl VirtualLapic {
             + self.isr[3].count_ones()
     }
 
+    /// Returns the priority class (`1..=15`) below which lowering `TPR` can unmask a pending
+    /// vector in `irr` (accounting for software-enable and current `ISR`), or `0` when no
+    /// `TPR` drop can deliver an interrupt.
+    #[inline]
+    pub fn tpr_drop_unmask_prio(&self, irr: &[u64; 4]) -> u8 {
+        if !self.software_enabled() {
+            return 0;
+        }
+        let Some(vec) = highest_bit(irr) else {
+            return 0;
+        };
+        if vec < 0x10 {
+            return 0;
+        }
+        let irr_prio = vec >> 4;
+        let isr_prio = self.highest_isr().map_or(0, |v| v >> 4);
+        if irr_prio > isr_prio { irr_prio } else { 0 }
+    }
+
     /// Returns the highest-priority deliverable vector in `irr` whose priority class
     /// exceeds both `TPR` and the highest vector currently in `ISR`.
     #[inline]

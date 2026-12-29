@@ -22,4 +22,4 @@ mod walk;
 
 pub use bitmap::DemandRamBitmap;
 pub use construct::NptTable;
-pub(crate) use pages::{copy_page_2m, zero_page_2m};
+pub(crate) use pages::{copy_page_2m, copy_page_2m_unfenced, nt_store_fence, zero_page_2m};

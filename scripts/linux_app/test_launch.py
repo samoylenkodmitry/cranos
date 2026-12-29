@@ -83,6 +83,26 @@ class ImageCatalogTests(unittest.TestCase):
                    if script.endswith("/mnt/launch.sh steam\n")]
         return text.splitlines(), scripts
 
+    def test_the_start_script_needs_launch_sh_only_without_cranos_root(self):
+        parsed = subprocess.run(
+            ["cargo", "+nightly", "run", "-q", "-p", "cranos-runtime", "--example", "linux_catalog"],
+            cwd=HERE.parents[1], input="desktop notes+web+audio Notes\n", text=True, capture_output=True, check=True)
+        self.assertTrue(parsed.stdout.startswith("#!/usr/bin/bash\n"), parsed.stdout)
+        say = '#!/bin/bash\necho "${0##*/} $* web=$CRANOS_WEB audio=$CRANOS_AUDIO"\n'
+        for tools, says in ((("launch.sh", "cranos_root"), "cranos_root notes {}/launch.sh web=1 audio=1\n"),
+                            (("launch.sh",), "launch.sh notes web=1 audio=1\n")):
+            with tempfile.TemporaryDirectory() as td:
+                mnt = Path(td).resolve()
+                (mnt / "etc").mkdir()
+                (mnt / "etc/cran-audio-v1").write_text("1\n")
+                for name in tools:
+                    (mnt / name).write_text(say)
+                    (mnt / name).chmod(0o755)
+                # Only an image without cranos_root needs the terminals from the script.
+                script = re.sub(r"(?s)(cranos_root \]; then\n).*?\nfi\n(?=export|\[)", r"\1:\nfi\n", parsed.stdout, count=1)
+                run = subprocess.run(["bash", "-c", script.replace("/mnt/", f"{mnt}/")], text=True, capture_output=True)
+                self.assertEqual((run.returncode, run.stdout), (0, says.format(mnt)), run.stderr + script)
+
     def test_guest_modules_stay_in_the_matching_release(self):
         from build import Image, parse_args
         with tempfile.TemporaryDirectory() as td:

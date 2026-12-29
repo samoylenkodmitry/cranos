@@ -3,7 +3,8 @@
  *
  *     cranos_root PROGRAM SCRIPT
  *
- * launch.sh starts it once with its own path as SCRIPT. Then it starts the program that goes on.
+ * The start script of the kernel (linux_app.rs) or launch.sh starts it once with the path of launch.sh as
+ * SCRIPT. Then it starts the program that goes on.
  *
  * One process does all of it. A shell needs a new process for each folder, link and mount. Each new process
  * costs a start 1 to 2 ms in the emulator.

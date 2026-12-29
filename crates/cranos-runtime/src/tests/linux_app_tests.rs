@@ -235,7 +235,7 @@ fn launch_selects_the_installed_image_without_importing_workspace_files() {
     assert_eq!(
         entries[1].script(),
         format!(
-            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{DEVPTS_SETUP}exec bash /mnt/launch.sh reader\n"
+            "#!/usr/bin/bash\nexport CRANOS_XRGB=1\n{DEVPTS_SETUP}[ -x /mnt/cranos_root ] && exec /mnt/cranos_root reader /mnt/launch.sh\nexec bash /mnt/launch.sh reader\n"
         )
     );
     assert_ne!(entries[0].script(), entries[1].script());

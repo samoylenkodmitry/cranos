@@ -271,18 +271,23 @@ static void leave_question(int sig) {
 }
 
 /* The question goes into the lowest byte: 4 asks if all tools start in the image, 5 says that they do.
- * A computer without CranOS stops the program at this call. Then the answer is 0 and the tools get their
- * tests. */
+ * A computer without CranOS stops the program at this call (`#UD` -> SIGILL on Intel, or `#GP` ->
+ * SIGSEGV on AMD under Hyper-V). Then the answer is 0 and the tools get their tests. */
 static uint64_t tell_tests(uint64_t question, uint64_t name) {
-    struct sigaction leave = {.sa_handler = leave_question}, before;
+    struct sigaction leave = {.sa_handler = leave_question}, before_ill, before_segv;
     volatile uint64_t told = 0;
-    if (sigaction(SIGILL, &leave, &before)) return 0;
+    if (sigaction(SIGILL, &leave, &before_ill)) return 0;
+    if (sigaction(SIGSEGV, &leave, &before_segv)) {
+        (void)sigaction(SIGILL, &before_ill, NULL);
+        return 0;
+    }
     if (!sigsetjmp(no_host, 1)) {
         uint64_t answer = HC_CLOCK;
         __asm__ volatile("vmmcall" : "+a"(answer) : "b"(0ULL), "c"(question | name << 8) : "memory", "cc");
         told = answer;
     }
-    (void)sigaction(SIGILL, &before, NULL);
+    (void)sigaction(SIGSEGV, &before_segv, NULL);
+    (void)sigaction(SIGILL, &before_ill, NULL);
     return told;
 }
 

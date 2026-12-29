@@ -24,7 +24,7 @@ const LEFT: [(&str, &str); 3] = [
     ("cranos-kernel/src/ring0.rs", "usr/lib/firmware/nvidia"),
     // Until the image with the graphics driver has its own kernel (steps B and C).
     (
-        "cranos-kernel/src/svm/services.rs",
+        "cranos-kernel/src/svm/services/boot_assets.rs",
         "vol0:/boot/vmlinuz-linux-lts",
     ),
     // CranOS searches `/cranos/firmware` and `/esp/EFI/cranos/firmware` first; this last-resort

@@ -436,7 +436,7 @@ static int ensure_xwayland_started(void) {
             "-nolisten", "tcp", "-noreset",
             NULL,
         };
-        exec_guest_child(argv);
+        exec_x_server(argv);
         _exit(127);
     }
     g_xwayland_pid = xp;

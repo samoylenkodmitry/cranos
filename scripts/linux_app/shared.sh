@@ -60,7 +60,7 @@ if (( xcount )); then
         # Xwayland uses a shared-memory window. The native clients keep
         # their own Vulkan surfaces and do not need X11 DRI3.
         x11_geometry=1024x640
-        Xwayland :0 -shm -geometry "$x11_geometry" -nolisten tcp -noreset &
+        __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null Xwayland :0 -shm -geometry "$x11_geometry" -nolisten tcp -noreset &
         server=$!
         for ((i=0;i<100;i++)); do
             test -S /tmp/.X11-unix/X0 && break

@@ -4,8 +4,12 @@
 The X server of a guest cannot take pictures from the card, because it has no DRI3. Mesa copies them into shared
 memory. A Vulkan program and an OpenGL program must show moving pictures, also at their second start. The service
 draws with the processor, as in test_kept_card_boot.py. That file names the needs of the host.
+
+The X server needs no driver for the card. The first start of the Vulkan program must read only a small part of the
+image. A server that loads the drivers of Mesa and LLVM reads about 200 MiB.
 """
 from pathlib import Path
+import re
 import tempfile
 import time
 
@@ -15,14 +19,20 @@ from test_kept_card_boot import boot, build_disks, options
 
 PROGRAMS = {"cube": ("Cube", "#!/bin/bash\nexec vkcube --wsi xcb\n"),
             "gears": ("Gears", "#!/bin/bash\nLIBGL_ALWAYS_SOFTWARE=1 exec glxgears\n")}
+MOST_READ_MIB = 100
 
 
 def changed(old, new):
     return sum(a != b for a, b in zip(old[54::3], new[54::3]))
 
 
+def image_read_mib(log):
+    sizes = re.search(r"\[start\] \d+ requests to the image: (.*)", log)
+    return sizes and sum(map(int, re.findall(r"with (\d+) KiB", sizes[1]))) / 1024
+
+
 def show(session, name, turn):
-    desktop = session.desktop
+    desktop, start = session.desktop, len(session.text())
     first_pictures = session.text().count("first picture after")
     began = time.monotonic()
     surface = start_entry(desktop, list(PROGRAMS).index(name))
@@ -37,6 +47,11 @@ def show(session, name, turn):
     pixels = wait_for("moving picture", lambda: (moved := changed(
         desktop.screen(f"{name}-{turn}"), desktop.screen(f"{name}-{turn}-later", settle=0.5))) > 2000 and moved, 30)
     print(f"  {name}: a picture after {after:.2f} s, {pixels} pixels changed in 0.5 s", flush=True)
+    # A later start can come from the saved program. It reads nothing.
+    if (name, turn) == ("cube", 0):
+        read = wait_for("size of the reads", lambda: image_read_mib(session.text()[start:]), 10)
+        print(f"  the first start read {read:.0f} MiB of the image", flush=True)
+        assert read < MOST_READ_MIB
     desktop.post("/desktop", {"action": "focus", "app": "guest", "surface_id": surface})
     desktop.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
     session.gone(surface)

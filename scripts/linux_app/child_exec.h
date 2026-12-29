@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 /* exec keeps ignored signals and the blocked set. Only the supervisor should
@@ -17,6 +18,14 @@ static inline int exec_guest_child(char *const argv[]) {
     }
     if (sigprocmask(SIG_SETMASK, &action.sa_mask, NULL) < 0) return -1;
     return execv(argv[0], argv);
+}
+
+/* The GLX part of an X server asks EGL for picture formats. EGL loads the drivers of Mesa and LLVM, about 160 MiB of
+ * files, and then fails, because the server cannot open the card. Mesa gives a fixed list of formats in this case.
+ * Without a driver file for EGL the server gets the same list at once. The clients keep their drivers. */
+static inline int exec_x_server(char *const argv[]) {
+    if (setenv("__EGL_VENDOR_LIBRARY_FILENAMES", "/dev/null", 1)) return -1;
+    return exec_guest_child(argv);
 }
 
 #endif

@@ -3712,7 +3712,7 @@ import json, os, signal, socket, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 names = ("WAYLAND_DISPLAY", "CRANOS_WAYLAND", "GALLIUM_DRIVER", "MESA_LOADER_DRIVER_OVERRIDE", "VK_DRIVER_FILES",
-         "MESA_VK_WSI_DEBUG")
+         "MESA_VK_WSI_DEBUG", "__EGL_VENDOR_LIBRARY_FILENAMES")
 with open(os.environ["LOG"], "a") as log:
     log.write(json.dumps([name, sys.argv[1:], {key: os.environ.get(key) for key in names}]) + "\\n")
 if os.environ.get("BROKEN") == name:
@@ -3723,8 +3723,10 @@ s.listen(1)
 signal.sigwait({signal.SIGTERM})
 """
         note = f"""#!/bin/bash
-printf '["%s", [], {{"WAYLAND_DISPLAY": "%s", "CRANOS_WAYLAND": "%s", "GALLIUM_DRIVER": "%s", "MESA_VK_WSI_DEBUG": "%s"}}]\\n' \\
-    "${{0##*/}}" "${{WAYLAND_DISPLAY:-}}" "${{CRANOS_WAYLAND:-}}" "${{GALLIUM_DRIVER:-}}" "${{MESA_VK_WSI_DEBUG:-}}" >>"$LOG"
+printf '["%s", [], {{"WAYLAND_DISPLAY": "%s", "CRANOS_WAYLAND": "%s", "GALLIUM_DRIVER": "%s", "MESA_VK_WSI_DEBUG": "%s", '\\
+'"__EGL_VENDOR_LIBRARY_FILENAMES": "%s"}}]\\n' \\
+    "${{0##*/}}" "${{WAYLAND_DISPLAY:-}}" "${{CRANOS_WAYLAND:-}}" "${{GALLIUM_DRIVER:-}}" "${{MESA_VK_WSI_DEBUG:-}}" \\
+    "${{__EGL_VENDOR_LIBRARY_FILENAMES:-}}" >>"$LOG"
 """
         cases = (("xwayland", True, "", 7), ("xvfb", False, "", 7), ("broken wl_headless", True, "wl_headless", 12),
                  ("broken xwayland", True, "Xwayland", 10), ("broken xvfb", False, "Xvfb", 10))
@@ -3775,6 +3777,10 @@ printf '["%s", [], {{"WAYLAND_DISPLAY": "%s", "CRANOS_WAYLAND": "%s", "GALLIUM_D
             if not broken:
                 # An X server without DRI3 takes the pictures of the card only as copies.
                 self.assertIn('"MESA_VK_WSI_DEBUG": "sw"', logs["cranos_init"][-1])
+                # The X server reads no driver for EGL. Its programs still do.
+                without = [name for name, _, seen in map(json.loads, logs["cranos_init"])
+                           if seen["__EGL_VENDOR_LIBRARY_FILENAMES"] == "/dev/null"]
+                self.assertEqual(without, servers[-1:], label)
 
 
 class OpenAgainTests(unittest.TestCase):

@@ -407,7 +407,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                         card_answer "$target"
                         if [[ -e ${target%.sh}.x11 && -x /usr/bin/Xwayland ]]; then
                             if [[ -z ${xwl_pid:-} ]] || ! kill -0 "$xwl_pid" 2>/dev/null; then
-                                Xwayland :0 -shm -geometry 1280x720 -nolisten tcp -noreset >/tmp/xwayland.log 2>&1 &
+                                __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null Xwayland :0 -shm -geometry 1280x720 -nolisten tcp -noreset >/tmp/xwayland.log 2>&1 &
                                 xwl_pid=$!
                                 wait_for_display "$xwl_pid" /tmp/.X11-unix/X0 || true
                             fi
@@ -443,14 +443,14 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         /mnt/wl_headless --no-vulkan --width 1120 --height 700 --drm /dev/dri/renderD128 --socket xwayland-0 &
         wl_pid=$!
         wait_for_display "$wl_pid" "$XDG_RUNTIME_DIR/xwayland-0" || exit 12
-        WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm -geometry 1120x700 -nolisten tcp -noreset &
+        __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm -geometry 1120x700 -nolisten tcp -noreset &
         server=$!
     elif has_x11_randr; then
         x11_randr=1
-        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset +extension GLX &
+        __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset +extension GLX &
         server=$!
     else
-        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset +extension GLX &
+        __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset +extension GLX &
         server=$!
     fi
 else
@@ -461,9 +461,9 @@ else
     fi
     if has_x11_randr; then
         x11_randr=1
-        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset "${options[@]}" &
+        __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset "${options[@]}" &
     else
-        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset "${options[@]}" &
+        __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset "${options[@]}" &
     fi
     server=$!
 fi

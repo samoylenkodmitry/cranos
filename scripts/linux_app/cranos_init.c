@@ -1201,7 +1201,7 @@ static void ensure_xwayland_running(const struct cranos_init_cfg *cfg, struct se
             "-geometry", "1280x720", "-nolisten", "tcp", "-noreset",
             NULL,
         };
-        exec_guest_child(argv);
+        exec_x_server(argv);
         _exit(127);
     }
     st->xwl_pid = xp;
@@ -1711,7 +1711,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
         char *argv[] = {
             (char *)cfg->xwayland_bin, ":0", "-shm", "-geometry", "1120x700", "-nolisten", "tcp", "-noreset", NULL,
         };
-        exec_guest_child(argv);
+        exec_x_server(argv);
         _exit(127);
     }
     if (server == 0) {
@@ -1725,7 +1725,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
             card ? "+extension" : "-extension", "GLX",
             NULL,
         };
-        exec_guest_child(argv);
+        exec_x_server(argv);
         _exit(127);
     }
 

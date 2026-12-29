@@ -53,13 +53,13 @@ def start_disk(tmp, program="late.c"):
     return archive
 
 
-def disk(path, name):
+def disk(path, name, *options):
     tree = path.with_name(path.name + ".tree")
     tree.mkdir()
     (tree / "name").write_text(name)
     with path.open("wb") as out:
         out.truncate(16 << 20)
-    subprocess.run(["mkfs.ext4", "-q", "-F", "-d", tree, path], check=True)
+    subprocess.run(["mkfs.ext4", "-q", "-F", *options, "-d", tree, path], check=True)
     return path
 
 
@@ -114,19 +114,23 @@ class Machine:
 def _run_copy(args, khz, cpus, archive, stored, work_dir, name):
     run_dir = work_dir / name
     run_dir.mkdir()
-    image, work = disk(run_dir / f"{name}-{cpus}.image", name), disk(run_dir / f"{name}-{cpus}.work", "")
+    # The orphan file has 256 blocks here. An image of a few GiB has so many.
+    image = disk(run_dir / f"{name}-{cpus}.image", name, "-b", "4096", "-O", "orphan_file", "-E", "orphan_file_size=1M")
+    work = disk(run_dir / f"{name}-{cpus}.work", "")
     with Machine(args, khz, cpus, run_dir, archive, "-incoming", f"exec:cat {stored}",
                  "-drive", f"file={image},id=image,if=none,format=raw,readonly=on",
                  "-device", "virtio-blk-device,drive=image,bus=virtio-mmio-bus.0",
                  "-drive", f"file={work},id=work,if=none,format=raw",
                  "-device", "virtio-blk-device,drive=work,bus=virtio-mmio-bus.1") as machine:
-        took, clock, rate = machine.until(r"LATE-DONE (\d+) (\S+) (\d+)", b"w\n").groups()
+        took, clock, rate, reads = machine.until(r"LATE-DONE (\d+) (\S+) (\d+) (\d+)", b"w\n").groups()
     copy = subprocess.run(["debugfs", "-R", "cat /copy", work], capture_output=True, text=True, check=True).stdout
     assert copy == name, (copy, name)
     # The tick of a busy processor is 250 times in a second.
     assert clock == "tsc" and int(rate) < 50, (clock, rate)
+    assert int(reads) < 64, f"the mount of the image needed {reads} reads"
     return [
-        f"PASS the {name} copy read its own image and wrote its own disk, {int(took) / 1000:.1f} ms for both disks",
+        f"PASS the {name} copy read its own image and wrote its own disk, {int(took) / 1000:.1f} ms for both disks, "
+        f"{reads} reads for the mount of the image",
         f"     a sleep from before the wake ended, {rate} ticks in a second for each idle processor, clock {clock}",
     ]
 

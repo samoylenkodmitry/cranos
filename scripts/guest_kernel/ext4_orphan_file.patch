@@ -1,0 +1,61 @@
+ext4: read the blocks of the orphan file at once
+
+A mount reads each block of the orphan file and waits for it before it asks
+for the next one. mke2fs makes this file for each new filesystem, with up to
+512 blocks. An image of 700 MiB has 43 blocks and one of 3 GiB has 192. In a
+virtual machine each wait costs about 0.1 ms, so this loop takes nearly all of
+the time of a mount.
+
+Ask for all blocks first. The block layer joins them into a few requests. The
+loop after it stays as it is. It waits for each block and checks it.
+
+---
+diff --git a/fs/ext4/orphan.c b/fs/ext4/orphan.c
+--- a/fs/ext4/orphan.c
++++ b/fs/ext4/orphan.c
+@@ -1,6 +1,7 @@
+ /*
+  * Ext4 orphan inode handling
+  */
++#include <linux/blkdev.h>
+ #include <linux/fs.h>
+ #include <linux/quotaops.h>
+ #include <linux/buffer_head.h>
+@@ -565,6 +566,29 @@
+ 	ot->ob_checksum = cpu_to_le32(csum);
+ }
+ 
++/*
++ * Ask for all blocks of the orphan file at once. The block layer joins them
++ * into a few requests. The caller reads each block again and waits for it, so
++ * this function reports no error.
++ */
++static void ext4_orphan_file_readahead(struct inode *inode, int blocks)
++{
++	struct blk_plug plug;
++	int i;
++
++	blk_start_plug(&plug);
++	for (i = 0; i < blocks; i++) {
++		struct buffer_head *bh = ext4_getblk(NULL, inode, i, 0);
++
++		if (IS_ERR_OR_NULL(bh))
++			break;
++		if (!ext4_buffer_uptodate(bh))
++			ext4_read_bh_lock(bh, REQ_META | REQ_PRIO, false);
++		brelse(bh);
++	}
++	blk_finish_plug(&plug);
++}
++
+ int ext4_init_orphan_info(struct super_block *sb)
+ {
+ 	struct ext4_orphan_info *oi = &EXT4_SB(sb)->s_orphan_info;
+@@ -606,6 +630,7 @@
+ 		ret = -ENOMEM;
+ 		goto out_put;
+ 	}
++	ext4_orphan_file_readahead(inode, oi->of_blocks);
+ 	for (i = 0; i < oi->of_blocks; i++) {
+ 		oi->of_binfo[i].ob_bh = ext4_bread(NULL, inode, i, 0);
+ 		if (IS_ERR(oi->of_binfo[i].ob_bh)) {

@@ -6,10 +6,12 @@
 #include <X11/extensions/XShm.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,6 +20,7 @@
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "frame_probe.h"
 #include "idle_wait.h"
@@ -1136,40 +1139,86 @@ static int has_window(Display *d, Window root) {
     return found;
 }
 
-// Load a keymap with one group for each layout into the X server.
-static int load_keymap(Display *d, const char *layouts) {
-    char symbols[64] = "pc";
+// The layouts of the display. The program `loader` puts the layouts of `next` there. The pictures go on in
+// this time. The next input of the desktop waits, so a key never meets the old layouts.
+struct x11_keyboard {
+    char layouts[12];
+    struct keyboard_event next;
+    pid_t loader;
+};
+
+extern char **environ;
+
+// Start to load a keymap with one group for each layout into the X server.
+static pid_t start_keymap(Display *d, const char *layouts) {
+    char symbols[64] = "pc", keymap[512];
     size_t used = strlen(symbols);
     for (unsigned group = 0; layouts[group * 3]; ++group) {
         used += (size_t)snprintf(symbols + used, sizeof(symbols) - used, "+%.2s:%u", layouts + group * 3, group + 1);
         if (!layouts[group * 3 + 2])
             break;
     }
+    int size = snprintf(keymap, sizeof(keymap),
+                        "xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; xkb_types { include \"complete\" };"
+                        " xkb_compat { include \"complete\" }; xkb_symbols { include \"%s+inet(evdev)\" }; };\n", symbols);
+    int in[2];
+    if (pipe(in))
+        return 0;
     XSync(d, False);
-    // The display name comes from the session and holds no other text than ":0".
-    FILE *xkbcomp = popen("xkbcomp -w 0 - \"$DISPLAY\" >/dev/null 2>&1", "w");
-    if (!xkbcomp)
-        return -1;
-    fprintf(xkbcomp, "xkb_keymap { xkb_keycodes { include \"evdev+aliases(qwerty)\" }; xkb_types { include \"complete\" };"
-            " xkb_compat { include \"complete\" }; xkb_symbols { include \"%s+inet(evdev)\" }; };\n", symbols);
-    return pclose(xkbcomp) == 0 ? 0 : -1;
+    posix_spawn_file_actions_t files;
+    posix_spawn_file_actions_init(&files);
+    posix_spawn_file_actions_adddup2(&files, in[0], 0);
+    posix_spawn_file_actions_addclose(&files, in[0]);
+    posix_spawn_file_actions_addclose(&files, in[1]);
+    posix_spawn_file_actions_addopen(&files, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&files, 2, "/dev/null", O_WRONLY, 0);
+    char *const command[] = {"xkbcomp", "-w", "0", "-", DisplayString(d), NULL};
+    pid_t loader = 0;
+    if (posix_spawnp(&loader, command[0], &files, NULL, command, environ))
+        loader = 0;
+    posix_spawn_file_actions_destroy(&files);
+    // This side keeps the end for reading until the text is in the pipe. So a program that has ended does no harm.
+    if (loader && write(in[1], keymap, (size_t)size) != size)
+        fputs("x11: xkbcomp did not get the keymap\n", stderr);
+    close(in[0]);
+    close(in[1]);
+    return loader;
 }
 
-// Take the layouts and the lock keys of the desktop. The old keymap stays when the new one fails.
-static void set_keyboard(Display *d, uint32_t a, uint32_t b, char loaded[12]) {
-    struct keyboard_event event;
-    if (!read_keyboard_event(a, b, &event))
-        return;
-    if (strcmp(event.layouts, loaded)) {
-        if (load_keymap(d, event.layouts) != 0) {
-            fprintf(stderr, "x11: no keymap for %s\n", event.layouts);
-            return;
-        }
-        memcpy(loaded, event.layouts, sizeof(event.layouts));
-    }
-    XkbLockGroup(d, XkbUseCoreKbd, event.active);
+static void lock_keys(Display *d, const struct keyboard_event *event) {
+    XkbLockGroup(d, XkbUseCoreKbd, event->active);
     // The desktop has no Num Lock. Its number block gives digits.
-    XkbLockModifiers(d, XkbUseCoreKbd, LockMask | Mod2Mask, (event.caps_lock ? LockMask : 0) | Mod2Mask);
+    XkbLockModifiers(d, XkbUseCoreKbd, LockMask | Mod2Mask, (event->caps_lock ? LockMask : 0) | Mod2Mask);
+}
+
+// Take the layouts and the lock keys of the desktop.
+static void set_keyboard(Display *d, uint32_t a, uint32_t b, struct x11_keyboard *keyboard) {
+    if (!read_keyboard_event(a, b, &keyboard->next))
+        return;
+    if (!strcmp(keyboard->next.layouts, keyboard->layouts))
+        lock_keys(d, &keyboard->next);
+    else if (!(keyboard->loader = start_keymap(d, keyboard->next.layouts)))
+        fputs("x11: xkbcomp does not start\n", stderr);
+}
+
+// Returns 1 until the new layouts are in the display. The old keymap stays when the new one fails.
+static int keyboard_is_loading(Display *d, struct x11_keyboard *keyboard) {
+    int status = 0;
+    if (!keyboard->loader)
+        return 0;
+    pid_t ended = waitpid(keyboard->loader, &status, WNOHANG);
+    if (!ended || (ended < 0 && errno == EINTR))
+        return 1;
+    keyboard->loader = 0;
+    if (ended < 0 || status) {
+        fprintf(stderr, "x11: no keymap for %s\n", keyboard->next.layouts);
+        return 0;
+    }
+    memcpy(keyboard->layouts, keyboard->next.layouts, sizeof(keyboard->layouts));
+    lock_keys(d, &keyboard->next);
+    // The next key uses the other connection.
+    XSync(d, False);
+    return 0;
 }
 
 struct x11_canvas {
@@ -1283,7 +1332,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     if (!c.last || (!c.native && !c.rgba))
         return 4;
     unsigned char keys[256] = {0};
-    char layouts[12] = "us";
+    struct x11_keyboard keyboard = {.layouts = "us"};
     int pressed = 0;
     int damage_event, damage_error;
     c.has_damage = XDamageQueryExtension(d, &damage_event, &damage_error);
@@ -1456,7 +1505,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         XFlush(d);
         unsigned pending_rw = 0, pending_rh = 0;
         for (;;) {
-            uint64_t e = call(0xc4a00002, 0, 0, 0);
+            uint64_t e = keyboard_is_loading(d, &keyboard) ? 0 : call(0xc4a00002, 0, 0, 0);
             if (!e) {
                 // The host can pause the whole vCPU on an empty poll.
                 // Sleep inside Linux too so another guest thread can run
@@ -1507,7 +1556,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     front_key(&front, a + 8, keys[a + 8] = !!b);
                 break;
             case CRANOS_EV_KEYBOARD:
-                set_keyboard(d, a, b, layouts);
+                set_keyboard(d, a, b, &keyboard);
                 break;
             case 4:
                 if (a >= 4 && a <= 7 && b <= 32) {

@@ -1,4 +1,6 @@
 // Run on a private Xvfb. The host sends the layouts and a physical key. A client must read the letter.
+// `xkbcomp` takes a third of a second here. The bridge must send pictures in this time.
+#define _GNU_SOURCE
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
 #include <assert.h>
@@ -28,6 +30,8 @@ static const struct step {
 };
 
 static Display *client;
+static Window window;
+static int loading, loading_pictures, loads;
 static unsigned step, sent, waits;
 static uint64_t offered;
 
@@ -57,17 +61,42 @@ static uint64_t hold_a_key(void) {
     return 0;
 }
 
+// The window has another color for each picture.
+static void draw(void) {
+    static unsigned long color = 0x224466;
+    XSetWindowBackground(client, window, color += 0x10101);
+    XClearWindow(client, window);
+    XFlush(client);
+}
+
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
     (void)dims, (void)stride;
+    if (loading && (op == 0xc4a00004ULL || op == 0xc4a00008ULL)) {
+        ++loading_pictures;
+        draw();
+    }
     if (op == HC_SURFACE_META)
         offered = ptr;
     if (op != 0xc4a00002ULL)
         return 0;
+    // This question comes after the end of `xkbcomp`.
+    if (loading && loading_pictures < 3) {
+        fprintf(stderr, "step %u: %d pictures beside xkbcomp\n", step, loading_pictures);
+        exit(1);
+    }
+    loads += loading;
+    loading = loading_pictures = 0;
     if (step == sizeof(steps) / sizeof(*steps))
         return hold_a_key();
     const struct step *now = &steps[step];
+    static char layouts[12] = "us";
+    struct keyboard_event event;
     switch (sent++) {
     case 0:
+        if ((loading = read_keyboard_event(now->a, now->b, &event) && strcmp(event.layouts, layouts))) {
+            memcpy(layouts, event.layouts, sizeof(layouts));
+            draw();
+        }
         return (uint64_t)CRANOS_EV_KEYBOARD << 48 | (uint64_t)now->a << 24 | now->b;
     case 1:
         return 3ULL << 48 | (uint64_t)now->key << 24 | 1;
@@ -95,16 +124,35 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     sent = 0;
     if (++step == sizeof(steps) / sizeof(*steps)) {
         assert(offered & SURFACE_META_LAYOUTS);
+        assert(loads == 3);
         puts("PASS an X11 program gets the letters of the layouts, Caps Lock and the number block");
     }
     return 0;
 }
 
+static char folder[] = "/tmp/cranos-keys-XXXXXX", program[sizeof(folder) + 8];
+
+static void remove_folder(void) {
+    unlink(program);
+    rmdir(folder);
+}
+
 int main(void) {
     client = XOpenDisplay(NULL);
     assert(client);
+    assert(mkdtemp(folder));
+    atexit(remove_folder);
+    snprintf(program, sizeof(program), "%s/xkbcomp", folder);
+    FILE *slow = fopen(program, "w");
+    assert(slow);
+    fprintf(slow, "#!/bin/sh\nsleep 0.3\nPATH=%s\nexec xkbcomp \"$@\"\n", getenv("PATH"));
+    fclose(slow);
+    assert(!chmod(program, 0755));
+    char path[4096];
+    snprintf(path, sizeof(path), "%s:%s", folder, getenv("PATH"));
+    assert(!setenv("PATH", path, 1));
     // The bridge moves a small window to the center, away from the pointer.
-    Window window = XCreateSimpleWindow(client, DefaultRootWindow(client), 0, 0, 320, 200, 0, 0, 0x1122cc);
+    window = XCreateSimpleWindow(client, DefaultRootWindow(client), 0, 0, 320, 200, 0, 0, 0x1122cc);
     XSelectInput(client, window, KeyPressMask);
     XMapWindow(client, window);
     XWarpPointer(client, None, window, 0, 0, 0, 0, 50, 50);

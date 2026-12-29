@@ -1775,3 +1775,132 @@ fn shootdown_commit_brackets_only_publication_on_cow_copy_join_and_whole() {
     pool.release_all_sparse(src_vm);
     unsafe { std::alloc::dealloc(raw, layout) };
 }
+
+#[test]
+fn step_batch_coalesces_swiss_cheese_holes_and_downward_runs_without_touching_private_pages() {
+    use cranos_runtime::frame_pool::{FRAME_2M, FramePool, SparseVmId};
+    use cranos_runtime::page_copies::{BatchStep, PAGES, PageCopies, PageSet};
+    use npt::{NptShootdown, NptTable};
+    use std::alloc::Layout;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Cold piece keeps small 4-page (16 KiB) copy; downward sequential writes grow cleanly.
+    let mut copies = PageCopies::default();
+    assert!(copies.reserve(PAGES, || Some(PAGE_2M)));
+    let mut apply_batch = |piece: usize, page: usize| {
+        let step = copies.step_batch(piece, page);
+        if let BatchStep::Copy(batch) = step {
+            assert!(batch.contains(page));
+            assert!(batch.len() <= PageCopies::LONGEST);
+            let mut hpas = [0u64; PageCopies::LONGEST];
+            let mut seen = Vec::new();
+            batch.visit(|p| {
+                assert!(!copies.is_private(piece, p));
+                seen.push(p);
+            });
+            assert_eq!(seen.len(), batch.len());
+            assert!(copies.reserve_and_take_batch(piece, batch, || None, &mut hpas));
+        }
+        step
+    };
+    let mut downward_faults = 0usize;
+    for page in (0..128usize).rev() {
+        if matches!(apply_batch(0, page), BatchStep::Copy(_)) {
+            downward_faults += 1;
+        }
+    }
+    // Downward writes across 128 pages (512 KiB) must coalesce dramatically vs 32 x 4-page faults.
+    assert!(
+        downward_faults <= 10,
+        "expected <= 10 faults for 128-page downward run, got {downward_faults}"
+    );
+
+    // 2. Exhaustive 12-bit private/shared mixes across word & end boundaries preserve invariants.
+    for (start, mix) in [8, 58, PAGES - 12]
+        .into_iter()
+        .flat_map(|start| (0..1u32 << 12).map(move |mix| (start, mix)))
+    {
+        let private =
+            |page: usize| page >= start && page < start + 12 && (mix >> (page - start)) & 1 != 0;
+        let mut c = PageCopies::default();
+        assert!(c.reserve(12, || Some(0)));
+        (start..start + 12)
+            .filter(|&page| private(page))
+            .for_each(|page| _ = c.take(3, page));
+        for page in start..start + 12 {
+            match c.step_batch(3, page) {
+                BatchStep::Nothing => assert!(private(page)),
+                BatchStep::Copy(batch) => {
+                    assert!(batch.contains(page) && batch.len() <= PageCopies::LONGEST);
+                    batch.visit(|p| {
+                        assert!(p < PAGES && !private(p), "{mix:#b} {page} -> {p}");
+                    });
+                }
+                BatchStep::Join => panic!("{mix:#b} {page}"),
+            }
+        }
+    }
+
+    // 3. Swiss-cheese pre-copied StartPages slab: alternating private/shared pages across a 256 KiB
+    //    word (32 pre-copied private pages + 32 shared holes) must coalesce ALL 32 holes in ONE
+    //    shootdown without overwriting live writes in the pre-copied private pages.
+    struct CountShootdown(Arc<AtomicUsize>);
+    impl NptShootdown for CountShootdown {
+        fn begin_commit(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn end_commit(&self) {}
+    }
+
+    let total_bytes = 6 * FRAME_2M;
+    let layout = Layout::from_size_align(total_bytes, FRAME_2M).unwrap();
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null());
+    let mut pool = FramePool::new(raw as u64, total_bytes);
+    let (src_vm, dst_vm) = (SparseVmId(921), SparseVmId(922));
+    let src_frame = pool.alloc_sparse_frame(src_vm, 0).unwrap();
+    let src_slice = unsafe { std::slice::from_raw_parts_mut(src_frame as *mut u8, FRAME_2M) };
+    for (i, b) in src_slice.iter_mut().enumerate() {
+        *b = ((i >> 12).wrapping_mul(37) ^ (i & 0xFF)) as u8;
+    }
+
+    let mut known = PageSet::default();
+    for p in (0..64usize).step_by(2) {
+        known.insert(0, p);
+    }
+    let shootdowns = Arc::new(AtomicUsize::new(0));
+    let mut npt = NptTable::new_guest_ram_cow_snapshot(FRAME_2M, &[(0, src_frame)])
+        .unwrap()
+        .with_small_copies()
+        .with_shootdown(CountShootdown(Arc::clone(&shootdowns)));
+    npt.copy_before_start(&known, || pool.alloc_sparse_frame(dst_vm, 0));
+
+    // Mutate all 32 pre-copied even pages before faulting on an odd hole.
+    for p in (0..64usize).step_by(2) {
+        let (_, hpa) = leaf_of(npt.root_pa(), (p as u64) * PAGE_4K);
+        unsafe { *(hpa as *mut u8) = 0xA5 ^ (p as u8) };
+    }
+
+    // One write fault to page 1 must coalesce all 32 odd holes in a SINGLE shootdown!
+    assert_eq!(
+        npt.fault_cow_write_with(PAGE_4K, || pool.alloc_sparse_frame(dst_vm, 0), || {}),
+        Ok(true)
+    );
+    assert_eq!(shootdowns.load(Ordering::SeqCst), 1);
+    for p in 0..64usize {
+        let (entry, hpa) = leaf_of(npt.root_pa(), (p as u64) * PAGE_4K);
+        assert_eq!(entry & 2, 2, "page {p} must be writable");
+        let got0 = unsafe { *(hpa as *const u8) };
+        if p % 2 == 0 {
+            assert_eq!(got0, 0xA5 ^ (p as u8), "even private page {p} clobbered");
+        } else {
+            assert_eq!(got0, ((p * 37) & 0xFF) as u8, "odd hole page {p} mismatch");
+        }
+    }
+
+    drop(npt);
+    pool.release_all_sparse(dst_vm);
+    pool.release_all_sparse(src_vm);
+    unsafe { std::alloc::dealloc(raw, layout) };
+}

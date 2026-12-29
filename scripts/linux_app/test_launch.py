@@ -2159,6 +2159,11 @@ class CranosInitParityTests(unittest.TestCase):
             result = subprocess.run([str(self._bin), "--test-child-signals", td], timeout=5)
             self.assertEqual(result.returncode, 0, (Path(td) / "output").read_text())
 
+    def test_session_waits_for_a_process_of_the_bus(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            result = subprocess.run([str(self._bin), "--test-empty-session", td], text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_self_tests_and_linux_fortify_production_build(self) -> None:
         res = subprocess.run([str(self._bin), "--self-test"], check=True, text=True, capture_output=True)
         self.assertIn("TEST_CRANOS_INIT_SELF_OK", res.stdout)
@@ -2736,7 +2741,7 @@ done"""
              (bus, ("settings", True, 500050), ("files", True, 500050)), empty),
             ("the program outlives its start script", stays, (("sound", False, 1), ("editor", False, later)), empty),
             ("the program runs without a window", stays, (), f"{empty} exec sleep 5"),
-            ("a window comes back", stays, (),
+            ("a window comes back", stays, (("editor", False, later),),
              f"{empty} (sleep .5; rm /tmp/cranos-no-window) >/dev/null 2>&1 & exit 134"),
         ):
             for runner in ("session.sh", "cranos_init"):

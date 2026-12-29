@@ -311,6 +311,52 @@ static void test_child_signals(const char *self, const char *td) {
     assert(sigprocmask(SIG_SETMASK, NULL, &mask) == 0 && sigismember(&mask, SIGTERM) == 1);
 }
 
+static void wait_ms(long ms) {
+    struct timespec left = {ms / 1000, ms % 1000 * 1000000};
+    while (nanosleep(&left, &left) != 0 && errno == EINTR) {}
+}
+
+static void put_file(const char *path, const char *text) {
+    FILE *file = fopen(path, "w");
+    assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
+}
+
+static void test_empty_session(const char *self, const char *td) {
+    static const char editor[] = "700 (editor) S 1 700 700 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 500008 0\n";
+    struct session_paths paths;
+    struct cranos_init_cfg cfg;
+    fill_session_cfg(self, td, &paths, &cfg);
+    char folder[640], process[660];
+    snprintf(folder, sizeof(folder), "%s/700", paths.proc);
+    snprintf(process, sizeof(process), "%s/stat", folder);
+    assert(mkdir(paths.proc, 0700) == 0 && mkdir(folder, 0700) == 0);
+
+    /* The status of a program that a person closes is often not 0. */
+    for (int status = 0; status < 2; status++) {
+        struct session_supervisor sess = {.seen_first_present = 1, .failed_status = status};
+        put_file(paths.no_window, "");
+        assert(!is_empty_session(&cfg, &sess));
+        /* The message bus starts the process with the next window a moment later. */
+        put_file(process, editor);
+        wait_ms(EMPTY_SESSION_MS + 10);
+        assert(!is_empty_session(&cfg, &sess));
+        assert(unlink(process) == 0);
+        assert(!is_empty_session(&cfg, &sess));
+        wait_ms(EMPTY_SESSION_MS + 10);
+        assert(is_empty_session(&cfg, &sess));
+        /* A window is there. */
+        assert(unlink(paths.no_window) == 0);
+        assert(!is_empty_session(&cfg, &sess));
+        /* A process stays. Only a program that failed ends with it. */
+        put_file(paths.no_window, "");
+        put_file(process, editor);
+        assert(!is_empty_session(&cfg, &sess));
+        wait_ms(FAILED_SESSION_MS + 10);
+        assert(is_empty_session(&cfg, &sess) == status);
+        assert(unlink(process) == 0);
+    }
+}
+
 static int run_speakers_cli(const char *mnt_dir) {
     char sound_dir[320];
     snprintf(sound_dir, sizeof(sound_dir), "%s/snd", mnt_dir);
@@ -327,6 +373,10 @@ int main(int argc, char **argv) {
     if (argc == 2 && strstr(argv[1], "/apps/probe.sh")) probe_child_signals();
     if (argc == 3 && strcmp(argv[1], "--test-child-signals") == 0) {
         test_child_signals(argv[0], argv[2]);
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--test-empty-session") == 0) {
+        test_empty_session(argv[0], argv[2]);
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {

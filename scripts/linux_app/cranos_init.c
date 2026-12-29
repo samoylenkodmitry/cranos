@@ -1175,8 +1175,10 @@ struct session_supervisor {
     char failed_msg[160];
     int failed_status;
     int seen_first_present;
-    /* Since this time no window is there and no program runs. */
-    int64_t quiet_since_ms;
+    /* Since this time no window is there. */
+    int64_t no_window_since_ms;
+    /* Since this time also no program runs. */
+    int64_t no_program_since_ms;
 };
 
 static void ensure_xwayland_running(const struct cranos_init_cfg *cfg, struct session_supervisor *st) {
@@ -1457,19 +1459,25 @@ static int any_program_runs(const struct cranos_init_cfg *cfg) {
     return found;
 }
 
-/* The session ends after this time without a window and without a program. A program can have such a
- * moment between two windows. */
-#define EMPTY_SESSION_MS 1000
+/* The session ends after this time without a window and without a program. The program can ask the message
+ * bus for the process with its next window and end at once. The bus needs a moment to start this process. */
+#define EMPTY_SESSION_MS 150
+/* A program that failed can leave processes that never end. The session ends after this time without a window. */
+#define FAILED_SESSION_MS 1000
 
 static int is_empty_session(const struct cranos_init_cfg *cfg, struct session_supervisor *sess) {
-    if (!sess->seen_first_present || sess->running_cnt > 0 || access(cfg->no_window_path, F_OK) != 0 ||
-        (sess->failed_status == 0 && any_program_runs(cfg))) {
-        sess->quiet_since_ms = 0;
+    if (!sess->seen_first_present || sess->running_cnt > 0 || access(cfg->no_window_path, F_OK) != 0) {
+        sess->no_window_since_ms = sess->no_program_since_ms = 0;
         return 0;
     }
     int64_t now = init_mono_ms();
-    if (sess->quiet_since_ms == 0) sess->quiet_since_ms = now;
-    return now - sess->quiet_since_ms >= EMPTY_SESSION_MS;
+    if (sess->no_window_since_ms == 0) sess->no_window_since_ms = now;
+    if (any_program_runs(cfg)) {
+        sess->no_program_since_ms = 0;
+        return sess->failed_status != 0 && now - sess->no_window_since_ms >= FAILED_SESSION_MS;
+    }
+    if (sess->no_program_since_ms == 0) sess->no_program_since_ms = now;
+    return now - sess->no_program_since_ms >= EMPTY_SESSION_MS;
 }
 
 /* Shared session supervisor for both X11 and Venus Wayland sessions. */

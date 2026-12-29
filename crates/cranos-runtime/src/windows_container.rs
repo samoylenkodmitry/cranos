@@ -14,10 +14,10 @@ use crate::registry::{File, Registry, Value};
 
 /// What the person reads about the changes, on the page of the containers.
 pub const CHANGES: &str = "In a container CranOS opens its own agent in place of the Windows desktop, adds the service \
-    “CranOS” for the clock and stops automatic updates. The installed Windows stays as it is.";
+    “CranOS” for the clock and stops automatic updates and scheduled maintenance. The installed Windows stays as it is.";
 
 /// The most processors of a Windows container.
-pub const MOST_PROCESSORS: usize = 2;
+pub const MOST_PROCESSORS: usize = 4;
 /// The number of processors when nobody chose one. In the emulator two busy threads of Windows did 2.4 times the work
 /// with two. On a laptop the start of a small program showed no lasting difference, also beside the model.
 pub const DEFAULT_PROCESSORS: usize = 2;
@@ -66,8 +66,8 @@ pub fn too_few_cores(wanted: usize, cores: usize) -> Option<String> {
 }
 
 /// What the person reads about the number of processors, on the same page.
-pub const PROCESSORS: &str = "The number counts for all Windows programs. Two processors help a program with \
-    several busy threads. A small program opens equally fast with one. In the emulator Windows at rest used more of the computer with two.";
+pub const PROCESSORS: &str = "The number counts for all Windows programs. More processors help programs with several busy \
+    threads and shortened Windows starts on multi-core hardware. In the emulator Windows at rest used more of the computer with more processors.";
 
 // The name of the partition with the agent. Windows keeps a drive letter for it.
 const PARTITION: [u8; 16] = *b"CranOS WinAgent1";
@@ -456,9 +456,13 @@ pub fn set_programs<F: File>(software: &mut Registry<F>, letter: char) -> Result
     let shell = core::str::from_utf8(&shell_buf[..pos + SHELL_TAIL.len()])
         .map_err(|_| "invalid drive letter")?;
     software.set(key, "Shell", &Value::Text(shell))?;
-    // Windows cannot keep an update in a container. See "The stored Windows" in docs/windows.md.
+    // Windows cannot keep an update or scheduled maintenance work in a container.
+    // See "The stored Windows" in docs/windows.md.
     let key = software.find_or_create(r"Policies\Microsoft\Windows\WindowsUpdate\AU")?;
-    software.set(key, "NoAutoUpdate", &Value::Number(1))
+    software.set(key, "NoAutoUpdate", &Value::Number(1))?;
+    let key =
+        software.find_or_create(r"Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance")?;
+    software.set(key, "MaintenanceDisabled", &Value::Number(1))
 }
 
 /// Where the settings lie on the partition of Windows.

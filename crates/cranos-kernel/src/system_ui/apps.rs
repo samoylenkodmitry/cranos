@@ -423,7 +423,12 @@ fn windows_processors_row(rows: &Rows, shared: &Shared) {
         too_few,
     } = setting();
     let detail = match too_few {
-        Some(_) => "This computer has too few cores for two processors, so Windows has one.",
+        Some(_) if wanted == 2 => {
+            "This computer has too few cores for two processors, so Windows has one."
+        }
+        Some(_) => {
+            "This computer has too few cores for more than one processor, so Windows has one."
+        }
         None if stored.is_some_and(|count| count != next) => {
             "CranOS prepares Windows again while no Windows program is open. Until then programs open with the earlier number."
         }
@@ -437,7 +442,7 @@ fn windows_processors_row(rows: &Rows, shared: &Shared) {
                 UiAction::UpdateConfig(ConfigChange::SetWindowsProcessors(count)),
             )
         };
-        let choices = [("One", 1), ("Two", 2)]
+        let choices = [("One", 1), ("Two", 2), ("Three", 3), ("Four", 4)]
             .map(|(name, count)| choice(name, wanted == usize::from(count), set(count)));
         PopUp(
             &sh,

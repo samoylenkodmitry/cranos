@@ -115,3 +115,28 @@ pub unsafe fn copy_bytes_fast_nt(dst: *mut u8, src: *const u8, len: usize) {
         unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
     }
 }
+
+/// Copies `src` into guest physical memory starting at `gpa`, using non-temporal AVX2 streaming
+/// stores for contiguous host spans of at least `nt_min` bytes and cached stores for smaller spans.
+///
+/// # Safety
+/// All backed host physical addresses in `mem` must be valid identity-mapped writable RAM.
+pub unsafe fn write_guest_bytes_nt(
+    mem: &cranos_runtime::guest_mem::GuestMemTable,
+    gpa: u64,
+    src: &[u8],
+    nt_min: usize,
+) -> bool {
+    let mut pos = 0usize;
+    mem.visit_for_write(gpa, src.len(), |hpa, avail| {
+        unsafe {
+            if avail >= nt_min {
+                copy_bytes_fast_nt(hpa as *mut u8, src.as_ptr().add(pos), avail);
+            } else {
+                core::ptr::copy_nonoverlapping(src.as_ptr().add(pos), hpa as *mut u8, avail);
+            }
+        }
+        pos += avail;
+        true
+    })
+}

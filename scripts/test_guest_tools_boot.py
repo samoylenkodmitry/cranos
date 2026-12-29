@@ -92,6 +92,14 @@ done < <(WAYLAND_DEBUG=1 /mnt/twins own 2>&1)
 sleep .2
 kill "$(< /tmp/cranos-x11.pid)"
 """.replace("{files}", " ".join(FILES))
+# An X11 program first names the X server of its session. It ends with an error, because CranOS prints the output of a
+# program only then.
+NAME_SERVER = rb"""
+for file in /proc/[0-9]*/cmdline; do
+    mapfile -d '' -t words <"$file" || continue
+    [[ ${words[0]##*/} != Xvfb ]] || echo "X SERVER ${words[*]}"
+done 2>/dev/null
+"""
 CATALOG = ("desktop report Report\n"
            "desktop calc Calculator\n"
            "own report Own tools\n")
@@ -195,6 +203,9 @@ def images(tmp, source):
     # A small image has no display program. It gets one from another build.
     if not dump(source, "wl_headless", tmp):
         changed["/wl_headless"] = server
+    first_line, rest = dump(source, "apps/calc.sh", tmp).split(b"\n", 1)
+    calculator = tmp / "calc.sh"
+    calculator.write_bytes(first_line + NAME_SERVER + rest.replace(b"exec ", b"").rstrip() + b" &\nsleep 4\nkill $!\nexit 1\n")
     report, one, look, fonts = tmp / "report.sh", tmp / "one", tmp / "look", tmp / "fonts.conf"
     fonts.write_text(FONTS)
     report.write_text(REPORT)
@@ -202,7 +213,8 @@ def images(tmp, source):
     one.write_text("1\n")
     system, own = tmp / "desktop.img", tmp / "own.img"
     shutil.copyfile(source, system)
-    add_files(system, {"/twins": client, "/look": look, "/apps/report.sh": report, "/etc/fonts/fonts.conf": fonts, **changed,
+    add_files(system, {"/twins": client, "/look": look, "/apps/report.sh": report,
+                       "/apps/calc.sh": calculator, "/etc/fonts/fonts.conf": fonts, **changed,
                        **libraries(server, ("libwayland-server.so", "libvulkan.so"))})
     shutil.copyfile(system, own)
     add_files(own, {"/etc/cran-own-tools": one})
@@ -268,6 +280,17 @@ def expect(line, want):
     assert (line["display"], line["bridge"]) == (want["wl_headless"], want["x11"]), line
 
 
+def calculate(boot, tools):
+    """The X11 program uses the X server of the common Linux."""
+    d, before = boot.d, len(boot.text())
+    surface = start_entry(d, 1)
+    boot.wait("the calculator", lambda: (w := d.get("/vm/window")).get("surface_id") == surface and w.get("presented"))
+    d.screen("calculator")
+    boot.wait("the end", lambda: surface not in surfaces(d.get("/vm/window")))
+    server = boot.wait("the X server", lambda: re.findall(r"X SERVER (.*)", boot.text()[before:]), 30)
+    assert ("-displayfd" in server[0]) == ("tools/xserver/bin/Xvfb" in tools.files), server
+
+
 def first(boot, tools, image):
     """The desktop with the tools A."""
     d = boot.d
@@ -295,11 +318,7 @@ def first(boot, tools, image):
     print(f"PASS a start from the template has them too, first window after {boot.took:.2f} s", flush=True)
 
     before = len(boot.text())
-    surface = start_entry(d, 1)
-    boot.wait("the calculator", lambda: (w := d.get("/vm/window")).get("surface_id") == surface and w.get("presented"))
-    d.screen("calculator")
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
-    boot.wait("the end", lambda: surface not in surfaces(d.get("/vm/window")))
+    calculate(boot, tools)
     assert "keeps" not in boot.text()[before:]
     print("PASS an X11 program of the image draws through the bridge of the EFI", flush=True)
 
@@ -322,11 +341,9 @@ def second(boot, tools, image, old, kinds, older):
     print("PASS a program from kept memory kept its tools and its Linux kernel", flush=True)
 
     # A start from its own kept memory needs no template.
-    d.client.delete("/vm/snapshots", {"name": "app:desktop/calc"})
-    surface = start_entry(d, 1)
-    boot.wait("the calculator", lambda: (w := d.get("/vm/window")).get("surface_id") == surface and w.get("presented"))
-    d.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
-    boot.wait("the end", lambda: surface not in surfaces(d.get("/vm/window")))
+    if boot.saved("app:desktop/calc"):
+        d.client.delete("/vm/snapshots", {"name": "app:desktop/calc"})
+    calculate(boot, tools)
     text = boot.text()[before:]
     assert "forked 'base:@linux'" in text, text[-3000:]
     trace = boot.text()
@@ -370,7 +387,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cranos-tools-") as directory:
         tmp = Path(directory)
         tools = Tools(args.efi)
-        assert tools.size < 1 << 20, tools.size
+        assert tools.size < 3 << 20, tools.size
         script = {name: without_comment(tools.data(name)) for name in ("launch.sh", "session.sh")}
         later = tools.write(tmp / "later.efi", script)
         start = args.before or args.efi

@@ -322,9 +322,21 @@ jobs:
         with:
           name: guest-kernel
           path: dist/guest-kernel
-      - name: Give the path of the Linux kernel to each build
+      - name: Reuse the X server of equal sources
+        id: x-server
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          key: x-server-v1-${{ hashFiles('scripts/x_server/build.py', 'scripts/x_server/*.c') }}
+          path: dist/x-server
+      - name: Build the X server of the common Linux
+        if: steps.x-server.outputs.cache-hit != 'true'
+        run: |
+          bash .github/scripts/install-ubuntu.sh meson ninja-build libgl-dev
+          python3 -B scripts/x_server/build.py --out dist/x-server --jobs "$(nproc)"
+      - name: Give the paths of the Linux kernel and the X server to each build
         run: |
           echo "CRANOS_GUEST_KERNEL=$PWD/dist/guest-kernel/bzImage" >> "$GITHUB_ENV"
+          echo "CRANOS_X_SERVER=$PWD/dist/x-server" >> "$GITHUB_ENV"
           {
             echo "cranos.efi and cranos-kernel hold the Linux kernel that the manifest below describes."
             echo "Its license is GPL-2.0. The source, the configuration and the build script are in the"
@@ -355,8 +367,9 @@ jobs:
       - name: Verify the embedded kernel, its guest tools and its Linux kernel
         run: |
           mv target/guest-tools.cpio.gz "$RUNNER_TEMP/guest-tools.cpio.gz"
-          python3 -B scripts/linux_app/guest_tools.py target/guest-tools.cpio.gz
+          python3 -B scripts/linux_app/guest_tools.py target/guest-tools.cpio.gz --x-server "$CRANOS_X_SERVER"
           cmp target/guest-tools.cpio.gz "$RUNNER_TEMP/guest-tools.cpio.gz"
+          sudo python3 -B scripts/x_server/test_x_server.py target/guest-tools.cpio.gz
           python3 - <<'PY'
           from pathlib import Path
           kernel = Path("target/x86_64-cranos/release/cranos-kernel").read_bytes()
@@ -552,7 +565,7 @@ jobs:
           python3 scripts/test_card_start.py --server "$RUNNER_TEMP/wl_headless"
           bash -n scripts/venus_test/queue_launch.sh
           cc -Wall -Wextra -Werror scripts/venus_test/wl_observer.c -o "$RUNNER_TEMP/cranos-wl-observer"
-          python3 -m py_compile scripts/*.py scripts/linux_app/*.py scripts/venus_test/stage_scroll.py
+          python3 -m py_compile scripts/*.py scripts/linux_app/*.py scripts/x_server/*.py scripts/venus_test/stage_scroll.py
           python3 scripts/test_autonomous_drivers_boot.py --self-test
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/mem/large.rs -o "$RUNNER_TEMP/heap-pages"
           "$RUNNER_TEMP/heap-pages"

@@ -30,6 +30,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "x_server.h"
+
 enum { PERSON = 1000, TMPFS = 0x01021994 };
 
 _Noreturn static void stop(const char *step, const char *object) {
@@ -253,6 +255,14 @@ static void setup_container_cgroup(const char *program, unsigned long long limit
     if (!strcmp(program, "zygote") || !strcmp(program, "base")) return;
     if (make_folders("/sys/fs/cgroup/container")) return;
     (void)!write_text("/sys/fs/cgroup/container/cgroup.procs", "0\n");
+    /* The X server of the common Linux belongs to the container of its program. */
+    pid_t number;
+    int server = open_x_server(&number);
+    if (server >= 0) {
+        close(server);
+        snprintf(buf, sizeof(buf), "%d\n", (int)number);
+        (void)!write_text("/sys/fs/cgroup/container/cgroup.procs", buf);
+    }
     if (access("/sys/fs/cgroup/container/memory.max", W_OK) != 0)
         (void)!write_text("/sys/fs/cgroup/cgroup.subtree_control", "+memory +pids\n");
     if (limit_bytes > 0) {
@@ -305,6 +315,8 @@ static void set_up_folders(const char *program, unsigned long long limit_bytes) 
     folder("/run");
     folder("/sys");
     folder("/tmp/.X11-unix");
+    if (!access(X_SERVER_SOCKETS, F_OK))
+        check(mount(X_SERVER_SOCKETS, "/tmp/.X11-unix", NULL, MS_BIND, NULL), "mount", "/tmp/.X11-unix");
     make_link("/mnt/opt", "/opt");
     check(mount("sysfs", "/sys", "sysfs", 0, NULL), "mount", "/sys");
     grow_tmp(limit_bytes);
@@ -374,6 +386,7 @@ int main(int argc, char **argv) {
     const char *fork = getenv("CRANOS_LINUX_FORK");
     if (fork && !strcmp(fork, "1") && strcmp(argv[1], "base") && !access("/mnt/etc/cran-init-v1", F_OK))
         execl("/mnt/cranos_init", "/mnt/cranos_init", argv[1], (char *)NULL);
+    end_x_server();
     execl("/usr/bin/bash", "/usr/bin/bash", argv[2], argv[1], (char *)NULL);
     stop("start", argv[2]);
 }

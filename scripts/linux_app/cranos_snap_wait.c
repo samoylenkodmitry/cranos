@@ -25,7 +25,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/random.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stddef.h>
@@ -46,6 +48,7 @@
 #include <unistd.h>
 
 #include "files_written.h"
+#include "x_server.h"
 
 #define HC_SHUTDOWN                  0xC4A00003ULL
 #define HC_SNAPSHOT_READY            0xC4A0001BULL
@@ -1240,11 +1243,61 @@ static int run_wait_socket(int argc, char **argv, int idx) {
     }
 }
 
+static void run_x_server(int ready) {
+    char *const environment[] = {"PATH=/bin", NULL};
+    char *const command[] = {"/bin/Xvfb", ":0", "-screen", "0", "3840x2160x24", "-nolisten", "tcp", "-noreset",
+                             "+extension", "GLX", "-displayfd", "3", NULL};
+    if (chroot(X_SERVER_ROOT) || chdir("/")) return;
+    int log = open("/tmp/log", O_WRONLY | O_CREAT | O_TRUNC, 0644), none = open("/dev/null", O_RDONLY);
+    if (log < 0 || none < 0 || dup2(none, 0) < 0 || dup2(log, 1) < 0 || dup2(log, 2) < 0 || dup2(ready, 3) < 0 ||
+        fcntl(3, F_SETFD, 0) || syscall(SYS_close_range, 4U, ~0U, 0U) < 0) return;
+    /* The user of the programs. */
+    if (setsid() < 0 || setgroups(0, NULL) || setgid(1000) || setuid(1000)) return;
+    execve(command[0], command, environment);
+}
+
+/* Starts the X server of the common Linux (x_server.h). Returns its process when it takes connections, or -1.
+ * A Linux without it still starts each program. */
+static pid_t start_x_server(void) {
+    int ready[2];
+    if (access(X_SERVER_ROOT "/bin/Xvfb", X_OK)) return -1;
+    if (link("/tools/cranos_tools", X_SERVER_ROOT "/bin/sh") ||
+        link("/tools/cranos_tools", X_SERVER_ROOT "/bin/xkbcomp") ||
+        mkdir(X_SERVER_ROOT "/tmp", 0700) || chmod(X_SERVER_ROOT "/tmp", 01777) ||
+        mkdir(X_SERVER_SOCKETS, 0700) || chmod(X_SERVER_SOCKETS, 01777) ||
+        ((mkdir(X_SERVER_ROOT "/dev", 0755) || mknod(X_SERVER_ROOT "/dev/null", S_IFCHR | 0666, makedev(1, 3))) &&
+         errno != EEXIST) || pipe2(ready, O_CLOEXEC)) {
+        perror("cranos_snap_wait: folder of the X server");
+        return -1;
+    }
+    pid_t server = fork();
+    if (server == 0) {
+        run_x_server(ready[1]);
+        _exit(127);
+    }
+    close(ready[1]);
+    /* The server writes the number of its display and then the end of the line. */
+    char sign = 0;
+    struct pollfd wait = {.fd = ready[0], .events = POLLIN};
+    while (server > 0 && sign != '\n' && poll(&wait, 1, 10000) == 1 && read(ready[0], &sign, 1) == 1) {}
+    close(ready[0]);
+    if (sign == '\n') return server;
+    fputs("cranos_snap_wait: the X server did not start\n", stderr);
+    if (server > 0) {
+        (void)kill(server, SIGKILL);
+        (void)waitpid(server, NULL, 0);
+    }
+    return -1;
+}
+
 /* The host boots this PID 1 from the initramfs with both block devices absent.
  * The kernel has registered its platform slots. No application file has been read.
  * Each clone gets its own devices before the normal /init probes the root disk. */
 static int run_linux_base(void) {
     static struct cranos_snap_cookie cookie __attribute__((aligned(4096)));
+    /* A fork takes the right to write from the pages of this process. The host needs it at the page of the cookie, so
+     * the first write comes later. */
+    pid_t x_server = start_x_server();
     memcpy(cookie.magic, "CRNSCKY1", 8);
     cookie.version = SNAPSHOT_COOKIE_VERSION;
     if (mlock(&cookie, sizeof cookie) != 0) return 1;
@@ -1264,6 +1317,8 @@ static int run_linux_base(void) {
     if (sched_setaffinity(0, sizeof mask, &mask) != 0 ||
         sched_getaffinity(0, sizeof actual, &actual) != 0 ||
         !CPU_EQUAL(&mask, &actual)) return 1;
+    /* The server has one thread. */
+    if (x_server > 0) (void)sched_setaffinity(x_server, sizeof mask, &mask);
     apply_clone_clock(&cookie);
     /* A cloned random generator must absorb host entropy before any app starts. */
     if (renew_random(cookie.rng64) != 0) return 1;

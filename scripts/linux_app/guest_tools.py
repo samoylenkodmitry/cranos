@@ -115,6 +115,9 @@ PORTAL_FILES = {
 }
 # The first keyboard table of each X server (xkbcomp_cache.c). An image with its own copy keeps it.
 KEYBOARD = "usr/bin/xkbcomp !etc/xkb-cache/default.meta"
+# The X server that runs in the common Linux (x_server.h). The first program of a guest gives it the rest.
+X_SERVER = "tools/xserver"
+XKB_RULES = "usr/share/X11/xkb/rules/evdev"
 # What compile_tools() makes.
 PROGRAMS = ("cranos_tools", *DYNAMIC, "init", "keyboard", "fresh_screen")
 # The start scripts look for a marker before they use a feature. It comes with the tool.
@@ -180,8 +183,9 @@ def check_glibc(path):
         raise SystemExit(f"{path.name} needs glibc {newest}. An installed image can have {IMAGE_GLIBC}.")
 
 
-def entries(programs):
-    """Return each entry of the archive as its name with its bytes and mode."""
+def entries(programs, x_server=None):
+    """Return each entry of the archive as its name with its bytes and mode. `x_server` is a folder of
+    scripts/x_server/build.py. Without it each session starts the X server of its image."""
     lines = []
     files = {"init": (programs["init"], 0o100755), "tools/cranos_tools": (programs["cranos_tools"], 0o100755)}
     places = {name: name for name in STATIC if name not in ("xdg_open", "xkbcomp_cache", "cranos_commands")}
@@ -225,6 +229,14 @@ def entries(programs):
     for name, data in ("spec", spec), ("xkm", table), ("meta", meta):
         files[f"tools/cranos/xkb/default.{name}"] = (data, 0o100644)
         lines.append(f"cranos/xkb/default.{name} {KEYBOARD}")
+        if x_server:
+            files[f"{X_SERVER}/mnt/cranos/xkb/default.{name}"] = (data, 0o100644)
+    if x_server:
+        files[f"{X_SERVER}/bin/Xvfb"] = ((x_server / "Xvfb").read_bytes(), 0o100755)
+        files[f"{X_SERVER}/licenses.txt"] = ((x_server / "licenses.txt").read_bytes(), 0o100644)
+        files[f"{X_SERVER}/{XKB_RULES}"] = (Path("/", XKB_RULES).read_bytes(), 0o100644)
+        # The xkbcomp of the image needs its libraries.
+        files |= {f"{X_SERVER}/{name}": (b"usr/lib", 0o120777) for name in ("lib", "lib64")}
     for path, tool in MARKERS.items():
         files[f"tools/{path}"] = (b"1\n", 0o100644)
         lines.append(f"{path} {tool}")
@@ -249,11 +261,13 @@ def archive(files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out", type=Path)
-    out = parser.parse_args().out.resolve()
+    parser.add_argument("--x-server", type=Path, help="folder with the result of scripts/x_server/build.py")
+    args = parser.parse_args()
+    out = args.out.resolve()
     if sys.platform != "linux" or os.uname().machine != "x86_64":
         raise SystemExit("The guest tools need a compiler for x86-64 Linux.")
     with tempfile.TemporaryDirectory(prefix="cranos-tools-") as directory:
-        plain = archive(entries(compile_tools(Path(directory))))
+        plain = archive(entries(compile_tools(Path(directory)), args.x_server))
     packed = gzip.compress(plain, 9, mtime=0)
     out.parent.mkdir(parents=True, exist_ok=True)
     # The kernel build looks at the time of the file. Equal bytes must not start it again.

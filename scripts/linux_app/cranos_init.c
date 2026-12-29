@@ -40,6 +40,7 @@
 #include "child_exec.h"
 #include "files_written.h"
 #include "open_file_stage.h"
+#include "x_server.h"
 
 #ifdef __linux__
 #include <arpa/inet.h>
@@ -1678,12 +1679,15 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
 
     int card = should_use_x11_with_card(cfg, prog);
     pid_t below = -1;
+    /* Without this extension the screen has the size of the window from its start. */
+    pid_t stored = x11_randr_enabled(cfg) ? take_x_server() : -1;
+    if (stored < 0) end_x_server();
     if (card) {
         use_card_drivers();
         copy_pictures_to_x11();
         unsetenv("CRANOS_WAYLAND");
         unsetenv("WAYLAND_DISPLAY");
-        if (cfg->wl_headless_bin && access(cfg->wl_headless_bin, X_OK) == 0 &&
+        if (stored < 0 && cfg->wl_headless_bin && access(cfg->wl_headless_bin, X_OK) == 0 &&
             cfg->xwayland_bin && access(cfg->xwayland_bin, X_OK) == 0) {
             const char *run = getenv("XDG_RUNTIME_DIR");
             char socket[384];
@@ -1705,7 +1709,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
         ready_path = ready_buf;
     }
 
-    pid_t server = fork();
+    pid_t server = stored > 0 ? stored : fork();
     if (server < 0) {
         if (below > 0) terminate_and_reap_child(below, 200);
         return 10;
@@ -1776,6 +1780,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
 /* Native Venus Wayland session launcher matching session.sh keep-alive & exit-12/13/14 contracts. */
 static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const char *prog) {
     if (prepare_session_process(cfg) != 0) return 126;
+    end_x_server();
 
     use_card_drivers();
     setenv("GBM_BACKEND", "venus", 1);
@@ -2072,6 +2077,7 @@ int main(int argc, char **argv) {
         char line[160];
         snprintf(line, sizeof(line), "[cranos-init] needs the shell: %s\n", g_shell_reason);
         log_init_serial(line);
+        end_x_server();
         execl("/usr/bin/bash", "/usr/bin/bash", "/mnt/launch.sh", prog, (char *)NULL);
         perror("cranos_init: fallback exec launch.sh");
         return 127;
@@ -2178,6 +2184,7 @@ int main(int argc, char **argv) {
     tell_kept_tools();
 
     if (is_zygote) {
+        end_x_server();
         if (env_eq_one("CRANOS_LIVE_SNAP") && cfg->snap_wait_bin && access(cfg->snap_wait_bin, X_OK) == 0) {
             /* It saves the memory of the whole group. */
             execl(cfg->snap_wait_bin, cfg->snap_wait_bin, "--live-session", "--",

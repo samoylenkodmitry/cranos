@@ -661,7 +661,7 @@ fn byte_exact_parity_all_six_modules() {
     assert_eq!(cfg.keyboard_layouts, KbLayout::parse_list("us,de").unwrap());
     assert_eq!(cfg.gpu_mode, GpuModePreference::NativeOnly);
     assert_eq!(cfg.windows_processors, Some(2));
-    for wrong in ["0", "3"] {
+    for wrong in ["0", "5"] {
         let body = format!(r#"{{"windows_processors":{wrong}}}"#);
         let patch = parse_config_patch(&body, &mut cfg_scratch).unwrap();
         assert!(patch.apply(&cfg_scratch, &mut cfg).is_err());

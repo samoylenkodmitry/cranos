@@ -31,14 +31,50 @@ fn windows_starts_the_service_of_the_current_settings() {
 }
 
 #[test]
+fn set_programs_disables_auto_update_and_maintenance() {
+    let mut file = crate::registry::tests::empty();
+    let mut software = Registry::open(&mut file).unwrap();
+    software
+        .find_or_create(r"Microsoft\Windows NT\CurrentVersion\Winlogon")
+        .unwrap();
+    set_programs(&mut software, 'Z').unwrap();
+    let au = software
+        .find(r"Policies\Microsoft\Windows\WindowsUpdate\AU")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        software.get(au, "NoAutoUpdate"),
+        Ok(Some((4, vec![1, 0, 0, 0])))
+    );
+    let maint = software
+        .find(r"Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        software.get(maint, "MaintenanceDisabled"),
+        Ok(Some((4, vec![1, 0, 0, 0])))
+    );
+}
+
+#[test]
 fn windows_gets_one_processor_on_a_computer_with_few_cores() {
     for cores in 0..9 {
         assert_eq!(too_few_cores(1, cores), None);
-        assert_eq!(too_few_cores(2, cores).is_some(), cores < 4, "{cores}");
+        for wanted in [2, 3, 4] {
+            assert_eq!(
+                too_few_cores(wanted, cores).is_some(),
+                cores < 4,
+                "{wanted}/{cores}"
+            );
+        }
     }
-    for (cores, few) in [(0, "no core"), (1, "one core"), (3, "3 cores")] {
-        let why = format!("this computer has {few} for containers, so Windows gets one processor and not 2");
-        assert_eq!(too_few_cores(2, cores).unwrap(), why);
+    for wanted in [2, 4] {
+        for (cores, few) in [(0, "no core"), (1, "one core"), (3, "3 cores")] {
+            let why = format!(
+                "this computer has {few} for containers, so Windows gets one processor and not {wanted}"
+            );
+            assert_eq!(too_few_cores(wanted, cores).unwrap(), why);
+        }
     }
 }
 

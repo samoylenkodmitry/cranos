@@ -323,13 +323,27 @@ static void put_file(const char *path, const char *text) {
 
 static void test_empty_session(const char *self, const char *td) {
     static const char editor[] = "700 (editor) S 1 700 700 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 500008 0\n";
+    static const char xfconf[] = "700 (xfconfd) S 1 700 700 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 500008 0\n";
     struct session_paths paths;
     struct cranos_init_cfg cfg;
     fill_session_cfg(self, td, &paths, &cfg);
-    char folder[640], process[660];
+    char folder[640], process[660], envpath[660];
     snprintf(folder, sizeof(folder), "%s/700", paths.proc);
     snprintf(process, sizeof(process), "%s/stat", folder);
+    snprintf(envpath, sizeof(envpath), "%s/environ", folder);
     assert(mkdir(paths.proc, 0700) == 0 && mkdir(folder, 0700) == 0);
+
+    /* A D-Bus-activated desktop settings daemon must not delay clean container shutdown. */
+    {
+        struct session_supervisor sess = {.seen_first_present = 1, .failed_status = 0};
+        put_file(paths.no_window, "");
+        put_file(process, xfconf);
+        put_file(envpath, "DBUS_STARTER_BUS_TYPE=session");
+        assert(!is_empty_session(&cfg, &sess));
+        wait_ms(EMPTY_SESSION_MS + 10);
+        assert(is_empty_session(&cfg, &sess));
+        assert(unlink(envpath) == 0 && unlink(process) == 0 && unlink(paths.no_window) == 0);
+    }
 
     /* The status of a program that a person closes is often not 0. */
     for (int status = 0; status < 2; status++) {

@@ -493,8 +493,8 @@ def options(text):
     return args
 
 
-def build_disks(tmp, args, rows, homes):
-    """`rows`: the options and the label of each program."""
+def build_disks(tmp, args, rows, homes, more_files=None):
+    """`rows`: the options and the label of each program. `more_files`: other files of the image by their path."""
     checker = build_client(tmp, HERE / "test_card_memory.c", ("-lvulkan",))
     (tmp / "cube.sh").write_text(START)
     (tmp / "stays.sh").write_text(STAYS)
@@ -509,7 +509,7 @@ def build_disks(tmp, args, rows, homes):
     shutil.copyfile(args.image, image)
     add_files(image, {"/card_memory": checker, "/usr/bin/eglgears_wayland": Path("/usr/bin/eglgears_wayland"),
                       "/vfs_ro": folders, "/etc/cran-vfs-ro-v1": mark, "/etc/cran-vfs-daemon-v1": mark, **{
-        f"/apps/{name}.sh": tmp / scripts.get(name, "cube.sh") for name in rows}})
+        f"/apps/{name}.sh": tmp / scripts.get(name, "cube.sh") for name in rows}, **(more_files or {})})
     (tmp / "more/cranos").mkdir(parents=True)
     for home in homes:
         (tmp / "more" / home.removeprefix("/vol0/")).mkdir(parents=True)

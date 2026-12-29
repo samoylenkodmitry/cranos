@@ -412,7 +412,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                                 wait_for_display "$xwl_pid" /tmp/.X11-unix/X0 || true
                             fi
                             set -m
-                            ( unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=1280x720 DISPLAY=:0 GDK_BACKEND=x11 exec /usr/bin/bash "$target" ) >> /tmp/output 2>&1 </dev/null &
+                            ( unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=1280x720 DISPLAY=:0 GDK_BACKEND=x11 MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG:-sw} exec /usr/bin/bash "$target" ) >> /tmp/output 2>&1 </dev/null &
                         else
                             set -m
                             /usr/bin/bash "$target" >> /tmp/output 2>&1 </dev/null &
@@ -436,6 +436,9 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
     fi
     # The fallback X server owns the display for all its clients.
     unset CRANOS_WAYLAND WAYLAND_DISPLAY
+    # It has no DRI3, so it cannot take a picture from the graphics card. Mesa then copies each picture into
+    # shared memory. Without this a 3D program ends at its first picture.
+    export MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG:-sw}
     if [[ -x /mnt/wl_headless && -x /usr/bin/Xwayland ]]; then
         /mnt/wl_headless --no-vulkan --width 1120 --height 700 --drm /dev/dri/renderD128 --socket xwayland-0 &
         wl_pid=$!

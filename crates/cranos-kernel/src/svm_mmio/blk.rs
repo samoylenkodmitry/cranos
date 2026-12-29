@@ -474,6 +474,19 @@ impl<'a> BlkDevice<'a> {
     }
 }
 
+#[inline]
+unsafe fn write_guest_part(mem: &GuestMemTable, gpa: u64, part: &[u8]) -> bool {
+    #[cfg(not(test))]
+    {
+        const BLK_NT_MIN: usize = 32 * 1024;
+        unsafe { crate::mem::write_guest_bytes_nt(mem, gpa, part, BLK_NT_MIN) }
+    }
+    #[cfg(test)]
+    unsafe {
+        mem.write_bytes(gpa, part)
+    }
+}
+
 /// Copies the next `data` of a request into its places in the memory of the guest. `record` gets the time of the
 /// copy. After the first picture nobody reads the clock.
 unsafe fn put<'d>(
@@ -488,7 +501,6 @@ unsafe fn put<'d>(
     let len = data.clone().into_iter().map(<[u8]>::len).sum();
     let mut places = request.memory(len);
     let mut place = (0, 0);
-    const BLK_NT_MIN: usize = 32 * 1024;
     let ok = data.into_iter().all(|mut data| {
         while !data.is_empty() {
             if place.1 == 0 {
@@ -498,7 +510,7 @@ unsafe fn put<'d>(
                 place = next;
             }
             let (part, rest) = data.split_at(data.len().min(place.1));
-            if !unsafe { crate::mem::write_guest_bytes_nt(mem, place.0, part, BLK_NT_MIN) } {
+            if !unsafe { write_guest_part(mem, place.0, part) } {
                 return false;
             }
             place = (place.0 + part.len() as u64, place.1 - part.len());

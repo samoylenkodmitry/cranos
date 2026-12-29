@@ -2380,7 +2380,7 @@ class CranosInitParityTests(unittest.TestCase):
 
     def test_an_older_image_gets_the_start_without_a_shell(self) -> None:
         import guest_tools
-        files = guest_tools.entries({name: b"" for name in ("init", "cranos_tools", "keyboard", *guest_tools.DYNAMIC)})
+        files = guest_tools.entries(dict.fromkeys(guest_tools.PROGRAMS, b""))
         lines = files["tools/list"][0].decode().splitlines()
         self.assertIn("cranos_init launch.sh", lines)
         self.assertIn("etc/cran-init-v1 launch.sh", lines)
@@ -2388,7 +2388,7 @@ class CranosInitParityTests(unittest.TestCase):
     def test_an_older_image_gets_the_keyboard_table_and_a_new_one_keeps_its_own(self) -> None:
         import guest_tools
         table = b"XKM table"
-        programs = {name: b"" for name in ("init", "cranos_tools", *guest_tools.DYNAMIC)} | {"keyboard": table}
+        programs = dict.fromkeys(guest_tools.PROGRAMS, b"") | {"keyboard": table}
         files = guest_tools.entries(programs)
         lines = files["tools/list"][0].decode().splitlines()
         for name in ("xkbcomp", "default.spec", "default.xkm", "default.meta"):
@@ -4094,6 +4094,72 @@ class XkbcompCacheTests(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait(timeout=3)
+
+
+@unittest.skipUnless(sys.platform == "linux" and shutil.which("Xvfb"), "The test needs a real X server.")
+class TestFreshScreen(unittest.TestCase):
+    """An X server with the library of the guest tools (`fresh_screen.c`)."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(folder.cleanup)
+        self.temp = Path(folder.name)
+
+    def build(self, name, source, *flags):
+        out = self.temp / name
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", source, "-o", out, *flags], check=True)
+        return out
+
+    def server(self, **environment):
+        """Start a server with the largest screen. Return its display and its process number."""
+        read, write = os.pipe()
+        with open(read) as answer:
+            server = subprocess.Popen(
+                ["Xvfb", "-displayfd", str(write), "-screen", "0", "3840x2160x24", "-nolisten", "tcp", "-noreset",
+                 "-extension", "GLX"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=(write,),
+                env=os.environ | environment)
+            self.addCleanup(server.stderr.close)
+            self.addCleanup(server.wait)
+            self.addCleanup(server.kill)
+            os.close(write)
+            return f":{answer.readline().strip()}", server
+
+    @staticmethod
+    def memory_kib(server):
+        return int(re.search(r"VmRSS:\s+(\d+)", Path(f"/proc/{server.pid}/status").read_text())[1])
+
+    def test_the_first_paint_uses_no_new_memory(self):
+        subprocess.run([self.build("fresh", HERE / "test_fresh_screen.c")], check=True, stdout=subprocess.DEVNULL)
+        library = self.build("fresh_screen.so", HERE / "fresh_screen.c", "-shared", "-fPIC", "-fvisibility=hidden")
+        _, usual = self.server()
+        display, fresh = self.server(LD_PRELOAD=str(library))
+        self.assertLess(self.memory_kib(fresh) + 24 * 1024, self.memory_kib(usual))
+
+        # The empty screen is black, and the bridge works with it.
+        import ctypes
+        import ctypes.util
+        x11 = ctypes.CDLL(ctypes.util.find_library("X11"))
+        for name in ("XOpenDisplay", "XGetImage"):
+            getattr(x11, name).restype = ctypes.c_void_p
+        x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        connection = ctypes.c_void_p(x11.XOpenDisplay(display.encode()))
+        self.assertTrue(connection.value)
+        root = ctypes.c_ulong(x11.XDefaultRootWindow(connection))
+        for row in 0, 1079, 2159:
+            image = x11.XGetImage(connection, root, 0, row, 3840, 1, ctypes.c_ulong(2**64 - 1), 2)
+            self.assertTrue(image)
+            # XImage: four numbers, then the address of the pixels.
+            pixels = ctypes.string_at(ctypes.c_void_p.from_address(image + 16).value, 3840 * 4)
+            self.assertFalse(any(pixels))
+        x11.XCloseDisplay(connection)
+        bridge = self.build("resize", HERE.parent / "venus_test/x11_resize_test.c", "-lX11", "-lXtst", "-lXdamage", "-lXext")
+        subprocess.run([bridge], env=os.environ | {"DISPLAY": display}, check=True, timeout=60,
+                       stdout=subprocess.DEVNULL)
+
+    def test_a_server_starts_without_the_library(self):
+        display, server = self.server(LD_PRELOAD=str(self.temp / "none.so"))
+        self.assertRegex(display, r"^:\d+$")
+        self.assertIsNone(server.poll())
 
 
 if __name__ == "__main__":

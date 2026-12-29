@@ -16,7 +16,7 @@ import tempfile
 import unittest
 
 from build import Image
-from guest_tools import COMMANDS, DYNAMIC, SCRIPTS, compile_static, entries
+from guest_tools import COMMANDS, PROGRAMS, SCRIPTS, compile_static, entries
 
 HERE = Path(__file__).resolve().parent
 # The commands in the first images with etc/cran-guest (12 December 2026). guest_tools.c takes this file
@@ -444,7 +444,7 @@ class TestFirstImage(ToolsTest):
             image.write(name, text)
             image.target(name).chmod(0o755)
         # The image has no program for this empty one.
-        programs = dict.fromkeys((*DYNAMIC, "init", "keyboard"), b"") | {"cranos_tools": cls.tools.read_bytes()}
+        programs = dict.fromkeys(PROGRAMS, b"") | {"cranos_tools": cls.tools.read_bytes()}
         for name, (data, mode) in sorted(entries(programs).items()):
             path = cls.temp / name
             if stat.S_ISDIR(mode):

@@ -733,7 +733,9 @@ Xwayland or VirGL.
 
 A program with the mark `apps/<program>.x11` uses X11 also in an image with Venus. The X server of a guest has
 no DRI3, so it cannot take a picture from the card. CranOS starts these programs with `MESA_VK_WSI_DEBUG=sw`.
-Mesa then draws with the card and copies each picture into shared memory. A program can set another value.
+Mesa then draws with the card and copies each picture into shared memory. The GLX library of Mesa refuses the card
+on a server without DRI3, so an OpenGL program found no picture format. CranOS sets `LIBGL_KOPPER_DRI2=1` against
+this. A program can set another value for both.
 `scripts/test_x11_card_boot.py` checks a Vulkan program and an OpenGL program.
 
 A program also maps memory of the card into its own memory. The graphics service names the memory type. Linux

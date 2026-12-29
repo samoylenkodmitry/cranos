@@ -1037,9 +1037,11 @@ struct running_entry {
 static char g_card_answer[384];
 
 /* The X server of a guest has no DRI3, so it cannot take a picture from the graphics card. Mesa then copies each
- * picture into shared memory. Without this a 3D program ends at its first picture. */
+ * picture into shared memory. Without this a 3D program ends at its first picture. The GLX library of Mesa refuses the
+ * card on a server without DRI3. LIBGL_KOPPER_DRI2 lets it draw with the card there too. */
 static void copy_pictures_to_x11(void) {
     setenv("MESA_VK_WSI_DEBUG", "sw", 0);
+    setenv("LIBGL_KOPPER_DRI2", "1", 0);
 }
 
 static pid_t spawn_client_app(

@@ -83,7 +83,7 @@ fi
 
 for name in "${members[@]}"; do
     if [[ ${backend[$name]} == x11 ]]; then
-        ( unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=$x11_geometry DISPLAY=:0 GDK_BACKEND=x11 MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG:-sw} exec bash "/mnt/apps/$name.sh" ) &
+        ( unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=$x11_geometry DISPLAY=:0 GDK_BACKEND=x11 MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG:-sw} LIBGL_KOPPER_DRI2=${LIBGL_KOPPER_DRI2:-1} exec bash "/mnt/apps/$name.sh" ) &
     else
         bash "/mnt/apps/$name.sh" &
     fi

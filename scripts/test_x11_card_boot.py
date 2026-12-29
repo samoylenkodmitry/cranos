@@ -3,13 +3,16 @@
 
 The X server of a guest cannot take pictures from the card, because it has no DRI3. Mesa copies them into shared
 memory. A Vulkan program and an OpenGL program must show moving pictures, also at their second start. The service
-draws with the processor, as in test_kept_card_boot.py. That file names the needs of the host.
+draws with the processor, as in test_kept_card_boot.py. That file names the needs of the host. It also needs the
+Vulkan headers for test_card_type_layer.c. With this layer the OpenGL program takes the way of a real card.
 
 The X server needs no driver for the card. The first start of the Vulkan program must read only a small part of the
 image. A server that loads the drivers of Mesa and LLVM reads about 200 MiB.
 """
 from pathlib import Path
+import json
 import re
+import subprocess
 import tempfile
 import time
 
@@ -17,8 +20,9 @@ from linux_guest import start_entry, surfaces
 from test_close_copy_boot import wait_for
 from test_kept_card_boot import boot, build_disks, options
 
+LAYER = "VK_LAYER_CRANOS_card_type"
 PROGRAMS = {"cube": ("Cube", "#!/bin/bash\nexec vkcube --wsi xcb\n"),
-            "gears": ("Gears", "#!/bin/bash\nLIBGL_ALWAYS_SOFTWARE=1 exec glxgears\n")}
+            "gears": ("Gears", f"#!/bin/bash\nVK_LAYER_PATH=/usr/lib VK_INSTANCE_LAYERS={LAYER} exec glxgears\n")}
 MOST_READ_MIB = 100
 
 
@@ -57,6 +61,16 @@ def show(session, name, turn):
     session.gone(surface)
 
 
+def layer_files(tmp):
+    library, manifest = tmp / "card_type.so", tmp / "card_type.json"
+    subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-fvisibility=hidden",
+                    str(Path(__file__).with_name("test_card_type_layer.c")), "-o", str(library)], check=True)
+    manifest.write_text(json.dumps({"file_format_version": "1.2.0", "layer": {
+        "name": LAYER, "type": "GLOBAL", "library_path": "/usr/lib/card_type.so", "api_version": "1.4.0",
+        "implementation_version": "1", "description": "A software card names itself a virtual card."}}))
+    return {"/usr/lib/card_type.so": library, "/usr/lib/card_type.json": manifest}
+
+
 def programs(session):
     for turn in range(2):
         for name in PROGRAMS:
@@ -67,7 +81,7 @@ def main():
     args = options(__doc__)
     with tempfile.TemporaryDirectory(prefix="cranos-x11-card-", dir=args.work) as directory:
         tmp = Path(directory)
-        files = {"/usr/bin/glxgears": Path("/usr/bin/glxgears")}
+        files = {"/usr/bin/glxgears": Path("/usr/bin/glxgears"), **layer_files(tmp)}
         for name, (_, script) in PROGRAMS.items():
             files[f"/apps/{name}.sh"], files[f"/apps/{name}.x11"] = tmp / f"{name}.start", tmp / "x11"
             files[f"/apps/{name}.sh"].write_text(script)

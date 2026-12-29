@@ -1316,7 +1316,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
         self.assertIn('Xwayland :0 -shm -geometry "$x11_geometry"', shared_sh)
         self.assertIn(
             'unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=$x11_geometry DISPLAY=:0 GDK_BACKEND=x11 '
-            'MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG:-sw} exec bash "/mnt/apps/$name.sh"',
+            'MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG:-sw} LIBGL_KOPPER_DRI2=${LIBGL_KOPPER_DRI2:-1} exec bash "/mnt/apps/$name.sh"',
             shared_sh,
         )
 
@@ -3274,7 +3274,7 @@ time.sleep(15)
             "touch /tmp/cranos-first-present\n"
             "printf 'VK=%s\\nGBM=%s\\nWL=%s\\nGDK=%s\\nMOZ=%s\\nDISP=%s\\nOPAQUE=%s\\nOPAQUEF=%s\\n' "
             "\"${VK_ICD_FILENAMES:-}\" \"${GBM_BACKEND:-}\" \"${WAYLAND_DISPLAY:-}\" \"${GDK_BACKEND:-}\" "
-            "\"${MOZ_ENABLE_WAYLAND:-}\" \"${DISPLAY:-UNSET}${MESA_VK_WSI_DEBUG:-}\" "
+            "\"${MOZ_ENABLE_WAYLAND:-}\" \"${DISPLAY:-UNSET}${MESA_VK_WSI_DEBUG:-}${LIBGL_KOPPER_DRI2:-}\" "
             "\"${CRANOS_VENUS_OPAQUE_FD:-UNSET}\" \"${CRANOS_WL_OPAQUE_FD_FILE:-UNSET}\" > /tmp/client_env.txt\n"
             "until [[ -p /tmp/cranos-ctl.fifo ]]; do sleep .01; done\n"
             "echo 2 > /tmp/cranos-ctl.fifo\n"
@@ -3282,7 +3282,7 @@ time.sleep(15)
         x11_child = (
             "printf 'XDISP=%s\\nXGDK=%s\\nXGEOM=%s\\nXWL=%s\\nXCOPY=%s\\n' "
             "\"${DISPLAY:-}\" \"${GDK_BACKEND:-}\" \"${CRANOS_X11_GEOMETRY:-}\" \"${WAYLAND_DISPLAY:-UNSET}\" "
-            "\"${MESA_VK_WSI_DEBUG:-}\" "
+            "\"${MESA_VK_WSI_DEBUG:-} ${LIBGL_KOPPER_DRI2:-}\" "
             "> /tmp/x11_child_env.txt\n"
         )
         for runner in ("session.sh", "cranos_init"):
@@ -3317,7 +3317,7 @@ time.sleep(15)
                 )
                 self.assertEqual(
                     (root / "x11_child_env.txt").read_text(encoding="utf-8").splitlines(),
-                    ["XDISP=:0", "XGDK=x11", "XGEOM=1280x720", "XWL=UNSET", "XCOPY=sw"],
+                    ["XDISP=:0", "XGDK=x11", "XGEOM=1280x720", "XWL=UNSET", "XCOPY=sw 1"],
                 )
                 wl_args = (root / "wl_argv.txt").read_text(encoding="utf-8").splitlines()
                 self.assertEqual(
@@ -3712,7 +3712,7 @@ import json, os, signal, socket, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 names = ("WAYLAND_DISPLAY", "CRANOS_WAYLAND", "GALLIUM_DRIVER", "MESA_LOADER_DRIVER_OVERRIDE", "VK_DRIVER_FILES",
-         "MESA_VK_WSI_DEBUG", "__EGL_VENDOR_LIBRARY_FILENAMES")
+         "MESA_VK_WSI_DEBUG", "LIBGL_KOPPER_DRI2", "__EGL_VENDOR_LIBRARY_FILENAMES")
 with open(os.environ["LOG"], "a") as log:
     log.write(json.dumps([name, sys.argv[1:], {key: os.environ.get(key) for key in names}]) + "\\n")
 if os.environ.get("BROKEN") == name:
@@ -3724,9 +3724,9 @@ signal.sigwait({signal.SIGTERM})
 """
         note = f"""#!/bin/bash
 printf '["%s", [], {{"WAYLAND_DISPLAY": "%s", "CRANOS_WAYLAND": "%s", "GALLIUM_DRIVER": "%s", "MESA_VK_WSI_DEBUG": "%s", '\\
-'"__EGL_VENDOR_LIBRARY_FILENAMES": "%s"}}]\\n' \\
+'"LIBGL_KOPPER_DRI2": "%s", "__EGL_VENDOR_LIBRARY_FILENAMES": "%s"}}]\\n' \\
     "${{0##*/}}" "${{WAYLAND_DISPLAY:-}}" "${{CRANOS_WAYLAND:-}}" "${{GALLIUM_DRIVER:-}}" "${{MESA_VK_WSI_DEBUG:-}}" \\
-    "${{__EGL_VENDOR_LIBRARY_FILENAMES:-}}" >>"$LOG"
+    "${{LIBGL_KOPPER_DRI2:-}}" "${{__EGL_VENDOR_LIBRARY_FILENAMES:-}}" >>"$LOG"
 """
         cases = (("xwayland", True, "", 7), ("xvfb", False, "", 7), ("broken wl_headless", True, "wl_headless", 12),
                  ("broken xwayland", True, "Xwayland", 10), ("broken xvfb", False, "Xvfb", 10))
@@ -3777,6 +3777,8 @@ printf '["%s", [], {{"WAYLAND_DISPLAY": "%s", "CRANOS_WAYLAND": "%s", "GALLIUM_D
             if not broken:
                 # An X server without DRI3 takes the pictures of the card only as copies.
                 self.assertIn('"MESA_VK_WSI_DEBUG": "sw"', logs["cranos_init"][-1])
+                # GLX draws with the card there only with this permission.
+                self.assertIn('"LIBGL_KOPPER_DRI2": "1"', logs["cranos_init"][-1])
                 # The X server reads no driver for EGL. Its programs still do.
                 without = [name for name, _, seen in map(json.loads, logs["cranos_init"])
                            if seen["__EGL_VENDOR_LIBRARY_FILENAMES"] == "/dev/null"]

@@ -774,8 +774,9 @@ static void handle_spawn(const struct zygote_spawn_req *req) {
             unsetenv("CRANOS_WAYLAND");
             setenv("DISPLAY", ":0", 1);
             setenv("GDK_BACKEND", "x11", 1);
-            /* This X server has no DRI3. Mesa copies each picture into shared memory. */
+            /* This X server has no DRI3. Mesa copies each picture into shared memory. GLX needs its own permission. */
             setenv("MESA_VK_WSI_DEBUG", "sw", 0);
+            setenv("LIBGL_KOPPER_DRI2", "1", 0);
         }
         if (chdir("/tmp/home") != 0 && chdir("/tmp") != 0) {
             int e = errno ? errno : ENOENT;

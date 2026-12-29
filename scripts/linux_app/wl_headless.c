@@ -388,6 +388,7 @@ struct server_state {
     struct xkb_state *xkb_state;
     int keymap_fd;
     uint32_t keymap_size;
+    bool no_keyboard; // CRANOS_WL_KEYBOARD=0: the keys do not come through this server.
     char layouts[12]; // xkb names of the groups in the keymap.
     uint32_t mods_depressed;
     uint32_t mods_latched;
@@ -4303,7 +4304,8 @@ static void bind_seat(struct wl_client *client, void *data, uint32_t version, ui
     if (!res)
         return;
     wl_resource_set_implementation(res, &seat_impl, data, NULL);
-    wl_seat_send_capabilities(res, WL_SEAT_CAPABILITY_POINTER | WL_SEAT_CAPABILITY_KEYBOARD);
+    struct server_state *srv = data;
+    wl_seat_send_capabilities(res, WL_SEAT_CAPABILITY_POINTER | (srv->no_keyboard ? 0 : WL_SEAT_CAPABILITY_KEYBOARD));
     if (v >= 2)
         wl_seat_send_name(res, "seat0");
 }
@@ -6400,11 +6402,15 @@ int main(int argc, char **argv) {
         perror("wl_headless: format_table");
         return 1;
     }
-    srv.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-    if (srv.xkb_ctx && load_keymap(&srv, "us") == 0)
-        offer_layouts(&srv, 0);
-    else
-        fprintf(stderr, "wl_headless: warning: xkb keymap init failed\n");
+    const char *keyboard = getenv("CRANOS_WL_KEYBOARD");
+    srv.no_keyboard = keyboard && !strcmp(keyboard, "0");
+    if (!srv.no_keyboard) {
+        srv.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+        if (srv.xkb_ctx && load_keymap(&srv, "us") == 0)
+            offer_layouts(&srv, 0);
+        else
+            fprintf(stderr, "wl_headless: warning: xkb keymap init failed\n");
+    }
 
     srv.display = wl_display_create();
     if (!srv.display)

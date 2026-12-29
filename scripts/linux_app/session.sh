@@ -441,7 +441,7 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
     # server without DRI3. LIBGL_KOPPER_DRI2 lets it draw with the card there too.
     export MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG:-sw} LIBGL_KOPPER_DRI2=${LIBGL_KOPPER_DRI2:-1}
     if [[ -x /mnt/wl_headless && -x /usr/bin/Xwayland ]]; then
-        /mnt/wl_headless --no-vulkan --width 1120 --height 700 --drm /dev/dri/renderD128 --socket xwayland-0 &
+        CRANOS_WL_KEYBOARD=0 /mnt/wl_headless --no-vulkan --width 1120 --height 700 --drm /dev/dri/renderD128 --socket xwayland-0 &
         wl_pid=$!
         wait_for_display "$wl_pid" "$XDG_RUNTIME_DIR/xwayland-0" || exit 12
         __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm -geometry 1120x700 -nolisten tcp -noreset &

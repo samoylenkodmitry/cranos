@@ -1656,7 +1656,8 @@ static void use_card_drivers(void) {
     setenv("LIBGL_ALWAYS_SOFTWARE", "0", 1);
 }
 
-/* Starts wl_headless for the Xwayland of an X11 session. It needs no graphics card itself. */
+/* Starts wl_headless for the Xwayland of an X11 session. It needs no graphics card itself. The X11 bridge brings the keys
+ * to Xwayland. With a keyboard of wl_headless Xwayland would compile one more keyboard table before its first client. */
 static pid_t start_display_below_xwayland(const struct cranos_init_cfg *cfg) {
     char *argv[] = {
         (char *)cfg->wl_headless_bin, "--no-vulkan", "--width", "1120", "--height", "700",
@@ -1664,6 +1665,7 @@ static pid_t start_display_below_xwayland(const struct cranos_init_cfg *cfg) {
     };
     pid_t display = fork();
     if (display == 0) {
+        setenv("CRANOS_WL_KEYBOARD", "0", 1);
         exec_guest_child(argv);
         _exit(127);
     }

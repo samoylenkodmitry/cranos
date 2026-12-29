@@ -119,6 +119,8 @@ pub(super) struct InstalledLeases {
     pub(super) home_folder: Option<Folder>,
     pub(super) home_number: Option<u64>,
     pub(super) initial_grant_path: Option<String>,
+    pub(super) opened_blk_ro: Option<crate::svm_mmio::GuestDiskFile>,
+    pub(super) snapshot_image: Option<cranos_runtime::vm_snapshot::SnapshotImage>,
 }
 
 impl InstalledLeases {
@@ -156,17 +158,46 @@ impl InstalledLeases {
                 crate::storage_bridge::disk_answers(&vol).await?;
             }
         }
-        let needs_storage_image = !disk_path_check.is_empty()
-            && read_later(|| crate::ext4::OpenFile::open(&disk_path_check).is_err()).await;
+        let mut opened_blk_ro = None;
+        let mut snapshot_image = None;
+        let needs_storage_image = if !disk_path_check.is_empty() {
+            let direct = read_later(|| {
+                crate::ext4::OpenFile::open(&disk_path_check)
+                    .ok()
+                    .map(|file| {
+                        let mut disk =
+                            crate::svm_mmio::GuestDiskFile::ext4_with_path(file, &disk_path_check);
+                        let image = disk.snapshot_image();
+                        (disk, image)
+                    })
+            })
+            .await;
+            if let Some((disk, image)) = direct {
+                opened_blk_ro = Some(disk);
+                snapshot_image = image;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
         let needs_storage_rw = target.writes_to_folders();
         if needs_storage_rw || needs_storage_image {
             let storage_ready = crate::storage_bridge::ensure_service_ready().await;
             if needs_storage_image {
                 let error = storage_ready.as_ref().err().map(String::as_str);
-                read_later(|| {
-                    crate::svm_mmio::GuestDiskFile::open_checked(&disk_path_check, error)
+                let (disk, image) = read_later(|| {
+                    crate::svm_mmio::GuestDiskFile::open_checked(&disk_path_check, error).map(
+                        |mut disk| {
+                            let image = disk.snapshot_image();
+                            (disk, image)
+                        },
+                    )
                 })
                 .await?;
+                opened_blk_ro = Some(disk);
+                snapshot_image = image;
             }
             if needs_storage_rw {
                 storage_ready?;
@@ -275,6 +306,8 @@ impl InstalledLeases {
             home_folder,
             home_number,
             initial_grant_path,
+            opened_blk_ro,
+            snapshot_image,
         })
     }
 }

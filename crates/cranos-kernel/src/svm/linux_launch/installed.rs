@@ -1,6 +1,5 @@
 use alloc::string::String;
 
-use crate::read_later::read_later;
 use cranos_runtime::guest_kernel;
 use cranos_runtime::guest_room;
 use cranos_runtime::kernel_svm_uefi_mmio_pass2_hotpath::{format_mib_limit_err, with_app_snap_key};
@@ -76,7 +75,7 @@ pub async fn run_installed_with_handoff_mode(
     };
     // A refusal comes here, before this start changes anything.
     let room = crate::guest_room::claim(id.instance, need, &[copy], !hidden).await?;
-    let leases = InstalledLeases::open(target, id, handoff, &app_key, hidden).await?;
+    let mut leases = InstalledLeases::open(target, id, handoff, &app_key, hidden).await?;
     let mut direct_gpu_lease = if target.render == Some(cranos_runtime::render::Backend::DirectGpu)
     {
         crate::gpu_bridge::leave_direct_gpu().await;
@@ -90,13 +89,9 @@ pub async fn run_installed_with_handoff_mode(
         None
     };
     let (mut opened_blk_ro, snapshot_image) = if direct_gpu_hw.is_none() {
-        read_later(|| {
-            let mut file = crate::svm_mmio::GuestDiskFile::open(&target.disk()).ok();
-            let image = file.as_mut().and_then(|file| file.snapshot_image());
-            (file, image)
-        })
-        .await
+        (leases.opened_blk_ro.take(), leases.snapshot_image)
     } else {
+        let _ = leases.opened_blk_ro.take();
         (None, None)
     };
     let wants_card = target.render == Some(cranos_runtime::render::Backend::Venus);

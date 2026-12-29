@@ -13,6 +13,7 @@ use crate::guest_volume::Volume;
 use crate::start_reads::{Bytes, StartReads};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::kernel_mmio_snap_tls_hotpath::{InlineBlkDescChain, InlineBlkId};
+use cranos_runtime::sparse_ram_disk::SparseRamDisk;
 use cranos_runtime::start_record::{self, StartRecord};
 use cranos_runtime::virtio_blk::{self, Descriptor, Disk, Header, Pace, Step};
 use cranos_runtime::vm_snapshot::VirtioDevSnapshot;
@@ -27,7 +28,7 @@ const QUEUE_SIZE: u16 = 256;
 /// Backing storage attached to a guest `virtio-blk` MMIO device.
 pub enum BlkBacking<'a> {
     Slice(&'a [u8]),
-    RamRw(&'a mut [u8]),
+    RamRw(&'a mut SparseRamDisk),
     File(GuestDiskFile),
     Volume(Volume),
     BuilderCache(BuilderScratchDisk),
@@ -55,7 +56,7 @@ impl<'a> BlkBacking<'a> {
     pub fn len(&self) -> u64 {
         match self {
             Self::Slice(s) => s.len() as u64,
-            Self::RamRw(s) => s.len() as u64,
+            Self::RamRw(s) => s.byte_len(),
             Self::File(f) => f.size(),
             Self::Volume(v) => v.len,
             Self::BuilderCache(d) => d.byte_len(),
@@ -120,12 +121,9 @@ impl<'a> BlkBacking<'a> {
                 return Ok(disk[offset as usize..][..len].to_vec().into());
             }
             (Self::RamRw(disk), Request::Read(offset, len)) => {
-                return Ok(disk[offset as usize..][..len].to_vec().into());
+                return disk.read_vec(offset, len).map(Into::into).ok_or(());
             }
-            (Self::RamRw(disk), Request::Write(offset, data)) => {
-                disk[offset as usize..][..data.len()].copy_from_slice(&data);
-                true
-            }
+            (Self::RamRw(disk), Request::Write(offset, data)) => disk.write(offset, &data),
             (Self::File(file), Request::Read(offset, len)) => {
                 return read(offset, len, &mut |at, dst| {
                     file.read_at(at, dst).unwrap_or(0)
@@ -266,13 +264,11 @@ impl<'a> BlkDevice<'a> {
                         self.dev.queues[0].give_back();
                         return;
                     }
-                    Some(request) => {
-                        Active {
-                            request,
-                            sent: false,
-                            dropped: false,
-                        }
-                    }
+                    Some(request) => Active {
+                        request,
+                        sent: false,
+                        dropped: false,
+                    },
                     None => {
                         self.unread = false;
                         return;
@@ -298,7 +294,10 @@ impl<'a> BlkDevice<'a> {
         request: &virtio_blk::Request,
         ensure_ram: &mut impl FnMut(u64, usize) -> bool,
     ) -> bool {
-        let record = self.record.as_ref().filter(|record| request.is_read() && !record.is_over());
+        let record = self
+            .record
+            .as_ref()
+            .filter(|record| request.is_read() && !record.is_over());
         let clock = || record.map_or(0, |_| crate::cpu::now_nanos());
         let began = clock();
         let has_place = request
@@ -351,11 +350,7 @@ impl<'a> BlkDevice<'a> {
         ))
     }
 
-    unsafe fn advance(
-        &mut self,
-        active: &mut Active,
-        mem: &GuestMemTable,
-    ) -> bool {
+    unsafe fn advance(&mut self, active: &mut Active, mem: &GuestMemTable) -> bool {
         while let Some(step) = active.request.step() {
             let reply = if active.sent {
                 None
@@ -378,9 +373,8 @@ impl<'a> BlkDevice<'a> {
                                 let now = crate::cpu::now_nanos();
                                 record.mark(start_record::Step::Read, || now);
                                 record.read(len as u64, now.saturating_sub(began));
-                                record.part(start_record::Part::Direct, || {
-                                    now.saturating_sub(began)
-                                });
+                                record
+                                    .part(start_record::Part::Direct, || now.saturating_sub(began));
                             }
                             continue;
                         }
@@ -460,7 +454,11 @@ impl<'a> BlkDevice<'a> {
                 && let Some(record) = &self.record
             {
                 let pieces = request.pieces();
-                record.answered_read(request.size() as u64, pieces as u64, pieces >= SEG_MAX as usize);
+                record.answered_read(
+                    request.size() as u64,
+                    pieces as u64,
+                    pieces >= SEG_MAX as usize,
+                );
             }
             if mem.layout().gpa_to_offset(addr, 1).is_some() {
                 let _ = unsafe { mem.write_u8(addr, status) };
@@ -524,11 +522,7 @@ unsafe fn put<'d>(
     ok
 }
 
-unsafe fn get(
-    request: &virtio_blk::Request,
-    len: usize,
-    mem: &GuestMemTable,
-) -> Option<Vec<u8>> {
+unsafe fn get(request: &virtio_blk::Request, len: usize, mem: &GuestMemTable) -> Option<Vec<u8>> {
     let mut data = alloc::vec![0; len];
     let mut rest = data.as_mut_slice();
     for (addr, len) in request.memory(len) {

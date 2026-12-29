@@ -12,4 +12,3 @@ pub use installed_leases::{OpenHandoff, Session};
 pub use workspace::exec_workspace_in_linux_vm;
 #[cfg(feature = "wgpu-custom")]
 pub use workspace::exec_workspace_in_linux_vm_with_volumes;
-pub(super) use workspace::pack_crws_disk;

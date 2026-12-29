@@ -6,15 +6,6 @@ use super::super::services::workspace_job;
 #[cfg(feature = "wgpu-custom")]
 use super::super::services::workspace_job_with_volumes;
 
-pub(in crate::svm) fn pack_crws_disk(
-    files: &[(&str, &[u8])],
-    disk: &mut [u8],
-) -> Result<(), String> {
-    cranos_runtime::builder::pack_workspace_into(files, disk)
-        .map(|_| ())
-        .map_err(String::from)
-}
-
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "wgpu-custom")]
 pub fn exec_workspace_in_linux_vm_with_volumes(

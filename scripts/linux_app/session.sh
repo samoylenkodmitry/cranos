@@ -207,7 +207,9 @@ running=()
 failed=
 failed_status=0
 shown=
-quiet=0
+# The checks in a row without a window, and those also without a program.
+no_window=0
+no_program=0
 start_client() {
     local name=${1##*/}
     client=$!
@@ -219,8 +221,10 @@ start_client() {
 
 # The window stays black until the display process draws a frame and creates the marker file. End the
 # session if a client failed by then and no other client can still draw. After the first frame the
-# session ends when no window is there and no program runs for one second. A program can have such a
-# moment between two windows. The status is the one of the last client.
+# session ends when two checks find no window and no program. The program can ask the message bus for the
+# process with its next window and end at once. The bus needs a moment to start this process. A program
+# that failed can leave processes that never end, so this session ends after one second without a window.
+# The status is the one of the last client.
 check_clients() {
     local entry status left=()
     if [[ -z $shown && -e /tmp/cranos-first-present ]]; then
@@ -246,12 +250,16 @@ check_clients() {
             printf '%s before a frame\n' "$failed"
             exit 14
         fi
-    elif (( ${#running[@]} )) || [[ ! -e /tmp/cranos-no-window ]] || { [[ -z $failed ]] && any_program_runs; }; then
-        quiet=0
-    elif (( ++quiet > 4 )); then
-        tail -n 32 /tmp/output
-        [[ -z $failed ]] || printf '%s\n' "$failed"
-        exit "$failed_status"
+    elif (( ${#running[@]} )) || [[ ! -e /tmp/cranos-no-window ]]; then
+        no_window=0 no_program=0
+    else
+        (( ++no_window, ++no_program ))
+        if any_program_runs; then no_program=0; fi
+        if (( no_program > 1 || (failed_status && no_window > 4) )); then
+            tail -n 32 /tmp/output
+            [[ -z $failed ]] || printf '%s\n' "$failed"
+            exit "$failed_status"
+        fi
     fi
 }
 

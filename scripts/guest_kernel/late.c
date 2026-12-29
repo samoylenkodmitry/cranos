@@ -55,6 +55,15 @@ static long ticks(void) {
     return sum;
 }
 
+/* The finished read requests of a disk. */
+static long reads(const char *stat_file) {
+    long count = -1;
+    FILE *in = fopen(stat_file, "r");
+    check(!in || fscanf(in, "%ld", &count) != 1, "numbers of the disk");
+    fclose(in);
+    return count;
+}
+
 /* A program that sleeps while CranOS stores the guest. Its timer must fire after the wake. */
 static volatile int *start_sleeper(void) {
     volatile int *woke = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -85,7 +94,9 @@ int main(void) {
     clock_gettime(CLOCK_MONOTONIC, &from);
     check(bind_device("virtio-mmio.0"), "image disk");
     check(bind_device("virtio-mmio.1"), "work disk");
+    long mount_reads = -reads("/sys/block/vda/stat");
     check(mount("/dev/vda", "/image", "ext4", MS_RDONLY, NULL), "mount of the image");
+    mount_reads += reads("/sys/block/vda/stat");
     check(mount("/dev/vdb", "/work", "ext4", 0, NULL), "mount of the work disk");
     clock_gettime(CLOCK_MONOTONIC, &to);
     char text[64] = {0};
@@ -106,6 +117,7 @@ int main(void) {
     long before = ticks();
     sleep(4);
     long rate = (ticks() - before) / 4 / sysconf(_SC_NPROCESSORS_ONLN);
-    printf("LATE-DONE %ld %s %ld\n", (to.tv_sec - from.tv_sec) * 1000000 + (to.tv_nsec - from.tv_nsec) / 1000, clock, rate);
+    printf("LATE-DONE %ld %s %ld %ld\n", (to.tv_sec - from.tv_sec) * 1000000 + (to.tv_nsec - from.tv_nsec) / 1000, clock,
+           rate, mount_reads);
     for (;;) pause();
 }

@@ -65,6 +65,7 @@ The builder applies each `*.patch` of its folder. A patch that does not fit stop
 
 | Patch | Reason |
 | --- | --- |
+| [`ext4_orphan_file.patch`](../scripts/guest_kernel/ext4_orphan_file.patch) | A mount read each block of the orphan file and waited for it. An image of 700 MiB has 43 such blocks, one of 3 GiB has 192. The kernel now asks for all of them at once. |
 | [`fuse_old_page.patch`](../scripts/guest_kernel/fuse_old_page.patch) | A second open during a write could leave a reader with zeros at the end of a file. A shared mapping could then overwrite the first change on disk. |
 
 FUSE can replace a cached page while a write waits for a reply from the file server.

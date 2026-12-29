@@ -2741,7 +2741,7 @@ done"""
              (bus, ("settings", True, 500050), ("files", True, 500050)), empty),
             ("the program outlives its start script", stays, (("sound", False, 1), ("editor", False, later)), empty),
             ("the program runs without a window", stays, (), f"{empty} exec sleep 5"),
-            ("a window comes back", stays, (),
+            ("a window comes back", stays, (("editor", False, later),),
              f"{empty} (sleep .5; rm /tmp/cranos-no-window) >/dev/null 2>&1 & exit 134"),
         ):
             for runner in ("session.sh", "cranos_init"):

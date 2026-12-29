@@ -7,7 +7,8 @@
  * /tools/list has one line for each tool: `path need [test]`. The tool goes to `path` only when the
  * image has the entry `need`. The sign `-` needs nothing. A tool with `test` uses libraries of the
  * image, so it must start once first. If it does not start, the copy of the image stays. Then the
- * entries that need the new tool stay away too. */
+ * entries that need the new tool stay away too. CranOS remembers an image in which all tools start.
+ * The next guest with the same libraries has no test. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -20,6 +21,7 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -142,7 +144,40 @@ static int starts(const struct test *tests, int count, const char *name, const c
     return passes(start_test(tool));
 }
 
-static int set_up(const struct place *at) {
+static uint64_t mix(uint64_t sum, uint64_t word) {
+    return (sum ^ word) * 0x100000001b3ULL;
+}
+
+/* A name for the libraries of an image: its file system, the folder of the libraries and the list of the
+ * loader. It has 56 bits. Zero: this file system has no name of its own. */
+static uint64_t name_of_libraries(const char *image) {
+    const char *parts[] = {"usr/lib", "etc/ld.so.cache"};
+    struct statfs fs;
+    uint32_t id[2];
+    if (statfs(image, &fs)) return 0;
+    memcpy(id, &fs.f_fsid, sizeof(id));
+    if (!id[0] && !id[1]) return 0;
+    uint64_t sum = mix(mix(0xcbf29ce484222325ULL, id[0]), id[1]);
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+        char path[PATH_MAX];
+        struct stat st;
+        if (join(path, image, parts[i]) || stat(path, &st)) {
+            sum = mix(sum, i);
+            continue;
+        }
+        const uint64_t words[] = {st.st_ino, (uint64_t)st.st_size, (uint64_t)st.st_mtim.tv_sec,
+                                  (uint64_t)st.st_mtim.tv_nsec, (uint64_t)st.st_ctim.tv_sec,
+                                  (uint64_t)st.st_ctim.tv_nsec};
+        for (size_t w = 0; w < sizeof(words) / sizeof(words[0]); w++) sum = mix(sum, words[w]);
+    }
+    sum ^= sum >> 56;
+    sum &= (1ULL << 56) - 1;
+    return sum ? sum : 1;
+}
+
+/* `known`: all tools start in this image, so there is no test. `passed` gets 1 when all tests of this call
+ * went well. */
+static int set_up(const struct place *at, int known, int *passed) {
     char path[PATH_MAX], line[512], name[256], need[256], word[256];
     char failed[MAX_FAILED][256];
     struct test tests[MAX_TESTS];
@@ -150,7 +185,7 @@ static int set_up(const struct place *at) {
     if (show_all(at->image, at->out) || join(path, at->tools, "list")) return -1;
     FILE *list = fopen(path, "r");
     if (!list) return -1;
-    int count = start_tests(at, list, tests);
+    int count = known ? 0 : start_tests(at, list, tests);
     /* launch.sh copies this file to the log of the program. */
     FILE *kept = join(path, at->tools, "kept") ? NULL : fopen(path, "w");
     while (!bad && fgets(line, sizeof(line), list)) {
@@ -161,7 +196,8 @@ static int set_up(const struct place *at) {
         if (skip || (strcmp(need, "-") && (join(path, at->out, need) || access(path, F_OK)))) continue;
         /* "!" names a file. A tool stays away from an image that has this file. */
         if (words == 3 && *word == '!' && (join(path, at->image, word + 1) || !access(path, F_OK))) continue;
-        if (words == 3 && !strcmp(word, "test") && (join(path, at->tools, name) || !starts(tests, count, name, path))) {
+        if (words == 3 && !known && !strcmp(word, "test") &&
+            (join(path, at->tools, name) || !starts(tests, count, name, path))) {
             if (kept) fprintf(kept, "CranOS keeps %s of this image. The new one does not start.\n", name);
             bad = failures == MAX_FAILED;
             if (!bad) strcpy(failed[failures++], name);
@@ -171,6 +207,7 @@ static int set_up(const struct place *at) {
     }
     fclose(list);
     if (kept) fclose(kept);
+    *passed = !bad && count && !failures;
     return bad;
 }
 
@@ -275,6 +312,13 @@ static void follow_clock(void) {
     }
 }
 
+/* The question goes into the lowest byte: 4 asks if all tools start in the image, 5 says that they do. */
+static uint64_t tell_tests(uint64_t question, uint64_t name) {
+    uint64_t answer = HC_CLOCK;
+    __asm__ volatile("vmmcall" : "+a"(answer) : "b"(0ULL), "c"(question | name << 8) : "memory", "cc");
+    return answer;
+}
+
 int main(void) {
     follow_clock();
     const struct place at = {"/image", "/tools", "/mnt"};
@@ -284,7 +328,12 @@ int main(void) {
         return 0;
     }
     if (!mount("tools", at.out, "tmpfs", 0, "mode=0755,size=1m")) {
-        if (!set_up(&at) && !mount(NULL, at.out, NULL, MS_REMOUNT | MS_RDONLY, NULL)) return 0;
+        uint64_t name = name_of_libraries(at.image);
+        int known = name && tell_tests(4, name) == 1, passed = 0;
+        if (!set_up(&at, known, &passed) && !mount(NULL, at.out, NULL, MS_REMOUNT | MS_RDONLY, NULL)) {
+            if (name && passed) (void)tell_tests(5, name);
+            return 0;
+        }
         perror("CranOS uses the tools of the image");
         umount2(at.out, MNT_DETACH);
     }

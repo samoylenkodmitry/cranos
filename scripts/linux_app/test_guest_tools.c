@@ -29,13 +29,15 @@ static int is(const char *path, const char *text) {
     return text && n == (ssize_t)strlen(text) && !strcmp(found, text);
 }
 
+static int g_known, g_passed;
+
 static int run(void) {
     char image[PATH_MAX], tools[PATH_MAX], out[PATH_MAX];
     snprintf(image, sizeof(image), "%s", in("image"));
     snprintf(tools, sizeof(tools), "%s", in("tools"));
     snprintf(out, sizeof(out), "%s", in("mnt"));
     assert(!mount("mnt", out, "tmpfs", 0, "mode=0755,size=1m"));
-    return set_up(&(struct place){image, tools, out});
+    return set_up(&(struct place){image, tools, out}, g_known, &g_passed);
 }
 
 static void fresh(void) {
@@ -151,12 +153,35 @@ int main(void) {
     file("tools/new", done);
     assert(run() == 0);
     assert(!is("mnt/x11", "old x11") && is("mnt/etc/cran-x11-v2", "1") && is("mnt/etc/for-new", "1"));
+    assert(g_passed);
     fresh();
 
     file("tools/new", "#!/bin/sh\nexit 1\n");
     assert(run() == 0);
     assert(is("mnt/new", NULL) && is("mnt/etc/for-new", NULL) && is("mnt/etc/not-with-two", NULL));
+    /* One tool of the two does not start, so the next guest must test again. */
+    assert(!g_passed);
     fresh();
+
+    /* CranOS knows this image, so no tool starts for a test. */
+    char seen[PATH_MAX + 64];
+    snprintf(seen, sizeof(seen), "#!/bin/sh\n: > %s\nexit 1\n", in("tools/tested"));
+    file("tools/new", seen);
+    g_known = 1;
+    assert(run() == 0);
+    assert(!is("mnt/new", NULL) && is("mnt/etc/for-new", "1") && is("tools/tested", NULL) && !g_passed);
+    fresh();
+    g_known = 0;
+
+    /* The name of the libraries stays the same until one of them changes. */
+    file("image/etc/ld.so.cache", "list");
+    uint64_t before = name_of_libraries(in("image"));
+    if (before) {
+        assert(before < 1ULL << 56 && before == name_of_libraries(in("image")));
+        file("image/etc/ld.so.cache", "longer list");
+        assert(name_of_libraries(in("image")) != before);
+    }
+    assert(!name_of_libraries(in("missing")) && !unlink(in("image/etc/ld.so.cache")));
 
     /* The look of the desktop is one digit. An answer without a look and a known look write nothing. */
     char shown = 0;

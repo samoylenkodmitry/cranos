@@ -9,6 +9,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use cranos_runtime::guest_tools::PassedImages;
 use cranos_runtime::kernel_audio_acpi_native_hotpath::{
     extract_readdir_dir_names_into, format_ext4_vol_link_stack, write_service_vfs_path_bytes_into,
 };
@@ -306,13 +307,17 @@ pub fn guest_ns() -> u64 {
         .unwrap_or(0)
 }
 
+static TOOLS_START: SpinMutex<PassedImages> = SpinMutex::new(PassedImages::new());
+
 /// The answer to `HC_CLOCK`. The guest asks for the exact time with 1, for the look of the desktop with 2
-/// and for its scale with 3. It gets the seconds else.
+/// and for its scale with 3. 4 and 5 in the lowest byte are about the tests of the guest tools. It gets the
+/// seconds else.
 pub fn guest_answer(question: u64) -> u64 {
     match question {
         1 => guest_ns(),
         2 => cranos_shell::theme::guest_answer(),
         3 => crate::fb::scale_120(),
+        _ if matches!(question & 0xff, 4 | 5) => TOOLS_START.lock().answer(question),
         _ => unix_or_built(),
     }
 }

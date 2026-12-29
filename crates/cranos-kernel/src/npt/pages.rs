@@ -34,6 +34,33 @@ pub(crate) unsafe fn zero_page_2m(hpa: u64) {
     }
 }
 
+#[inline]
+pub(crate) unsafe fn copy_page_2m(dst_hpa: u64, src_hpa: u64) {
+    #[cfg(not(test))]
+    unsafe {
+        crate::mem::copy_bytes_fast_nt(dst_hpa as *mut u8, src_hpa as *const u8, PAGE_2M as usize);
+    }
+    #[cfg(test)]
+    unsafe {
+        core::ptr::copy_nonoverlapping(src_hpa as *const u8, dst_hpa as *mut u8, PAGE_2M as usize);
+    }
+}
+
+#[inline]
+unsafe fn copy_run_bytes(src: u64, dst: u64, len: usize, nt_threshold: usize) {
+    #[cfg(not(test))]
+    if len >= nt_threshold {
+        unsafe {
+            crate::mem::copy_bytes_fast_nt(dst as *mut u8, src as *const u8, len);
+        }
+        return;
+    }
+    let _ = nt_threshold;
+    unsafe {
+        core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len);
+    }
+}
+
 pub(super) fn alloc_zeroed_page() -> Result<Box<NptPage>, String> {
     let layout = Layout::new::<NptPage>();
     let ptr = unsafe { alloc_zeroed(layout) as *mut NptPage };
@@ -111,9 +138,9 @@ impl NptPageDir {
 }
 
 // Copies a sequence of `(src_pa, dst_pa)` 4 KiB page pairs, coalescing consecutive
-// contiguous runs into single wide `copy_nonoverlapping` calls.
+// contiguous runs into single wide copies (non-temporal AVX2 when `run_len >= nt_threshold`).
 #[inline]
-pub(super) unsafe fn copy_page_runs(pairs: impl Iterator<Item = (u64, u64)>) {
+pub(super) unsafe fn copy_page_runs(pairs: impl Iterator<Item = (u64, u64)>, nt_threshold: usize) {
     let mut run_src = 0u64;
     let mut run_dst = 0u64;
     let mut run_len = 0usize;
@@ -126,11 +153,7 @@ pub(super) unsafe fn copy_page_runs(pairs: impl Iterator<Item = (u64, u64)>) {
         } else {
             if run_len != 0 {
                 unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        run_src as *const u8,
-                        run_dst as *mut u8,
-                        run_len,
-                    );
+                    copy_run_bytes(run_src, run_dst, run_len, nt_threshold);
                 }
             }
             run_src = src;
@@ -140,7 +163,7 @@ pub(super) unsafe fn copy_page_runs(pairs: impl Iterator<Item = (u64, u64)>) {
     }
     if run_len != 0 {
         unsafe {
-            core::ptr::copy_nonoverlapping(run_src as *const u8, run_dst as *mut u8, run_len);
+            copy_run_bytes(run_src, run_dst, run_len, nt_threshold);
         }
     }
 }

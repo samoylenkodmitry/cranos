@@ -49,6 +49,50 @@ unsafe fn zero_bytes_avx2_nt(mut dst: *mut u8, mut len: usize) {
     }
 }
 
+#[target_feature(enable = "avx2")]
+unsafe fn copy_bytes_avx2_nt(mut dst: *mut u8, mut src: *const u8, mut len: usize) {
+    use core::arch::x86_64::{__m256i, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
+
+    let misalign = (dst as usize) & 31;
+    if misalign != 0 {
+        let head = (32 - misalign).min(len);
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, head) };
+        dst = unsafe { dst.add(head) };
+        src = unsafe { src.add(head) };
+        len -= head;
+    }
+    let mut s = src as *const __m256i;
+    let mut d = dst as *mut __m256i;
+    while len >= 128 {
+        unsafe {
+            let a = _mm256_loadu_si256(s);
+            let b = _mm256_loadu_si256(s.add(1));
+            let c = _mm256_loadu_si256(s.add(2));
+            let e = _mm256_loadu_si256(s.add(3));
+            _mm256_stream_si256(d, a);
+            _mm256_stream_si256(d.add(1), b);
+            _mm256_stream_si256(d.add(2), c);
+            _mm256_stream_si256(d.add(3), e);
+            s = s.add(4);
+            d = d.add(4);
+        }
+        len -= 128;
+    }
+    while len >= 32 {
+        unsafe {
+            let v = _mm256_loadu_si256(s);
+            _mm256_stream_si256(d, v);
+            s = s.add(1);
+            d = d.add(1);
+        }
+        len -= 32;
+    }
+    _mm_sfence();
+    if len > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, len) };
+    }
+}
+
 /// Zeroes a physical guest RAM slab using non-temporal AVX2 streaming stores (`vmovntdq` +
 /// `sfence`) for buffers >= 4 KiB so multi-GiB VM scrubs avoid cache-line RFO traffic and
 /// preserve desktop/browser L1/L2/L3 cache residency.
@@ -57,5 +101,17 @@ pub unsafe fn zero_bytes_fast(dst: *mut u8, len: usize) {
         unsafe { zero_bytes_avx2_nt(dst, len) };
     } else if len > 0 {
         unsafe { core::ptr::write_bytes(dst, 0, len) };
+    }
+}
+
+/// Copies `len` non-overlapping bytes from `src` to `dst` using non-temporal AVX2 streaming
+/// stores (`vmovdqu` + `vmovntdq` + `sfence`) for buffers >= 16 KiB so large guest CoW frames,
+/// pre-start page copies, and framebuffer restores avoid destination RFO traffic and preserve
+/// L1/L2/L3 cache residency.
+pub unsafe fn copy_bytes_fast_nt(dst: *mut u8, src: *const u8, len: usize) {
+    if len >= 16_384 && fast_zero_has_avx2() {
+        unsafe { copy_bytes_avx2_nt(dst, src, len) };
+    } else if len > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
     }
 }

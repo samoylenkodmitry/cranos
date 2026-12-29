@@ -50,11 +50,7 @@ impl SliceCtx<'_, '_> {
                                 shared.free_sparse_frame(dst_hpa);
                                 NpfRamOutcome::Unhandled
                             } else {
-                                core::ptr::copy_nonoverlapping(
-                                    src_hpa as *const u8,
-                                    dst_hpa as *mut u8,
-                                    cranos_runtime::npt_plan::PAGE_2M as usize,
-                                );
+                                crate::npt::copy_page_2m(dst_hpa, src_hpa);
                                 let commit = shared.npt.lock().as_mut().map(|npt| {
                                     npt.commit_cow_frame(exit_info2, dst_hpa, || {
                                         shared.leave_old_pages_from(

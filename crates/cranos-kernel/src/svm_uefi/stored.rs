@@ -444,9 +444,7 @@ impl StoredGuest {
 
     pub(super) unsafe fn draw_picture(&self, frames: &[u64; BOCHS_FB_FRAMES]) {
         for (&(_, from), &to) in self.picture.iter().zip(frames) {
-            unsafe {
-                core::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, PAGE_2M as usize)
-            };
+            unsafe { crate::npt::copy_page_2m(to, from) };
         }
     }
 

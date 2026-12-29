@@ -1539,3 +1539,88 @@ fn prepare_copy_before_start_runs_execute_disjointly_in_parallel() {
     pool.release_all_sparse(src_vm);
     unsafe { std::alloc::dealloc(raw, layout) };
 }
+
+#[test]
+fn changed_pages_and_insert_mask_track_only_dirty_split_and_whole_pieces() {
+    use cranos_runtime::frame_pool::{FramePool, SparseVmId};
+    use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet};
+    use npt::NptTable;
+    use std::alloc::Layout;
+
+    // 1. PageSet::insert_mask skips all-zero masks and OR-merges non-zero masks cleanly.
+    let mut masked = PageSet::default();
+    masked.insert_mask(0, [0u64; PAGES / 64]);
+    assert_eq!(masked.count(), 0);
+    let mut m1 = [0u64; PAGES / 64];
+    m1[0] = (1u64 << 3) | (1u64 << 7);
+    let mut m2 = [0u64; PAGES / 64];
+    m2[0] = 1u64 << 7;
+    m2[3] = 1u64 << 5;
+    masked.insert_mask(2, m1);
+    masked.insert_mask(2, m2);
+    let mut expected = PageSet::default();
+    expected.insert(2, 3);
+    expected.insert(2, 7);
+    expected.insert(2, 3 * 64 + 5);
+    assert_eq!(masked, expected);
+
+    // 2. Verify NptTable::changed_pages with split 4 KiB dirty PTEs + whole 2 MiB dirty PDE.
+    const FRAME_2M: usize = PAGE_2M as usize;
+    let total_bytes = 12 * FRAME_2M;
+    let layout = Layout::from_size_align(total_bytes, FRAME_2M).unwrap();
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null());
+    let mut pool = FramePool::new(raw as u64, total_bytes);
+    let (src_vm, dst_vm) = (SparseVmId(303), SparseVmId(304));
+    let stored: Vec<_> = (0..3usize)
+        .map(|piece| (piece, pool.alloc_sparse_frame(src_vm, 0).unwrap()))
+        .collect();
+
+    let mut known = PageSet::default();
+    known.insert(0, 5);
+    known.insert(0, 9);
+    for p in 0..(PageCopies::MANY + 4) {
+        known.insert(1, p);
+    }
+    known.insert(2, 130);
+
+    let mut npt = NptTable::new_guest_ram_cow_snapshot(3 * FRAME_2M, &stored)
+        .unwrap()
+        .with_small_copies();
+    npt.copy_before_start(&known, || pool.alloc_sparse_frame(dst_vm, 0));
+
+    // Helper to mark hardware NPT_DIRTY (bit 6) on the leaf entry of `gpa`.
+    let mark_dirty = |root_pa: u64, gpa: u64| {
+        const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+        const LARGE: u64 = 1 << 7;
+        const DIRTY: u64 = 1 << 6;
+        let mut table = root_pa;
+        for shift in [39, 30, 21, 12] {
+            let idx = ((gpa >> shift) & 0x1FF) as usize;
+            let entry_ptr = unsafe { (table as *mut u64).add(idx) };
+            let entry = unsafe { *entry_ptr };
+            if shift == 12 || (shift < 39 && (entry & LARGE) != 0) {
+                unsafe { *entry_ptr = entry | DIRTY };
+                return;
+            }
+            table = entry & ADDR_MASK;
+        }
+    };
+
+    // Dirty only page 5 of piece 0 (leaving page 9 clean), whole piece 1, and none of piece 2.
+    mark_dirty(npt.root_pa(), 5 * PAGE_4K);
+    mark_dirty(npt.root_pa(), PAGE_2M);
+
+    let changed = npt.changed_pages();
+    assert!(changed.contains(0, 5));
+    assert!(!changed.contains(0, 9));
+    assert!(changed.contains(1, 0));
+    assert!(changed.contains(1, PAGES - 1));
+    assert!(!changed.contains(2, 130));
+    assert_eq!(changed.count(), 1 + PAGES);
+
+    drop(npt);
+    pool.release_all_sparse(dst_vm);
+    pool.release_all_sparse(src_vm);
+    unsafe { std::alloc::dealloc(raw, layout) };
+}

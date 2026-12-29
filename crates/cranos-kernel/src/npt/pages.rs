@@ -1,4 +1,4 @@
-use alloc::alloc::{Layout, alloc_zeroed};
+use alloc::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -92,6 +92,28 @@ unsafe fn copy_run_bytes_nt_unfenced(src: u64, dst: u64, len: usize) {
     #[cfg(test)]
     unsafe {
         core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len);
+    }
+}
+
+pub(super) fn alloc_page_filled(
+    mut fill: impl FnMut(usize) -> u64,
+) -> Result<Box<NptPage>, String> {
+    let layout = Layout::new::<NptPage>();
+    let ptr = unsafe { alloc(layout) as *mut NptPage };
+    if ptr.is_null() {
+        return Err(String::from("out of memory allocating 4 KiB NPT page"));
+    }
+    let pa = ptr as u64;
+    if !pa.is_multiple_of(PAGE_4K) || (pa & !NPT_ADDR_MASK) != 0 {
+        unsafe { dealloc(ptr as *mut u8, layout) };
+        return Err(fmt_npt_invalid_page_alloc_err(pa));
+    }
+    unsafe {
+        let entries = core::ptr::addr_of_mut!((*ptr).0).cast::<u64>();
+        for slot in 0..512 {
+            entries.add(slot).write(fill(slot));
+        }
+        Ok(Box::from_raw(ptr))
     }
 }
 

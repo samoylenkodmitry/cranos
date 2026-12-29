@@ -20,9 +20,18 @@ use crate::svm::{
 };
 use crate::svm_smp::{self, Turn};
 
-enum FastExitOutcome {
-    Unhandled,
-    Handled { dirty_clean: u32 },
+enum FastExitPlan {
+    Pause,
+    MsrRead(u64),
+    MsrWriteSpecCtrl(u64),
+    MsrWriteNop,
+    MsrWriteTscAux(u64),
+    MsrWriteFastEoi,
+    MsrWriteTpr {
+        cur: u32,
+        new_v_tpr: u32,
+        old_v_tpr: u32,
+    },
 }
 
 #[inline]
@@ -39,48 +48,43 @@ fn service_host_interrupt() {
 }
 
 impl PooledRun<'_> {
-    // Handles processor-private MSRs, safe Hyper-V TPR/EOI accesses, and `PAUSE` without leaving
-    // `in_guest` or taking `self.run`.
-    fn try_handle_fast_in_guest_exit(
+    // Pure side-effect-free classification of processor-private MSRs, safe Hyper-V TPR/EOI
+    // accesses, and `PAUSE` so unhandled exits bail out before paying an NPT shootdown re-entry.
+    #[inline]
+    fn classify_fast_in_guest_exit(
         &self,
-        p: &mut Processor,
+        p: &Processor,
         code: u64,
         irr_unmask_prio: u8,
         fast_eoi_safe: bool,
-    ) -> FastExitOutcome {
+    ) -> Option<FastExitPlan> {
         match code {
-            VMEXIT_PAUSE => FastExitOutcome::Handled { dirty_clean: 0 },
+            VMEXIT_PAUSE => Some(FastExitPlan::Pause),
             VMEXIT_MSR => {
                 let vmcb = p.vmcb;
                 let is_write = (unsafe { rd_u64(vmcb, VMCB_EXITINFO1) } & 1) != 0;
                 let msr = p.regs.rcx as u32;
-                let mut dirty_clean = 0u32;
                 if is_write {
                     let val = (unsafe { rd_u64(vmcb, SAVE_RAX) } & 0xFFFF_FFFF)
                         | ((p.regs.rdx & 0xFFFF_FFFF) << 32);
                     match msr {
-                        0x0048 => p.spec_ctrl = val & 0x7,
-                        0x0049 => {}
-                        0xC000_0103 => p.tsc_aux = val & 0xFFFF_FFFF,
-                        HV_X64_MSR_EOI => {
-                            if !fast_eoi_safe || p.pending_fast_eois != 0 {
-                                return FastExitOutcome::Unhandled;
-                            }
-                            p.pending_fast_eois = 1;
-                        }
+                        0x0048 => Some(FastExitPlan::MsrWriteSpecCtrl(val & 0x7)),
+                        0x0049 => Some(FastExitPlan::MsrWriteNop),
+                        0xC000_0103 => Some(FastExitPlan::MsrWriteTscAux(val & 0xFFFF_FFFF)),
+                        HV_X64_MSR_EOI => (fast_eoi_safe && p.pending_fast_eois == 0)
+                            .then_some(FastExitPlan::MsrWriteFastEoi),
                         HV_X64_MSR_TPR => {
                             let cur = unsafe { rd_u32(vmcb, VMCB_INT_CTL) };
                             let old_v_tpr = cur & 0xF;
                             let new_v_tpr = ((val as u32) >> 4) & 0xF;
-                            if new_v_tpr < old_v_tpr && (new_v_tpr as u8) < irr_unmask_prio {
-                                return FastExitOutcome::Unhandled;
-                            }
-                            if new_v_tpr != old_v_tpr {
-                                unsafe { wr_u32(vmcb, VMCB_INT_CTL, (cur & !0xFF) | new_v_tpr) };
-                                dirty_clean = VMCB_CLEAN_TPR_IRQ;
-                            }
+                            (!(new_v_tpr < old_v_tpr && (new_v_tpr as u8) < irr_unmask_prio))
+                                .then_some(FastExitPlan::MsrWriteTpr {
+                                    cur,
+                                    new_v_tpr,
+                                    old_v_tpr,
+                                })
                         }
-                        _ => return FastExitOutcome::Unhandled,
+                        _ => None,
                     }
                 } else {
                     let val = match msr {
@@ -94,25 +98,53 @@ impl PooledRun<'_> {
                         HV_X64_MSR_TPR => {
                             u64::from((unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF) << 4)
                         }
-                        _ => return FastExitOutcome::Unhandled,
+                        _ => return None,
                     };
-                    unsafe { wr_u64(vmcb, SAVE_RAX, val & 0xFFFF_FFFF) };
-                    p.regs.rdx = val >> 32;
+                    Some(FastExitPlan::MsrRead(val))
                 }
-                unsafe {
-                    let rip = rd_u64(vmcb, SAVE_RIP);
-                    let next_rip = rd_u64(vmcb, VMCB_NEXT_RIP);
-                    let adv = if next_rip != 0 && next_rip != rip {
-                        next_rip
-                    } else {
-                        rip.wrapping_add(2)
-                    };
-                    wr_u64(vmcb, SAVE_RIP, adv);
-                }
-                FastExitOutcome::Handled { dirty_clean }
             }
-            _ => FastExitOutcome::Unhandled,
+            _ => None,
         }
+    }
+
+    // Applies a classified fast exit without leaving `in_guest` or taking `self.run`; returns the
+    // VMCB clean bits that must be invalidated.
+    #[inline]
+    fn apply_fast_in_guest_exit(p: &mut Processor, plan: FastExitPlan) -> u32 {
+        let vmcb = p.vmcb;
+        let mut dirty_clean = 0u32;
+        match plan {
+            FastExitPlan::Pause => return 0,
+            FastExitPlan::MsrRead(val) => {
+                unsafe { wr_u64(vmcb, SAVE_RAX, val & 0xFFFF_FFFF) };
+                p.regs.rdx = val >> 32;
+            }
+            FastExitPlan::MsrWriteSpecCtrl(val) => p.spec_ctrl = val,
+            FastExitPlan::MsrWriteNop => {}
+            FastExitPlan::MsrWriteTscAux(val) => p.tsc_aux = val,
+            FastExitPlan::MsrWriteFastEoi => p.pending_fast_eois = 1,
+            FastExitPlan::MsrWriteTpr {
+                cur,
+                new_v_tpr,
+                old_v_tpr,
+            } => {
+                if new_v_tpr != old_v_tpr {
+                    unsafe { wr_u32(vmcb, VMCB_INT_CTL, (cur & !0xFF) | new_v_tpr) };
+                    dirty_clean = VMCB_CLEAN_TPR_IRQ;
+                }
+            }
+        }
+        unsafe {
+            let rip = rd_u64(vmcb, SAVE_RIP);
+            let next_rip = rd_u64(vmcb, VMCB_NEXT_RIP);
+            let adv = if next_rip != 0 && next_rip != rip {
+                next_rip
+            } else {
+                rip.wrapping_add(2)
+            };
+            wr_u64(vmcb, SAVE_RIP, adv);
+        }
+        dirty_clean
     }
 
     pub(super) fn work(&self, id: usize, core: &mut Turn) -> Slice {
@@ -151,13 +183,17 @@ impl PooledRun<'_> {
             } else {
                 FastWindow::default()
             };
-            // This processor is outside the guest, so nobody waits for it during the read.
+            // This processor is outside the guest, so nobody waits for it during the read or learn.
             let fetch = matches!(slice, Some(Slice::Preempted))
                 .then(|| run.guest.disk.take_fetch())
                 .flatten();
+            let pending_learn = run.now.as_mut().and_then(|boot| boot.pending_learn.take());
             drop(run);
             for other in wakes {
                 svm_smp::wake_processor(UEFI_SLOT, other);
+            }
+            if let Some((copy, changed)) = pending_learn {
+                copy.learn(changed);
             }
             if let Some(mut fetch) = fetch {
                 answered(&mut stopped);
@@ -229,7 +265,6 @@ impl PooledRun<'_> {
                     && fast_burst < 64
                     && now_tsc < fast.fast_deadline_tsc
                     && p.slice_exits.saturating_add(1) < SLICE_MAX_EXITS
-                    && (code == VMEXIT_INTR || self.all.has_no_pending_change(p))
                     && !self.all.is_stopping()
                     && !self.stop.load(Ordering::Relaxed)
                     && !UEFI_STOP_REQ.load(Ordering::Relaxed)
@@ -279,19 +314,32 @@ impl PooledRun<'_> {
                         );
                     }
                     stay_fast
-                } else {
-                    match self.try_handle_fast_in_guest_exit(
-                        p,
-                        code,
-                        fast.irr_unmask_prio,
-                        fast.fast_eoi_safe,
-                    ) {
-                        FastExitOutcome::Unhandled => false,
-                        FastExitOutcome::Handled { dirty_clean } => {
-                            dirty_clean_mask = dirty_clean;
-                            true
+                } else if let Some(plan) = self.classify_fast_in_guest_exit(
+                    p,
+                    code,
+                    fast.irr_unmask_prio,
+                    fast.fast_eoi_safe,
+                ) {
+                    let mut can_apply = true;
+                    if !self.all.has_no_pending_change(p) {
+                        self.all.left(id);
+                        left_in_guest = true;
+                        match self.all.reenter_after_shootdown(p, core) {
+                            Some(flushed) => {
+                                left_in_guest = false;
+                                need_tlb_flush = flushed;
+                            }
+                            None => can_apply = false,
                         }
                     }
+                    if can_apply {
+                        dirty_clean_mask = Self::apply_fast_in_guest_exit(p, plan);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 };
                 if handled_fast {
                     p.slice_exits = p.slice_exits.saturating_add(1);

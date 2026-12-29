@@ -50,10 +50,15 @@ impl Guest<'_> {
             self.started_from,
         );
 
-        // 1. Reuse BSP-parallelized CoW NPT if prebuilt, else build sparse 2 MiB demand-paged NPT
-        //    (fresh sparse VM ID per boot generation; guard stays live so errors free all frames).
-        let (vm_id, frames_guard, mut npt) = match prebuilt {
-            Some(PrebuiltMemory { vm_id, npt, frames }) => (vm_id, frames, npt),
+        // 1. Reuse BSP-parallelized CoW NPT + Bochs FB if prebuilt, else build sparse 2 MiB
+        //    demand-paged NPT (fresh sparse VM ID per boot generation; guard stays live on error).
+        let (vm_id, frames_guard, mut npt, prebuilt_fb) = match prebuilt {
+            Some(PrebuiltMemory {
+                vm_id,
+                npt,
+                fb_frames,
+                frames,
+            }) => (vm_id, frames, npt, Some(fb_frames)),
             None => {
                 let vm_id = mem::next_sparse_vm_id();
                 let frames_guard = SparseVmFramesGuard(vm_id);
@@ -63,7 +68,7 @@ impl Guest<'_> {
                         mem::alloc_sparse_guest_frame(vm_id)
                     })?,
                 };
-                (vm_id, frames_guard, npt)
+                (vm_id, frames_guard, npt, None)
             }
         };
         let guest_mem: Arc<GuestMemTable> = npt.mem_table();
@@ -101,19 +106,27 @@ impl Guest<'_> {
             );
         }
 
-        // 3. Allocate 16 MiB (8 x 2 MiB frames) for Bochs VBE linear GOP framebuffer.
-        let mut fb_frames = [0u64; BOCHS_FB_FRAMES];
-        for slot in &mut fb_frames {
-            let hpa = mem::alloc_sparse_guest_frame(vm_id)
-                .ok_or_else(|| String::from("out of 2 MiB frames for Bochs VBE framebuffer"))?;
-            if copy.is_none() {
-                unsafe { crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize) };
+        // 3. Allocate 16 MiB (8 x 2 MiB frames) for Bochs VBE linear GOP framebuffer unless
+        //    already copied in parallel during `memory_parallel`.
+        let fb_frames = match prebuilt_fb {
+            Some(frames) => frames,
+            None => {
+                let mut fb_frames = [0u64; BOCHS_FB_FRAMES];
+                for slot in &mut fb_frames {
+                    let hpa = mem::alloc_sparse_guest_frame(vm_id).ok_or_else(|| {
+                        String::from("out of 2 MiB frames for Bochs VBE framebuffer")
+                    })?;
+                    if copy.is_none() {
+                        unsafe { crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize) };
+                    }
+                    *slot = hpa;
+                }
+                if let Some(copy) = &copy {
+                    unsafe { copy.draw_picture(&fb_frames) };
+                }
+                fb_frames
             }
-            *slot = hpa;
-        }
-        if let Some(copy) = &copy {
-            unsafe { copy.draw_picture(&fb_frames) };
-        }
+        };
         let bochs_fb_gpa = copy
             .as_ref()
             .map_or(BOCHS_FB_GPA, |copy| copy.picture_gpa());
@@ -353,6 +366,7 @@ impl Guest<'_> {
             reset_req: None,
             _frames: frames_guard,
             copy,
+            pending_learn: None,
         })
     }
 }

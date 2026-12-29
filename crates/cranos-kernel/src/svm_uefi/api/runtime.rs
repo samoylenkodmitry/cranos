@@ -33,6 +33,7 @@ use cranos_runtime::guest_memory::GuestRamLayout;
 use cranos_runtime::guest_memory_wait::ROOM_FOR_DEVICES;
 use cranos_runtime::guest_net::MTU as GUEST_NET_MTU;
 use cranos_runtime::ioapic::VirtualIoapic;
+use cranos_runtime::page_copies::PageSet;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::virtual_e1000::VirtualE1000;
 use cranos_runtime::virtual_nvme::VirtualNvme;
@@ -57,6 +58,7 @@ impl Drop for SparseVmFramesGuard {
 pub(in crate::svm_uefi) struct PrebuiltMemory {
     pub(in crate::svm_uefi) vm_id: SparseVmId,
     pub(in crate::svm_uefi) npt: NptTable,
+    pub(in crate::svm_uefi) fb_frames: [u64; BOCHS_FB_FRAMES],
     pub(in crate::svm_uefi) frames: SparseVmFramesGuard,
 }
 
@@ -133,6 +135,7 @@ pub(in crate::svm_uefi) struct Boot {
     pub(in crate::svm_uefi) reset_req: Option<WarmResetSource>,
     pub(in crate::svm_uefi) _frames: SparseVmFramesGuard,
     pub(in crate::svm_uefi) copy: Option<Arc<stored::StoredGuest>>,
+    pub(in crate::svm_uefi) pending_learn: Option<(Arc<stored::StoredGuest>, PageSet)>,
 }
 
 pub(in crate::svm_uefi) struct Guest<'a> {

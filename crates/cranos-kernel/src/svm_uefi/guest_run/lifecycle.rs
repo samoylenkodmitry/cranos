@@ -95,8 +95,11 @@ impl Guest<'_> {
             self.deadline_ns,
             waits.then(|| now_ns + LOOK_AGAIN_NS),
             (shows_screen && b.draws).then(|| b.last_fb_present_ns + FB_PRESENT_INTERVAL_NS),
-            b.looks_at_start
-                .then(|| end_of_start(b.boot_start_ns, self.agent_host.first_picture_ns())),
+            b.looks_at_start.then(|| {
+                self.agent_host
+                    .first_picture_ns()
+                    .unwrap_or_else(|| end_of_start(b.boot_start_ns, None))
+            }),
             (self.cfg.role == Role::Preparation).then(|| self.preparation.next_look_ns()),
         ];
         times.into_iter().flatten().min().unwrap_or(u64::MAX)

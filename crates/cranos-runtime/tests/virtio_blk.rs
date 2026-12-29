@@ -199,7 +199,7 @@ mod svm_mmio {
     use cranos_runtime::guest_mem::GuestMemTable;
     use cranos_runtime::vm_snapshot::VirtioDevSnapshot;
 
-    #[path = "../../cranos-kernel/src/svm_mmio/blk.rs"]
+    #[path = "../../cranos-kernel/src/svm_mmio/blk/mod.rs"]
     mod blk;
     #[path = "../../cranos-kernel/src/svm_mmio/device.rs"]
     mod device;

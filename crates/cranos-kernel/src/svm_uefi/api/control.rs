@@ -5,8 +5,8 @@ use super::config::{Role, UefiVmLaunchConfig};
 use super::consts::{
     NEXT_TEMP_DISK_OVERLAY_ID, TEMP_DISK_TRACKER, UEFI_ACPI_POWER_BUTTON_READY,
     UEFI_ACTIVE_BACKING, UEFI_AGENT_MODE, UEFI_GIVES_MEMORY, UEFI_GRACEFUL_SHUTDOWN_REQ,
-    UEFI_IN_POOL, UEFI_NOBODY_WAITS, UEFI_PENDING_TOAST_ERR, UEFI_ROLE, UEFI_RUNNING,
-    UEFI_STOP_REQ, UEFI_STORE_REQ, UEFI_WAKES,
+    UEFI_HOST_WAKES, UEFI_IN_POOL, UEFI_NOBODY_WAITS, UEFI_PENDING_TOAST_ERR, UEFI_ROLE,
+    UEFI_RUNNING, UEFI_STOP_REQ, UEFI_STORE_REQ, UEFI_WAKES,
 };
 use super::status_state::UEFI_STATUS;
 use crate::kprintln;
@@ -168,6 +168,7 @@ pub fn poll() {
 /// call. Outside of the pool the guest looks at each turn of the desktop.
 pub fn wake() {
     if UEFI_IN_POOL.load(Ordering::Acquire) != 0 {
+        UEFI_HOST_WAKES.fetch_add(1, Ordering::AcqRel);
         UEFI_WAKES[0].fetch_add(1, Ordering::AcqRel);
         svm_smp::wake_sleeper(UEFI_SLOT, 0);
     }

@@ -50,9 +50,9 @@ impl Guest<'_> {
             }
         }
         let exits = self.exits;
-        let new_wakes = UEFI_WAKES[me].load(Ordering::Acquire);
-        let wake_changed = new_wakes != p.wakes;
-        p.wakes = new_wakes;
+        p.wakes = UEFI_WAKES[me].load(Ordering::Acquire);
+        let new_host_wakes = UEFI_HOST_WAKES.load(Ordering::Acquire);
+        let host_wake_changed = new_host_wakes != b.host_wakes;
         if UEFI_STOP_REQ.load(Ordering::Acquire) {
             b.shutdown_reason = String::from("stopped by user");
             return Ok(Some(Slice::Ended));
@@ -101,16 +101,19 @@ impl Guest<'_> {
                 copy.learn(b.npt.changed_pages());
             }
         }
-        let poll_periph = p.slice_exits == 0
-            || p.hlt.is_halted()
-            || wake_changed
+        let need_periph_poll = me == 0 || (b.halted & 1) != 0;
+        let poll_periph = host_wake_changed
             || b.periph_dirty
             || cfg.role == Role::Preparation
             || b.exec.eth_bridge.has_local_rx()
             || b.exec.e1000.irq_due_ns().is_some_and(|due| now_ns >= due)
-            || now_ns.saturating_sub(b.last_periph_poll_ns) >= PERIPH_POLL_INTERVAL_NS;
+            || (need_periph_poll
+                && (p.slice_exits == 0
+                    || p.hlt.is_halted()
+                    || now_ns.saturating_sub(b.last_periph_poll_ns) >= PERIPH_POLL_INTERVAL_NS));
         if poll_periph {
             b.periph_dirty = false;
+            b.host_wakes = new_host_wakes;
             b.last_periph_poll_ns = now_ns;
             // Advance the VM-private Windows multi-window agent (TCP framing, DesktopReady gating,
             // queued launches, and Wire ABI v2 window events).

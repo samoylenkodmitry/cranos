@@ -3,6 +3,8 @@ use core::sync::atomic::Ordering;
 
 use cranos_runtime::start_record::{Part, Step, Stop};
 use cranos_runtime::vcpu_sched::UEFI_SLOT;
+use cranos_runtime::virtual_nvme::VIRTUAL_NVME_BAR0_SIZE;
+use cranos_runtime::virtual_xhci::VIRTUAL_XHCI_BAR0_SIZE;
 use cranos_runtime::win_platform::{HV_X64_MSR_EOI, HV_X64_MSR_TPR};
 
 use super::super::api::{
@@ -392,7 +394,14 @@ impl PooledRun<'_> {
                 let address = unsafe { rd_u64(p.vmcb, VMCB_EXITINFO2) };
                 self.start
                     .part(Part::Inside, || self.ns(left.saturating_sub(entered)));
-                stopped = Some((Stop::of(code, address, p.regs.rcx as u32), left));
+                let disk_bar = (fast.nvme_bar != 0)
+                    .then_some(fast.nvme_bar..fast.nvme_bar.saturating_add(VIRTUAL_NVME_BAR0_SIZE));
+                let dev_bar = (fast.xhci_bar != 0)
+                    .then_some(fast.xhci_bar..fast.xhci_bar.saturating_add(VIRTUAL_XHCI_BAR0_SIZE));
+                stopped = Some((
+                    Stop::of_with_bars(code, address, p.regs.rcx as u32, disk_bar, dev_bar),
+                    left,
+                ));
             }
         }
     }

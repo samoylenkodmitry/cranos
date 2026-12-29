@@ -59,6 +59,7 @@ impl Guest<'_> {
             ref flash_frames,
             ref fb_frames,
             ref mut periph_dirty,
+            ref mut mmio_counts,
             ..
         } = *b;
         let exec = &mut **exec;
@@ -202,6 +203,7 @@ impl Guest<'_> {
                 net_lease,
                 net_recovery,
                 nvme_trace,
+                mmio_counts,
                 pci_bar_changed: &mut pci_bar_changed,
             };
             let mut mmio_bus = SvmUefiMmioBus {

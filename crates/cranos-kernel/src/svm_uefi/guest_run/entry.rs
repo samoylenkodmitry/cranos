@@ -93,6 +93,27 @@ impl Guest<'_> {
             b.shutdown_reason = String::from("timeout");
             return Ok(Some(Slice::Ended));
         }
+        if !b.logged_mmio && self.agent_host.first_picture_ns().is_some() {
+            b.logged_mmio = true;
+            let c = b.mmio_counts;
+            let lapic = c.lapic_timer + c.lapic_eoi + c.lapic_tpr + c.lapic_icr + c.lapic_other;
+            let hpet = c.hpet_cnt + c.hpet_other;
+            kprintln!(
+                "[uefi-mmio] lapic={lapic} (timer={} eoi={} tpr={} icr={} other={}) hpet={hpet} (cnt={}) nvme={} e1000={} ioapic={} xhci={} ecam={} other={}",
+                c.lapic_timer,
+                c.lapic_eoi,
+                c.lapic_tpr,
+                c.lapic_icr,
+                c.lapic_other,
+                c.hpet_cnt,
+                c.nvme,
+                c.e1000,
+                c.ioapic,
+                c.xhci,
+                c.ecam,
+                c.other
+            );
+        }
         if b.looks_at_start
             && now_ns >= end_of_start(boot_start_ns, self.agent_host.first_picture_ns())
         {
@@ -327,8 +348,23 @@ impl Guest<'_> {
                 need_tlb_flush = true;
             }
             if exits == 0 {
-                UEFI_STATUS.lock().start_us =
-                    cpu::now_nanos().saturating_sub(self.called_ns) / 1000;
+                let total_us = cpu::now_nanos().saturating_sub(self.called_ns) / 1000;
+                UEFI_STATUS.lock().start_us = total_us;
+                if let Some(s) = b.start_prebuilt {
+                    kprintln!(
+                        "[uefi-start] total={}us prep={}us copy={}us yield={}us({}) runs={} copy_mib={} known_pages={} flash={}us devices={}us",
+                        total_us,
+                        s.prep_us,
+                        s.copy_us,
+                        s.yield_us,
+                        s.yields,
+                        s.runs,
+                        s.copy_bytes >> 20,
+                        s.known_pages,
+                        b.start_flash_us,
+                        b.start_devices_us
+                    );
+                }
             }
             b.still &= !(1 << me);
             b.halted &= !(1 << me);

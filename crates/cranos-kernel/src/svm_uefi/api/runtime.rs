@@ -54,11 +54,62 @@ impl Drop for SparseVmFramesGuard {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(in crate::svm_uefi) struct PrebuiltStats {
+    pub(in crate::svm_uefi) prep_us: u64,
+    pub(in crate::svm_uefi) copy_us: u64,
+    pub(in crate::svm_uefi) yield_us: u64,
+    pub(in crate::svm_uefi) yields: u32,
+    pub(in crate::svm_uefi) runs: u32,
+    pub(in crate::svm_uefi) copy_bytes: u64,
+    pub(in crate::svm_uefi) known_pages: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::svm_uefi) struct MmioCounts {
+    pub(in crate::svm_uefi) lapic_timer: u64,
+    pub(in crate::svm_uefi) lapic_eoi: u64,
+    pub(in crate::svm_uefi) lapic_tpr: u64,
+    pub(in crate::svm_uefi) lapic_icr: u64,
+    pub(in crate::svm_uefi) lapic_other: u64,
+    pub(in crate::svm_uefi) hpet_cnt: u64,
+    pub(in crate::svm_uefi) hpet_other: u64,
+    pub(in crate::svm_uefi) ioapic: u64,
+    pub(in crate::svm_uefi) e1000: u64,
+    pub(in crate::svm_uefi) nvme: u64,
+    pub(in crate::svm_uefi) xhci: u64,
+    pub(in crate::svm_uefi) ecam: u64,
+    pub(in crate::svm_uefi) other: u64,
+}
+
+impl MmioCounts {
+    #[inline]
+    pub(in crate::svm_uefi) fn record_lapic(&mut self, off: u32) {
+        match off {
+            0x320 | 0x380 | 0x390 | 0x3E0 => self.lapic_timer += 1,
+            0x0B0 => self.lapic_eoi += 1,
+            0x080 => self.lapic_tpr += 1,
+            0x300 | 0x310 => self.lapic_icr += 1,
+            _ => self.lapic_other += 1,
+        }
+    }
+
+    #[inline]
+    pub(in crate::svm_uefi) fn record_hpet(&mut self, off: u64) {
+        if (off & !7) == 0xF0 {
+            self.hpet_cnt += 1;
+        } else {
+            self.hpet_other += 1;
+        }
+    }
+}
+
 // Field drop order: `npt` frees 4 KiB PT slab pages before `frames` releases sparse 2 MiB frames.
 pub(in crate::svm_uefi) struct PrebuiltMemory {
     pub(in crate::svm_uefi) vm_id: SparseVmId,
     pub(in crate::svm_uefi) npt: NptTable,
     pub(in crate::svm_uefi) fb_frames: [u64; BOCHS_FB_FRAMES],
+    pub(in crate::svm_uefi) stats: PrebuiltStats,
     pub(in crate::svm_uefi) frames: SparseVmFramesGuard,
 }
 
@@ -124,7 +175,12 @@ pub(in crate::svm_uefi) struct Boot {
     pub(in crate::svm_uefi) logged_nvme: bool,
     pub(in crate::svm_uefi) logged_tablet: bool,
     pub(in crate::svm_uefi) logged_e1000: bool,
+    pub(in crate::svm_uefi) logged_mmio: bool,
     pub(in crate::svm_uefi) looks_at_start: bool,
+    pub(in crate::svm_uefi) mmio_counts: MmioCounts,
+    pub(in crate::svm_uefi) start_prebuilt: Option<PrebuiltStats>,
+    pub(in crate::svm_uefi) start_flash_us: u64,
+    pub(in crate::svm_uefi) start_devices_us: u64,
     pub(in crate::svm_uefi) apics: Apics,
     pub(in crate::svm_uefi) wants_still: bool,
     pub(in crate::svm_uefi) still: u32,

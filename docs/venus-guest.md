@@ -422,8 +422,10 @@ less.
 
 The first ready worker starts together with the service. This also brings
 the files of the driver from the disk to the memory. The next one starts
-three seconds after the last start or end of a program, because two setups
-at once take longer. A program that comes earlier starts its own worker as
+half a second after a program took the last one. Each new context of a
+starting program moves this time, because two setups at once take longer.
+The end of a program does not move it: a person often closes one program and
+opens another one. A program that comes earlier starts its own worker as
 before. The waiting worker holds 125 MiB of the service memory and 3 MiB of
 the card memory. It uses no processor time. It ends when the service gives
 the card back. A ready worker without its render server gives no answer to a

@@ -13,7 +13,139 @@ use crate::svm::{
 };
 use crate::svm_mmio::MmioOp;
 
+enum NpfRamOutcome {
+    Handled { record_part: bool },
+    Oom,
+    Unhandled,
+}
+
 impl SliceCtx<'_, '_> {
+    unsafe fn resolve_cow_fault(
+        &mut self,
+        exit_info2: u64,
+        chunk_idx: Option<u32>,
+        flush_ctrl: u8,
+    ) -> NpfRamOutcome {
+        enum CowStep<'a> {
+            AlreadyUpgraded,
+            Wait {
+                owner: usize,
+                chunk: u32,
+            },
+            Copy {
+                src_hpa: u64,
+                claim: Option<cranos_runtime::cow_in_flight::CowClaimGuard<'a>>,
+            },
+        }
+
+        let v = self.v;
+        let vcpu_id = self.vcpu_id;
+        let shared = self.shared;
+
+        loop {
+            let step = {
+                let guard = shared.npt.lock();
+                match guard
+                    .as_ref()
+                    .and_then(|npt| npt.cow_source_hpa(exit_info2))
+                {
+                    Some(src_hpa) => {
+                        if let Some(chunk) = chunk_idx {
+                            match shared.cow_in_flight.try_claim(
+                                vcpu_id as usize,
+                                chunk,
+                                shared.vcpu_count as usize,
+                            ) {
+                                Ok(claim) => CowStep::Copy {
+                                    src_hpa,
+                                    claim: Some(claim),
+                                },
+                                Err(owner) => CowStep::Wait { owner, chunk },
+                            }
+                        } else {
+                            CowStep::Copy {
+                                src_hpa,
+                                claim: None,
+                            }
+                        }
+                    }
+                    None => CowStep::AlreadyUpgraded,
+                }
+            };
+            match step {
+                CowStep::AlreadyUpgraded => {
+                    // Another vCPU already upgraded this CoW leaf to RW; flush
+                    // this vCPU's stale RO NPT TLB entry and retry instruction.
+                    unsafe { wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl) };
+                    self.vmcb_clean &= !VMCB_CLEAN_NP;
+                    return NpfRamOutcome::Handled { record_part: false };
+                }
+                CowStep::Wait { owner, chunk } => {
+                    if !shared
+                        .cow_in_flight
+                        .wait_until_clear(owner, chunk, &shared.stop)
+                    {
+                        unsafe { wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl) };
+                        self.vmcb_clean &= !VMCB_CLEAN_NP;
+                        return NpfRamOutcome::Handled { record_part: false };
+                    }
+                }
+                CowStep::Copy { src_hpa, mut claim } => {
+                    if let Some(dst_hpa) = shared.alloc_sparse_frame() {
+                        if !dst_hpa.is_multiple_of(cranos_runtime::npt_plan::PAGE_2M) {
+                            shared.free_sparse_frame(dst_hpa);
+                            return NpfRamOutcome::Unhandled;
+                        }
+                        unsafe { crate::npt::copy_page_2m(dst_hpa, src_hpa) };
+                        let commit = {
+                            let mut guard = shared.npt.lock();
+                            let res = guard.as_mut().map(|npt| {
+                                npt.commit_cow_frame(exit_info2, dst_hpa, || unsafe {
+                                    shared.leave_old_pages_from(
+                                        vcpu_id,
+                                        v,
+                                        flush_ctrl,
+                                        &mut self.vmcb_clean,
+                                        &mut self.local_npt_gen,
+                                    );
+                                })
+                            });
+                            drop(claim.take());
+                            res
+                        };
+                        return match commit {
+                            Some(Ok(true)) => NpfRamOutcome::Handled { record_part: true },
+                            Some(Ok(false)) => {
+                                shared.free_sparse_frame(dst_hpa);
+                                unsafe { wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl) };
+                                self.vmcb_clean &= !VMCB_CLEAN_NP;
+                                NpfRamOutcome::Handled { record_part: false }
+                            }
+                            _ => {
+                                shared.free_sparse_frame(dst_hpa);
+                                NpfRamOutcome::Unhandled
+                            }
+                        };
+                    }
+                    let already_done = {
+                        let guard = shared.npt.lock();
+                        let done = guard
+                            .as_ref()
+                            .is_some_and(|npt| !npt.is_cow_gpa(exit_info2));
+                        drop(claim.take());
+                        done
+                    };
+                    if already_done {
+                        unsafe { wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl) };
+                        self.vmcb_clean &= !VMCB_CLEAN_NP;
+                        return NpfRamOutcome::Handled { record_part: false };
+                    }
+                    return NpfRamOutcome::Oom;
+                }
+            }
+        }
+    }
+
     #[inline(always)]
     pub(super) fn handle_npf(
         &mut self,
@@ -30,79 +162,21 @@ impl SliceCtx<'_, '_> {
             if let Some(ref demand_bm) = shared.demand_bitmap
                 && let Some(ram_off) = shared.mem.layout().gpa_to_offset(exit_info2, 1)
             {
-                enum NpfRamOutcome {
-                    Handled,
-                    Oom,
-                    Unhandled,
-                }
                 let flush_ctrl = if self.flush_by_asid { 3u8 } else { 1u8 };
                 let began = core::arch::x86_64::_rdtsc();
                 let is_copy = (exit_info1 & 0x03) == 0x03;
                 let outcome = if is_copy {
-                    let cow_src = shared
-                        .npt
-                        .lock()
-                        .as_ref()
-                        .and_then(|npt| npt.cow_source_hpa(exit_info2));
-                    if let Some(src_hpa) = cow_src {
-                        if let Some(dst_hpa) = shared.alloc_sparse_frame() {
-                            if !dst_hpa.is_multiple_of(cranos_runtime::npt_plan::PAGE_2M) {
-                                shared.free_sparse_frame(dst_hpa);
-                                NpfRamOutcome::Unhandled
-                            } else {
-                                crate::npt::copy_page_2m(dst_hpa, src_hpa);
-                                let commit = shared.npt.lock().as_mut().map(|npt| {
-                                    npt.commit_cow_frame(exit_info2, dst_hpa, || {
-                                        shared.leave_old_pages_from(
-                                            vcpu_id,
-                                            v,
-                                            flush_ctrl,
-                                            &mut self.vmcb_clean,
-                                            &mut self.local_npt_gen,
-                                        );
-                                    })
-                                });
-                                match commit {
-                                    Some(Ok(true)) => NpfRamOutcome::Handled,
-                                    Some(Ok(false)) => {
-                                        shared.free_sparse_frame(dst_hpa);
-                                        wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
-                                        self.vmcb_clean &= !VMCB_CLEAN_NP;
-                                        NpfRamOutcome::Handled
-                                    }
-                                    _ => {
-                                        shared.free_sparse_frame(dst_hpa);
-                                        NpfRamOutcome::Unhandled
-                                    }
-                                }
-                            }
-                        } else {
-                            let already_done = shared
-                                .npt
-                                .lock()
-                                .as_ref()
-                                .is_some_and(|npt| !npt.is_cow_gpa(exit_info2));
-                            if already_done {
-                                wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
-                                self.vmcb_clean &= !VMCB_CLEAN_NP;
-                                NpfRamOutcome::Handled
-                            } else {
-                                NpfRamOutcome::Oom
-                            }
-                        }
-                    } else {
-                        // Another vCPU already upgraded this CoW leaf to RW; flush
-                        // this vCPU's stale RO NPT TLB entry and retry instruction.
-                        wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
-                        self.vmcb_clean &= !VMCB_CLEAN_NP;
-                        NpfRamOutcome::Handled
-                    }
+                    self.resolve_cow_fault(
+                        exit_info2,
+                        u32::try_from(ram_off >> 21).ok(),
+                        flush_ctrl,
+                    )
                 } else if shared.sparse_vm_id.is_some() {
                     let chunk_idx = ram_off >> 21;
                     if demand_bm.is_chunk_mapped(chunk_idx) {
                         wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                         self.vmcb_clean &= !VMCB_CLEAN_NP;
-                        NpfRamOutcome::Handled
+                        NpfRamOutcome::Handled { record_part: true }
                     } else if let Some((dst_hpa, already_zeroed)) =
                         shared.alloc_sparse_frame_zeroed()
                     {
@@ -119,12 +193,12 @@ impl SliceCtx<'_, '_> {
                                 .as_mut()
                                 .map(|npt| npt.commit_demand_frame(exit_info2, dst_hpa));
                             match commit {
-                                Some(Ok(true)) => NpfRamOutcome::Handled,
+                                Some(Ok(true)) => NpfRamOutcome::Handled { record_part: true },
                                 Some(Ok(false)) => {
                                     shared.free_sparse_frame_clean(dst_hpa);
                                     wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                                     self.vmcb_clean &= !VMCB_CLEAN_NP;
-                                    NpfRamOutcome::Handled
+                                    NpfRamOutcome::Handled { record_part: true }
                                 }
                                 _ => {
                                     shared.free_sparse_frame_clean(dst_hpa);
@@ -135,7 +209,7 @@ impl SliceCtx<'_, '_> {
                     } else if demand_bm.is_chunk_mapped(chunk_idx) {
                         wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                         self.vmcb_clean &= !VMCB_CLEAN_NP;
-                        NpfRamOutcome::Handled
+                        NpfRamOutcome::Handled { record_part: true }
                     } else {
                         NpfRamOutcome::Oom
                     }
@@ -144,11 +218,11 @@ impl SliceCtx<'_, '_> {
                     if let Some(npt) = npt_guard.as_mut() {
                         match npt.fault_demand_ram_with(exit_info2, || shared.alloc_sparse_frame())
                         {
-                            Ok(true) => NpfRamOutcome::Handled,
+                            Ok(true) => NpfRamOutcome::Handled { record_part: true },
                             Ok(false) => {
                                 wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                                 self.vmcb_clean &= !VMCB_CLEAN_NP;
-                                NpfRamOutcome::Handled
+                                NpfRamOutcome::Handled { record_part: true }
                             }
                             Err(_) => NpfRamOutcome::Unhandled,
                         }
@@ -157,12 +231,14 @@ impl SliceCtx<'_, '_> {
                     }
                 };
                 match outcome {
-                    NpfRamOutcome::Handled => {
-                        shared
-                            .start
-                            .part(if is_copy { Part::Copy } else { Part::Empty }, || {
-                                shared.ns_since(began)
-                            });
+                    NpfRamOutcome::Handled { record_part } => {
+                        if record_part {
+                            shared
+                                .start
+                                .part(if is_copy { Part::Copy } else { Part::Empty }, || {
+                                    shared.ns_since(began)
+                                });
+                        }
                         return LoopAction::Continue;
                     }
                     // The loop stops this processor. After the pause it runs the same instruction again.

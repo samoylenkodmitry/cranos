@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::ap_service::ReplyWait;
+use cranos_runtime::cow_in_flight::CowInFlight;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory_wait::{
@@ -100,6 +101,7 @@ pub(super) struct SmpShared<'a> {
     pub(crate) npt: SpinMutex<Option<NptTable>>,
     pub(crate) demand_bitmap: Option<Arc<DemandRamBitmap>>,
     pub(crate) cow_bitmap: Option<Arc<DemandRamBitmap>>,
+    pub(super) cow_in_flight: CowInFlight,
     pub(super) npt_gen: Changes,
     pub(super) has_deferred_frees: AtomicBool,
     pub(super) deferred_frees: SpinMutex<Vec<(u64, u64)>>,
@@ -192,7 +194,10 @@ impl<'a> SmpShared<'a> {
     /// desktop can wait for an answer of the service.
     pub(super) fn service_has_memory(&self, service: &Service) -> bool {
         let now_ns = crate::cpu::now_nanos();
-        if service.clock.stands_ns(now_ns).is_some_and(|ns| ns < LOOK_NS)
+        if service
+            .clock
+            .stands_ns(now_ns)
+            .is_some_and(|ns| ns < LOOK_NS)
             || mem::free_guest_ram_bytes() < self.memory_rules().leaves() + SPARSE_FRAME_BYTES
         {
             return false;

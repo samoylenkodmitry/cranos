@@ -731,6 +731,11 @@ client `dmabuf`s directly via Vulkan, and `venus_gbm.so` (`GBM_BACKEND=venus`)
 allocates Venus Vulkan `DMA_BUF` images for Ozone/Wayland Chrome without
 Xwayland or VirGL.
 
+A program with the mark `apps/<program>.x11` uses X11 also in an image with Venus. The X server of a guest has
+no DRI3, so it cannot take a picture from the card. CranOS starts these programs with `MESA_VK_WSI_DEBUG=sw`.
+Mesa then draws with the card and copies each picture into shared memory. A program can set another value.
+`scripts/test_x11_card_boot.py` checks a Vulkan program and an OpenGL program.
+
 ## Shared guest
 
 The shared test needs XCalc and the [Xfwm4 dependencies](linux-window.md#running-applications-together). The image builder installs the same individual entries alongside the group.

@@ -1036,6 +1036,12 @@ struct running_entry {
 /* The file with the answer of the card. It is empty in a session without this question. */
 static char g_card_answer[384];
 
+/* The X server of a guest has no DRI3, so it cannot take a picture from the graphics card. Mesa then copies each
+ * picture into shared memory. Without this a 3D program ends at its first picture. */
+static void copy_pictures_to_x11(void) {
+    setenv("MESA_VK_WSI_DEBUG", "sw", 0);
+}
+
 static pid_t spawn_client_app(
     const struct cranos_init_cfg *cfg,
     const char *prog_name,
@@ -1063,6 +1069,7 @@ static pid_t spawn_client_app(
             setenv("CRANOS_X11_GEOMETRY", "1280x720", 1);
             setenv("DISPLAY", ":0", 1);
             setenv("GDK_BACKEND", "x11", 1);
+            copy_pictures_to_x11();
         }
         if (g_card_answer[0]) {
             char apps[320];
@@ -1669,6 +1676,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
     pid_t below = -1;
     if (card) {
         use_card_drivers();
+        copy_pictures_to_x11();
         unsetenv("CRANOS_WAYLAND");
         unsetenv("WAYLAND_DISPLAY");
         if (cfg->wl_headless_bin && access(cfg->wl_headless_bin, X_OK) == 0 &&

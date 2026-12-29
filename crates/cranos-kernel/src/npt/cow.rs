@@ -57,8 +57,7 @@ impl NptTable {
             }
             // The processors of the guest write into the private pages of this piece.
             Step::Join => {
-                self.others_leave();
-                self.copy_piece(piece, gpa, alloc_frame, flush_tlb)
+                self.with_others_commit(|this| this.copy_piece(piece, gpa, alloc_frame, flush_tlb))
             }
             Step::Copy(pages) => {
                 self.copy_range_two_phase(piece, gpa, pages, alloc_frame)?;
@@ -150,30 +149,31 @@ impl NptTable {
             );
         }
         // Phase 2: pause sibling vCPUs only for the PTE publication + fence.
-        self.others_leave();
-        if let Some(mut pt) = pending_pt.take() {
-            for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
-                pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+        self.with_others_commit(|this| -> Result<(), String> {
+            if let Some(mut pt) = pending_pt.take() {
+                for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
+                    pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+                }
+                let pt_pa = (&*pt as *const NptPage) as u64;
+                this.pages.insert(pt_pa, pt);
+                this.page_mut(pd_pa)?[i2] = pt_pa | NPT_TABLE_FLAGS;
+            } else {
+                let pt_pa = pde & NPT_ADDR_MASK;
+                let pt = this
+                    .pages
+                    .get_mut(&pt_pa)
+                    .ok_or_else(|| fmt_npt_untracked_table_page_err(pt_pa))?;
+                for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
+                    pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+                }
             }
-            let pt_pa = (&*pt as *const NptPage) as u64;
-            self.pages.insert(pt_pa, pt);
-            self.page_mut(pd_pa)?[i2] = pt_pa | NPT_TABLE_FLAGS;
-        } else {
-            let pt_pa = pde & NPT_ADDR_MASK;
-            let pt = self
-                .pages
-                .get_mut(&pt_pa)
-                .ok_or_else(|| fmt_npt_untracked_table_page_err(pt_pa))?;
-            for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
-                pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+            for (page, &to) in range.zip(&dst_hpas[..count]) {
+                this.mem_table.set_page_hpa(piece, page, to);
             }
-        }
-        for (page, &to) in range.zip(&dst_hpas[..count]) {
-            self.mem_table.set_page_hpa(piece, page, to);
-        }
-        fence(Ordering::SeqCst);
-        self.cow_faults += 1;
-        Ok(())
+            fence(Ordering::SeqCst);
+            this.cow_faults += 1;
+            Ok(())
+        })
     }
 
     /// Copies pages before the first step of the guest, see [`cranos_runtime::page_copies::StartPages`].
@@ -433,7 +433,6 @@ impl NptTable {
         unsafe {
             copy_page_2m(dst_hpa, src_hpa);
         }
-        self.others_leave();
-        self.commit_cow_frame(gpa, dst_hpa, flush_tlb)
+        self.with_others_commit(|this| this.commit_cow_frame(gpa, dst_hpa, flush_tlb))
     }
 }

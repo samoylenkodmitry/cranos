@@ -18,7 +18,12 @@ use tests::{AtomicU64, spin_loop};
 const OUTSIDE: u64 = u64::MAX;
 
 /// Counts the changes of the page table of one guest.
-pub struct Changes(AtomicU64);
+///
+/// The count advances by 2 for a plain shootdown (`leave_old`) and by 1 on `begin_commit` / 1 on
+/// `end_commit`, so an odd value marks an active page-table commit window while an even value marks
+/// a quiescent generation. A second word records permanent teardown (`stopping`) so lock-free
+/// re-entry stops cleanly on guest exit or warm reset.
+pub struct Changes(AtomicU64, AtomicU64);
 
 /// One processor of the guest: the last change that it knew when it went into the guest.
 pub struct Inside(AtomicU64);
@@ -31,12 +36,22 @@ impl Default for Changes {
 
 impl Changes {
     pub const fn new() -> Self {
-        Self(AtomicU64::new(0))
+        Self(AtomicU64::new(0), AtomicU64::new(0))
     }
 
     /// The number of the newest change.
     pub fn newest(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` once teardown/reset has frozen lock-free re-entry until `clear_stopping`.
+    pub fn is_stopping(&self) -> bool {
+        self.1.load(Ordering::SeqCst) != 0
+    }
+
+    /// Re-enables lock-free re-entry before a fresh boot or warm reset starts running vCPUs.
+    pub fn clear_stopping(&self) {
+        self.1.store(0, Ordering::SeqCst);
     }
 
     /// The caller took entries away. After this call no processor uses them. `interrupt` makes a processor
@@ -46,8 +61,12 @@ impl Changes {
         processors: impl Iterator<Item = &'a Inside> + Clone,
         mut interrupt: impl FnMut(usize),
     ) -> u64 {
-        let change = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-        for (index, _) in processors.clone().enumerate().filter(|(_, processor)| processor.is_before(change)) {
+        let change = self.0.fetch_add(2, Ordering::SeqCst) + 2;
+        for (index, _) in processors
+            .clone()
+            .enumerate()
+            .filter(|(_, processor)| processor.is_before(change))
+        {
             interrupt(index);
         }
         for processor in processors {
@@ -56,6 +75,46 @@ impl Changes {
             }
         }
         change
+    }
+
+    /// Begins a page-table commit window (odd generation) and waits until every running processor
+    /// has left the guest. Pair every call with [`Self::end_commit`] after PTE publication + fence.
+    pub fn begin_commit<'a>(
+        &self,
+        processors: impl Iterator<Item = &'a Inside> + Clone,
+        mut interrupt: impl FnMut(usize),
+    ) -> u64 {
+        let change = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        for (index, _) in processors
+            .clone()
+            .enumerate()
+            .filter(|(_, processor)| processor.is_before(change))
+        {
+            interrupt(index);
+        }
+        for processor in processors {
+            while processor.is_before(change) {
+                spin_loop();
+            }
+        }
+        change
+    }
+
+    /// Ends the active page-table commit window (advances odd -> even generation) so sibling
+    /// processors waiting in [`Inside::reenter_after_shootdown`] may flush their TLB and resume.
+    pub fn end_commit(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Marks the guest as stopping/resetting and kicks every processor out of the guest so none
+    /// re-enter lock-free until [`Self::clear_stopping`].
+    pub fn leave_for_stop<'a>(
+        &self,
+        processors: impl Iterator<Item = &'a Inside> + Clone,
+        interrupt: impl FnMut(usize),
+    ) -> u64 {
+        self.1.store(1, Ordering::SeqCst);
+        self.leave_old(processors, interrupt)
     }
 }
 
@@ -85,6 +144,39 @@ impl Inside {
             self.0.store(newest, Ordering::Release);
         }
         is_new
+    }
+
+    /// Re-enters the guest without holding the VM lock after stepping outside for a page-table
+    /// shootdown. Spins through any active `begin_commit..end_commit` window, re-checks under a
+    /// Dekker `SeqCst` pair so a racing commit can never overlap guest execution, and returns
+    /// `Some(need_tlb_flush)` once safely back inside or `None` if teardown/reset started (leaving
+    /// this processor outside).
+    #[must_use]
+    pub fn reenter_after_shootdown(&self, changes: &Changes, known: &mut u64) -> Option<bool> {
+        loop {
+            while (changes.0.load(Ordering::SeqCst) & 1) != 0 {
+                spin_loop();
+            }
+            if changes.is_stopping() {
+                return None;
+            }
+            self.0.store(*known, Ordering::SeqCst);
+            let newest = changes.0.load(Ordering::SeqCst);
+            if changes.is_stopping() {
+                self.leave();
+                return None;
+            }
+            if (newest & 1) != 0 {
+                self.leave();
+                continue;
+            }
+            let is_new = newest != *known;
+            if is_new {
+                *known = newest;
+                self.0.store(newest, Ordering::Release);
+            }
+            return Some(is_new);
+        }
     }
 
     /// The processor left the guest. It calls this before it takes a lock.

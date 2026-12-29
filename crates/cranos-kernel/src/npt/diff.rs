@@ -54,26 +54,27 @@ impl NptTable {
             pool.push(alloc_zeroed_page()?);
         }
 
-        self.others_leave();
-        if !diff.unmap_guest_ranges.is_empty() {
-            for range in &diff.unmap_guest_ranges {
-                self.unmap_range(range.start..range.end, Some(&mut pool))?;
+        self.with_others_commit(|this| -> Result<(), String> {
+            if !diff.unmap_guest_ranges.is_empty() {
+                for range in &diff.unmap_guest_ranges {
+                    this.unmap_range(range.start..range.end, Some(&mut pool))?;
+                }
+                fence(Ordering::SeqCst);
+                flush_tlb();
+                this.old_pages.clear();
             }
-            fence(Ordering::SeqCst);
-            flush_tlb();
-            self.old_pages.clear();
-        }
 
-        if !diff.map_spans.is_empty() {
-            for &span in &diff.map_spans {
-                self.map_span(span, Some(&mut pool))?;
+            if !diff.map_spans.is_empty() {
+                for &span in &diff.map_spans {
+                    this.map_span(span, Some(&mut pool))?;
+                }
+                fence(Ordering::SeqCst);
+                flush_tlb();
+                this.old_pages.clear();
             }
-            fence(Ordering::SeqCst);
-            flush_tlb();
-            self.old_pages.clear();
-        }
 
-        Ok(())
+            Ok(())
+        })
     }
 
     fn estimate_diff_table_pages(&self, diff: &NptDiff) -> Result<usize, String> {

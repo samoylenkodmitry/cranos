@@ -330,6 +330,7 @@ impl Guest<'_> {
             bochs_fb_gpa,
             vm_id,
             boot_start_ns,
+            boot_start_tsc: start.tsc,
             fb_buf: BochsFbBuffer::new(),
             last_fb_present_ns: 0,
             draws: false,

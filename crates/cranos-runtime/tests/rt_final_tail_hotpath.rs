@@ -455,7 +455,8 @@ fn parity_guest_user_lifecycle_audio_serial_scheduler_page_disk_process_mouse_en
     vcpu.leave();
     let mut interrupts = 0usize;
     let ch = changes.leave_old(core::iter::once(&vcpu), |_| interrupts += 1);
-    assert_eq!(ch, 1);
+    assert_eq!(ch, changes.newest());
+    assert!(ch > 0 && ch % 2 == 0);
     assert_eq!(interrupts, 0);
     assert!(vcpu.enter(&changes, &mut known));
     vcpu.leave();

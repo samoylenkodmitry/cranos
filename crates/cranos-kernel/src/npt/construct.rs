@@ -19,6 +19,14 @@ use super::pages::{
     alloc_zeroed_page, zero_page_2m,
 };
 
+/// Coordinates multi-vCPU NPT page-table shootdowns and commit windows.
+pub trait NptShootdown: Send + Sync {
+    /// Kicks sibling vCPUs out of guest execution and opens a page-table commit window.
+    fn begin_commit(&self);
+    /// Closes the active page-table commit window after PTE publication and fencing.
+    fn end_commit(&self);
+}
+
 /// Owned 4-level AMD NPT hierarchy supporting mixed 2 MiB and 4 KiB mappings across 48-bit GPAs.
 pub struct NptTable {
     pub(super) pml4: Box<NptPage>,
@@ -33,7 +41,7 @@ pub struct NptTable {
     pub(super) cow_faults: u64,
     pub(super) small: Option<PageCopies>,
     pub(super) copy_frames: u64,
-    pub(super) others_leave: Option<Box<dyn Fn() + Send + Sync>>,
+    pub(super) others_leave: Option<Box<dyn NptShootdown>>,
 }
 
 impl NptTable {

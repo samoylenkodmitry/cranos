@@ -77,6 +77,16 @@ impl Turn {
             return;
         }
         let cap_ms = cap_ms.max(1);
+        let same_running = |cur: ApHostTimer, want_dl: Option<u64>| {
+            matches!(
+                cur,
+                ApHostTimer::Oneshot {
+                    deadline_tsc: cur_dl,
+                    horizon_ms: cur_h,
+                    expired_possible: true,
+                } if cur_dl == want_dl && cur_h == cap_ms
+            ) && crate::smp::ap_oneshot_timer_running()
+        };
         if let Some(deadline) = deadline_tsc
             && let Some(ticks) = cranos_runtime::vlapic::oneshot_host_lapic_ticks(
                 deadline.saturating_sub(now_tsc),
@@ -91,7 +101,9 @@ impl Turn {
                 expired_possible: false,
             };
             if self.host_timer != desired {
-                crate::smp::arm_ap_oneshot_timer_ticks(ticks);
+                if !same_running(self.host_timer, Some(deadline)) {
+                    crate::smp::arm_ap_oneshot_timer_ticks(ticks);
+                }
                 self.host_timer = desired;
             }
             return;
@@ -102,9 +114,11 @@ impl Turn {
             expired_possible: false,
         };
         if self.host_timer != desired {
-            crate::smp::arm_ap_oneshot_timer_ticks(
-                self.host_ticks_per_ms.saturating_mul(cap_ms).max(1),
-            );
+            if !same_running(self.host_timer, None) {
+                crate::smp::arm_ap_oneshot_timer_ticks(
+                    self.host_ticks_per_ms.saturating_mul(cap_ms).max(1),
+                );
+            }
             self.host_timer = desired;
         }
     }

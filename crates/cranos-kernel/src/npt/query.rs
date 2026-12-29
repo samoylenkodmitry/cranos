@@ -10,7 +10,7 @@ use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::page_copies::PageCopies;
 
 use super::bitmap::DemandRamBitmap;
-use super::construct::NptTable;
+use super::construct::{NptShootdown, NptTable};
 use super::pages::NptPage;
 
 impl NptTable {
@@ -148,24 +148,28 @@ impl NptTable {
         self.ram.total_bytes() as usize
     }
 
-    /// A guest with more than one processor. `leave` returns when no processor is inside the guest. The caller
-    /// of each change holds the lock without which no processor goes in again. So a processor never sees the old
-    /// place of a page after another one wrote to the new place.
-    pub fn with_others(mut self, leave: impl Fn() + Send + Sync + 'static) -> Self {
-        self.others_leave = Some(Box::new(leave));
+    /// Registers a multi-vCPU shootdown coordinator that brackets each page-table commit window
+    /// with `begin_commit` / `end_commit` so sibling vCPUs can re-enter lock-free after flushing.
+    pub fn with_shootdown(mut self, shootdown: impl NptShootdown + 'static) -> Self {
+        self.others_leave = Some(Box::new(shootdown));
         self
     }
 
-    /// Call it before a change that takes the place of an entry.
-    pub fn others_leave(&self) {
-        if let Some(leave) = &self.others_leave {
-            leave();
-        }
+    // Runs `f` inside a `begin_commit`..`end_commit` shootdown window without allocating.
+    pub(super) fn with_others_commit<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(shootdown) = self.others_leave.take() else {
+            return f(self);
+        };
+        shootdown.begin_commit();
+        let res = f(self);
+        shootdown.end_commit();
+        self.others_leave = Some(shootdown);
+        res
     }
 
     /// Lets a container copy small groups of pages, see [`cranos_runtime::page_copies`]. Only for a guest
     /// whose loop owns this table. The copy of a page is not safe beside a running processor, so a guest with more of
-    /// them needs [`Self::with_others`] too. No caller may take the pieces of such a guest away or store them.
+    /// them needs [`Self::with_shootdown`] too. No caller may take the pieces of such a guest away or store them.
     pub fn with_small_copies(mut self) -> Self {
         self.small = Some(PageCopies::default());
         self

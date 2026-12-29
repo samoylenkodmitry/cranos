@@ -6,9 +6,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::start_record::{Part, StartRecord};
 use cranos_runtime::vcpu_sched::YieldOutcome;
 
-use super::super::api::{
-    LONGEST_REST_NS, PERIPH_POLL_INTERVAL_NS, Role, SLICE_BUDGET_NS, Slice, UEFI_STORE_REQ,
-};
+use super::super::api::{LONGEST_REST_NS, PERIPH_POLL_INTERVAL_NS, Role, Slice, UEFI_STORE_REQ};
 use super::policy::{LOCK_WAIT_TICKS, LOCK_WAITS, LONGEST_LOCK_WAIT_TICKS};
 use super::run::Run;
 use super::vcpu::Processors;
@@ -17,11 +15,30 @@ use crate::svm::HostXsaveCaps;
 use crate::svm_smp::{self, PooledGuest, Turn};
 use crate::sync::SpinMutex;
 
+pub(super) struct FastWindow {
+    pub(super) fast_deadline_tsc: u64,
+    pub(super) host_timer_deadline_tsc: Option<u64>,
+    pub(super) host_timer_cap_ms: u32,
+    pub(super) tpr_drop_safe: bool,
+}
+
+impl Default for FastWindow {
+    fn default() -> Self {
+        Self {
+            fast_deadline_tsc: 0,
+            host_timer_deadline_tsc: None,
+            host_timer_cap_ms: 4,
+            tpr_drop_safe: false,
+        }
+    }
+}
+
 pub(in crate::svm_uefi) struct PooledRun<'a> {
     pub(super) run: SpinMutex<Run<'a>>,
     pub(super) all: Processors,
     pub(super) host_xsave: Option<HostXsaveCaps>,
     pub(super) vmcb_clean_supported: bool,
+    pub(super) flush_tlb_ctrl: u8,
     pub(super) host_ucode_rev: u64,
     pub(super) tsc_hz: u64,
     pub(super) start: Arc<StartRecord>,
@@ -40,6 +57,7 @@ impl<'a> PooledRun<'a> {
         Self {
             host_xsave: run.guest.host_xsave,
             vmcb_clean_supported: run.guest.vmcb_clean_supported,
+            flush_tlb_ctrl: run.guest.flush_tlb_ctrl,
             host_ucode_rev: run.guest.host_ucode_rev,
             tsc_hz: run.guest.tsc_hz,
             start,
@@ -98,32 +116,18 @@ impl<'a> PooledRun<'a> {
         slice
     }
 
-    pub(super) fn compute_fast_deadlines(
-        &self,
-        run: &Run<'_>,
-        id: usize,
-    ) -> (u64, Option<u64>, u32) {
-        run.now.as_ref().map_or((0, None, 4u32), |boot| {
+    pub(super) fn compute_fast_deadlines(&self, run: &Run<'_>, id: usize) -> FastWindow {
+        run.now.as_ref().map_or_else(FastWindow::default, |boot| {
             let p_ref = unsafe { self.all.at(id) };
-            let now_ns = cpu::now_nanos();
-            let slice_rem_ns =
-                SLICE_BUDGET_NS.saturating_sub(now_ns.saturating_sub(p_ref.slice_start_ns));
-            let hpet_rem_ns = boot
-                .exec
-                .hpet
-                .next_irq_ns()
-                .map_or(u64::MAX, |due| due.saturating_sub(now_ns));
-            let e1000_rem_ns = boot
-                .exec
-                .e1000
-                .irq_due_ns()
-                .map_or(u64::MAX, |due| due.saturating_sub(now_ns));
-            let deadline_rem_ns = run
-                .guest
-                .deadline_ns
-                .map_or(u64::MAX, |dl| dl.saturating_sub(now_ns));
+            let now_tsc = unsafe { _rdtsc() };
+            let due_ns_to_tsc = |due_ns: u64| -> u64 {
+                let off_ns = due_ns.saturating_sub(boot.boot_start_ns);
+                boot.boot_start_tsc.saturating_add(
+                    (u128::from(off_ns) * u128::from(self.tsc_hz) / 1_000_000_000) as u64,
+                )
+            };
             let need_periph_poll = id == 0 || (boot.halted & 1) != 0;
-            let host_cap_ms = if need_periph_poll
+            let host_timer_cap_ms = if need_periph_poll
                 && (boot.exec.e1000.link_up()
                     || run.guest.window_sess.is_some()
                     || run.guest.cfg.role == Role::Preparation)
@@ -132,22 +136,22 @@ impl<'a> PooledRun<'a> {
             } else {
                 4
             };
-            let hw_cap_ns = slice_rem_ns
-                .min(hpet_rem_ns)
-                .min(e1000_rem_ns)
-                .min(deadline_rem_ns);
-            let now_tsc = unsafe { _rdtsc() };
-            let lapic_due = boot.apics[id]
-                .lapic
-                .next_timer_deadline()
+            let hpet_dl = boot.exec.hpet.next_irq_ns().map(due_ns_to_tsc);
+            let e1000_dl = boot.exec.e1000.irq_due_ns().map(due_ns_to_tsc);
+            let guest_dl = run.guest.deadline_ns.map(due_ns_to_tsc);
+            let lapic_dl = boot.apics[id].lapic.next_timer_deadline();
+            let slice_dl = p_ref.slice_deadline_tsc;
+            let earliest_hw_tsc = [Some(slice_dl), lapic_dl, hpet_dl, e1000_dl, guest_dl]
+                .into_iter()
+                .flatten()
+                .min()
                 .unwrap_or(u64::MAX);
-            let to_tsc = |ns: u64| {
-                now_tsc.saturating_add(
-                    (u128::from(ns) * u128::from(self.tsc_hz) / 1_000_000_000) as u64,
-                )
-            };
-            let hw_dl = Some(to_tsc(hw_cap_ns).min(lapic_due));
-            let fast_dl = if boot.wants_still
+            let cap_tsc = (u128::from(host_timer_cap_ms) * u128::from(self.tsc_hz) / 1000) as u64;
+            // Keep `host_timer_deadline_tsc` anchored to stable event timestamps (or `None` when
+            // beyond `host_timer_cap_ms`) so `Turn::sync_oneshot_timer` skips redundant LAPIC writes.
+            let host_timer_deadline_tsc =
+                (earliest_hw_tsc < now_tsc.saturating_add(cap_tsc)).then_some(earliest_hw_tsc);
+            let fast_deadline_tsc = if boot.wants_still
                 || boot.periph_dirty
                 || run.guest.cfg.role == Role::Preparation
                 || boot.exec.eth_bridge.has_local_rx()
@@ -155,20 +159,23 @@ impl<'a> PooledRun<'a> {
             {
                 0
             } else {
-                let periph_rem_ns = if need_periph_poll {
-                    PERIPH_POLL_INTERVAL_NS
-                        .saturating_sub(now_ns.saturating_sub(boot.last_periph_poll_ns))
+                let periph_dl = if need_periph_poll {
+                    due_ns_to_tsc(
+                        boot.last_periph_poll_ns
+                            .saturating_add(PERIPH_POLL_INTERVAL_NS),
+                    )
                 } else {
                     u64::MAX
                 };
-                let cap_ns = hw_cap_ns.min(periph_rem_ns);
-                if cap_ns == 0 {
-                    0
-                } else {
-                    to_tsc(cap_ns).min(lapic_due)
-                }
+                let dl = earliest_hw_tsc.min(periph_dl);
+                if dl <= now_tsc { 0 } else { dl }
             };
-            (fast_dl, hw_dl, host_cap_ms)
+            FastWindow {
+                fast_deadline_tsc,
+                host_timer_deadline_tsc,
+                host_timer_cap_ms,
+                tpr_drop_safe: boot.apics[id].irr == [0; 4],
+            }
         })
     }
 }

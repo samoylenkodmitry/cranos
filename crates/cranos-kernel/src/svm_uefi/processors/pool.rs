@@ -3,6 +3,7 @@ use alloc::sync::Arc;
 use core::arch::x86_64::_rdtsc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use cranos_runtime::global_timer_owner::GlobalTimerOwner;
 use cranos_runtime::start_record::{Part, StartRecord};
 use cranos_runtime::vcpu_sched::YieldOutcome;
 
@@ -119,8 +120,25 @@ impl<'a> PooledRun<'a> {
         slice
     }
 
-    pub(super) fn compute_fast_deadlines(&self, run: &Run<'_>, id: usize) -> FastWindow {
-        run.now.as_ref().map_or_else(FastWindow::default, |boot| {
+    pub(super) fn global_deadline_ns(run: &Run<'_>) -> Option<u64> {
+        let boot = run.now.as_ref()?;
+        [
+            boot.exec.hpet.next_irq_ns(),
+            boot.exec.e1000.irq_due_ns(),
+            run.guest.deadline_ns,
+            run.guest.agent_host.next_work_ns(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub(super) fn compute_fast_deadlines(&self, run: &mut Run<'_>, id: usize) -> FastWindow {
+        let global_dl_ns = Self::global_deadline_ns(run);
+        let guest_role = run.guest.cfg.role;
+        let has_window_sess = run.guest.window_sess.is_some();
+        let agent_has_pending = run.guest.agent_host.has_pending_work();
+        run.now.as_mut().map_or_else(FastWindow::default, |boot| {
             let p_ref = unsafe { self.all.at(id) };
             let now_tsc = unsafe { _rdtsc() };
             let due_ns_to_tsc = |due_ns: u64| -> u64 {
@@ -129,22 +147,22 @@ impl<'a> PooledRun<'a> {
                     (u128::from(off_ns) * u128::from(self.tsc_hz) / 1_000_000_000) as u64,
                 )
             };
-            let need_periph_poll = id == 0 || (boot.halted & 1) != 0;
+            let need_periph_poll =
+                GlobalTimerOwner::primary_running_vcpu(id, boot.halted, self.all.count()) == id;
             let host_timer_cap_ms = if need_periph_poll
-                && (boot.exec.e1000.link_up()
-                    || run.guest.window_sess.is_some()
-                    || run.guest.cfg.role == Role::Preparation)
+                && (boot.exec.e1000.link_up() || has_window_sess || guest_role == Role::Preparation)
             {
                 2
             } else {
                 4
             };
-            let hpet_dl = boot.exec.hpet.next_irq_ns().map(due_ns_to_tsc);
-            let e1000_dl = boot.exec.e1000.irq_due_ns().map(due_ns_to_tsc);
-            let guest_dl = run.guest.deadline_ns.map(due_ns_to_tsc);
+            let claimed_global_tsc = boot
+                .global_timer
+                .claim_for_vmrun(id, global_dl_ns)
+                .map(due_ns_to_tsc);
             let lapic_dl = boot.apics[id].lapic.next_timer_deadline();
             let slice_dl = p_ref.slice_deadline_tsc;
-            let earliest_hw_tsc = [Some(slice_dl), lapic_dl, hpet_dl, e1000_dl, guest_dl]
+            let earliest_hw_tsc = [Some(slice_dl), lapic_dl, claimed_global_tsc]
                 .into_iter()
                 .flatten()
                 .min()
@@ -156,26 +174,20 @@ impl<'a> PooledRun<'a> {
                 (earliest_hw_tsc < now_tsc.saturating_add(cap_tsc)).then_some(earliest_hw_tsc);
             let fast_deadline_tsc = if boot.wants_still
                 || boot.periph_dirty
-                || run.guest.cfg.role == Role::Preparation
+                || guest_role == Role::Preparation
                 || boot.exec.eth_bridge.has_local_rx()
-                || run.guest.agent_host.has_pending_work()
+                || agent_has_pending
                 || UEFI_STORE_REQ.load(Ordering::Acquire)
             {
                 0
             } else {
-                let mut due_ns = if need_periph_poll {
-                    boot.last_periph_poll_ns
-                        .saturating_add(PERIPH_POLL_INTERVAL_NS)
+                let periph_dl = if need_periph_poll {
+                    due_ns_to_tsc(
+                        boot.last_periph_poll_ns
+                            .saturating_add(PERIPH_POLL_INTERVAL_NS),
+                    )
                 } else {
                     u64::MAX
-                };
-                if let Some(next) = run.guest.agent_host.next_work_ns() {
-                    due_ns = due_ns.min(next);
-                }
-                let periph_dl = if due_ns == u64::MAX {
-                    u64::MAX
-                } else {
-                    due_ns_to_tsc(due_ns)
                 };
                 let dl = earliest_hw_tsc.min(periph_dl);
                 if dl <= now_tsc { 0 } else { dl }

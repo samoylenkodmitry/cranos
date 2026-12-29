@@ -25,6 +25,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use cranos_runtime::frame_pool::SparseVmId;
+use cranos_runtime::global_timer_owner::GlobalTimerOwner;
 use cranos_runtime::guest_acpi::GuestAcpiConfig;
 use cranos_runtime::guest_apics::Apics;
 use cranos_runtime::guest_eth::{GuestEthBridge, GuestNetRecovery};
@@ -185,6 +186,7 @@ pub(in crate::svm_uefi) struct Boot {
     pub(in crate::svm_uefi) wants_still: bool,
     pub(in crate::svm_uefi) still: u32,
     pub(in crate::svm_uefi) halted: u32,
+    pub(in crate::svm_uefi) global_timer: GlobalTimerOwner,
     pub(in crate::svm_uefi) halts: u64,
     pub(in crate::svm_uefi) all_rest: u64,
     pub(in crate::svm_uefi) shutdown_reason: String,

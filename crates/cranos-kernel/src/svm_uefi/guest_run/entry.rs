@@ -2,6 +2,7 @@ use alloc::string::String;
 use core::arch::x86_64::_rdtsc;
 use core::sync::atomic::Ordering;
 
+use cranos_runtime::global_timer_owner::GlobalTimerOwner;
 use cranos_runtime::guest_apics::{Apic, Start};
 use cranos_runtime::start_reads::end_of_start;
 use cranos_runtime::vlapic::VcpuEntryAction;
@@ -126,7 +127,8 @@ impl Guest<'_> {
                 b.pending_learn = Some((alloc::sync::Arc::clone(copy), b.npt.changed_pages()));
             }
         }
-        let need_periph_poll = me == 0 || (b.halted & 1) != 0;
+        let need_periph_poll =
+            GlobalTimerOwner::primary_running_vcpu(me, b.halted, b.apics.count()) == me;
         let poll_periph = host_wake_changed
             || b.periph_dirty
             || cfg.role == Role::Preparation
@@ -240,11 +242,16 @@ impl Guest<'_> {
                 let mut until_ns = self.timer_ns(b, p, now_ns).unwrap_or(u64::MAX);
                 // The first processor does not know the work of the devices since its last look.
                 let work_ns = self.device_work_ns(b, now_ns);
-                if self
-                    .rests_until_ns
-                    .is_some_and(|known_ns| work_ns < known_ns)
+                let cover_work = b.global_timer.needs_cover(work_ns);
+                if cover_work
+                    || self
+                        .rests_until_ns
+                        .is_some_and(|known_ns| work_ns < known_ns)
                 {
                     until_ns = until_ns.min(work_ns);
+                }
+                if cover_work {
+                    b.global_timer.note_halted(me, until_ns);
                 }
                 p.long_rest = Some(now_ns + LONGEST_REST_NS).filter(|&ends_ns| ends_ns < until_ns);
                 p.overslept = false;
@@ -257,6 +264,7 @@ impl Guest<'_> {
                 self.yielded_ns = Some(yield_t0);
                 self.rests_empty = !self.has_event();
                 let until_ns = self.next_work_ns(b, p, yield_t0);
+                b.global_timer.note_halted(me, until_ns);
                 p.long_rest =
                     Some(yield_t0 + LONGEST_REST_NS).filter(|&ends_ns| ends_ns < until_ns);
                 p.overslept = false;
@@ -354,7 +362,7 @@ impl Guest<'_> {
             if exits == 0 {
                 let total_us = cpu::now_nanos().saturating_sub(self.called_ns) / 1000;
                 UEFI_STATUS.lock().start_us = total_us;
-                if let Some(s) = b.start_prebuilt {
+                if let Some(s) = b.start_prebuilt.take() {
                     kprintln!(
                         "[uefi-start] total={}us prep={}us copy={}us yield={}us({}) runs={} copy_mib={} known_pages={} flash={}us devices={}us",
                         total_us,

@@ -444,7 +444,7 @@ class TestFirstImage(ToolsTest):
             image.write(name, text)
             image.target(name).chmod(0o755)
         # The image has no program for this empty one.
-        programs = dict.fromkeys((*DYNAMIC, "init"), b"") | {"cranos_tools": cls.tools.read_bytes()}
+        programs = dict.fromkeys((*DYNAMIC, "init", "keyboard"), b"") | {"cranos_tools": cls.tools.read_bytes()}
         for name, (data, mode) in sorted(entries(programs).items()):
             path = cls.temp / name
             if stat.S_ISDIR(mode):

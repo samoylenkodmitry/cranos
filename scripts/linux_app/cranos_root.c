@@ -327,6 +327,13 @@ static void extend(const char *name, const char *before, const char *usual, cons
     free(text);
 }
 
+/* The X server compiles its first keyboard table at each start. An image from an older builder has no copy of
+ * the result. The program of the guest tools has one and gives all other work to the program of the image. */
+static void keep_keyboard_table(void) {
+    if (!access("/mnt/cranos/xkb/xkbcomp", X_OK) && !access("/usr/bin/xkbcomp", X_OK))
+        (void)!mount("/mnt/cranos/xkb/xkbcomp", "/usr/bin/xkbcomp", NULL, MS_BIND, NULL);
+}
+
 static void set_environment(void) {
     /* An image from an older builder has no program that gives a link to the desktop. */
     if (!access("/mnt/cranos/bin/xdg-open", X_OK) && access("/mnt/usr/share/applications/cranos-open.desktop", F_OK)) {
@@ -359,6 +366,7 @@ int main(int argc, char **argv) {
     set_up_folders(argv[1], limit_bytes);
     set_up_devices();
     start_loopback();
+    keep_keyboard_table();
     set_environment();
     setenv("CRANOS_SKIP_BASE_INIT", "1", 1);
     /* A copy of the stored Linux has its image now. This program starts a session without a shell. It starts

@@ -29,7 +29,7 @@ mod chunk_writer;
 mod spare_work;
 #[path = "../../cranos-kernel/src/sync.rs"]
 mod sync;
-#[path = "../../cranos-kernel/src/vm_snapshot_store.rs"]
+#[path = "../../cranos-kernel/src/vm_snapshot_store/mod.rs"]
 mod vm_snapshot_store;
 use vm_snapshot_store::{
     Expected, delete_slot, load_percent, load_snapshot, reset_probe, save, status_json,

@@ -187,6 +187,15 @@ impl NetStack {
                 ),
             }
         } else if method == "DELETE" && path_base == "/vm/snapshots" {
+            if path.contains('?') && body_part.trim().is_empty() {
+                self.send_api_http_response(
+                    conn_idx,
+                    "400 Bad Request",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"pass snapshot name in JSON body, not query string\"}\n",
+                );
+                return true;
+            }
             let mut json_scratch = self.take_api_json_scratch();
             let name_slot = parse_net_opt_str_field(body_part, "name", &mut json_scratch);
             let cleared = if let Some(name) = name_slot

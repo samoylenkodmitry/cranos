@@ -36,8 +36,6 @@ pub(super) struct DesktopLoop {
     pub(super) pci_buses: usize,
     pub(super) max_seq_len: usize,
     pub(super) ui_scale: f32,
-    pub(super) logical_w: f32,
-    pub(super) logical_h: f32,
     pub(super) ui_fonts: [&'static [u8]; 4],
     pub(super) shared: Rc<RefCell<UiShared>>,
     // Heap-boxed so `fb::register_live_fb` holds a stable address across moves of `DesktopLoop`.

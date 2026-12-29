@@ -36,6 +36,17 @@ impl PageSet {
         self.0.insert(piece, [u64::MAX; PAGES / 64]);
     }
 
+    /// Merges a 512-page bitset mask for `piece` in one map lookup, ignoring all-zero masks.
+    pub fn insert_mask(&mut self, piece: usize, mask: [u64; PAGES / 64]) {
+        if mask.iter().all(|&w| w == 0) {
+            return;
+        }
+        let entry = self.0.entry(piece).or_default();
+        for (dst, src) in entry.iter_mut().zip(mask) {
+            *dst |= src;
+        }
+    }
+
     #[inline]
     pub fn contains(&self, piece: usize, page: usize) -> bool {
         page < PAGES

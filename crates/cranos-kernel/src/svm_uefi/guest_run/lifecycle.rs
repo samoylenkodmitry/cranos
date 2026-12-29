@@ -243,8 +243,10 @@ impl Guest<'_> {
         {
             self.frames_presented = self.frames_presented.saturating_add(1);
         }
-        // A person can close a program soon after its first picture. Such a container teaches the next one too.
-        if let Some(copy) = b
+        // Flush any deferred start-page learning or learn from a quick close after first picture.
+        if let Some((copy, changed)) = b.pending_learn.take() {
+            copy.learn(changed);
+        } else if let Some(copy) = b
             .copy
             .as_ref()
             .filter(|_| b.looks_at_start && self.agent_host.first_picture_ns().is_some())

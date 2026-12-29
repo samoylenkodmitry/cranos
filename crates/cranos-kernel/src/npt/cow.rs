@@ -14,7 +14,7 @@ use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
 use super::construct::NptTable;
 use super::pages::{
     CopyRun, NO_MEMORY, NPT_ADDR_MASK, NPT_DIRTY, NPT_PRESENT, NPT_PS_HUGE, NPT_TABLE_FLAGS,
-    NPT_USER, NPT_WRITABLE, NptPage, alloc_zeroed_page, coalesce_page_runs, copy_page,
+    NPT_USER, NPT_WRITABLE, NptPage, alloc_page_filled, coalesce_page_runs, copy_page,
     copy_page_2m, copy_page_runs, copy_run_nt_unfenced, nt_store_fence,
 };
 
@@ -28,13 +28,9 @@ fn split_pde_4k_flags(pde: u64) -> u64 {
 }
 
 fn build_split_ro_pt(pde: u64) -> Result<Box<NptPage>, String> {
-    let mut pt = alloc_zeroed_page()?;
     let base_hpa = pde & 0x000F_FFFF_FFE0_0000;
     let flags_4k = split_pde_4k_flags(pde);
-    for (slot, entry) in pt.0.iter_mut().enumerate() {
-        *entry = (base_hpa + (slot as u64) * PAGE_4K) | flags_4k;
-    }
-    Ok(pt)
+    alloc_page_filled(|slot| (base_hpa + (slot as u64) * PAGE_4K) | flags_4k)
 }
 
 impl NptTable {
@@ -185,6 +181,7 @@ impl NptTable {
         let mut runs: Vec<CopyRun> = Vec::new();
         let mut failed = false;
         let mut page_hpas = [0u64; PAGES];
+        let mut cached_pd: Option<(u64, u64)> = None;
 
         known.visit_pieces(|piece, bits| {
             if failed {
@@ -198,6 +195,21 @@ impl NptTable {
             if page_count == 0 {
                 return;
             }
+            let start = gpa & !(PAGE_2M - 1);
+            let pd_slot = start >> 30;
+            let pd_pa = if let Some((slot, pa)) = cached_pd
+                && slot == pd_slot
+            {
+                pa
+            } else {
+                let Ok(pa) = self.ensure_pd_pa(start, None) else {
+                    failed = true;
+                    return;
+                };
+                cached_pd = Some((pd_slot, pa));
+                pa
+            };
+            let i2 = ((gpa >> 21) & 511) as usize;
             if page_count > PageCopies::MANY {
                 if self.mem_table.is_split(piece) {
                     if self
@@ -209,12 +221,6 @@ impl NptTable {
                     return;
                 }
                 let Some(src_hpa) = self.cow_source_hpa(gpa) else {
-                    return;
-                };
-                let start = gpa & !(PAGE_2M - 1);
-                let i2 = ((gpa >> 21) & 511) as usize;
-                let Ok(pd_pa) = self.ensure_pd_pa(start, None) else {
-                    failed = true;
                     return;
                 };
                 let Some(to) = alloc_frame() else {
@@ -249,12 +255,6 @@ impl NptTable {
                 return;
             }
             let Some(src_base) = self.mem_table.chunk_hpa(piece) else {
-                return;
-            };
-            let start = gpa & !(PAGE_2M - 1);
-            let i2 = ((gpa >> 21) & 511) as usize;
-            let Ok(pd_pa) = self.ensure_pd_pa(start, None) else {
-                failed = true;
                 return;
             };
             let Ok(pde) = self.page_mut(pd_pa).map(|pd| pd[i2]) else {
@@ -331,34 +331,53 @@ impl NptTable {
             return changed;
         };
         let (parts, whole) = small.private();
-        let entry = |table: u64, at: usize| {
-            // SAFETY: the page lives as long as `self`. The processor of the guest can write into it.
-            self.pages
-                .get(&table)
-                .map_or(0, |table| unsafe { core::ptr::read_volatile(&table.0[at]) })
-        };
-        let in_directory = |piece: usize| {
+        let mut cached_pd: Option<(u64, &NptPage)> = None;
+        let mut in_directory = |piece: usize| -> u64 {
             let gpa = self.piece_gpa(piece);
-            self.lookup_pd_pa(gpa)
-                .map_or(0, |pd| entry(pd, ((gpa >> 21) & 511) as usize))
+            let pd_slot = gpa >> 30;
+            let pd = if let Some((slot, pd)) = cached_pd
+                && slot == pd_slot
+            {
+                pd
+            } else {
+                let Some(pd_pa) = self.lookup_pd_pa(gpa) else {
+                    return 0;
+                };
+                let Some(pd) = self.pages.get(&pd_pa) else {
+                    return 0;
+                };
+                cached_pd = Some((pd_slot, pd));
+                pd
+            };
+            // SAFETY: the page lives as long as `self`. The processor of the guest can write into it.
+            unsafe { core::ptr::read_volatile(&pd.0[((gpa >> 21) & 511) as usize]) }
         };
-        for (piece, pages) in parts.pieces() {
+        parts.visit_pieces(|piece, bits| {
             let table = in_directory(piece) & NPT_ADDR_MASK;
             let Some(pt) = self.pages.get(&table) else {
-                continue;
+                return;
             };
-            for page in pages
-                .into_iter()
-                .filter(|&page| unsafe { core::ptr::read_volatile(&pt.0[page]) } & NPT_DIRTY != 0)
-            {
-                changed.insert(piece, page);
+            let mut dirty = [0u64; PAGES / 64];
+            for (wi, &word) in bits.iter().enumerate() {
+                let mut w = word;
+                let base = wi * 64;
+                let mut dirty_word = 0u64;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    // SAFETY: the page lives as long as `self`.
+                    if unsafe { core::ptr::read_volatile(&pt.0[base + bit]) } & NPT_DIRTY != 0 {
+                        dirty_word |= 1u64 << bit;
+                    }
+                }
+                dirty[wi] = dirty_word;
             }
-        }
-        for &piece in whole
-            .iter()
-            .filter(|&&piece| in_directory(piece) & NPT_DIRTY != 0)
-        {
-            changed.insert_piece(piece);
+            changed.insert_mask(piece, dirty);
+        });
+        for &piece in whole {
+            if in_directory(piece) & NPT_DIRTY != 0 {
+                changed.insert_piece(piece);
+            }
         }
         changed
     }

@@ -98,7 +98,7 @@ impl Guest<'_> {
         {
             b.looks_at_start = false;
             if let Some(copy) = &b.copy {
-                copy.learn(b.npt.changed_pages());
+                b.pending_learn = Some((alloc::sync::Arc::clone(copy), b.npt.changed_pages()));
             }
         }
         let need_periph_poll = me == 0 || (b.halted & 1) != 0;

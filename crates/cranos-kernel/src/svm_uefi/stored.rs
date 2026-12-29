@@ -434,21 +434,39 @@ impl StoredGuest {
         Ok(table)
     }
 
-    // Prepares `start_pages` CoW copies on the BSP using bounded parallel waves with async
-    // checkpoints so desktop/audio responsiveness stays below ~2 ms while saturating DRAM
-    // bandwidth across unreserved AP cores before registering the guest vCPUs.
-    pub(super) async fn memory_parallel(&self, vm_id: SparseVmId) -> Result<NptTable, String> {
-        const WAVE_BYTES: usize = 32 << 20;
+    // Prepares `start_pages` CoW copies and the Bochs framebuffer on the BSP using wide parallel
+    // waves with time-budgeted checkpoints (`>= 4 ms`) so desktop/audio responsiveness stays
+    // bounded without paying excessive yield latency across 14+ small waves.
+    pub(super) async fn memory_parallel(
+        &self,
+        vm_id: SparseVmId,
+    ) -> Result<(NptTable, [u64; BOCHS_FB_FRAMES]), String> {
+        const WAVE_BYTES: usize = 128 << 20;
         const PARALLEL_MIN_BYTES: usize = 2 << 20;
         const MAX_COPY_WORKERS: usize = 8;
+        const YIELD_BUDGET_NS: u64 = 4_000_000;
 
         let bytes = (self.manifest.source.mem_mib as usize) << 20;
         let mut table = NptTable::new_guest_ram_cow_snapshot(bytes, &self.ram)?.with_small_copies();
         let known = self.start_pages.lock().known();
-        let runs = table.prepare_copy_before_start(&known, || mem::alloc_sparse_guest_frame(vm_id));
-        if runs.is_empty() {
-            return Ok(table);
+        let mut runs =
+            table.prepare_copy_before_start(&known, || mem::alloc_sparse_guest_frame(vm_id));
+        let mut fb_frames = [0u64; BOCHS_FB_FRAMES];
+        for slot in &mut fb_frames {
+            *slot = mem::alloc_sparse_guest_frame(vm_id)
+                .ok_or_else(|| String::from("out of 2 MiB frames for Bochs VBE framebuffer"))?;
         }
+        for (&(_, from), &to) in self.picture.iter().zip(&fb_frames) {
+            runs.push(crate::npt::CopyRun {
+                src: from,
+                dst: to,
+                len: PAGE_2M as usize,
+            });
+        }
+        if runs.is_empty() {
+            return Ok((table, fb_frames));
+        }
+        let mut last_yield_ns = crate::cpu::now_nanos();
         let mut start = 0usize;
         while start < runs.len() {
             let mut end = start;
@@ -488,12 +506,15 @@ impl StoredGuest {
                 crate::npt::nt_store_fence();
             }
             start = end;
-            if start < runs.len() {
+            if start < runs.len()
+                && crate::cpu::now_nanos().saturating_sub(last_yield_ns) >= YIELD_BUDGET_NS
+            {
                 cranos_runtime::checkpoint().await;
+                last_yield_ns = crate::cpu::now_nanos();
             }
         }
         core::sync::atomic::fence(Ordering::SeqCst);
-        Ok(table)
+        Ok((table, fb_frames))
     }
 
     pub(super) fn learn(&self, changed: PageSet) {

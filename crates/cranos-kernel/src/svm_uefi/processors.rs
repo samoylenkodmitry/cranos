@@ -489,6 +489,19 @@ impl Run<'_> {
     }
 }
 
+#[inline]
+fn service_host_interrupt() {
+    let host_if: u64;
+    unsafe {
+        core::arch::asm!("pushfq; pop {}", out(reg) host_if, options(nomem));
+        if (host_if & 0x200) == 0 {
+            core::arch::asm!("sti; nop; nop; cli", options(nomem, nostack));
+        } else {
+            core::arch::asm!("nop; nop", options(nomem, nostack));
+        }
+    }
+}
+
 pub(super) struct PooledRun<'a> {
     run: SpinMutex<Run<'a>>,
     all: Processors,
@@ -644,18 +657,12 @@ impl<'a> PooledRun<'a> {
                 self.start.read(bytes, ns);
             });
             // Compute the earliest timer/peripheral/slice deadline before releasing `self.run`
-            // so processor-private MSR exits (`0x48`/`0x49`/`0xC000_0103`) can loop lock-free
-            // inside `in_guest` without delaying LAPIC, HPET, e1000, or peripheral polling.
-            let fast_deadline_tsc = if slice.is_none() && core.worker.is_some() {
-                run.now.as_ref().map_or(0, |boot| {
-                    if boot.wants_still
-                        || boot.periph_dirty
-                        || run.guest.cfg.role == Role::Preparation
-                        || boot.exec.eth_bridge.has_local_rx()
-                        || UEFI_STORE_REQ.load(Ordering::Acquire)
-                    {
-                        0
-                    } else {
+            // so processor-private MSR exits (`0x48`/`0x49`/`0xC000_0103`), `PAUSE`, and
+            // unrelated physical `INTR` exits can loop lock-free inside `in_guest`, and so
+            // dedicated AP cores arm dynamic oneshot LAPIC timers instead of a 1 kHz periodic tick.
+            let (fast_deadline_tsc, host_timer_deadline_tsc, host_timer_cap_ms) =
+                if slice.is_none() && core.worker.is_some() {
+                    run.now.as_ref().map_or((0, None, 4u32), |boot| {
                         let p_ref = unsafe { self.all.at(id) };
                         let now_ns = cpu::now_nanos();
                         let slice_rem_ns = SLICE_BUDGET_NS
@@ -670,34 +677,61 @@ impl<'a> PooledRun<'a> {
                             .e1000
                             .irq_due_ns()
                             .map_or(u64::MAX, |due| due.saturating_sub(now_ns));
-                        let periph_rem_ns = PERIPH_POLL_INTERVAL_NS
-                            .saturating_sub(now_ns.saturating_sub(boot.last_periph_poll_ns));
                         let deadline_rem_ns = run
                             .guest
                             .deadline_ns
                             .map_or(u64::MAX, |dl| dl.saturating_sub(now_ns));
-                        let cap_ns = slice_rem_ns
+                        let need_periph_poll = id == 0 || (boot.halted & 1) != 0;
+                        let host_cap_ms = if need_periph_poll
+                            && (boot.exec.e1000.link_up()
+                                || run.guest.window_sess.is_some()
+                                || run.guest.cfg.role == Role::Preparation)
+                        {
+                            2
+                        } else {
+                            4
+                        };
+                        let hw_cap_ns = slice_rem_ns
                             .min(hpet_rem_ns)
                             .min(e1000_rem_ns)
-                            .min(periph_rem_ns)
                             .min(deadline_rem_ns);
-                        if cap_ns == 0 {
+                        let now_tsc = unsafe { _rdtsc() };
+                        let lapic_due = boot.apics[id]
+                            .lapic
+                            .next_timer_deadline()
+                            .unwrap_or(u64::MAX);
+                        let to_tsc = |ns: u64| {
+                            now_tsc.saturating_add(
+                                (u128::from(ns) * u128::from(self.tsc_hz) / 1_000_000_000) as u64,
+                            )
+                        };
+                        let hw_dl = Some(to_tsc(hw_cap_ns).min(lapic_due));
+                        let fast_dl = if boot.wants_still
+                            || boot.periph_dirty
+                            || run.guest.cfg.role == Role::Preparation
+                            || boot.exec.eth_bridge.has_local_rx()
+                            || UEFI_STORE_REQ.load(Ordering::Acquire)
+                        {
                             0
                         } else {
-                            let cap_ticks = (u128::from(cap_ns) * u128::from(self.tsc_hz)
-                                / 1_000_000_000) as u64;
-                            let now_tsc = unsafe { _rdtsc() };
-                            let lapic_due = boot.apics[id]
-                                .lapic
-                                .next_timer_deadline()
-                                .unwrap_or(u64::MAX);
-                            now_tsc.saturating_add(cap_ticks).min(lapic_due)
-                        }
-                    }
-                })
-            } else {
-                0
-            };
+                            let periph_rem_ns = if need_periph_poll {
+                                PERIPH_POLL_INTERVAL_NS
+                                    .saturating_sub(now_ns.saturating_sub(boot.last_periph_poll_ns))
+                            } else {
+                                u64::MAX
+                            };
+                            let cap_ns = hw_cap_ns.min(periph_rem_ns);
+                            if cap_ns == 0 {
+                                0
+                            } else {
+                                to_tsc(cap_ns).min(lapic_due)
+                            }
+                        };
+                        (fast_dl, hw_dl, host_cap_ms)
+                    })
+                } else {
+                    (0, None, 4u32)
+                };
             // This processor is outside the guest, so nobody waits for it during the read.
             let fetch = matches!(slice, Some(Slice::Preempted))
                 .then(|| run.guest.disk.take_fetch())
@@ -723,7 +757,15 @@ impl<'a> PooledRun<'a> {
             // SAFETY: this core runs the processor, and `before` made it ready inside `in_guest`.
             let p = unsafe { self.all.at(id) };
             let mut fast_burst = 0u32;
-            let (code, timing) = loop {
+            if core.worker.is_some() {
+                core.sync_oneshot_timer(
+                    unsafe { _rdtsc() },
+                    host_timer_deadline_tsc,
+                    self.tsc_hz,
+                    host_timer_cap_ms,
+                );
+            }
+            let (code, timing, intr_serviced) = loop {
                 let entered = unsafe {
                     if fast_burst == 0 {
                         let event = || {
@@ -753,13 +795,14 @@ impl<'a> PooledRun<'a> {
                 // SAFETY: the memory of the processor stays until the end of the guest.
                 let code = unsafe { rd_u64(p.vmcb, VMCB_EXITCODE) };
                 let record_start = !self.start.is_over();
-                let is_fast_kind = matches!(code, VMEXIT_MSR | VMEXIT_PAUSE);
+                let is_fast_kind = matches!(code, VMEXIT_MSR | VMEXIT_PAUSE | VMEXIT_INTR);
                 let now_tsc = if record_start || (is_fast_kind && fast_deadline_tsc != 0) {
                     unsafe { _rdtsc() }
                 } else {
                     0
                 };
-                if is_fast_kind
+                let mut intr_serviced = false;
+                let fast_eligible = is_fast_kind
                     && fast_deadline_tsc != 0
                     && fast_burst < 64
                     && now_tsc < fast_deadline_tsc
@@ -770,9 +813,34 @@ impl<'a> PooledRun<'a> {
                     && !UEFI_GIVES_MEMORY.load(Ordering::Relaxed)
                     && !UEFI_STORE_REQ.load(Ordering::Relaxed)
                     && UEFI_WAKES[id].load(Ordering::Acquire) == p.wakes
-                    && unsafe { (rd_u64(p.vmcb, VMCB_EXITINTINFO) & (1 << 31)) == 0 }
-                    && self.try_handle_fast_in_guest_exit(p, code)
-                {
+                    && unsafe { (rd_u64(p.vmcb, VMCB_EXITINTINFO) & (1 << 31)) == 0 };
+                let handled_fast = if !fast_eligible {
+                    false
+                } else if code == VMEXIT_INTR {
+                    core.note_intr_exit();
+                    service_host_interrupt();
+                    intr_serviced = true;
+                    let after_irq_tsc = unsafe { _rdtsc() };
+                    let stay_fast = after_irq_tsc < fast_deadline_tsc
+                        && self.all.has_no_pending_change(p)
+                        && !self.stop.load(Ordering::Relaxed)
+                        && !UEFI_STOP_REQ.load(Ordering::Relaxed)
+                        && !UEFI_GIVES_MEMORY.load(Ordering::Relaxed)
+                        && !UEFI_STORE_REQ.load(Ordering::Relaxed)
+                        && UEFI_WAKES[id].load(Ordering::Acquire) == p.wakes;
+                    if stay_fast && core.worker.is_some() {
+                        core.sync_oneshot_timer(
+                            after_irq_tsc,
+                            host_timer_deadline_tsc,
+                            self.tsc_hz,
+                            host_timer_cap_ms,
+                        );
+                    }
+                    stay_fast
+                } else {
+                    self.try_handle_fast_in_guest_exit(p, code)
+                };
+                if handled_fast {
                     p.slice_exits = p.slice_exits.saturating_add(1);
                     p.fast_exits = p.fast_exits.saturating_add(1);
                     fast_burst += 1;
@@ -801,20 +869,17 @@ impl<'a> PooledRun<'a> {
                     continue;
                 }
                 self.all.left(id);
-                break (code, record_start.then_some((entered, now_tsc)));
+                break (
+                    code,
+                    record_start.then_some((entered, now_tsc)),
+                    intr_serviced,
+                );
             };
-            if matches!(code, VMEXIT_INTR | VMEXIT_NMI) {
+            if matches!(code, VMEXIT_INTR | VMEXIT_NMI) && !intr_serviced {
+                core.note_intr_exit();
                 // Open the host interrupt window OUTSIDE `self.run` so physical LAPIC timer,
                 // IPI, and device IRQ handlers run lock-free without stalling sibling vCPUs.
-                let host_if: u64;
-                unsafe {
-                    core::arch::asm!("pushfq; pop {}", out(reg) host_if, options(nomem));
-                    if (host_if & 0x200) == 0 {
-                        core::arch::asm!("sti; nop; nop; cli", options(nomem, nostack));
-                    } else {
-                        core::arch::asm!("nop; nop", options(nomem, nostack));
-                    }
-                }
+                service_host_interrupt();
             }
             if let Some((entered, left)) = timing {
                 let address = unsafe { rd_u64(p.vmcb, VMCB_EXITINFO2) };

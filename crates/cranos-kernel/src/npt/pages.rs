@@ -100,4 +100,47 @@ impl NptPageDir {
         let idx = self.0.binary_search_by_key(pa, |&(k, _)| k).ok()?;
         Some(self.0.remove(idx).1)
     }
+
+    pub(super) fn extend_and_sort(&mut self, more: Vec<(u64, Box<NptPage>)>) {
+        if more.is_empty() {
+            return;
+        }
+        self.0.extend(more);
+        self.0.sort_unstable_by_key(|&(pa, _)| pa);
+    }
+}
+
+// Copies a sequence of `(src_pa, dst_pa)` 4 KiB page pairs, coalescing consecutive
+// contiguous runs into single wide `copy_nonoverlapping` calls.
+#[inline]
+pub(super) unsafe fn copy_page_runs(pairs: impl Iterator<Item = (u64, u64)>) {
+    let mut run_src = 0u64;
+    let mut run_dst = 0u64;
+    let mut run_len = 0usize;
+    for (src, dst) in pairs {
+        if run_len != 0
+            && src == run_src.wrapping_add(run_len as u64)
+            && dst == run_dst.wrapping_add(run_len as u64)
+        {
+            run_len += PAGE_4K as usize;
+        } else {
+            if run_len != 0 {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        run_src as *const u8,
+                        run_dst as *mut u8,
+                        run_len,
+                    );
+                }
+            }
+            run_src = src;
+            run_dst = dst;
+            run_len = PAGE_4K as usize;
+        }
+    }
+    if run_len != 0 {
+        unsafe {
+            core::ptr::copy_nonoverlapping(run_src as *const u8, run_dst as *mut u8, run_len);
+        }
+    }
 }

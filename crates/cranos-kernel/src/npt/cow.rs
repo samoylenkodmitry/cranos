@@ -1,4 +1,7 @@
+use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use cranos_runtime::kernel_lib_npt_pass2_hotpath::{
@@ -10,8 +13,28 @@ use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
 
 use super::construct::NptTable;
 use super::pages::{
-    NO_MEMORY, NPT_ADDR_MASK, NPT_DIRTY, NPT_PRESENT, NPT_PS_HUGE, NPT_TABLE_FLAGS, copy_page,
+    NO_MEMORY, NPT_ADDR_MASK, NPT_DIRTY, NPT_PRESENT, NPT_PS_HUGE, NPT_TABLE_FLAGS, NPT_USER,
+    NPT_WRITABLE, NptPage, alloc_zeroed_page, copy_page, copy_page_runs,
 };
+
+#[inline]
+fn split_pde_4k_flags(pde: u64) -> u64 {
+    let mut flags_4k = pde & (NPT_PRESENT | NPT_WRITABLE | NPT_USER | (1 << 3) | (1 << 4));
+    if (pde & (1 << 12)) != 0 {
+        flags_4k |= 1 << 7;
+    }
+    flags_4k
+}
+
+fn build_split_ro_pt(pde: u64) -> Result<Box<NptPage>, String> {
+    let mut pt = alloc_zeroed_page()?;
+    let base_hpa = pde & 0x000F_FFFF_FFE0_0000;
+    let flags_4k = split_pde_4k_flags(pde);
+    for (slot, entry) in pt.0.iter_mut().enumerate() {
+        *entry = (base_hpa + (slot as u64) * PAGE_4K) | flags_4k;
+    }
+    Ok(pt)
+}
 
 impl NptTable {
     pub(super) fn copy_pages(
@@ -37,8 +60,7 @@ impl NptTable {
                 self.copy_piece(piece, gpa, alloc_frame, flush_tlb)
             }
             Step::Copy(pages) => {
-                self.others_leave();
-                self.copy_some(piece, gpa, pages, alloc_frame, true)?;
+                self.copy_range_two_phase(piece, gpa, pages, alloc_frame)?;
                 flush_tlb();
                 Ok(true)
             }
@@ -76,48 +98,80 @@ impl NptTable {
         self.commit_cow_frame(gpa, to, flush_tlb)
     }
 
-    fn copy_some(
+    // Two-phase CoW for `Step::Copy(range)`: every page in `range` is guaranteed read-only in
+    // the shared snapshot, so frame allocation, split-PT preparation, and all page copies run
+    // BEFORE `others_leave()`. Sibling vCPUs stall only for the ~50 ns PTE + `GuestMemTable` commit.
+    fn copy_range_two_phase(
         &mut self,
         piece: usize,
         gpa: u64,
-        pages: impl ExactSizeIterator<Item = usize>,
+        range: Range<usize>,
         alloc_frame: impl FnOnce() -> Option<u64>,
-        do_fence: bool,
     ) -> Result<(), String> {
         const NO_TABLE: &str = "internal NPT error: no table of the copies";
+        let count = range.len();
+        debug_assert!(count > 0 && count <= PageCopies::LONGEST);
         let start = gpa & !(PAGE_2M - 1);
-        // The steps that can fail come first.
-        let pd = self.ensure_pd_pa(start, None)?;
-        let pt_pa = self.ensure_pt_pa(pd, ((gpa >> 21) & 511) as usize, None)?;
+        let i2 = ((gpa >> 21) & 511) as usize;
+        // Phase 1 (fallible allocations & immutable RO copies) runs while sibling vCPUs keep executing.
+        let pd_pa = self.ensure_pd_pa(start, None)?;
+        let pde = self.page_mut(pd_pa)?[i2];
+        let mut pending_pt = if (pde & NPT_PRESENT) != 0 && (pde & NPT_PS_HUGE) == 0 {
+            None
+        } else {
+            Some(build_split_ro_pt(pde)?)
+        };
+        let mut src_hpas = [0u64; PageCopies::LONGEST];
+        for (dst_slot, page) in src_hpas[..count].iter_mut().zip(range.clone()) {
+            *dst_slot = self
+                .mem_table
+                .page_hpa(piece, page)
+                .ok_or("internal NPT error: a shared page has no place")?;
+        }
+        let mut dst_hpas = [0u64; PageCopies::LONGEST];
         let mut took_frame = false;
         let counted = || alloc_frame().inspect(|_| took_frame = true);
-        let has_place = self
-            .small
-            .as_mut()
-            .ok_or(NO_TABLE)?
-            .reserve(pages.len(), counted);
+        let claimed = self.small.as_mut().ok_or(NO_TABLE)?.reserve_and_take_range(
+            piece,
+            range.clone(),
+            counted,
+            &mut dst_hpas[..count],
+        );
         self.copy_frames += u64::from(took_frame);
-        if !has_place || !(self.mem_table.is_split(piece) || self.mem_table.split_chunk(piece)) {
+        if !claimed || !(self.mem_table.is_split(piece) || self.mem_table.split_chunk(piece)) {
             return Err(String::from(NO_MEMORY));
         }
-        let small = self.small.as_mut().ok_or(NO_TABLE)?;
-        let pt = self
-            .pages
-            .get_mut(&pt_pa)
-            .ok_or_else(|| fmt_npt_untracked_table_page_err(pt_pa))?;
-        let mem_table = &self.mem_table;
-        for page in pages {
-            let to = small
-                .take(piece, page)
-                .ok_or_else(|| String::from(NO_MEMORY))?;
-            copy_page(mem_table, piece, page, to)?;
-            let entry = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
-            pt.0[page] = entry;
-            mem_table.set_page_hpa(piece, page, to);
+        unsafe {
+            copy_page_runs(
+                src_hpas[..count]
+                    .iter()
+                    .copied()
+                    .zip(dst_hpas[..count].iter().copied()),
+            );
         }
-        if do_fence {
-            fence(Ordering::SeqCst);
+        // Phase 2: pause sibling vCPUs only for the PTE publication + fence.
+        self.others_leave();
+        if let Some(mut pt) = pending_pt.take() {
+            for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
+                pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+            }
+            let pt_pa = (&*pt as *const NptPage) as u64;
+            self.pages.insert(pt_pa, pt);
+            self.page_mut(pd_pa)?[i2] = pt_pa | NPT_TABLE_FLAGS;
+        } else {
+            let pt_pa = pde & NPT_ADDR_MASK;
+            let pt = self
+                .pages
+                .get_mut(&pt_pa)
+                .ok_or_else(|| fmt_npt_untracked_table_page_err(pt_pa))?;
+            for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
+                pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+            }
         }
+        for (page, &to) in range.zip(&dst_hpas[..count]) {
+            self.mem_table.set_page_hpa(piece, page, to);
+        }
+        fence(Ordering::SeqCst);
         self.cow_faults += 1;
         Ok(())
     }
@@ -129,23 +183,95 @@ impl NptTable {
         known: &PageSet,
         mut alloc_frame: impl FnMut() -> Option<u64>,
     ) {
+        let mut new_pts: Vec<(u64, Box<NptPage>)> = Vec::new();
         let mut copied_any = false;
-        for (piece, pages) in known.pieces() {
+        let mut failed = false;
+        let mut page_hpas = [0u64; PAGES];
+
+        known.visit_pieces(|piece, bits| {
+            if failed {
+                return;
+            }
             let gpa = self.piece_gpa(piece);
             if self.small.is_none() || !self.is_cow_gpa(gpa) {
-                continue;
+                return;
             }
-            let done = if pages.len() > PageCopies::MANY {
-                self.copy_piece(piece, gpa, &mut alloc_frame, || {})
-                    .map(|_| ())
-            } else {
-                copied_any = true;
-                self.copy_some(piece, gpa, pages.into_iter(), &mut alloc_frame, false)
+            let page_count: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+            if page_count == 0 {
+                return;
+            }
+            if page_count > PageCopies::MANY {
+                if self
+                    .copy_piece(piece, gpa, &mut alloc_frame, || {})
+                    .is_err()
+                {
+                    failed = true;
+                }
+                return;
+            }
+            let Some(src_base) = self.mem_table.chunk_hpa(piece) else {
+                return;
             };
-            if done.is_err() {
-                break;
+            let start = gpa & !(PAGE_2M - 1);
+            let i2 = ((gpa >> 21) & 511) as usize;
+            let Ok(pd_pa) = self.ensure_pd_pa(start, None) else {
+                failed = true;
+                return;
+            };
+            let Ok(pde) = self.page_mut(pd_pa).map(|pd| pd[i2]) else {
+                failed = true;
+                return;
+            };
+            let Ok(mut pt) = build_split_ro_pt(pde) else {
+                failed = true;
+                return;
+            };
+            for (slot, dst) in page_hpas.iter_mut().enumerate() {
+                *dst = src_base + (slot as u64) * PAGE_4K;
             }
-        }
+            let mut took_frame = false;
+            let counted = || alloc_frame().inspect(|_| took_frame = true);
+            let claimed = self.small.as_mut().is_some_and(|small| {
+                small.reserve_and_claim_piece(piece, bits, page_count, counted, &mut page_hpas)
+            });
+            self.copy_frames += u64::from(took_frame);
+            if !claimed {
+                failed = true;
+                return;
+            }
+            // Coalesce contiguous `(src, dst)` runs into wide memcpys and update RW PTEs.
+            let mut copy_pairs = [(0u64, 0u64); PageCopies::MANY];
+            let mut n_pairs = 0usize;
+            for (wi, &word) in bits.iter().enumerate() {
+                let mut w = word;
+                let base = wi * 64;
+                while w != 0 {
+                    let page = base + w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let src = src_base + (page as u64) * PAGE_4K;
+                    let dst = page_hpas[page];
+                    pt.0[page] = (dst & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+                    copy_pairs[n_pairs] = (src, dst);
+                    n_pairs += 1;
+                }
+            }
+            unsafe {
+                copy_page_runs(copy_pairs[..n_pairs].iter().copied());
+            }
+            if !self.mem_table.split_chunk_with_pages(piece, &page_hpas) {
+                failed = true;
+                return;
+            }
+            let pt_pa = (&*pt as *const NptPage) as u64;
+            if let Ok(pd) = self.page_mut(pd_pa) {
+                pd[i2] = pt_pa | NPT_TABLE_FLAGS;
+            }
+            new_pts.push((pt_pa, pt));
+            self.cow_faults += 1;
+            copied_any = true;
+        });
+
+        self.pages.extend_and_sort(new_pts);
         if copied_any {
             fence(Ordering::SeqCst);
         }
@@ -261,7 +387,8 @@ impl NptTable {
             return Err(fmt_npt_cow_frame_align_err(dst_hpa));
         }
         self.copy_frames += 1;
-        self.others_leave();
+        // `src_hpa` is an immutable read-only snapshot frame, so the 2 MiB copy runs before
+        // pausing sibling vCPUs for the atomic PDE/GuestMemTable swap.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 src_hpa as *const u8,
@@ -269,6 +396,7 @@ impl NptTable {
                 PAGE_2M as usize,
             );
         }
+        self.others_leave();
         self.commit_cow_frame(gpa, dst_hpa, flush_tlb)
     }
 }

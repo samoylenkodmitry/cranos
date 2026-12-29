@@ -1199,3 +1199,211 @@ fn copies_before_the_start_leave_no_stop_for_these_pages() {
     drop(npt);
     unsafe { std::alloc::dealloc(raw, layout) };
 }
+
+#[test]
+fn two_phase_cow_allocates_before_pausing_siblings_and_publishes_after() {
+    use crate::npt::NptTable;
+    use cranos_runtime::frame_pool::{FRAME_2M, FramePool, SparseVmId};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let layout = std::alloc::Layout::from_size_align(6 * FRAME_2M, FRAME_2M).unwrap();
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null());
+    let base = raw as u64;
+    let mut pool = FramePool::new(base, 6 * FRAME_2M);
+    let src_vm = SparseVmId(701);
+    let dst_vm = SparseVmId(702);
+    let shared_frame = pool.alloc_sparse_frame(src_vm, 0).unwrap();
+    let shared_slice = unsafe { std::slice::from_raw_parts_mut(shared_frame as *mut u8, FRAME_2M) };
+    for (i, b) in shared_slice.iter_mut().enumerate() {
+        *b = ((i >> 12).wrapping_mul(37) ^ (i & 0xFF)) as u8;
+    }
+
+    // 1. Small 4 KiB CoW (`Step::Copy`): frame allocation & RO copy happen BEFORE `others_leave()`,
+    //    while the NPT leaf remains read-only until AFTER `others_leave()` returns.
+    let alloc_seen = Arc::new(AtomicBool::new(false));
+    let leave_saw_alloc = Arc::new(AtomicBool::new(false));
+    let leave_saw_ro = Arc::new(AtomicBool::new(false));
+    let root_pa = Arc::new(AtomicU64::new(0));
+    let target_gpa = 6 * PAGE_4K;
+
+    let mut npt = NptTable::new_guest_ram_cow_snapshot(2 * FRAME_2M, &[(0, shared_frame)])
+        .unwrap()
+        .with_small_copies();
+    root_pa.store(npt.root_pa(), Ordering::Release);
+    let alloc_seen_c = alloc_seen.clone();
+    let leave_saw_alloc_c = leave_saw_alloc.clone();
+    let leave_saw_ro_c = leave_saw_ro.clone();
+    let root_pa_c = root_pa.clone();
+    npt = npt.with_others(move || {
+        leave_saw_alloc_c.store(alloc_seen_c.load(Ordering::Acquire), Ordering::Release);
+        let (entry, _) = leaf_of(root_pa_c.load(Ordering::Acquire), target_gpa);
+        leave_saw_ro_c.store((entry & 2) == 0, Ordering::Release);
+    });
+
+    let mut flushed = false;
+    let ok = npt
+        .fault_cow_write_with(
+            target_gpa,
+            || {
+                alloc_seen.store(true, Ordering::Release);
+                pool.alloc_sparse_frame(dst_vm, 0)
+            },
+            || flushed = true,
+        )
+        .unwrap();
+    assert!(ok && flushed);
+    assert!(
+        leave_saw_alloc.load(Ordering::Acquire),
+        "Phase 1 must allocate and copy RO pages before pausing sibling vCPUs"
+    );
+    assert!(
+        leave_saw_ro.load(Ordering::Acquire),
+        "NPT leaf must remain read-only until after others_leave() returns"
+    );
+    let mem = npt.mem_table();
+    for page in 4..8 {
+        let (entry, hpa) = leaf_of(npt.root_pa(), page * PAGE_4K);
+        assert_eq!(entry & 2, 2);
+        assert_eq!(mem.page_hpa(0, page as usize), Some(hpa));
+        assert_ne!(hpa, shared_frame + page * PAGE_4K);
+        let got = unsafe { std::slice::from_raw_parts(hpa as *const u8, PAGE_4K as usize) };
+        let expect = unsafe {
+            std::slice::from_raw_parts(
+                (shared_frame + page * PAGE_4K) as *const u8,
+                PAGE_4K as usize,
+            )
+        };
+        assert_eq!(got, expect);
+    }
+    assert_eq!(leaf_of(npt.root_pa(), 3 * PAGE_4K).0 & 2, 0);
+    assert_eq!(leaf_of(npt.root_pa(), 8 * PAGE_4K).0 & 2, 0);
+    drop((npt, mem));
+    pool.release_all_sparse(dst_vm);
+
+    // 2. Non-small 2 MiB CoW: 2 MiB copy runs BEFORE `others_leave()` and PDE stays RO until after.
+    let copied_before_leave = Arc::new(AtomicBool::new(false));
+    let dst_hpa_cell = Arc::new(AtomicU64::new(0));
+    let mut npt2 =
+        NptTable::new_guest_ram_cow_snapshot(2 * FRAME_2M, &[(0, shared_frame)]).unwrap();
+    let root2 = npt2.root_pa();
+    let copied_c = copied_before_leave.clone();
+    let dst_c = dst_hpa_cell.clone();
+    npt2 = npt2.with_others(move || {
+        let dst = dst_c.load(Ordering::Acquire);
+        assert_ne!(dst, 0);
+        let (entry, _) = leaf_of(root2, target_gpa);
+        assert_eq!(entry & 2, 0, "2 MiB PDE must still be RO at others_leave()");
+        let got = unsafe { std::slice::from_raw_parts(dst as *const u8, FRAME_2M) };
+        let expect = unsafe { std::slice::from_raw_parts(shared_frame as *const u8, FRAME_2M) };
+        copied_c.store(got == expect, Ordering::Release);
+    });
+    assert!(
+        npt2.fault_cow_write_with(
+            target_gpa,
+            || {
+                let f = pool.alloc_sparse_frame(dst_vm, 0)?;
+                dst_hpa_cell.store(f, Ordering::Release);
+                Some(f)
+            },
+            || {},
+        )
+        .unwrap()
+    );
+    assert!(copied_before_leave.load(Ordering::Acquire));
+    assert_eq!(leaf_of(root2, target_gpa).0 & 2, 2);
+    drop(npt2);
+    pool.release_all_sparse(dst_vm);
+    pool.release_all_sparse(src_vm);
+    unsafe { std::alloc::dealloc(raw, layout) };
+}
+
+#[test]
+fn copy_before_start_coalesces_contiguous_and_sparse_runs_across_pieces() {
+    use crate::npt::NptTable;
+    use cranos_runtime::frame_pool::{FRAME_2M, FramePool, SparseVmId};
+    use cranos_runtime::page_copies::{PageCopies, PageSet};
+    let layout = std::alloc::Layout::from_size_align(10 * FRAME_2M, FRAME_2M).unwrap();
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null());
+    let base = raw as u64;
+    let mut pool = FramePool::new(base, 10 * FRAME_2M);
+    let src_vm = SparseVmId(801);
+    let dst_vm = SparseVmId(802);
+
+    let mut stored = Vec::new();
+    for piece in 0..4usize {
+        let frame = pool.alloc_sparse_frame(src_vm, 0).unwrap();
+        let slice = unsafe { std::slice::from_raw_parts_mut(frame as *mut u8, FRAME_2M) };
+        for (i, b) in slice.iter_mut().enumerate() {
+            *b = ((piece * 97) ^ (i >> 12).wrapping_mul(13) ^ (i & 0xFF)) as u8;
+        }
+        stored.push((piece, frame));
+    }
+
+    let mut known = PageSet::default();
+    // Piece 0: contiguous 20-page run + isolated sparse pages + end boundary
+    for p in 10..30 {
+        known.insert(0, p);
+    }
+    known.insert(0, 0);
+    known.insert(0, 100);
+    known.insert(0, 511);
+    // Piece 1: > PageCopies::MANY (triggers whole-piece 2 MiB copy)
+    for p in 0..(PageCopies::MANY + 5) {
+        known.insert(1, p);
+    }
+    // Piece 2: small contiguous run spanning u64 word boundary (60..68)
+    for p in 60..68 {
+        known.insert(2, p);
+    }
+
+    let mut npt = NptTable::new_guest_ram_cow_snapshot(4 * FRAME_2M, &stored)
+        .unwrap()
+        .with_small_copies();
+    npt.copy_before_start(&known, || pool.alloc_sparse_frame(dst_vm, 0));
+
+    let mem = npt.mem_table();
+    for (piece, pages) in known.pieces() {
+        let src_base = stored[piece].1;
+        for page in pages {
+            let gpa = (piece as u64) * PAGE_2M + (page as u64) * PAGE_4K;
+            let (entry, hpa) = leaf_of(npt.root_pa(), gpa);
+            assert_eq!(entry & 2, 2, "piece {piece} page {page} must be writable");
+            assert_eq!(mem.page_hpa(piece, page), Some(hpa));
+            assert_ne!(hpa, src_base + (page as u64) * PAGE_4K);
+            let got = unsafe { std::slice::from_raw_parts(hpa as *const u8, PAGE_4K as usize) };
+            let expect = unsafe {
+                std::slice::from_raw_parts(
+                    (src_base + (page as u64) * PAGE_4K) as *const u8,
+                    PAGE_4K as usize,
+                )
+            };
+            assert_eq!(got, expect, "byte mismatch piece {piece} page {page}");
+        }
+    }
+    // Untouched pages remain read-only in split pieces and untouched piece 3.
+    assert_eq!(leaf_of(npt.root_pa(), 9 * PAGE_4K).0 & 2, 0);
+    assert_eq!(leaf_of(npt.root_pa(), 30 * PAGE_4K).0 & 2, 0);
+    assert_eq!(leaf_of(npt.root_pa(), 2 * PAGE_2M + 59 * PAGE_4K).0 & 2, 0);
+    assert_eq!(leaf_of(npt.root_pa(), 3 * PAGE_2M).0 & 2, 0);
+
+    // Subsequent CoW write to an untouched page in a pre-split piece works cleanly.
+    let mut flushed = false;
+    assert!(
+        npt.fault_cow_write_with(
+            30 * PAGE_4K,
+            || pool.alloc_sparse_frame(dst_vm, 0),
+            || flushed = true,
+        )
+        .unwrap()
+    );
+    assert!(flushed);
+    assert_eq!(leaf_of(npt.root_pa(), 30 * PAGE_4K).0 & 2, 2);
+
+    drop((npt, mem));
+    pool.release_all_sparse(dst_vm);
+    pool.release_all_sparse(src_vm);
+    unsafe { std::alloc::dealloc(raw, layout) };
+}

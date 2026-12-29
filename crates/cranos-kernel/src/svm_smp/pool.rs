@@ -45,12 +45,68 @@ pub(crate) struct Turn {
     pub(crate) asid: u32,
     pub(crate) flush: bool,
     pub(crate) policy_epoch: u64,
+    pub(crate) host_timer: ApHostTimer,
+    pub(crate) host_ticks_per_ms: u32,
 }
 
 impl Turn {
     #[inline]
     pub(crate) fn sync_clock(&mut self) {
         crate::power::sync_current_core_policy(&mut self.policy_epoch);
+    }
+
+    #[inline]
+    pub(crate) fn note_intr_exit(&mut self) {
+        if let ApHostTimer::Oneshot {
+            expired_possible, ..
+        } = &mut self.host_timer
+        {
+            *expired_possible = true;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sync_oneshot_timer(
+        &mut self,
+        now_tsc: u64,
+        deadline_tsc: Option<u64>,
+        tsc_hz: u64,
+        cap_ms: u32,
+    ) {
+        if self.worker.is_none() || self.host_ticks_per_ms == 0 {
+            return;
+        }
+        let cap_ms = cap_ms.max(1);
+        if let Some(deadline) = deadline_tsc
+            && let Some(ticks) = cranos_runtime::vlapic::oneshot_host_lapic_ticks(
+                deadline.saturating_sub(now_tsc),
+                tsc_hz,
+                self.host_ticks_per_ms,
+                cap_ms,
+            )
+        {
+            let desired = ApHostTimer::Oneshot {
+                deadline_tsc: Some(deadline),
+                horizon_ms: cap_ms,
+                expired_possible: false,
+            };
+            if self.host_timer != desired {
+                crate::smp::arm_ap_oneshot_timer_ticks(ticks);
+                self.host_timer = desired;
+            }
+            return;
+        }
+        let desired = ApHostTimer::Oneshot {
+            deadline_tsc: None,
+            horizon_ms: cap_ms,
+            expired_possible: false,
+        };
+        if self.host_timer != desired {
+            crate::smp::arm_ap_oneshot_timer_ticks(
+                self.host_ticks_per_ms.saturating_mul(cap_ms).max(1),
+            );
+            self.host_timer = desired;
+        }
     }
 
     pub(crate) fn must_leave(&self, ran_ns: u64) -> bool {
@@ -1138,10 +1194,6 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                             }
                         }
                         PooledVm::Other(guest) => {
-                            if ap.host_timer != ApHostTimer::Periodic1ms {
-                                crate::smp::restore_ap_periodic_timer();
-                                ap.host_timer = ApHostTimer::Periodic1ms;
-                            }
                             // The next Linux processor on this core must load its whole control block.
                             ap.last_vmcb_pa = 0;
                             let mut turn = Turn {
@@ -1152,9 +1204,12 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                                 asid,
                                 flush: force_tlb_flush,
                                 policy_epoch: ap.policy_epoch,
+                                host_timer: ap.host_timer,
+                                host_ticks_per_ms: ap.host_ticks_per_ms,
                             };
                             let outcome = (*guest).run(key.vcpu_id as usize, &mut turn);
                             ap.policy_epoch = turn.policy_epoch;
+                            ap.host_timer = turn.host_timer;
                             outcome
                         }
                     };

@@ -132,7 +132,7 @@ pub(super) unsafe fn init_vmcb_real_mode_sipi(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ApHostTimer {
+pub(crate) enum ApHostTimer {
     Periodic1ms,
     Oneshot {
         deadline_tsc: Option<u64>,

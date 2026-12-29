@@ -114,8 +114,12 @@ impl Guest<'_> {
                 c.other
             );
         }
+        // `StartPages` runs synchronously before VMRUN #1, so learn the pages dirtied up to
+        // `first_picture` instead of waiting +1 s for post-picture background churn. Headless
+        // starts without a window still fall back to the 30 s `end_of_start(boot_start_ns, None)`.
         if b.looks_at_start
-            && now_ns >= end_of_start(boot_start_ns, self.agent_host.first_picture_ns())
+            && (self.agent_host.first_picture_ns().is_some()
+                || now_ns >= end_of_start(boot_start_ns, None))
         {
             b.looks_at_start = false;
             if let Some(copy) = &b.copy {

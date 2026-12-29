@@ -3,20 +3,27 @@ use core::sync::atomic::Ordering;
 
 use cranos_runtime::start_record::{Part, Step, Stop};
 use cranos_runtime::vcpu_sched::UEFI_SLOT;
+use cranos_runtime::win_platform::HV_X64_MSR_TPR;
 
 use super::super::api::{
     SLICE_MAX_EXITS, Slice, UEFI_GIVES_MEMORY, UEFI_STOP_REQ, UEFI_STORE_REQ, UEFI_WAKES,
 };
-use super::pool::PooledRun;
+use super::pool::{FastWindow, PooledRun};
 use super::run::CameFrom;
 use super::vcpu::Processor;
 use crate::cpu;
 use crate::svm::{
-    SAVE_RAX, SAVE_RIP, VMCB_CLEAN, VMCB_CLEAN_ALL, VMCB_EVENTINJ, VMCB_EXITCODE, VMCB_EXITINFO1,
-    VMCB_EXITINFO2, VMCB_EXITINTINFO, VMCB_NEXT_RIP, VMCB_TLB_CONTROL, VMEXIT_INTR, VMEXIT_MSR,
-    VMEXIT_NMI, VMEXIT_PAUSE, rd_u64, run_vmrun_with_state, wr_u8, wr_u32, wr_u64,
+    SAVE_RAX, SAVE_RIP, VMCB_CLEAN, VMCB_CLEAN_ALL, VMCB_CLEAN_NP, VMCB_CLEAN_TPR_IRQ,
+    VMCB_EVENTINJ, VMCB_EXITCODE, VMCB_EXITINFO1, VMCB_EXITINFO2, VMCB_EXITINTINFO, VMCB_INT_CTL,
+    VMCB_NEXT_RIP, VMCB_TLB_CONTROL, VMEXIT_INTR, VMEXIT_MSR, VMEXIT_NMI, VMEXIT_PAUSE, rd_u32,
+    rd_u64, run_vmrun_with_state, wr_u8, wr_u32, wr_u64,
 };
 use crate::svm_smp::{self, Turn};
+
+enum FastExitOutcome {
+    Unhandled,
+    Handled { dirty_clean: u32 },
+}
 
 #[inline]
 fn service_host_interrupt() {
@@ -32,14 +39,21 @@ fn service_host_interrupt() {
 }
 
 impl PooledRun<'_> {
-    // Handles processor-private MSRs and `PAUSE` without leaving `in_guest` or taking `self.run`.
-    fn try_handle_fast_in_guest_exit(&self, p: &mut Processor, code: u64) -> bool {
+    // Handles processor-private MSRs, safe Hyper-V TPR accesses, and `PAUSE` without leaving
+    // `in_guest` or taking `self.run`.
+    fn try_handle_fast_in_guest_exit(
+        &self,
+        p: &mut Processor,
+        code: u64,
+        tpr_drop_safe: bool,
+    ) -> FastExitOutcome {
         match code {
-            VMEXIT_PAUSE => true,
+            VMEXIT_PAUSE => FastExitOutcome::Handled { dirty_clean: 0 },
             VMEXIT_MSR => {
                 let vmcb = p.vmcb;
                 let is_write = (unsafe { rd_u64(vmcb, VMCB_EXITINFO1) } & 1) != 0;
                 let msr = p.regs.rcx as u32;
+                let mut dirty_clean = 0u32;
                 if is_write {
                     let val = (unsafe { rd_u64(vmcb, SAVE_RAX) } & 0xFFFF_FFFF)
                         | ((p.regs.rdx & 0xFFFF_FFFF) << 32);
@@ -47,7 +61,19 @@ impl PooledRun<'_> {
                         0x0048 => p.spec_ctrl = val & 0x7,
                         0x0049 => {}
                         0xC000_0103 => p.tsc_aux = val & 0xFFFF_FFFF,
-                        _ => return false,
+                        HV_X64_MSR_TPR => {
+                            let cur = unsafe { rd_u32(vmcb, VMCB_INT_CTL) };
+                            let old_v_tpr = cur & 0xF;
+                            let new_v_tpr = ((val as u32) >> 4) & 0xF;
+                            if new_v_tpr < old_v_tpr && !tpr_drop_safe {
+                                return FastExitOutcome::Unhandled;
+                            }
+                            if new_v_tpr != old_v_tpr {
+                                unsafe { wr_u32(vmcb, VMCB_INT_CTL, (cur & !0xFF) | new_v_tpr) };
+                                dirty_clean = VMCB_CLEAN_TPR_IRQ;
+                            }
+                        }
+                        _ => return FastExitOutcome::Unhandled,
                     }
                 } else {
                     let val = match msr {
@@ -57,7 +83,10 @@ impl PooledRun<'_> {
                         0x008B => self.host_ucode_rev,
                         0xC001_0114 => 0x0000_0010,
                         0x01A0 => 0x0000_0001,
-                        _ => return false,
+                        HV_X64_MSR_TPR => {
+                            u64::from((unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF) << 4)
+                        }
+                        _ => return FastExitOutcome::Unhandled,
                     };
                     unsafe { wr_u64(vmcb, SAVE_RAX, val & 0xFFFF_FFFF) };
                     p.regs.rdx = val >> 32;
@@ -72,9 +101,9 @@ impl PooledRun<'_> {
                     };
                     wr_u64(vmcb, SAVE_RIP, adv);
                 }
-                true
+                FastExitOutcome::Handled { dirty_clean }
             }
-            _ => false,
+            _ => FastExitOutcome::Unhandled,
         }
     }
 
@@ -106,15 +135,14 @@ impl PooledRun<'_> {
                 self.start.read(bytes, ns);
             });
             // Compute the earliest timer/peripheral/slice deadline before releasing `self.run`
-            // so processor-private MSR exits (`0x48`/`0x49`/`0xC000_0103`), `PAUSE`, and
-            // unrelated physical `INTR` exits can loop lock-free inside `in_guest`, and so
-            // dedicated AP cores arm dynamic oneshot LAPIC timers instead of a 1 kHz periodic tick.
-            let (fast_deadline_tsc, host_timer_deadline_tsc, host_timer_cap_ms) =
-                if slice.is_none() && core.worker.is_some() {
-                    self.compute_fast_deadlines(&run, id)
-                } else {
-                    (0, None, 4u32)
-                };
+            // so processor-private MSR exits (`0x48`/`0x49`/`0xC000_0103`), safe `HV_X64_MSR_TPR`
+            // accesses, `PAUSE`, and physical `INTR` / NPT shootdown exits can loop lock-free,
+            // and so dedicated AP cores arm stable oneshot LAPIC timers.
+            let fast = if slice.is_none() && core.worker.is_some() {
+                self.compute_fast_deadlines(&run, id)
+            } else {
+                FastWindow::default()
+            };
             // This processor is outside the guest, so nobody waits for it during the read.
             let fetch = matches!(slice, Some(Slice::Preempted))
                 .then(|| run.guest.disk.take_fetch())
@@ -143,9 +171,9 @@ impl PooledRun<'_> {
             if core.worker.is_some() {
                 core.sync_oneshot_timer(
                     unsafe { _rdtsc() },
-                    host_timer_deadline_tsc,
+                    fast.host_timer_deadline_tsc,
                     self.tsc_hz,
-                    host_timer_cap_ms,
+                    fast.host_timer_cap_ms,
                 );
             }
             let (code, timing, intr_serviced) = loop {
@@ -179,18 +207,22 @@ impl PooledRun<'_> {
                 let code = unsafe { rd_u64(p.vmcb, VMCB_EXITCODE) };
                 let record_start = !self.start.is_over();
                 let is_fast_kind = matches!(code, VMEXIT_MSR | VMEXIT_PAUSE | VMEXIT_INTR);
-                let now_tsc = if record_start || (is_fast_kind && fast_deadline_tsc != 0) {
+                let now_tsc = if record_start || (is_fast_kind && fast.fast_deadline_tsc != 0) {
                     unsafe { _rdtsc() }
                 } else {
                     0
                 };
                 let mut intr_serviced = false;
+                let mut need_tlb_flush = false;
+                let mut dirty_clean_mask = 0u32;
+                let mut left_in_guest = false;
                 let fast_eligible = is_fast_kind
-                    && fast_deadline_tsc != 0
+                    && fast.fast_deadline_tsc != 0
                     && fast_burst < 64
-                    && now_tsc < fast_deadline_tsc
+                    && now_tsc < fast.fast_deadline_tsc
                     && p.slice_exits.saturating_add(1) < SLICE_MAX_EXITS
-                    && self.all.has_no_pending_change(p)
+                    && (code == VMEXIT_INTR || self.all.has_no_pending_change(p))
+                    && !self.all.is_stopping()
                     && !self.stop.load(Ordering::Relaxed)
                     && !UEFI_STOP_REQ.load(Ordering::Relaxed)
                     && !UEFI_GIVES_MEMORY.load(Ordering::Relaxed)
@@ -200,28 +232,53 @@ impl PooledRun<'_> {
                 let handled_fast = if !fast_eligible {
                     false
                 } else if code == VMEXIT_INTR {
+                    let shootdown = !self.all.has_no_pending_change(p);
+                    if shootdown {
+                        // Release the sibling vCPU's NPT shootdown barrier immediately so PTE
+                        // publication overlaps with servicing the physical host IRQ / EOI.
+                        self.all.left(id);
+                        left_in_guest = true;
+                    }
                     core.note_intr_exit();
                     service_host_interrupt();
                     intr_serviced = true;
                     let after_irq_tsc = unsafe { _rdtsc() };
-                    let stay_fast = after_irq_tsc < fast_deadline_tsc
-                        && self.all.has_no_pending_change(p)
+                    let mut stay_fast = after_irq_tsc < fast.fast_deadline_tsc
                         && !self.stop.load(Ordering::Relaxed)
                         && !UEFI_STOP_REQ.load(Ordering::Relaxed)
                         && !UEFI_GIVES_MEMORY.load(Ordering::Relaxed)
                         && !UEFI_STORE_REQ.load(Ordering::Relaxed)
                         && UEFI_WAKES[id].load(Ordering::Acquire) == p.wakes;
+                    if stay_fast && (shootdown || !self.all.has_no_pending_change(p)) {
+                        if !left_in_guest {
+                            self.all.left(id);
+                            left_in_guest = true;
+                        }
+                        match self.all.reenter_after_shootdown(p, core) {
+                            Some(flushed) => {
+                                left_in_guest = false;
+                                need_tlb_flush = flushed;
+                            }
+                            None => stay_fast = false,
+                        }
+                    }
                     if stay_fast && core.worker.is_some() {
                         core.sync_oneshot_timer(
                             after_irq_tsc,
-                            host_timer_deadline_tsc,
+                            fast.host_timer_deadline_tsc,
                             self.tsc_hz,
-                            host_timer_cap_ms,
+                            fast.host_timer_cap_ms,
                         );
                     }
                     stay_fast
                 } else {
-                    self.try_handle_fast_in_guest_exit(p, code)
+                    match self.try_handle_fast_in_guest_exit(p, code, fast.tpr_drop_safe) {
+                        FastExitOutcome::Unhandled => false,
+                        FastExitOutcome::Handled { dirty_clean } => {
+                            dirty_clean_mask = dirty_clean;
+                            true
+                        }
+                    }
                 };
                 if handled_fast {
                     p.slice_exits = p.slice_exits.saturating_add(1);
@@ -239,11 +296,15 @@ impl PooledRun<'_> {
                     }
                     unsafe {
                         wr_u64(p.vmcb, VMCB_EVENTINJ, 0);
+                        if need_tlb_flush {
+                            wr_u8(p.vmcb, VMCB_TLB_CONTROL, self.flush_tlb_ctrl);
+                            dirty_clean_mask |= VMCB_CLEAN_NP;
+                        }
                         wr_u32(
                             p.vmcb,
                             VMCB_CLEAN,
                             if self.vmcb_clean_supported {
-                                VMCB_CLEAN_ALL
+                                VMCB_CLEAN_ALL & !dirty_clean_mask
                             } else {
                                 0
                             },
@@ -251,7 +312,9 @@ impl PooledRun<'_> {
                     }
                     continue;
                 }
-                self.all.left(id);
+                if !left_in_guest {
+                    self.all.left(id);
+                }
                 break (
                     code,
                     record_start.then_some((entered, now_tsc)),

@@ -18,9 +18,9 @@ pub use idle::{
     wake_sound_core,
 };
 pub use lapic::{
-    ap_lapic_ticks_per_ms, arm_ap_oneshot_timer_ticks, bsp_apic_id, correct_timers, idle_wait_tick,
-    interrupt_core, lapic_eoi, lapic_timer_ready, restore_ap_periodic_timer,
-    stop_bsp_lapic_for_warm_handoff, wake_ap, wake_bsp,
+    ap_lapic_ticks_per_ms, ap_oneshot_timer_running, arm_ap_oneshot_timer_ticks, bsp_apic_id,
+    correct_timers, idle_wait_tick, interrupt_core, lapic_eoi, lapic_timer_ready,
+    restore_ap_periodic_timer, stop_bsp_lapic_for_warm_handoff, wake_ap, wake_bsp,
 };
 pub use lifecycle::{
     begin_init, finish_init, online_cores, park_aps_for_warm_handoff, physical_cores,

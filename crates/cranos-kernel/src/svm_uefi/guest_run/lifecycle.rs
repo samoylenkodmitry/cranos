@@ -22,7 +22,11 @@ use super::super::processors::*;
 impl Guest<'_> {
     pub(in crate::svm_uefi) fn go_on(&mut self, p: &mut Processor) {
         let now_ns = cpu::now_nanos();
-        (p.slice_start_ns, p.slice_exits) = (now_ns, 0);
+        let now_tsc = unsafe { _rdtsc() };
+        let slice_ticks =
+            (u128::from(SLICE_BUDGET_NS) * u128::from(self.tsc_hz) / 1_000_000_000) as u64;
+        (p.slice_start_ns, p.slice_deadline_tsc, p.slice_exits) =
+            (now_ns, now_tsc.saturating_add(slice_ticks), 0);
         let woken = UEFI_WAKES[p.id].load(Ordering::Acquire) != p.wakes;
         let has_event = p.id == 0 && self.has_event();
         // Many wakes come for an interrupt that the processor found itself before. Such a rest ends early.

@@ -1225,8 +1225,22 @@ fn two_phase_cow_allocates_before_pausing_siblings_and_publishes_after() {
     let alloc_seen = Arc::new(AtomicBool::new(false));
     let leave_saw_alloc = Arc::new(AtomicBool::new(false));
     let leave_saw_ro = Arc::new(AtomicBool::new(false));
+    let end_saw_rw = Arc::new(AtomicBool::new(false));
     let root_pa = Arc::new(AtomicU64::new(0));
     let target_gpa = 6 * PAGE_4K;
+
+    struct TestShootdown<B, E> {
+        begin: B,
+        end: E,
+    }
+    impl<B: Fn() + Send + Sync, E: Fn() + Send + Sync> npt::NptShootdown for TestShootdown<B, E> {
+        fn begin_commit(&self) {
+            (self.begin)();
+        }
+        fn end_commit(&self) {
+            (self.end)();
+        }
+    }
 
     let mut npt = NptTable::new_guest_ram_cow_snapshot(2 * FRAME_2M, &[(0, shared_frame)])
         .unwrap()
@@ -1235,11 +1249,19 @@ fn two_phase_cow_allocates_before_pausing_siblings_and_publishes_after() {
     let alloc_seen_c = alloc_seen.clone();
     let leave_saw_alloc_c = leave_saw_alloc.clone();
     let leave_saw_ro_c = leave_saw_ro.clone();
-    let root_pa_c = root_pa.clone();
-    npt = npt.with_others(move || {
-        leave_saw_alloc_c.store(alloc_seen_c.load(Ordering::Acquire), Ordering::Release);
-        let (entry, _) = leaf_of(root_pa_c.load(Ordering::Acquire), target_gpa);
-        leave_saw_ro_c.store((entry & 2) == 0, Ordering::Release);
+    let end_saw_rw_c = end_saw_rw.clone();
+    let root_pa_begin = root_pa.clone();
+    let root_pa_end = root_pa.clone();
+    npt = npt.with_shootdown(TestShootdown {
+        begin: move || {
+            leave_saw_alloc_c.store(alloc_seen_c.load(Ordering::Acquire), Ordering::Release);
+            let (entry, _) = leaf_of(root_pa_begin.load(Ordering::Acquire), target_gpa);
+            leave_saw_ro_c.store((entry & 2) == 0, Ordering::Release);
+        },
+        end: move || {
+            let (entry, _) = leaf_of(root_pa_end.load(Ordering::Acquire), target_gpa);
+            end_saw_rw_c.store((entry & 2) == 2, Ordering::Release);
+        },
     });
 
     let mut flushed = false;
@@ -1260,7 +1282,11 @@ fn two_phase_cow_allocates_before_pausing_siblings_and_publishes_after() {
     );
     assert!(
         leave_saw_ro.load(Ordering::Acquire),
-        "NPT leaf must remain read-only until after others_leave() returns"
+        "NPT leaf must remain read-only until after begin_commit() returns"
+    );
+    assert!(
+        end_saw_rw.load(Ordering::Acquire),
+        "NPT leaf must be published writable before end_commit() runs"
     );
     let mem = npt.mem_table();
     for page in 4..8 {
@@ -1282,22 +1308,30 @@ fn two_phase_cow_allocates_before_pausing_siblings_and_publishes_after() {
     drop((npt, mem));
     pool.release_all_sparse(dst_vm);
 
-    // 2. Non-small 2 MiB CoW: 2 MiB copy runs BEFORE `others_leave()` and PDE stays RO until after.
+    // 2. Non-small 2 MiB CoW: 2 MiB copy runs BEFORE `begin_commit()` and PDE stays RO until after.
     let copied_before_leave = Arc::new(AtomicBool::new(false));
+    let end2_saw_rw = Arc::new(AtomicBool::new(false));
     let dst_hpa_cell = Arc::new(AtomicU64::new(0));
     let mut npt2 =
         NptTable::new_guest_ram_cow_snapshot(2 * FRAME_2M, &[(0, shared_frame)]).unwrap();
     let root2 = npt2.root_pa();
     let copied_c = copied_before_leave.clone();
+    let end2_c = end2_saw_rw.clone();
     let dst_c = dst_hpa_cell.clone();
-    npt2 = npt2.with_others(move || {
-        let dst = dst_c.load(Ordering::Acquire);
-        assert_ne!(dst, 0);
-        let (entry, _) = leaf_of(root2, target_gpa);
-        assert_eq!(entry & 2, 0, "2 MiB PDE must still be RO at others_leave()");
-        let got = unsafe { std::slice::from_raw_parts(dst as *const u8, FRAME_2M) };
-        let expect = unsafe { std::slice::from_raw_parts(shared_frame as *const u8, FRAME_2M) };
-        copied_c.store(got == expect, Ordering::Release);
+    npt2 = npt2.with_shootdown(TestShootdown {
+        begin: move || {
+            let dst = dst_c.load(Ordering::Acquire);
+            assert_ne!(dst, 0);
+            let (entry, _) = leaf_of(root2, target_gpa);
+            assert_eq!(entry & 2, 0, "2 MiB PDE must still be RO at begin_commit()");
+            let got = unsafe { std::slice::from_raw_parts(dst as *const u8, FRAME_2M) };
+            let expect = unsafe { std::slice::from_raw_parts(shared_frame as *const u8, FRAME_2M) };
+            copied_c.store(got == expect, Ordering::Release);
+        },
+        end: move || {
+            let (entry, _) = leaf_of(root2, target_gpa);
+            end2_c.store((entry & 2) == 2, Ordering::Release);
+        },
     });
     assert!(
         npt2.fault_cow_write_with(
@@ -1312,6 +1346,7 @@ fn two_phase_cow_allocates_before_pausing_siblings_and_publishes_after() {
         .unwrap()
     );
     assert!(copied_before_leave.load(Ordering::Acquire));
+    assert!(end2_saw_rw.load(Ordering::Acquire));
     assert_eq!(leaf_of(root2, target_gpa).0 & 2, 2);
     drop(npt2);
     pool.release_all_sparse(dst_vm);

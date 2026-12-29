@@ -103,6 +103,7 @@ pub(in crate::svm_uefi) struct Boot {
     pub(in crate::svm_uefi) bochs_fb_gpa: u64,
     pub(in crate::svm_uefi) vm_id: SparseVmId,
     pub(in crate::svm_uefi) boot_start_ns: u64,
+    pub(in crate::svm_uefi) boot_start_tsc: u64,
     pub(in crate::svm_uefi) fb_buf: BochsFbBuffer,
     pub(in crate::svm_uefi) last_fb_present_ns: u64,
     pub(in crate::svm_uefi) draws: bool,

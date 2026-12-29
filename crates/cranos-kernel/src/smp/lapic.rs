@@ -291,6 +291,12 @@ pub fn arm_ap_oneshot_timer_ticks(ticks: u32) {
     }
 }
 
+/// Returns `true` while the calling AP's Local APIC oneshot timer is still counting down.
+pub fn ap_oneshot_timer_running() -> bool {
+    current_lapic()
+        .is_some_and(|lapic| lapic.read_reg(LAPIC_TIMER_CUR, IA32_X2APIC_TIMER_CUR_MSR) != 0)
+}
+
 pub fn restore_ap_periodic_timer() {
     if let Some(lapic) = current_lapic() {
         lapic.start_periodic_timer_ticks(

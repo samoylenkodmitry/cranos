@@ -786,11 +786,206 @@ fn no_order_shows_old_memory_or_hangs() {
 #[test]
 fn without_the_wait_a_processor_reads_old_memory() {
     let leave_old = |world: &World| {
-        let change = world.changes.0.fetch_add(1, Ordering::SeqCst) + 1;
+        let change = world.changes.0.fetch_add(2, Ordering::SeqCst) + 2;
         (0..PROCESSORS).for_each(|index| world.interrupt(index));
         change
     };
     assert_eq!(run(1, Way { leave_old, ..RIGHT }), Err(OLD_MEMORY));
+}
+
+#[test]
+fn lock_free_shootdown_commit_never_shows_old_memory_or_hangs() {
+    // Models `copy_range_two_phase` (`begin_commit` -> direct PTE store -> `end_commit`) paired
+    // with lock-free sibling re-entry (`reenter_after_shootdown`) across all x86-TSO orders.
+    let way = Way {
+        enter: |inside, changes, known| {
+            inside
+                .reenter_after_shootdown(changes, known)
+                .expect("not stopping")
+        },
+        replace: |entry, new, leave_old| {
+            leave_old();
+            entry.store(new, Ordering::Release);
+        },
+        leave_old: |world| {
+            world
+                .changes
+                .begin_commit(world.inside.iter(), |index| world.interrupt(index))
+        },
+        is_outside: true,
+    };
+    let world = World::new(WRITERS);
+    let processor = |number| Processor {
+        number,
+        done: 0,
+        known: 0,
+        tlb: None,
+        saw_write: false,
+    };
+    let states = explore(
+        (0..WRITERS).chain([WRITERS]).map(processor).collect(),
+        |p| {
+            // Mirror `Processor::work`, calling `end_commit` right after direct PTE publication.
+            let is_reader = p.number == WRITERS;
+            let is_done = match p.done {
+                0 => {
+                    p.enter(&world, way);
+                    true
+                }
+                1 if is_reader => p.access(&world, way, 0, None).is_some(),
+                1 => {
+                    if p.take_interrupt(&world, way) {
+                        false
+                    } else {
+                        let entry = p.tlb.unwrap_or_else(|| world.entry.load(Ordering::Acquire));
+                        if entry == 0 || entry & WRITABLE == 0 {
+                            world.inside[p.number].leave();
+                            p.tlb = None;
+                            for word in &world.copies[p.number] {
+                                word.store(OLD, Ordering::Release);
+                            }
+                            while world.lock.swap(1, Ordering::AcqRel) != 0 {
+                                spin_loop();
+                            }
+                            if world.entry.load(Ordering::Acquire) == SHARED {
+                                let new = (p.number as u64) << 8 | WRITABLE;
+                                world.changes.begin_commit(world.inside.iter(), |index| {
+                                    world.interrupt(index)
+                                });
+                                world.entry.store(new, Ordering::SeqCst);
+                                world.changes.end_commit();
+                                p.known = world.changes.newest();
+                            }
+                            world.lock.store(0, Ordering::Release);
+                            p.enter(&world, way);
+                            false
+                        } else {
+                            p.tlb = Some(entry);
+                            world.copies[(entry >> 8) as usize][p.number]
+                                .store(NEW, Ordering::Release);
+                            true
+                        }
+                    }
+                }
+                2 if is_reader => {
+                    world.inside[p.number].leave();
+                    p.enter(&world, way);
+                    true
+                }
+                3 if is_reader => {
+                    p.saw_write = world.is_written.load(Ordering::Acquire) != 0;
+                    true
+                }
+                2 if p.number == 0 => {
+                    world.is_written.store(1, Ordering::Release);
+                    true
+                }
+                4 if p.number != 1 => match p.access(&world, way, 0, None) {
+                    None => false,
+                    Some(OLD) if is_reader && !p.saw_write => true,
+                    Some(OLD) if is_reader => step(Step::Fault(OLD_MEMORY)) != 0,
+                    Some(OLD) => step(Step::Fault(LOST)) != 0,
+                    Some(NEW) => true,
+                    Some(_) => step(Step::Fault(NOT_COPIED)) != 0,
+                },
+                5 if is_reader => {
+                    p.take_interrupt(&world, way)
+                        || world.ended.load(Ordering::Acquire) == world.writers as u64
+                }
+                2..=5 => true,
+                _ => {
+                    world.inside[p.number].leave();
+                    world.ended.fetch_add(1, Ordering::AcqRel);
+                    return false;
+                }
+            };
+            p.done += usize::from(is_done);
+            true
+        },
+    )
+    .unwrap();
+    std::println!("lock_free_shootdown_commit: {states} states");
+    assert!(states > 1000);
+}
+
+#[test]
+fn leave_for_stop_prevents_lock_free_reenter_after_stop() {
+    const ENTERED_AFTER_STOP: Fault = "a processor re-entered after leave_for_stop returned";
+    let changes = Changes::new();
+    let inside = [const { Inside::new() }; 2];
+    let interrupt = AtomicU64::new(0);
+    let stopped = AtomicU64::new(0);
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct Proc {
+        id: usize,
+        done: usize,
+        known: u64,
+    }
+
+    let states = explore(
+        vec![
+            Proc {
+                id: 0,
+                done: 0,
+                known: 0,
+            },
+            Proc {
+                id: 1,
+                done: 0,
+                known: 0,
+            },
+        ],
+        |p| {
+            if p.id == 0 {
+                match p.done {
+                    0 => {
+                        let _ = changes.leave_for_stop(inside.iter(), |idx| {
+                            if idx == 1 {
+                                step(Step::Interrupt(interrupt.word()));
+                            }
+                        });
+                        stopped.store(1, Ordering::SeqCst);
+                        p.done = 1;
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                match p.done {
+                    0 => {
+                        let _ = inside[1].enter(&changes, &mut p.known);
+                        p.done = 1;
+                        true
+                    }
+                    1 => {
+                        if interrupt.load(Ordering::Acquire) != 0 {
+                            inside[1].leave();
+                            interrupt.store(0, Ordering::Release);
+                            if inside[1]
+                                .reenter_after_shootdown(&changes, &mut p.known)
+                                .is_some()
+                            {
+                                if stopped.load(Ordering::SeqCst) != 0 {
+                                    step(Step::Fault(ENTERED_AFTER_STOP));
+                                }
+                                inside[1].leave();
+                            }
+                            p.done = 2;
+                        } else if stopped.load(Ordering::Acquire) != 0 {
+                            inside[1].leave();
+                            p.done = 2;
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        },
+    )
+    .unwrap();
+    std::println!("leave_for_stop: {states} states");
+    assert!(states > 10);
 }
 
 #[test]

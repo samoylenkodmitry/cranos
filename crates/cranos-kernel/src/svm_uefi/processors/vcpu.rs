@@ -12,7 +12,7 @@ use super::super::api::BASE_MISC1_INTERCEPTS;
 use super::super::platform::ShadowMtrrs;
 use crate::cpu;
 use crate::mem;
-use crate::npt::NptTable;
+use crate::npt::{NptShootdown, NptTable};
 use crate::svm::{
     EFER_SVME, GuestRegs, SAVE_CPL, SAVE_CR0, SAVE_CR3, SAVE_CR4, SAVE_CS, SAVE_DR6, SAVE_DR7,
     SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_GDTR, SAVE_GS, SAVE_IDTR, SAVE_LDTR, SAVE_RAX,
@@ -46,6 +46,7 @@ pub(in crate::svm_uefi) struct Processor {
     pub(in crate::svm_uefi) slice_exits: u32,
     pub(in crate::svm_uefi) fast_exits: u64,
     pub(in crate::svm_uefi) slice_start_ns: u64,
+    pub(in crate::svm_uefi) slice_deadline_tsc: u64,
     pub(in crate::svm_uefi) gives_way: bool,
     pub(in crate::svm_uefi) wakes: u64,
     pub(in crate::svm_uefi) long_rest: Option<u64>,
@@ -74,6 +75,7 @@ impl Processor {
             slice_exits: 0,
             fast_exits: 0,
             slice_start_ns: cpu::now_nanos(),
+            slice_deadline_tsc: 0,
             gives_way: false,
             wakes: 0,
             long_rest: None,
@@ -150,11 +152,32 @@ struct InGuest {
 }
 
 impl InGuest {
-    fn leave(&self) {
+    fn begin_commit(&self) {
         self.changes
-            .leave_old(self.places.iter().map(|(inside, _)| inside), |id| {
+            .begin_commit(self.places.iter().map(|(inside, _)| inside), |id| {
                 crate::smp::wake_ap(self.places[id].1.load(Ordering::Acquire));
             });
+    }
+
+    fn end_commit(&self) {
+        self.changes.end_commit();
+    }
+
+    fn leave_for_stop(&self) {
+        self.changes
+            .leave_for_stop(self.places.iter().map(|(inside, _)| inside), |id| {
+                crate::smp::wake_ap(self.places[id].1.load(Ordering::Acquire));
+            });
+    }
+}
+
+impl NptShootdown for Arc<InGuest> {
+    fn begin_commit(&self) {
+        InGuest::begin_commit(self);
+    }
+
+    fn end_commit(&self) {
+        InGuest::end_commit(self);
     }
 }
 
@@ -206,7 +229,7 @@ impl Processors {
 
     pub(in crate::svm_uefi) fn others_leave(&self) {
         if self.count() > 1 {
-            self.in_guest.leave();
+            self.in_guest.leave_for_stop();
         }
     }
 
@@ -214,11 +237,11 @@ impl Processors {
         if self.count() == 1 {
             return npt;
         }
-        let in_guest = self.in_guest.clone();
-        npt.with_others(move || in_guest.leave())
+        npt.with_shootdown(self.in_guest.clone())
     }
 
     pub(in crate::svm_uefi) unsafe fn power_on(&self) {
+        self.in_guest.changes.clear_stopping();
         for id in 0..self.count() {
             let p = unsafe { self.at(id) };
             // The number of the last change goes on, because `changes` does.
@@ -235,9 +258,20 @@ impl Processors {
         inside.enter(&self.in_guest.changes, &mut p.known_change)
     }
 
+    pub(super) fn reenter_after_shootdown(&self, p: &mut Processor, core: &Turn) -> Option<bool> {
+        let (inside, apic_id) = &self.in_guest.places[p.id];
+        apic_id.store(core.apic_id, Ordering::Release);
+        inside.reenter_after_shootdown(&self.in_guest.changes, &mut p.known_change)
+    }
+
     #[inline]
     pub(in crate::svm_uefi) fn has_no_pending_change(&self, p: &Processor) -> bool {
         self.in_guest.changes.newest() == p.known_change
+    }
+
+    #[inline]
+    pub(super) fn is_stopping(&self) -> bool {
+        self.in_guest.changes.is_stopping()
     }
 
     pub(super) fn left(&self, id: usize) {

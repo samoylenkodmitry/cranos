@@ -81,7 +81,7 @@ any_program_runs() {
         (( ${fields[19]:-session_began} >= session_began )) || continue
         pid=${line%% *} name=${line#*(}
         case ${name%)*} in
-            cranos*|dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*) ;;
+            cranos*|dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*|kwalletd*|ksecretd|xfconfd|ibus-*|tumblerd) ;;
             *)
                 started_by_bus "$pid" || return 0
                 ! bus_process_works "$pid" "${fields[19]:-0}" "${fields[0]}" || return 0

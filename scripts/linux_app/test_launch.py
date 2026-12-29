@@ -2734,6 +2734,8 @@ done"""
         for label, expected, others, client in (
             ("crash", crashed, (("editor", False, later),), f"{empty} exit 134"),
             ("clean end", [0, ["bye"]], (("dbus-daemon", False, later), ("cranos_notify", False, later)), empty),
+            ("desktop settings daemons from bus", [0, ["bye"]],
+             (("xfconfd", True, later), ("kwalletd6", True, later), ("ibus-daemon", True, later)), empty),
             ("a service of launch.sh", [0, ["bye"]], (("sound", False, 500007),), empty),
             ("a process of the bus after its last window", [0, ["bye"]], (bus, ("terminal", True, 500050)), empty),
             ("a process of the bus before its first window", stays, (bus, ("terminal", True, 500050)), empty),

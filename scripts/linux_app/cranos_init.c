@@ -1436,7 +1436,8 @@ static int started_by_bus(const char *proc_dir, const char *number) {
 static int any_program_runs(const struct cranos_init_cfg *cfg) {
     static const char *const services[] = {
         "cranos", "dbus-", "dconf-", "at-spi", "gvfs", "xdg-", "gnome-keyring", "gpg-agent",
-        "ssh-agent", "pipewire", "wireplumber", "pulseaudio", "kded", "kiod", "kioworker", "kglobalaccel",
+        "ssh-agent", "pipewire", "wireplumber", "pulseaudio", "kded", "kiod", "kioworker",
+        "kglobalaccel", "kwalletd", "ksecretd", "xfconfd", "ibus-", "tumblerd",
     };
     DIR *proc = opendir(cfg->proc_dir);
     if (!proc) return 0;

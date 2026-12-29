@@ -15,6 +15,7 @@ use cranos_runtime::kernel_tail_apps_pol_hotpath::{
     compute_linux_base_identity_async, populate_linux_base_cookie, validate_linux_base_checkpoint,
 };
 use cranos_runtime::linux_base::{self, KEY};
+use cranos_runtime::svm_msrpm::GUEST_MTRR_DEF_TYPE;
 use cranos_runtime::vm_snapshot::{SnapshotCookie, SnapshotImage};
 
 const INITRD: &str = "/EFI/cranos/CRANOSBL.CPO";
@@ -114,11 +115,14 @@ pub(super) async fn identity(initrd: &Arc<Vec<u8>>) -> SnapshotImage {
     }
     // A stored Linux with another start memory holds blocks that it never used.
     let start_memory = alloc::format!("start_memory={DEMAND_INIT_MAPPED_BYTES}");
+    // Linux reads this register only while it starts.
+    let memory_type = alloc::format!("memory_type={GUEST_MTRR_DEF_TYPE}");
     let kernel = [
         OWN_KERNEL_ID,
         PROGRAM_LINUX_CMDLINE,
         PROGRAM_LINUX_CMDLINE_ONE_CPU,
         start_memory.as_str(),
+        memory_type.as_str(),
     ]
     .join("\n");
     let image =

@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::naked_asm;
 use core::mem::offset_of;
+use cranos_runtime::svm_msrpm::{GUEST_MTRR_DEF_TYPE, MSR_MTRR_DEF_TYPE};
 use cranos_runtime::vtx_ept::VmcsField;
 use cranos_runtime::vtx_mmio::{MmioReg, VtxArchRegs};
 
@@ -142,10 +143,9 @@ pub(in crate::vtx) struct ShadowMsrMap {
 }
 
 impl ShadowMsrMap {
+    /// The values of a guest before its start.
     pub(in crate::vtx) fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
+        Self::from_slice(&[(MSR_MTRR_DEF_TYPE, GUEST_MTRR_DEF_TYPE)])
     }
 
     pub(in crate::vtx) fn from_slice(src: &[(u32, u64)]) -> Self {

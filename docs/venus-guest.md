@@ -736,6 +736,11 @@ no DRI3, so it cannot take a picture from the card. CranOS starts these programs
 Mesa then draws with the card and copies each picture into shared memory. A program can set another value.
 `scripts/test_x11_card_boot.py` checks a Vulkan program and an OpenGL program.
 
+A program also maps memory of the card into its own memory. The graphics service names the memory type. Linux
+maps cached memory outside of its RAM only when the register `IA32_MTRR_DEF_TYPE` allows it. CranOS answers "on,
+cached" for this register. With the answer 0 the program got uncached memory with 155 MB/s for reads in the
+emulator, and cached memory gave 14 GB/s. `scripts/test_kept_card_boot.py` checks the time of these reads.
+
 ## Shared guest
 
 The shared test needs XCalc and the [Xfwm4 dependencies](linux-window.md#running-applications-together). The image builder installs the same individual entries alongside the group.

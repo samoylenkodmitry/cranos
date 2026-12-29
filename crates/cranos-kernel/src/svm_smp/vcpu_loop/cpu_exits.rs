@@ -1,6 +1,7 @@
 use core::arch::asm;
 use core::sync::atomic::Ordering;
 
+use cranos_runtime::svm_msrpm::{GUEST_MTRR_DEF_TYPE, MSR_MTRR_DEF_TYPE};
 use cranos_runtime::vlapic::{
     APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, X2APIC_MSR_BASE, X2APIC_MSR_END,
 };
@@ -196,6 +197,7 @@ impl SliceCtx<'_, '_> {
                             MSR_EFER => rd_u64(v, SAVE_EFER) & !EFER_SVME,
                             0x0000_001B => self.apic_base,
                             0x0000_0277 => rd_u64(v, SAVE_G_PAT),
+                            MSR_MTRR_DEF_TYPE => GUEST_MTRR_DEF_TYPE,
                             0xC000_0081 => rd_u64(v, SAVE_STAR),
                             0xC000_0082 => rd_u64(v, SAVE_LSTAR),
                             0xC000_0083 => rd_u64(v, SAVE_CSTAR),

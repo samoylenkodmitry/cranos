@@ -1,4 +1,7 @@
-use cranos_runtime::svm_msrpm::{MSRPM_BYTES, allow_spec_ctrl, init_guest_msrpm, is_intercepted};
+use cranos_runtime::svm_msrpm::{
+    GUEST_MTRR_DEF_TYPE, MSR_MTRR_DEF_TYPE, MSRPM_BYTES, allow_spec_ctrl, init_guest_msrpm,
+    is_intercepted,
+};
 use cranos_runtime::svm_xstate::{
     GUEST_XCR0_SUPPORTED, XSAVE_SIZE_AVX, XSAVE_SIZE_SSE, YMM_HI_OFFSET, YMM_HI_SIZE,
     cpuid_xsave_leaf, filter_cpuid_ext8_ebx, filter_cpuid_leaf1_ecx, filter_cpuid_leaf7_ebx,
@@ -58,6 +61,19 @@ fn guest_msrpm_passes_through_only_hardware_isolated_msrs() {
     allow_spec_ctrl(&mut msrpm);
     assert_eq!(is_intercepted(&msrpm, 0x0000_0048), (false, false));
     assert_eq!(is_intercepted(&msrpm, 0x0000_0049), (true, true));
+}
+
+#[test]
+fn guest_memory_is_cached_by_default() {
+    // The guest gets the answer of CranOS and never the register of the computer.
+    let mut msrpm = [0u8; MSRPM_BYTES];
+    init_guest_msrpm(&mut msrpm);
+    assert_eq!(is_intercepted(&msrpm, MSR_MTRR_DEF_TYPE), (true, true));
+
+    // Linux reads the type from bits 0 to 7 and the switches from bits 10 (fixed registers) and 11 (all).
+    const WRITE_BACK: u64 = 6;
+    assert_eq!(GUEST_MTRR_DEF_TYPE & 0xFF, WRITE_BACK);
+    assert_eq!(GUEST_MTRR_DEF_TYPE >> 10, 0b10);
 }
 
 #[test]

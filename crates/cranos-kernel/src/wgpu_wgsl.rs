@@ -18,7 +18,7 @@ use naga::{
     Statement, StorageAccess, TypeInner,
 };
 
-#[path = "wgpu_naga_eval.rs"]
+#[path = "wgpu_naga_eval/mod.rs"]
 mod naga_eval;
 
 pub(super) use naga_eval::CompiledFragmentShadow;

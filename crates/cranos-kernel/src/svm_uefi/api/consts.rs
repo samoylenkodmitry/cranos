@@ -1,5 +1,5 @@
 use super::config::Role;
-use crate::sync::SpinMutex;
+use crate::sync::{CachePadded, SpinMutex};
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU64};
 use cranos_runtime::npt_plan::PAGE_2M;
@@ -42,17 +42,20 @@ pub(in crate::svm_uefi) const NO_COPY: &str = "no stored Windows fits: ";
 
 pub(in crate::svm_uefi) static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
 pub(in crate::svm_uefi) static UEFI_IN_POOL: AtomicU64 = AtomicU64::new(0);
-pub(in crate::svm_uefi) static UEFI_HOST_WAKES: AtomicU64 = AtomicU64::new(0);
-pub(in crate::svm_uefi) static UEFI_WAKES: [AtomicU64; MOST_PROCESSORS] =
-    [const { AtomicU64::new(0) }; MOST_PROCESSORS];
+pub(in crate::svm_uefi) static UEFI_HOST_WAKES: CachePadded<AtomicU64> =
+    CachePadded::new(AtomicU64::new(0));
+pub(in crate::svm_uefi) static UEFI_WAKES: [CachePadded<AtomicU64>; MOST_PROCESSORS] =
+    [const { CachePadded::new(AtomicU64::new(0)) }; MOST_PROCESSORS];
 pub(in crate::svm_uefi) static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 pub(in crate::svm_uefi) static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 pub(in crate::svm_uefi) static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
 pub(in crate::svm_uefi) static UEFI_STORE_REQ: AtomicBool = AtomicBool::new(false);
 pub(in crate::svm_uefi) static UEFI_NOBODY_WAITS: AtomicBool = AtomicBool::new(false);
 pub(in crate::svm_uefi) static UEFI_GIVES_MEMORY: AtomicBool = AtomicBool::new(false);
-pub(in crate::svm_uefi) static UEFI_CLOCK_READS: AtomicU64 = AtomicU64::new(0);
-pub(in crate::svm_uefi) static UEFI_CLOCK_READ_NS: AtomicU64 = AtomicU64::new(0);
+pub(in crate::svm_uefi) static UEFI_CLOCK_READS: CachePadded<AtomicU64> =
+    CachePadded::new(AtomicU64::new(0));
+pub(in crate::svm_uefi) static UEFI_CLOCK_READ_NS: CachePadded<AtomicU64> =
+    CachePadded::new(AtomicU64::new(0));
 pub(in crate::svm_uefi) static UEFI_ROLE: SpinMutex<Role> = SpinMutex::new(Role::Desktop);
 pub(in crate::svm_uefi) static UEFI_ACPI_POWER_BUTTON_READY: AtomicBool = AtomicBool::new(false);
 pub(in crate::svm_uefi) static UEFI_ACTIVE_BACKING: SpinMutex<Option<ActiveWindowsBacking>> =

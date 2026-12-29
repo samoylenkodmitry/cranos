@@ -149,16 +149,38 @@ impl Processor {
     }
 }
 
+#[repr(align(64))]
+struct Place {
+    inside: Inside,
+    apic_id: AtomicU32,
+}
+
+impl Place {
+    const fn new() -> Self {
+        Self {
+            inside: Inside::new(),
+            apic_id: AtomicU32::new(u32::MAX),
+        }
+    }
+
+    #[inline]
+    fn sync_apic(&self, apic_id: u32) {
+        if self.apic_id.load(Ordering::Relaxed) != apic_id {
+            self.apic_id.store(apic_id, Ordering::Release);
+        }
+    }
+}
+
 struct InGuest {
     changes: Changes,
-    places: Vec<(Inside, AtomicU32)>,
+    places: Vec<Place>,
 }
 
 impl InGuest {
     fn begin_commit(&self) {
         self.changes
-            .begin_commit(self.places.iter().map(|(inside, _)| inside), |id| {
-                crate::smp::wake_ap(self.places[id].1.load(Ordering::Acquire));
+            .begin_commit(self.places.iter().map(|place| &place.inside), |id| {
+                crate::smp::wake_ap(self.places[id].apic_id.load(Ordering::Acquire));
             });
     }
 
@@ -168,8 +190,8 @@ impl InGuest {
 
     fn leave_for_stop(&self) {
         self.changes
-            .leave_for_stop(self.places.iter().map(|(inside, _)| inside), |id| {
-                crate::smp::wake_ap(self.places[id].1.load(Ordering::Acquire));
+            .leave_for_stop(self.places.iter().map(|place| &place.inside), |id| {
+                crate::smp::wake_ap(self.places[id].apic_id.load(Ordering::Acquire));
             });
     }
 }
@@ -210,7 +232,7 @@ impl Processors {
         }
         let mut places = Vec::with_capacity(all.len());
         for _ in 0..all.len() {
-            places.push((Inside::new(), AtomicU32::new(u32::MAX)));
+            places.push(Place::new());
         }
         Ok(Self {
             all,
@@ -256,15 +278,19 @@ impl Processors {
     }
 
     pub(in crate::svm_uefi) fn enters(&self, p: &mut Processor, core: &Turn) -> bool {
-        let (inside, apic_id) = &self.in_guest.places[p.id];
-        apic_id.store(core.apic_id, Ordering::Release);
-        inside.enter(&self.in_guest.changes, &mut p.known_change)
+        let place = &self.in_guest.places[p.id];
+        place.sync_apic(core.apic_id);
+        place
+            .inside
+            .enter(&self.in_guest.changes, &mut p.known_change)
     }
 
     pub(super) fn reenter_after_shootdown(&self, p: &mut Processor, core: &Turn) -> Option<bool> {
-        let (inside, apic_id) = &self.in_guest.places[p.id];
-        apic_id.store(core.apic_id, Ordering::Release);
-        inside.reenter_after_shootdown(&self.in_guest.changes, &mut p.known_change)
+        let place = &self.in_guest.places[p.id];
+        place.sync_apic(core.apic_id);
+        place
+            .inside
+            .reenter_after_shootdown(&self.in_guest.changes, &mut p.known_change)
     }
 
     #[inline]
@@ -278,6 +304,6 @@ impl Processors {
     }
 
     pub(super) fn left(&self, id: usize) {
-        self.in_guest.places[id].0.leave();
+        self.in_guest.places[id].inside.leave();
     }
 }

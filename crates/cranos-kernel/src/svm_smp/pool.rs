@@ -30,7 +30,7 @@ use crate::svm::{
 use crate::svm_smp::{
     ApHostContext, ApHostTimer, SmpShared, VcpuExecContext, VcpuSliceResult, run_vcpu_slice,
 };
-use crate::sync::SpinMutex;
+use crate::sync::{CachePadded, SpinMutex};
 
 pub(crate) trait PooledGuest: Sync {
     fn run(&self, vcpu_id: usize, turn: &mut Turn) -> YieldOutcome;
@@ -251,9 +251,9 @@ impl PoolInner {
     }
 }
 
-static POOL: SpinMutex<Option<PoolInner>> = SpinMutex::new(None);
-static POOL_RUNNABLE: AtomicUsize = AtomicUsize::new(0);
-static POOL_NEXT_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
+static POOL: CachePadded<SpinMutex<Option<PoolInner>>> = CachePadded::new(SpinMutex::new(None));
+static POOL_RUNNABLE: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
+static POOL_NEXT_DEADLINE: CachePadded<AtomicU64> = CachePadded::new(AtomicU64::new(u64::MAX));
 static POOL_ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static POOL_TOTAL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 static POOL_DRAINING_WORKERS: AtomicUsize = AtomicUsize::new(0);

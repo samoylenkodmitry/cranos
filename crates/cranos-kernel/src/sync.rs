@@ -7,14 +7,48 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Fair FIFO ticket spinlock packed into one `AtomicU64`
-/// (upper 32 bits = `next_ticket`, lower 32 bits = `now_serving`) so
-/// cross-CCX/CCD cores cannot starve each other under heavy contention.
+/// Places hot cross-core synchronization primitives on dedicated 64-byte cache lines so
+/// sibling cores never bounce unrelated read-mostly fields or per-vCPU counters.
+#[repr(align(64))]
+#[derive(Default)]
+pub struct CachePadded<T>(pub T);
+
+impl<T> CachePadded<T> {
+    #[inline]
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for CachePadded<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+/// Fair FIFO ticket spinlock with separate `next` and `serving` `AtomicU32` counters so
+/// cross-CCX/CCD cores cannot starve each other under contention and unlock compiles to a
+/// single release store without a `LOCK CMPXCHG` retry loop.
 #[derive(Default)]
 pub struct SpinMutex<T> {
-    tickets: AtomicU64,
+    next: AtomicU32,
+    serving: AtomicU32,
     data: UnsafeCell<T>,
 }
 
@@ -35,16 +69,16 @@ unsafe impl<T: Sync> Sync for SpinMutexGuard<'_, T> {}
 impl<T> SpinMutex<T> {
     pub const fn new(data: T) -> Self {
         Self {
-            tickets: AtomicU64::new(0),
+            next: AtomicU32::new(0),
+            serving: AtomicU32::new(0),
             data: UnsafeCell::new(data),
         }
     }
 
     #[inline]
     pub fn lock(&self) -> SpinMutexGuard<'_, T> {
-        let prev = self.tickets.fetch_add(1u64 << 32, Ordering::Relaxed);
-        let ticket = (prev >> 32) as u32;
-        while (self.tickets.load(Ordering::Acquire) as u32) != ticket {
+        let ticket = self.next.fetch_add(1, Ordering::Relaxed);
+        while self.serving.load(Ordering::Acquire) != ticket {
             core::hint::spin_loop();
         }
         SpinMutexGuard {
@@ -55,15 +89,17 @@ impl<T> SpinMutex<T> {
 
     #[inline]
     pub fn try_lock(&self) -> Option<SpinMutexGuard<'_, T>> {
-        let cur = self.tickets.load(Ordering::Relaxed);
-        let serving = cur as u32;
-        let next = (cur >> 32) as u32;
-        if serving != next {
+        let serving = self.serving.load(Ordering::Acquire);
+        if self.next.load(Ordering::Relaxed) != serving {
             return None;
         }
-        let desired = (u64::from(next.wrapping_add(1)) << 32) | u64::from(serving);
-        self.tickets
-            .compare_exchange(cur, desired, Ordering::Acquire, Ordering::Relaxed)
+        self.next
+            .compare_exchange(
+                serving,
+                serving.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
             .ok()
             .map(|_| SpinMutexGuard {
                 mutex: self,
@@ -94,22 +130,10 @@ impl<T> DerefMut for SpinMutexGuard<'_, T> {
 impl<T> Drop for SpinMutexGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        // Advance only the lower 32-bit `now_serving` field with explicit 32-bit wrap
-        // so `u32::MAX -> 0` never carries into `next_ticket`.
-        let mut cur = self.mutex.tickets.load(Ordering::Relaxed);
-        loop {
-            let next = cur & 0xFFFF_FFFF_0000_0000;
-            let serving = u64::from((cur as u32).wrapping_add(1));
-            match self.mutex.tickets.compare_exchange_weak(
-                cur,
-                next | serving,
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+        // Only the lock holder writes `serving`, so a plain release store wakes the next ticket
+        // without contending on `next` via a `LOCK CMPXCHG` retry loop.
+        let next_serving = self.mutex.serving.load(Ordering::Relaxed).wrapping_add(1);
+        self.mutex.serving.store(next_serving, Ordering::Release);
     }
 }
 

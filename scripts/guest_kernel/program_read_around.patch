@@ -1,0 +1,41 @@
+mm: read less around a fault in a program or a library
+
+Linux reads around each missing page of a mapped file. The size comes from
+the disk. A disk of CranOS asks for large requests, so Linux takes 8 MiB. A
+program start touches a large library at a few distant places. Twenty of them
+bring all of a library of 140 MiB into memory.
+
+Limit the size to 512 KiB for a file with a mapping of code. The other
+mappings of the same open file get the limit too, because they are the tables
+of the library. Reads of other files keep the size of the disk.
+
+---
+diff --git a/mm/vma.c b/mm/vma.c
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -2554,6 +2554,9 @@
+ 	return 0;
+ }
+ 
++/* The most that one fault in a mapped program or library reads around it. */
++#define PROGRAM_RA_PAGES	(SZ_512K >> PAGE_SHIFT)
++
+ /*
+  * __mmap_new_vma() - Allocate a new VMA for the region, as merging was not
+  * possible.
+@@ -2598,6 +2601,15 @@
+ 	if (error)
+ 		goto free_iter_vma;
+ 
++	/*
++	 * A loader maps the code and the tables of a library from one open
++	 * file. A process touches both at a few distant places.
++	 */
++	if (vma->vm_file && (vma->vm_flags & VM_EXEC))
++		vma->vm_file->f_ra.ra_pages =
++			min_t(unsigned int, vma->vm_file->f_ra.ra_pages,
++			      PROGRAM_RA_PAGES);
++
+ 	if (!map->check_ksm_early) {
+ 		update_ksm_flags(map);
+ 		vm_flags_init(vma, map->vm_flags);

@@ -67,6 +67,7 @@ The builder applies each `*.patch` of its folder. A patch that does not fit stop
 | --- | --- |
 | [`ext4_orphan_file.patch`](../scripts/guest_kernel/ext4_orphan_file.patch) | A mount read each block of the orphan file and waited for it. An image of 700 MiB has 43 such blocks, one of 3 GiB has 192. The kernel now asks for all of them at once. |
 | [`fuse_old_page.patch`](../scripts/guest_kernel/fuse_old_page.patch) | A second open during a write could leave a reader with zeros at the end of a file. A shared mapping could then overwrite the first change on disk. |
+| [`program_read_around.patch`](../scripts/guest_kernel/program_read_around.patch) | One touch of a page in a mapped library read 8 MiB around it. A program start touches a large library at about twenty places, so all of it came into memory. The limit is now 512 KiB. |
 
 FUSE can replace a cached page while a write waits for a reply from the file server.
 The guest copies only the bytes accepted by the server into the replacement page under its lock.
@@ -76,6 +77,15 @@ without writing them back so a reader can see changes from another guest.
 One timing window remains. A writeback of the old data could finish after the server accepts
 the write but before the writer checks the replacement page. The page then looks clean.
 The guest cannot tell whether the server still has the accepted bytes.
+
+Linux takes the size of its read-ahead from the disk, and the disk of CranOS asks for large
+requests. The limit counts for each open file with a mapping of code. The loader maps the tables
+of a library from the same open file, so they get it too. All other files keep 8 MiB. A plain read
+of a large file needs this size for its speed.
+
+On an RTX 2070 computer the first start of an OpenGL program over X11 reads 85 MiB instead of 196 MiB.
+Its first picture comes after 374 ms instead of 446 ms. A GTK 4 dialog needs 480 ms instead of 549 ms.
+Each of the two needs about 116 MiB less memory. Limits of 1 MiB and 2 MiB gave a smaller gain.
 
 ## License
 
@@ -95,6 +105,7 @@ python3 -B scripts/guest_kernel/test_boot.py --kernel "$out/bzImage"
 python3 -B scripts/guest_kernel/test_boot.py --kernel "$out/bzImage" --invalid
 python3 -B scripts/guest_kernel/test_late_disks.py --kernel "$out/bzImage"
 python3 -B scripts/guest_kernel/test_old_page.py --kernel "$out/bzImage"
+python3 -B scripts/guest_kernel/test_mapped_code.py --kernel "$out/bzImage"
 ```
 
 The probe checks block read-only status and writes through a temporary overlay.
@@ -112,6 +123,10 @@ before the reply. It checks the result on disk and after a new open, even when t
 only part of the write or rejects it. A six-byte write at offset 4094 crosses a page boundary.
 The test edits both pages and checks short writes that stop before or after the boundary
 as well as one that stops exactly there.
+
+The fifth test touches one page of a file with 32 MiB and counts the pages in memory. A mapping of code
+and the tables beside it bring at most 512 KiB. A mapping of plain data brings 8 MiB. A plain read
+has several MiB ahead.
 
 The optional Chrome comparison requires the x86-64 Arch packages from the
 [application image build](linux-window.md), including Chrome and Xvfb.

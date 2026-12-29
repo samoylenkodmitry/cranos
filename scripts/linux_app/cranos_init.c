@@ -7,8 +7,8 @@
  * optional `venus-output` DRM primary fd handoff):
  * - Decides eligibility BEFORE starting VFS, mounting anything, touching `/tmp/home`, staging
  *   `/tmp/open`, or spawning `/mnt/net`, falling back immediately to `/usr/bin/bash /mnt/launch.sh`
- *   for images with a prepared folder, Audio, DirectGPU, NVENC, VR, VFS_RO, SNAPSHOT_PREPARE, `:cow` overlays,
- *   legacy `.img` volumes, Venus+X11 fallback, or older prebuilt helpers.
+ *   for images with a prepared folder, DirectGPU, NVENC, VR, VFS_RO, SNAPSHOT_PREPARE, `:cow` overlays,
+ *   legacy `.img` volumes, Venus+X11 fallback, or older prebuilt helpers. The log gets the reason.
  * - Executes scoped `vfs_ro --daemon`, direct `mount(MS_BIND)` syscalls, `~/Host/<alias>`
  *   symlinks, GTK/Qt bookmark seeding, atomic `CRANOS_OPEN_FILE` staging (preserving open inodes
  *   across same-basename re-opens), and Linux ioctl `cran0`/`usb0` interface setup (zero `ip`
@@ -50,6 +50,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #endif
 
 /* Image.base() writes etc/cran-init-v1 only when this marker is present in the binary. */
@@ -86,6 +87,7 @@ struct cranos_init_cfg {
     const char *net_bin;
     const char *net_ready_default;
     const char *net_log_path;
+    const char *sound_dir;
     const char *dri_render_path;
     const char *dri_card_path;
     const char *venus_output_root_bin;
@@ -111,6 +113,7 @@ struct cranos_init_cfg {
     int drop_privs;
     int check_fuse_dev;
     int check_dri_char_dev;
+    int check_sound_dev;
     int configure_net_ioctl;
 };
 
@@ -129,6 +132,7 @@ static const struct cranos_init_cfg PROD_CFG = {
     .net_bin = "/mnt/net",
     .net_ready_default = "/tmp/cranos-net.ready",
     .net_log_path = NULL,
+    .sound_dir = "/dev/snd",
     .dri_render_path = "/dev/dri/renderD128",
     .dri_card_path = "/dev/dri/card0",
     .venus_output_root_bin = "/venus-output",
@@ -154,6 +158,7 @@ static const struct cranos_init_cfg PROD_CFG = {
     .drop_privs = 1,
     .check_fuse_dev = 1,
     .check_dri_char_dev = 1,
+    .check_sound_dev = 1,
     .configure_net_ioctl = 1,
 };
 #endif
@@ -378,6 +383,24 @@ static int resolve_venus_output(
     return 0;
 }
 
+/* The option or the file of the image for which a session needs launch.sh. */
+static const char *g_shell_reason = "";
+
+static enum init_elig needs_shell(const char *reason) {
+    g_shell_reason = reason;
+    return ELIG_FALLBACK_SHELL;
+}
+
+/* An older kernel loads the sound card as a module. launch.sh does this. */
+static int speakers_ready(const struct cranos_init_cfg *cfg) {
+    char marker[320], helper[320], card[384];
+    snprintf(marker, sizeof(marker), "%s/etc/cran-audio-v1", cfg->mnt_dir);
+    snprintf(helper, sizeof(helper), "%s/vr_audio", cfg->mnt_dir);
+    snprintf(card, sizeof(card), "%s/pcmC0D1c", cfg->sound_dir ? cfg->sound_dir : "");
+    return path_is_reg_file(marker) && access(helper, X_OK) == 0 &&
+           (cfg->check_sound_dev ? path_is_char_dev(card) : path_exists(card));
+}
+
 /* Decides hot-path eligibility BEFORE starting VFS, mounting, staging files, or spawning net. */
 static enum init_elig check_hot_path_eligibility(
     const struct cranos_init_cfg *cfg,
@@ -398,7 +421,7 @@ static enum init_elig check_hot_path_eligibility(
 
     int is_zygote = (strcmp(prog, "zygote") == 0);
     if (strcmp(prog, "base") == 0) {
-        return ELIG_FALLBACK_SHELL;
+        return needs_shell("base");
     }
     if (is_zygote) {
         snprintf(check, sizeof(check), "%s/cranos_zygote", cfg->mnt_dir);
@@ -408,26 +431,30 @@ static enum init_elig check_hot_path_eligibility(
         if (!path_is_reg_file(check)) return ELIG_BAD_ARG;
     }
 
-    if (!env_eq_one("CRANOS_SKIP_BASE_INIT")) return ELIG_FALLBACK_SHELL;
-    if (strcmp(prog, "shared") == 0 || strcmp(prog, "pkgbuilder") == 0) return ELIG_FALLBACK_SHELL;
+    if (!env_eq_one("CRANOS_SKIP_BASE_INIT")) return needs_shell("CRANOS_SKIP_BASE_INIT");
+    if (strcmp(prog, "shared") == 0 || strcmp(prog, "pkgbuilder") == 0) return needs_shell("a tool of CranOS");
     /* launch.sh puts the changes of the home on top of a folder that the image brings. */
     snprintf(check, sizeof(check), "%s/prefix", cfg->mnt_dir);
-    if (access(check, F_OK) == 0) return ELIG_FALLBACK_SHELL;
+    if (access(check, F_OK) == 0) return needs_shell("a prepared folder");
 
     int mcnt = parse_mounts_csv(getenv("CRANOS_MOUNTS"), mounts, MAX_MOUNTS);
     if (mcnt < 0) return ELIG_BAD_MOUNT;
     *out_mount_count = mcnt;
 
-    if (env_eq_one("CRANOS_HOME") || env_eq_one("CRANOS_AUDIO") ||
-        env_nonempty("CRANOS_VR_PORT") || env_nonempty("CRANOS_VR_UDP_PORTS") ||
-        env_eq_one("CRANOS_VR_BUS") || env_eq_one("CRANOS_VR_AUDIO") ||
-        env_eq_one("CRANOS_DIRECT_GPU") || env_eq_one("CRANOS_NVENC") ||
-        env_eq_one("CRANOS_VFS_RO") || env_eq_one("CRANOS_SNAPSHOT_PREPARE") ||
-        env_nonempty("WINEPREFIX")) {
-        return ELIG_FALLBACK_SHELL;
+    static const char *const switches[] = {
+        "CRANOS_HOME", "CRANOS_VR_BUS", "CRANOS_VR_AUDIO", "CRANOS_DIRECT_GPU",
+        "CRANOS_NVENC", "CRANOS_VFS_RO", "CRANOS_SNAPSHOT_PREPARE",
+    };
+    static const char *const values[] = {"CRANOS_VR_PORT", "CRANOS_VR_UDP_PORTS", "WINEPREFIX"};
+    for (size_t i = 0; i < sizeof(switches) / sizeof(switches[0]); i++) {
+        if (env_eq_one(switches[i])) return needs_shell(switches[i]);
     }
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        if (env_nonempty(values[i])) return needs_shell(values[i]);
+    }
+    if (env_eq_one("CRANOS_AUDIO") && !speakers_ready(cfg)) return needs_shell("CRANOS_AUDIO");
     for (int i = 0; i < mcnt; i++) {
-        if (mounts[i].cow) return ELIG_FALLBACK_SHELL;
+        if (mounts[i].cow) return needs_shell("a folder with own changes");
     }
 
     int want_venus = env_eq_one("CRANOS_VENUS");
@@ -438,10 +465,10 @@ static enum init_elig check_hot_path_eligibility(
                 *out_use_wayland = 1;
             } else {
                 /* Venus + .x11 / missing wl_headless / missing renderD128 stays on session.sh. */
-                return ELIG_FALLBACK_SHELL;
+                return needs_shell("CRANOS_VENUS without Wayland");
             }
         } else if (want_wayland) {
-            return ELIG_FALLBACK_SHELL;
+            return needs_shell("CRANOS_WAYLAND without CRANOS_VENUS");
         }
     }
 
@@ -461,11 +488,11 @@ static enum init_elig check_hot_path_eligibility(
                        (allow_grants && has_vfs_bin && (has_fuse_dev || has_fuse_ko)));
     *out_need_scoped_vfs = need_scoped;
     if (need_scoped) {
-        if (!has_vfs_bin) return (dir_home || has_mounts_env) ? ELIG_BAD_MOUNT : ELIG_FALLBACK_SHELL;
+        if (!has_vfs_bin) return (dir_home || has_mounts_env) ? ELIG_BAD_MOUNT : needs_shell("vfs_ro");
         char daemon_marker[320];
         snprintf(daemon_marker, sizeof(daemon_marker), "%s/etc/cran-vfs-daemon-v1", cfg->mnt_dir);
         if (!path_is_reg_file(daemon_marker) || !has_fuse_dev) {
-            return ELIG_FALLBACK_SHELL;
+            return needs_shell("cran-vfs-daemon-v1");
         }
     }
 
@@ -938,6 +965,34 @@ static int drop_to_unprivileged(const struct cranos_init_cfg *cfg) {
     (void)cfg;
 #endif
     return 0;
+}
+
+/* The programs play into the first half of the loopback card. vr_audio gives the second half to the desktop. */
+static int start_speakers(const struct cranos_init_cfg *cfg) {
+    char path[640];
+    DIR *dir = opendir(cfg->sound_dir);
+    if (!dir) return -1;
+    int bad = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        snprintf(path, sizeof(path), "%s/%s", cfg->sound_dir, entry->d_name);
+        if (cfg->check_sound_dev ? !path_is_char_dev(path) : !path_is_reg_file(path)) continue;
+        if ((cfg->drop_privs && chown(path, 1000, 1000) != 0) || chmod(path, 0666) != 0) bad = 1;
+    }
+    closedir(dir);
+    if (bad) return -1;
+    snprintf(path, sizeof(path), "%s/vr_audio", cfg->mnt_dir);
+    pid_t p = fork();
+    if (p == 0) {
+#ifdef __linux__
+        /* The busy programs of the guest must not hold up its sound. */
+        (void)setrlimit(RLIMIT_RTPRIO, &(struct rlimit){10, 10});
+#endif
+        if (drop_to_unprivileged(cfg) != 0) _exit(1);
+        exec_guest_child((char *[]){ path, "--speakers", NULL });
+        _exit(127);
+    }
+    return p < 0 ? -1 : 0;
 }
 
 static int open_dri_card_fd197(const char *card_path) {
@@ -1894,6 +1949,23 @@ static void log_init_serial(const char *line) {
     }
 }
 
+/* An image from an early builder lacks some commands of the program scripts. The guest tools have them. */
+static void add_commands(void) {
+    char path[4096];
+    const char *old = getenv("PATH");
+    int n = snprintf(path, sizeof(path), "%s:/mnt/cranos/commands", old && *old ? old : "/usr/bin");
+    if (n > 0 && (size_t)n < sizeof(path)) setenv("PATH", path, 1);
+}
+
+/* The tools of this CranOS that did not start in this image (guest_tools.c). */
+static void tell_kept_tools(void) {
+    char text[1024];
+    int fd = open("/tools/kept", O_RDONLY | O_CLOEXEC);
+    ssize_t size = fd >= 0 ? read(fd, text, sizeof(text)) : 0;
+    if (size > 0) (void)!write(STDERR_FILENO, text, (size_t)size);
+    if (fd >= 0) close(fd);
+}
+
 int main(int argc, char **argv) {
     const struct cranos_init_cfg *cfg = &PROD_CFG;
     if (argc == 3 && strcmp(argv[1], "--session-only") == 0) {
@@ -1913,12 +1985,17 @@ int main(int argc, char **argv) {
     if (elig == ELIG_BAD_NET) return 77;
     if (elig == ELIG_BAD_MOUNT) return 79;
     if (elig == ELIG_FALLBACK_SHELL) {
+        char line[160];
+        snprintf(line, sizeof(line), "[cranos-init] needs the shell: %s\n", g_shell_reason);
+        log_init_serial(line);
         execl("/usr/bin/bash", "/usr/bin/bash", "/mnt/launch.sh", prog, (char *)NULL);
         perror("cranos_init: fallback exec launch.sh");
         return 127;
     }
 
     int64_t t0 = init_mono_ms();
+    if (env_eq_one("CRANOS_AUDIO") && start_speakers(cfg) != 0) return 78;
+    add_commands();
     mkdir_p(cfg->home_dir, 0700);
     mkdir_p(cfg->run_dir, 0700);
     (void)chmod(cfg->home_dir, 0700);
@@ -2014,6 +2091,7 @@ int main(int argc, char **argv) {
              mode_tag, prog, vfs_active, mcnt, env_eq_one("CRANOS_WEB"),
              env_eq_one("CRANOS_LIVE_SNAP"), (long long)setup_ms);
     log_init_serial(trace);
+    tell_kept_tools();
 
     if (is_zygote) {
         if (env_eq_one("CRANOS_LIVE_SNAP") && cfg->snap_wait_bin && access(cfg->snap_wait_bin, X_OK) == 0) {

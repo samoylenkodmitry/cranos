@@ -1060,7 +1060,7 @@ def main():
                 ("late", "Late picture"), ("fills", "Late large picture"), ("tiny", "Tiny program"),
                 ("strip", "Flat strip")]
     # A shared guest needs two processors of its own.
-    run(__doc__, programs, exercise, SCRIPTS, cpus=4)
+    run(__doc__, programs, exercise, SCRIPTS, cpus=4, memory_mib=6144)
 
 
 if __name__ == "__main__":

@@ -122,7 +122,7 @@ class Computer:
         """Start the small Linux with the disks of this computer. It ends after its step."""
         command = ["qemu-system-x86_64", "-machine", "microvm,acpi=off", "-enable-kvm", "-cpu", "host",
                    "-m", "512", "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot", "-nodefaults",
-                   "-kernel", self.args.storage_kernel, "-initrd", self.tmp / "other.cpio",
+                   "-kernel", self.args.app_kernel, "-initrd", self.tmp / "other.cpio",
                    "-append", f"console=ttyS0 reboot=t panic=-1 other={step},{int(time.time())},{self.args.files}"]
         for number, (disk, first, size) in enumerate(self.volumes):
             command += ["-blockdev", f"driver=raw,node-name=v{number},offset={first},size={size},"

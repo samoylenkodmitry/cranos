@@ -81,6 +81,7 @@ impl Run<'_> {
             self.starts += 1;
         }
         let boot = self.now.as_mut().expect("the guest has a start");
+        boot.global_timer.on_enter_lock(id);
         boot.apics.set_holder(id);
         // SAFETY: this core runs the processor.
         let p = unsafe { all.at(id) };

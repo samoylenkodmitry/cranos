@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use core::arch::x86_64::_rdtsc;
 use core::sync::atomic::Ordering;
 
+use cranos_runtime::global_timer_owner::GlobalTimerOwner;
 use cranos_runtime::guest_apics::{Apics, Start};
 use cranos_runtime::guest_eth::{GUEST_MAC, GuestEthBridge};
 use cranos_runtime::guest_mem::GuestMemTable;
@@ -345,6 +346,7 @@ impl Guest<'_> {
             wants_still: false,
             still: (1 << all.count()) - 2,
             halted: (1 << all.count()) - 2,
+            global_timer: GlobalTimerOwner::new(),
             halts: 0,
             all_rest: 0,
             guest_mem,

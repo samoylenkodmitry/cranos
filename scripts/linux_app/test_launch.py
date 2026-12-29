@@ -3712,7 +3712,7 @@ import json, os, signal, socket, sys
 from pathlib import Path
 name = Path(sys.argv[0]).name
 names = ("WAYLAND_DISPLAY", "CRANOS_WAYLAND", "GALLIUM_DRIVER", "MESA_LOADER_DRIVER_OVERRIDE", "VK_DRIVER_FILES",
-         "MESA_VK_WSI_DEBUG", "LIBGL_KOPPER_DRI2", "__EGL_VENDOR_LIBRARY_FILENAMES")
+         "MESA_VK_WSI_DEBUG", "LIBGL_KOPPER_DRI2", "__EGL_VENDOR_LIBRARY_FILENAMES", "CRANOS_WL_KEYBOARD")
 with open(os.environ["LOG"], "a") as log:
     log.write(json.dumps([name, sys.argv[1:], {key: os.environ.get(key) for key in names}]) + "\\n")
 if os.environ.get("BROKEN") == name:
@@ -3783,6 +3783,9 @@ printf '["%s", [], {{"WAYLAND_DISPLAY": "%s", "CRANOS_WAYLAND": "%s", "GALLIUM_D
                 without = [name for name, _, seen in map(json.loads, logs["cranos_init"])
                            if seen["__EGL_VENDOR_LIBRARY_FILENAMES"] == "/dev/null"]
                 self.assertEqual(without, servers[-1:], label)
+                # Only the server below Xwayland leaves its keyboard out.
+                without = [name for name, _, seen in map(json.loads, logs["cranos_init"]) if seen.get("CRANOS_WL_KEYBOARD")]
+                self.assertEqual(without, servers[:-1], label)
 
 
 class OpenAgainTests(unittest.TestCase):

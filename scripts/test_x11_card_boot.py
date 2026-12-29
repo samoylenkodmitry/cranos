@@ -8,6 +8,8 @@ Vulkan headers for test_card_type_layer.c. With this layer the OpenGL program ta
 
 The X server needs no driver for the card. The first start of the Vulkan program must read only a small part of the
 image. A server that loads the drivers of Mesa and LLVM reads about 200 MiB.
+
+The Wayland server below Xwayland has no keyboard. The third program ends when it gets the right letters.
 """
 from pathlib import Path
 import json
@@ -22,7 +24,13 @@ from test_kept_card_boot import boot, build_disks, options
 
 LAYER = "VK_LAYER_CRANOS_card_type"
 PROGRAMS = {"cube": ("Cube", "#!/bin/bash\nexec vkcube --wsi xcb\n"),
-            "gears": ("Gears", f"#!/bin/bash\nVK_LAYER_PATH=/usr/lib VK_INSTANCE_LAYERS={LAYER} exec glxgears\n")}
+            "gears": ("Gears", f"#!/bin/bash\nVK_LAYER_PATH=/usr/lib VK_INSTANCE_LAYERS={LAYER} exec glxgears\n"),
+            "typing": ("Typing", """#!/bin/bash
+exec 3< <(exec /usr/bin/typing_x11)
+while read -r -u 3 text; do
+    if [[ $text == yZ1 ]]; then kill $!; exit 0; fi
+done
+""")}
 MOST_READ_MIB = 100
 
 
@@ -71,17 +79,32 @@ def layer_files(tmp):
     return {"/usr/lib/card_type.so": library, "/usr/lib/card_type.json": manifest}
 
 
+def type_letters(session):
+    desktop = session.desktop
+    surface = start_entry(desktop, list(PROGRAMS).index("typing"))
+    wait_for("window", lambda: surface in surfaces(desktop.get("/vm/window")), 60)
+    desktop.post("/desktop", {"action": "focus", "app": "guest", "surface_id": surface})
+    time.sleep(2)
+    desktop.post("/input", {"type": "text", "text": "yZ1"})
+    session.gone(surface)
+    print("  the typed letters arrive", flush=True)
+
+
 def programs(session):
     for turn in range(2):
-        for name in PROGRAMS:
+        for name in ("cube", "gears"):
             show(session, name, turn)
+    type_letters(session)
 
 
 def main():
     args = options(__doc__)
     with tempfile.TemporaryDirectory(prefix="cranos-x11-card-", dir=args.work) as directory:
         tmp = Path(directory)
-        files = {"/usr/bin/glxgears": Path("/usr/bin/glxgears"), **layer_files(tmp)}
+        typing = tmp / "typing_x11"
+        subprocess.run(["cc", "-O2", str(Path(__file__).with_name("guest_windows") / "typing_x11.c"), "-o", str(typing),
+                        "-lX11"], check=True)
+        files = {"/usr/bin/glxgears": Path("/usr/bin/glxgears"), "/usr/bin/typing_x11": typing, **layer_files(tmp)}
         for name, (_, script) in PROGRAMS.items():
             files[f"/apps/{name}.sh"], files[f"/apps/{name}.x11"] = tmp / f"{name}.start", tmp / "x11"
             files[f"/apps/{name}.sh"].write_text(script)

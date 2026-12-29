@@ -442,6 +442,8 @@ static void test_live_x11_lifecycle(const char *tmp_dir) {
     XSelectInput(obs, root, StructureNotifyMask | PropertyChangeMask);
     XSync(obs, False);
 
+    assert(XInternAtom(obs, "WM_PROTOCOLS", True) == None);
+
     pthread_t th;
     assert(pthread_create(&th, NULL, bridge_thread, NULL) == 0);
 
@@ -454,6 +456,8 @@ static void test_live_x11_lifecycle(const char *tmp_dir) {
     for (int i = 0; i < 200 && access(ready_path, F_OK) != 0; ++i)
         usleep(5000);
     assert(access(ready_path, F_OK) == 0);
+    /* A program can look for the names of the window manager without making them. */
+    assert(XInternAtom(obs, "WM_PROTOCOLS", True) != None && XInternAtom(obs, "WM_DELETE_WINDOW", True) != None);
 
     struct parsed_xsettings st;
     read_xsettings_prop(obs, owner, &st);

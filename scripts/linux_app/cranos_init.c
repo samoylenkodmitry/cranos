@@ -41,6 +41,7 @@
 #include "files_written.h"
 #include "open_file_stage.h"
 #include "x_server.h"
+#include "gtk_renderer.h"
 
 #ifdef __linux__
 #include <arpa/inet.h>
@@ -1699,6 +1700,8 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
                 return 12;
             }
         }
+    } else {
+        draw_gtk_without_opengl();
     }
 
     int use_randr = below < 0 && x11_randr_enabled(cfg);

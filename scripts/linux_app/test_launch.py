@@ -3630,10 +3630,11 @@ exit 0
 """
         client = """#!/bin/bash
 echo client-start >>"$ORDER_LOG"
+echo "${GSK_RENDERER:-UNSET}" >"$ORDER_LOG.renderer"
 sleep .1
 """
         cases = (
-            ("no_marker_with_lib", False, True, {}, "1120x700x24", "UNSET", False),
+            ("no_marker_with_lib", False, True, {"GSK_RENDERER": "ngl"}, "1120x700x24", "UNSET", False),
             ("marker_without_lib", True, False, {}, "1120x700x24", "UNSET", False),
             ("marker_and_lib_default", True, True, {}, "3840x2160x24", "1120x700", True),
             (
@@ -3698,6 +3699,9 @@ sleep .1
                     self.assertIn(want_screen, xvfb_args, (label, runner, xvfb_args))
                     got_init, got_ready = bridge_log.read_text(encoding="utf-8").strip().split("|")
                     self.assertEqual(got_init, want_init_mode, (label, runner))
+                    # GTK 4 draws without OpenGL. The own value of a program stays.
+                    self.assertEqual(Path(f"{order_log}.renderer").read_text(encoding="utf-8").strip(),
+                                     extra_env.get("GSK_RENDERER", "cairo"), (label, runner))
                     if want_ready:
                         self.assertNotEqual(got_ready, "UNSET", (label, runner))
                         lines = order_log.read_text(encoding="utf-8").splitlines()
@@ -3795,9 +3799,9 @@ signal.sigwait({signal.SIGTERM})
 """
         note = f"""#!/bin/bash
 printf '["%s", [], {{"WAYLAND_DISPLAY": "%s", "CRANOS_WAYLAND": "%s", "GALLIUM_DRIVER": "%s", "MESA_VK_WSI_DEBUG": "%s", '\\
-'"LIBGL_KOPPER_DRI2": "%s", "__EGL_VENDOR_LIBRARY_FILENAMES": "%s"}}]\\n' \\
+'"LIBGL_KOPPER_DRI2": "%s", "__EGL_VENDOR_LIBRARY_FILENAMES": "%s", "GSK_RENDERER": "%s"}}]\\n' \\
     "${{0##*/}}" "${{WAYLAND_DISPLAY:-}}" "${{CRANOS_WAYLAND:-}}" "${{GALLIUM_DRIVER:-}}" "${{MESA_VK_WSI_DEBUG:-}}" \\
-    "${{LIBGL_KOPPER_DRI2:-}}" "${{__EGL_VENDOR_LIBRARY_FILENAMES:-}}" >>"$LOG"
+    "${{LIBGL_KOPPER_DRI2:-}}" "${{__EGL_VENDOR_LIBRARY_FILENAMES:-}}" "${{GSK_RENDERER:-}}" >>"$LOG"
 """
         cases = (("xwayland", True, "", 7), ("xvfb", False, "", 7), ("broken wl_headless", True, "wl_headless", 12),
                  ("broken xwayland", True, "Xwayland", 10), ("broken xvfb", False, "Xvfb", 10))
@@ -3850,6 +3854,8 @@ printf '["%s", [], {{"WAYLAND_DISPLAY": "%s", "CRANOS_WAYLAND": "%s", "GALLIUM_D
                 self.assertIn('"MESA_VK_WSI_DEBUG": "sw"', logs["cranos_init"][-1])
                 # GLX draws with the card there only with this permission.
                 self.assertIn('"LIBGL_KOPPER_DRI2": "1"', logs["cranos_init"][-1])
+                # GTK 4 draws with the card.
+                self.assertIn('"GSK_RENDERER": ""', logs["cranos_init"][-1])
                 # The X server reads no driver for EGL. Its programs still do.
                 without = [name for name, _, seen in map(json.loads, logs["cranos_init"])
                            if seen["__EGL_VENDOR_LIBRARY_FILENAMES"] == "/dev/null"]

@@ -23,6 +23,7 @@
 #include "card_answer.h"
 #include "child_exec.h"
 #include "files_written.h"
+#include "gtk_renderer.h"
 #include "open_file_stage.h"
 #include "open_inbox.h"
 
@@ -543,6 +544,7 @@ static void start_warm_display_stack(void) {
             }
         }
     } else if (has_xvfb) {
+        draw_gtk_without_opengl();
         int use_randr = access("/mnt/etc/cran-x11-randr-v1", R_OK) == 0 &&
                         (access("/usr/lib/libXrandr.so.2", R_OK) == 0 ||
                          access("/usr/lib64/libXrandr.so.2", R_OK) == 0 ||

@@ -455,6 +455,8 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         server=$!
     fi
 else
+    # GTK 4 draws with its own renderer for the processor (gtk_renderer.h).
+    export GSK_RENDERER=${GSK_RENDERER:-cairo}
     options=(-extension GLX)
     if [[ -n ${WINEPREFIX:-} ]]; then
         options=(+extension GLX)

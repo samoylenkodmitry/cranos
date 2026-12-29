@@ -498,3 +498,60 @@ fn the_growth_of_a_guest_counts_from_its_first_picture() {
     assert_eq!(pool.guest_frames(guest), Default::default());
     assert_eq!(pool.guest_frames(other).now, 1);
 }
+
+#[test]
+fn prezeroed_frames_stay_free_serve_demand_zero_and_invalidate_on_check_or_model_growth() {
+    let base = 0x1_0000_0000u64;
+    let mut pool = FramePool::new(base, 32 * FRAME_2M);
+    assert_eq!(pool.clean_frames(), 0);
+    assert_eq!(pool.used_bytes(), 0);
+
+    // Claim and finish zeroing 4 top-down free frames.
+    let mut zeroed = Vec::new();
+    for _ in 0..4 {
+        let hpa = pool.claim_frame_for_zeroing(0, 4).expect("claim dirty");
+        // While Zeroing, frame is excluded from free_frames and used_bytes stays 0.
+        assert_eq!(pool.used_bytes(), 0);
+        assert!(!pool.has_free_frame(hpa, 0));
+        assert!(pool.finish_zeroing(hpa));
+        zeroed.push(hpa);
+    }
+    assert_eq!(pool.clean_frames(), 4);
+    assert_eq!(pool.claim_frame_for_zeroing(0, 4), None);
+    assert_eq!(pool.used_bytes(), 0);
+    assert_eq!(pool.free_frames(0), 32);
+
+    // CoW/overwrite allocations (`alloc_sparse_frame`) prefer dirty frames and preserve clean ones.
+    let vm = SparseVmId(77);
+    let dirty_hpa = pool.alloc_sparse_frame(vm, 0).expect("dirty sparse");
+    assert!(!zeroed.contains(&dirty_hpa));
+    assert_eq!(pool.clean_frames(), 4);
+
+    // Demand-zero allocations (`alloc_sparse_frame_zeroed`) consume clean frames first.
+    let (clean_hpa, was_zeroed) = pool.alloc_sparse_frame_zeroed(vm, 0).expect("clean sparse");
+    assert!(was_zeroed);
+    assert!(zeroed.contains(&clean_hpa));
+    assert_eq!(pool.clean_frames(), 3);
+
+    // Returning an untouched clean frame preserves its clean bit.
+    assert!(pool.free_sparse_frame_clean(vm, clean_hpa));
+    assert_eq!(pool.clean_frames(), 4);
+
+    // Memory check claiming a clean free frame clears its clean bit immediately.
+    assert!(pool.claim_free_for_check(zeroed[0], 0));
+    assert_eq!(pool.clean_frames(), 3);
+
+    // Model expansion over a range clears clean bits across the overlapped frames.
+    pool.mark_dirty_range(zeroed[1], FRAME_2M);
+    assert_eq!(pool.clean_frames(), 2);
+
+    // Draining the remaining 2 clean frames falls back to dirty frames seamlessly.
+    let (_, z1) = pool.alloc_sparse_frame_zeroed(vm, 0).unwrap();
+    let (_, z2) = pool.alloc_sparse_frame_zeroed(vm, 0).unwrap();
+    let (_, z3) = pool.alloc_sparse_frame_zeroed(vm, 0).unwrap();
+    assert_eq!((z1, z2, z3), (true, true, false));
+    assert_eq!(pool.clean_frames(), 0);
+    assert_eq!(pool.release_all_sparse(vm), 4);
+    assert_eq!(pool.used_bytes(), 0);
+    assert_eq!(pool.free_frames(0), 32);
+}

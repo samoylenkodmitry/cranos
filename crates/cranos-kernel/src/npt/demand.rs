@@ -98,12 +98,12 @@ impl NptTable {
         Ok(true)
     }
 
-    /// Lazily zeroes and maps the 2 MiB guest RAM chunk containing `gpa`, calling `alloc_frame`
-    /// when this NPT uses sparse non-contiguous 2 MiB physical backing.
-    pub fn fault_demand_ram_with(
+    /// Lazily maps the 2 MiB guest RAM chunk containing `gpa`, skipping `zero_page_2m` when
+    /// `alloc_frame` returns `(hpa, true)` from the pre-zeroed pool.
+    pub fn fault_demand_ram_with_zeroed(
         &mut self,
         gpa: u64,
-        alloc_frame: impl FnOnce() -> Option<u64>,
+        alloc_frame: impl FnOnce() -> Option<(u64, bool)>,
     ) -> Result<bool, String> {
         let Some(off) = self.ram.gpa_to_offset(gpa, 1) else {
             return Ok(false);
@@ -115,19 +115,21 @@ impl NptTable {
             Some(_) => {}
         }
         let chunk_gpa = gpa & !(PAGE_2M - 1);
-        let chunk_hpa = if let Some(base) = self.mem_table.linear_base() {
-            base + (chunk_idx as u64) * PAGE_2M
+        let (chunk_hpa, already_zeroed) = if let Some(base) = self.mem_table.linear_base() {
+            (base + (chunk_idx as u64) * PAGE_2M, false)
         } else {
-            let hpa = alloc_frame().ok_or_else(|| {
+            let (hpa, zeroed) = alloc_frame().ok_or_else(|| {
                 String::from("out of physical 2 MiB frames for guest demand fault")
             })?;
             if !hpa.is_multiple_of(PAGE_2M) {
                 return Err(fmt_npt_sparse_frame_align_err(hpa));
             }
-            hpa
+            (hpa, zeroed)
         };
-        unsafe {
-            zero_page_2m(chunk_hpa);
+        if !already_zeroed {
+            unsafe {
+                zero_page_2m(chunk_hpa);
+            }
         }
         if self.mem_table.is_sparse() {
             self.mem_table.set_chunk_hpa(chunk_idx, chunk_hpa);
@@ -142,13 +144,24 @@ impl NptTable {
         Ok(true)
     }
 
+    /// Lazily zeroes and maps the 2 MiB guest RAM chunk containing `gpa`, calling `alloc_frame`
+    /// when this NPT uses sparse non-contiguous 2 MiB physical backing.
+    pub fn fault_demand_ram_with(
+        &mut self,
+        gpa: u64,
+        alloc_frame: impl FnOnce() -> Option<u64>,
+    ) -> Result<bool, String> {
+        self.fault_demand_ram_with_zeroed(gpa, || alloc_frame().map(|hpa| (hpa, false)))
+    }
+
     /// Ensures every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is allocated, zeroed,
-    /// and mapped before a host DMA write touches that physical memory.
-    pub fn ensure_ram_range_mapped_with(
+    /// and mapped before a host DMA write touches that physical memory, preferring pre-zeroed
+    /// frames from `alloc_zeroed`.
+    pub fn ensure_ram_range_mapped_with_zeroed(
         &mut self,
         gpa: u64,
         len: usize,
-        mut alloc_frame: impl FnMut() -> Option<u64>,
+        mut alloc_zeroed: impl FnMut() -> Option<(u64, bool)>,
     ) -> Result<(), String> {
         if len == 0 {
             return Ok(());
@@ -172,19 +185,27 @@ impl NptTable {
             } else {
                 HIGH_RAM_GPA_BASE + ((chunk - low_chunks) as u64) * PAGE_2M
             };
-            let _ = self.fault_demand_ram_with(chunk_gpa, &mut alloc_frame)?;
+            let _ = self.fault_demand_ram_with_zeroed(chunk_gpa, &mut alloc_zeroed)?;
         }
         Ok(())
     }
 
-    /// Ensures every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is both mapped and
-    /// **private writable** (privatizing any read-only CoW snapshot chunk first) before a host
-    /// DMA or hypercall writes into guest memory.
-    pub fn ensure_ram_range_writable_with(
+    /// Ensures every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is allocated, zeroed,
+    /// and mapped before a host DMA write touches that physical memory.
+    pub fn ensure_ram_range_mapped_with(
         &mut self,
         gpa: u64,
         len: usize,
         mut alloc_frame: impl FnMut() -> Option<u64>,
+    ) -> Result<(), String> {
+        self.ensure_ram_range_mapped_with_zeroed(gpa, len, || alloc_frame().map(|hpa| (hpa, false)))
+    }
+
+    fn ensure_ram_range_writable_inner(
+        &mut self,
+        gpa: u64,
+        len: usize,
+        mut alloc_frame: impl FnMut(bool) -> Option<(u64, bool)>,
         mut flush_tlb: impl FnMut(),
     ) -> Result<(), String> {
         if len == 0 {
@@ -218,7 +239,7 @@ impl NptTable {
                 .as_ref()
                 .is_some_and(|bitmap| !bitmap.is_chunk_mapped(chunk))
             {
-                let _ = self.fault_demand_ram_with(chunk_gpa, &mut alloc_frame)?;
+                let _ = self.fault_demand_ram_with_zeroed(chunk_gpa, || alloc_frame(true))?;
             }
             if self
                 .cow_shared
@@ -226,8 +247,11 @@ impl NptTable {
                 .is_some_and(|cbm| cbm.is_chunk_mapped(chunk))
             {
                 if self.small.is_none() {
-                    let _ =
-                        self.fault_cow_write_with(chunk_gpa, &mut alloc_frame, &mut flush_tlb)?;
+                    let _ = self.fault_cow_write_with(
+                        chunk_gpa,
+                        || alloc_frame(false).map(|(hpa, _)| hpa),
+                        &mut flush_tlb,
+                    )?;
                     continue;
                 }
                 let begin = start_off.max(chunk << 21) >> 12;
@@ -239,11 +263,58 @@ impl NptTable {
                         .as_ref()
                         .is_some_and(|small| small.is_private(chunk, page % PAGES));
                     if !private && self.is_cow_gpa(page_gpa) {
-                        let _ = self.copy_pages(page_gpa, &mut alloc_frame, &mut flush_tlb)?;
+                        let _ = self.copy_pages(
+                            page_gpa,
+                            || alloc_frame(false).map(|(hpa, _)| hpa),
+                            &mut flush_tlb,
+                        )?;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Ensures every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is both mapped and
+    /// **private writable**, drawing demand pages from `alloc_zeroed` and CoW overwrite targets
+    /// from `alloc_dirty`.
+    pub fn ensure_ram_range_writable_with_zeroed(
+        &mut self,
+        gpa: u64,
+        len: usize,
+        mut alloc_zeroed: impl FnMut() -> Option<(u64, bool)>,
+        mut alloc_dirty: impl FnMut() -> Option<u64>,
+        flush_tlb: impl FnMut(),
+    ) -> Result<(), String> {
+        self.ensure_ram_range_writable_inner(
+            gpa,
+            len,
+            |want_zeroed| {
+                if want_zeroed {
+                    alloc_zeroed()
+                } else {
+                    alloc_dirty().map(|hpa| (hpa, false))
+                }
+            },
+            flush_tlb,
+        )
+    }
+
+    /// Ensures every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is both mapped and
+    /// **private writable** (privatizing any read-only CoW snapshot chunk first) before a host
+    /// DMA or hypercall writes into guest memory.
+    pub fn ensure_ram_range_writable_with(
+        &mut self,
+        gpa: u64,
+        len: usize,
+        mut alloc_frame: impl FnMut() -> Option<u64>,
+        flush_tlb: impl FnMut(),
+    ) -> Result<(), String> {
+        self.ensure_ram_range_writable_inner(
+            gpa,
+            len,
+            |_| alloc_frame().map(|hpa| (hpa, false)),
+            flush_tlb,
+        )
     }
 }

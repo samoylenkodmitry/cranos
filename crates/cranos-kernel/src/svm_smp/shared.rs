@@ -229,6 +229,14 @@ impl<'a> SmpShared<'a> {
             .flatten()
     }
 
+    // A demand-zero block for a processor of the guest, preferring pre-zeroed free frames.
+    #[inline]
+    pub(super) fn alloc_sparse_frame_zeroed(&self) -> Option<(u64, bool)> {
+        (!self.takes_last_memory())
+            .then(|| self.frame_for_device_zeroed())
+            .flatten()
+    }
+
     /// A block for a device of the guest. The processors left the last ones for it.
     #[inline]
     pub(super) fn frame_for_device(&self) -> Option<u64> {
@@ -236,9 +244,22 @@ impl<'a> SmpShared<'a> {
     }
 
     #[inline]
+    pub(super) fn frame_for_device_zeroed(&self) -> Option<(u64, bool)> {
+        self.sparse_vm_id
+            .and_then(mem::alloc_sparse_guest_frame_zeroed)
+    }
+
+    #[inline]
     pub(super) fn free_sparse_frame(&self, hpa: u64) {
         if let Some(id) = self.sparse_vm_id {
             let _ = mem::free_sparse_guest_frame(id, hpa);
+        }
+    }
+
+    #[inline]
+    pub(super) fn free_sparse_frame_clean(&self, hpa: u64) {
+        if let Some(id) = self.sparse_vm_id {
+            let _ = mem::free_sparse_guest_frame_clean(id, hpa);
         }
     }
 
@@ -291,9 +312,10 @@ impl<'a> SmpShared<'a> {
             }
             let began = unsafe { core::arch::x86_64::_rdtsc() };
             let done = self.npt.lock().as_mut().is_some_and(|npt| {
-                npt.ensure_ram_range_writable_with(
+                npt.ensure_ram_range_writable_with_zeroed(
                     gpa,
                     len,
+                    || self.frame_for_device_zeroed(),
                     || self.frame_for_device(),
                     || _ = self.leave_old_pages(),
                 )
@@ -310,7 +332,7 @@ impl<'a> SmpShared<'a> {
         {
             let began = unsafe { core::arch::x86_64::_rdtsc() };
             let done = self.npt.lock().as_mut().is_some_and(|npt| {
-                npt.ensure_ram_range_mapped_with(gpa, len, || self.frame_for_device())
+                npt.ensure_ram_range_mapped_with_zeroed(gpa, len, || self.frame_for_device_zeroed())
                     .is_ok()
             });
             self.start.part(Part::Empty, || self.ns_since(began));

@@ -166,6 +166,7 @@ impl DesktopLoop {
             && !nvme::background::ready_before_idle()
         {
             if !offbsp_llm_inflight && !power.busy_loading {
+                crate::mem::prezero_idle_turn();
                 memory_check::turn();
                 memory_check::tell(&self.shared);
             }

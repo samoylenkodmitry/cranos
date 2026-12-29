@@ -103,12 +103,16 @@ impl SliceCtx<'_, '_> {
                         wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                         self.vmcb_clean &= !VMCB_CLEAN_NP;
                         NpfRamOutcome::Handled
-                    } else if let Some(dst_hpa) = shared.alloc_sparse_frame() {
+                    } else if let Some((dst_hpa, already_zeroed)) =
+                        shared.alloc_sparse_frame_zeroed()
+                    {
                         if !dst_hpa.is_multiple_of(cranos_runtime::npt_plan::PAGE_2M) {
                             shared.free_sparse_frame(dst_hpa);
                             NpfRamOutcome::Unhandled
                         } else {
-                            crate::npt::zero_page_2m(dst_hpa);
+                            if !already_zeroed {
+                                crate::npt::zero_page_2m(dst_hpa);
+                            }
                             let commit = shared
                                 .npt
                                 .lock()
@@ -117,13 +121,13 @@ impl SliceCtx<'_, '_> {
                             match commit {
                                 Some(Ok(true)) => NpfRamOutcome::Handled,
                                 Some(Ok(false)) => {
-                                    shared.free_sparse_frame(dst_hpa);
+                                    shared.free_sparse_frame_clean(dst_hpa);
                                     wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
                                     self.vmcb_clean &= !VMCB_CLEAN_NP;
                                     NpfRamOutcome::Handled
                                 }
                                 _ => {
-                                    shared.free_sparse_frame(dst_hpa);
+                                    shared.free_sparse_frame_clean(dst_hpa);
                                     NpfRamOutcome::Unhandled
                                 }
                             }

@@ -50,6 +50,8 @@ impl ContiguousLease {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameState {
     Free,
+    // Temporarily claimed by an idle AP core for off-lock zeroing before returning to Free+clean.
+    Zeroing,
     Contiguous(u64),
     Sparse(SparseVmId),
     // Memory of this many snapshots. Nobody writes into it.
@@ -90,6 +92,9 @@ pub struct FramePool {
     base_hpa: u64,
     frames: Vec<FrameState>,
     free_words: Vec<u64>,
+    // Bit `idx` is set iff `frames[idx] == FrameState::Free` and every byte in that 2 MiB frame
+    // was zeroed and not touched by any guest, model, or memory check since.
+    clean_words: Vec<u64>,
     contiguous_slots: Vec<Option<ContiguousLease>>,
     // The guests with frames of their own (sorted by SparseVmId for O(log V) lookup).
     guests: Vec<(SparseVmId, GuestFrames)>,
@@ -100,6 +105,8 @@ pub struct FramePool {
     kept_count: usize,
     quarantined_count: usize,
     bad_count: usize,
+    clean_count: usize,
+    zeroing_count: usize,
     // The first frame of a model. See [`Self::model_offset`].
     model_first: usize,
 }
@@ -117,6 +124,7 @@ impl FramePool {
             base_hpa,
             frames: vec![FrameState::Free; count],
             free_words,
+            clean_words: vec![0u64; words],
             contiguous_slots: vec![None; SLOT_CHUNK_SIZE],
             guests: Vec::new(),
             generation: 0,
@@ -125,13 +133,30 @@ impl FramePool {
             kept_count: 0,
             quarantined_count: 0,
             bad_count: 0,
+            clean_count: 0,
+            zeroing_count: 0,
             model_first: 0,
+        }
+    }
+
+    #[inline]
+    fn set_clean(&mut self, idx: usize, clean: bool) {
+        let word = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        let was_clean = (self.clean_words[word] & bit) != 0;
+        if clean && !was_clean {
+            self.clean_words[word] |= bit;
+            self.clean_count += 1;
+        } else if !clean && was_clean {
+            self.clean_words[word] &= !bit;
+            self.clean_count -= 1;
         }
     }
 
     #[inline]
     fn set_frame(&mut self, idx: usize, state: FrameState) {
         self.frames[idx] = state;
+        self.set_clean(idx, false);
         let word = idx >> 6;
         let bit = 1u64 << (idx & 63);
         if state == FrameState::Free {
@@ -146,8 +171,13 @@ impl FramePool {
         (self.model_first + used.div_ceil(FRAME_2M)).min(self.frames.len())
     }
 
-    // Highest free frame index inside `[lo, hi)` (64 frames per instruction via leading_zeros).
-    fn highest_free_in_range(&self, lo: usize, hi: usize) -> Option<usize> {
+    // Highest frame index inside `[lo, hi)` whose word mask from `bits_for_word` has a set bit.
+    fn highest_matching_in_range(
+        &self,
+        lo: usize,
+        hi: usize,
+        mut bits_for_word: impl FnMut(usize) -> u64,
+    ) -> Option<usize> {
         if lo >= hi || hi > self.frames.len() {
             return None;
         }
@@ -157,7 +187,7 @@ impl FramePool {
         let hi_mask = !0u64 >> (63 - ((hi - 1) & 63));
         let mut w = hi_w;
         loop {
-            let mut bits = self.free_words[w];
+            let mut bits = bits_for_word(w);
             if w == hi_w {
                 bits &= hi_mask;
             }
@@ -173,6 +203,19 @@ impl FramePool {
             }
             w -= 1;
         }
+    }
+
+    // Highest free frame index inside `[lo, hi)` (64 frames per instruction via leading_zeros).
+    fn highest_free_in_range(&self, lo: usize, hi: usize) -> Option<usize> {
+        self.highest_matching_in_range(lo, hi, |w| self.free_words[w])
+    }
+
+    fn highest_clean_free_in_range(&self, lo: usize, hi: usize) -> Option<usize> {
+        self.highest_matching_in_range(lo, hi, |w| self.free_words[w] & self.clean_words[w])
+    }
+
+    fn highest_dirty_free_in_range(&self, lo: usize, hi: usize) -> Option<usize> {
+        self.highest_matching_in_range(lo, hi, |w| self.free_words[w] & !self.clean_words[w])
     }
 
     // First frame index of the highest contiguous Free run of `need` frames in `[lo, hi)`.
@@ -315,6 +358,78 @@ impl FramePool {
         self.is_free(hpa, model_used_bytes).is_some()
     }
 
+    /// Marks the free frame at `hpa` dirty before a background memory check writes test patterns
+    /// into it, returning `false` when the frame is currently in use.
+    pub fn claim_free_for_check(&mut self, hpa: u64, model_used_bytes: usize) -> bool {
+        let Some(idx) = self.is_free(hpa, model_used_bytes) else {
+            return false;
+        };
+        self.set_clean(idx, false);
+        true
+    }
+
+    /// Clears the pre-zeroed bit on every frame overlapping `[hpa, hpa + bytes)` (used whenever
+    /// an upward-growing model or dense KV cache expands into free frames).
+    pub fn mark_dirty_range(&mut self, hpa: u64, bytes: usize) {
+        if bytes == 0 || self.clean_count == 0 {
+            return;
+        }
+        let pool_end = self.base_hpa + (self.frames.len() as u64) * (FRAME_2M as u64);
+        let start = hpa.max(self.base_hpa);
+        let end = hpa.saturating_add(bytes as u64).min(pool_end);
+        if start >= end {
+            return;
+        }
+        let first = ((start - self.base_hpa) as usize) / FRAME_2M;
+        let last = (((end - 1) - self.base_hpa) as usize) / FRAME_2M;
+        for idx in first..=last.min(self.frames.len().saturating_sub(1)) {
+            self.set_clean(idx, false);
+        }
+    }
+
+    /// Number of free 2 MiB frames already pre-zeroed and ready for zero-cost demand faults.
+    pub fn clean_frames(&self) -> usize {
+        self.clean_count
+    }
+
+    /// Claims one top-down dirty free frame for off-lock background zeroing when fewer than
+    /// `target_clean` frames are pre-zeroed and sufficient headroom remains above models.
+    pub fn claim_frame_for_zeroing(
+        &mut self,
+        model_used_bytes: usize,
+        target_clean: usize,
+    ) -> Option<u64> {
+        const MIN_FREE_HEADROOM: usize = 8;
+        if self.clean_count >= target_clean
+            || self.zeroing_count >= 2
+            || self.free_frames(model_used_bytes) <= MIN_FREE_HEADROOM
+        {
+            return None;
+        }
+        let model_end = self.model_end(model_used_bytes);
+        let idx = self
+            .highest_dirty_free_in_range(model_end, self.frames.len())
+            .or_else(|| self.highest_dirty_free_in_range(0, self.model_first))?;
+        self.set_frame(idx, FrameState::Zeroing);
+        self.zeroing_count += 1;
+        Some(self.base_hpa + (idx as u64) * (FRAME_2M as u64))
+    }
+
+    /// Returns a frame claimed by [`Self::claim_frame_for_zeroing`] back to `Free` with its
+    /// pre-zeroed bit set.
+    pub fn finish_zeroing(&mut self, hpa: u64) -> bool {
+        let Some(idx) = self.frame_index(hpa) else {
+            return false;
+        };
+        if self.frames[idx] != FrameState::Zeroing {
+            return false;
+        }
+        self.set_frame(idx, FrameState::Free);
+        self.set_clean(idx, true);
+        self.zeroing_count -= 1;
+        true
+    }
+
     /// Takes the frame of a faulty page out of use. Returns `false` when somebody uses the frame.
     pub fn retire_frame(&mut self, hpa: u64, model_used_bytes: usize) -> bool {
         let index = self.is_free(hpa, model_used_bytes);
@@ -379,8 +494,11 @@ impl FramePool {
     /// The same number as [`Self::free_frames_above`] without a look at each frame. No used and no bad
     /// frame lies between the frames of a model, so no frame counts twice.
     pub fn free_frames(&self, model_used_bytes: usize) -> usize {
-        let used =
-            self.contiguous_count + self.sparse_count + self.quarantined_count + self.bad_count;
+        let used = self.contiguous_count
+            + self.sparse_count
+            + self.quarantined_count
+            + self.bad_count
+            + self.zeroing_count;
         self.frames
             .len()
             .saturating_sub(model_used_bytes.div_ceil(FRAME_2M) + used)
@@ -508,7 +626,19 @@ impl FramePool {
         true
     }
 
-    /// Allocates one 2 MiB physical frame top-down above `model_used_bytes` for `vm_id`.
+    fn finish_sparse_alloc(&mut self, idx: usize, vm_id: SparseVmId) -> u64 {
+        self.set_frame(idx, FrameState::Sparse(vm_id));
+        self.sparse_count += 1;
+        let guest = self.guest_mut(vm_id);
+        guest.now += 1;
+        guest.most = guest.most.max(guest.now);
+        guest.most_after_picture = guest.most_after_picture.max(guest.now);
+        self.base_hpa + (idx as u64) * (FRAME_2M as u64)
+    }
+
+    /// Allocates one 2 MiB physical frame top-down above `model_used_bytes` for `vm_id`,
+    /// preferring dirty free frames so full-frame overwrite paths (CoW / snapshot copy) preserve
+    /// pre-zeroed frames for demand-zero faults.
     pub fn alloc_sparse_frame(
         &mut self,
         vm_id: SparseVmId,
@@ -516,15 +646,31 @@ impl FramePool {
     ) -> Option<u64> {
         let model_end = self.model_end(model_used_bytes);
         let idx = self
+            .highest_dirty_free_in_range(0, self.model_first)
+            .or_else(|| self.highest_dirty_free_in_range(model_end, self.frames.len()))
+            .or_else(|| self.highest_free_in_range(0, self.model_first))
+            .or_else(|| self.highest_free_in_range(model_end, self.frames.len()))?;
+        Some(self.finish_sparse_alloc(idx, vm_id))
+    }
+
+    /// Allocates one 2 MiB physical frame top-down above `model_used_bytes` for `vm_id`,
+    /// preferring pre-zeroed free frames and returning `(hpa, already_zeroed)`.
+    pub fn alloc_sparse_frame_zeroed(
+        &mut self,
+        vm_id: SparseVmId,
+        model_used_bytes: usize,
+    ) -> Option<(u64, bool)> {
+        let model_end = self.model_end(model_used_bytes);
+        if let Some(idx) = self
+            .highest_clean_free_in_range(0, self.model_first)
+            .or_else(|| self.highest_clean_free_in_range(model_end, self.frames.len()))
+        {
+            return Some((self.finish_sparse_alloc(idx, vm_id), true));
+        }
+        let idx = self
             .highest_free_in_range(0, self.model_first)
             .or_else(|| self.highest_free_in_range(model_end, self.frames.len()))?;
-        self.set_frame(idx, FrameState::Sparse(vm_id));
-        self.sparse_count += 1;
-        let guest = self.guest_mut(vm_id);
-        guest.now += 1;
-        guest.most = guest.most.max(guest.now);
-        guest.most_after_picture = guest.most_after_picture.max(guest.now);
-        Some(self.base_hpa + (idx as u64) * (FRAME_2M as u64))
+        Some((self.finish_sparse_alloc(idx, vm_id), false))
     }
 
     fn guest_mut(&mut self, vm_id: SparseVmId) -> &mut GuestFrames {
@@ -567,6 +713,16 @@ impl FramePool {
 
     /// Frees a single sparse 2 MiB physical frame back to the pool (e.g. from `virtio-balloon`).
     pub fn free_sparse_frame(&mut self, vm_id: SparseVmId, hpa: u64) -> bool {
+        self.free_sparse_frame_inner(vm_id, hpa, false)
+    }
+
+    /// Frees a single sparse 2 MiB frame known to still contain all zeroes (never exposed to the
+    /// guest, e.g. after a lost concurrent demand-fault race) and keeps its pre-zeroed bit set.
+    pub fn free_sparse_frame_clean(&mut self, vm_id: SparseVmId, hpa: u64) -> bool {
+        self.free_sparse_frame_inner(vm_id, hpa, true)
+    }
+
+    fn free_sparse_frame_inner(&mut self, vm_id: SparseVmId, hpa: u64, clean: bool) -> bool {
         let Some(idx) = self.frame_index(hpa) else {
             return false;
         };
@@ -574,6 +730,9 @@ impl FramePool {
             return false;
         }
         self.set_frame(idx, FrameState::Free);
+        if clean {
+            self.set_clean(idx, true);
+        }
         self.sparse_count -= 1;
         self.guest_mut(vm_id).now -= 1;
         true

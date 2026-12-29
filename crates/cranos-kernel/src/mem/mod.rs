@@ -19,9 +19,10 @@ pub use arena::{
 };
 pub use dma::{alloc_dma_zeroed, alloc_zeroed_page_phys};
 pub use guests::{
-    acquire_vm_arena, alloc_sparse_guest_frame, free_guest_ram_bytes, free_sparse_guest_frame,
-    guest_frames, guest_memory_usage, guest_shows_picture, keep_guest_frames, kept_alone_bytes,
-    next_sparse_vm_id, quarantine_vm_arena, release_all_sparse_guest_frames,
+    acquire_vm_arena, alloc_sparse_guest_frame, alloc_sparse_guest_frame_zeroed,
+    free_guest_ram_bytes, free_sparse_guest_frame, free_sparse_guest_frame_clean, guest_frames,
+    guest_memory_usage, guest_shows_picture, keep_guest_frames, kept_alone_bytes,
+    next_sparse_vm_id, prezero_idle_turn, quarantine_vm_arena, release_all_sparse_guest_frames,
     release_kept_guest_frames, release_vm_arena, sparse_guest_ram_bytes, vm_arena_accessible,
     vm_arena_reserved, vm_arena_used_bytes,
 };

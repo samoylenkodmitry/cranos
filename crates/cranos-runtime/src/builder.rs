@@ -1524,6 +1524,13 @@ pub fn log_tail_into(files: &[File], out: &mut String) -> bool {
     push_log_tail_bytes(raw, out)
 }
 
+/// The processes that a session still had when CranOS ended it. `cranos_init.c` writes this line.
+pub fn programs_left(files: &[File]) -> Option<&str> {
+    let (_, log) = files.iter().find(|(path, _)| path == ".vm_log.txt")?;
+    let line = log.rsplit(|&b| b == b'\n').find_map(|line| line.strip_prefix(b"[left] "))?;
+    core::str::from_utf8(line).ok()
+}
+
 /// Returns the last 6000 bytes of the guest log.
 pub fn log_tail(files: &[File]) -> Option<String> {
     let mut out = String::new();

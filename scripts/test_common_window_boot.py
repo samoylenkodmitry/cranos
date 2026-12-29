@@ -65,7 +65,8 @@ def exercise(client, _, capture):
         """Start the red program in the upper left part of the desktop."""
         surface = start_entry(d, 0)
         shows(RED)
-        d.post("/desktop", dict(action="focus", app="guest", surface_id=surface, x=20, y=20, w=1120, h=735))
+        win = common()
+        d.post("/desktop", dict(action="focus", app="guest", surface_id=surface, x=20, y=20, w=win["w"], h=win["h"]))
         return surface
 
     # A program of the X11 display. A key goes to it.
@@ -216,7 +217,7 @@ def exercise(client, _, capture):
 def main():
     paint = "guest_windows/paint.c"
     run(__doc__, [("paint", "Paint"), ("twins", "Twins"), ("blue", "Blue"), ("columns", "Columns")], exercise,
-        x11_programs={"paint": (paint, "0"), "blue": (paint, "2"), "columns": ("test_x11_window.c",)}, cpus=4)
+        x11_programs={"paint": (paint, "0"), "blue": (paint, "2"), "columns": ("test_x11_window.c",)}, cpus=4, memory_mib=6144)
 
 
 if __name__ == "__main__":

@@ -3,263 +3,34 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use cranos_llm::{InferenceState, Model};
 use cranos_runtime::boot_profile::BootProfile;
 use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::assign_option_str;
 use cranos_runtime::tools_script_mload_hotpath::{
-    resolve_model_selector_index, write_dev_error_json_into, write_model_not_found_json_into,
+    write_dev_error_json_into, write_model_not_found_json_into,
 };
 
 use crate::cpu;
 use crate::ext4::{self, DiscoveredModel};
 use crate::fb;
-use crate::gpu_bridge;
 use crate::input;
 use crate::kprintln;
 use crate::llm_session::LlmSession;
 use crate::mem;
-use crate::model_stream::DiskModelStreamer;
 use crate::net::{self, HttpClient};
-use crate::nvgpu::GspInitJob;
-use crate::nvgpu_card::{SharedCardLeaveJob, SharedCardOpenJob};
-use crate::nvgpu_llm::GpuUploadJob;
 use crate::nvme;
 use crate::read_later::Look;
 use crate::tools;
 use crate::ui::{ModelLoadProgress, UiShared};
 
-use super::parse_ap::ParseApJob;
+use super::profile::LoadProfile;
+use super::reclaim::{detach_stage_for_async_reclaim, resolve_model_selector};
+use super::stages::{LoadStage, LoadTask};
 
-pub(super) const STOP_IDLE_GPU_TIMEOUT_NS: u64 = 2_500_000_000;
-pub(super) const UI_PROGRESS_INTERVAL_NS: u64 = 50_000_000;
-pub(super) const KV_ZERO_CHUNK_ELEMS: usize = 2_097_152; // 4 MiB of f16 (u16) per sub-step
-pub(super) const KV_ZERO_STEP_BUDGET_NS: u64 = 3_000_000;
-
-pub(super) enum PostCloseAction {
-    OpenAndStream {
-        idx: usize,
-        model: DiscoveredModel,
-    },
-    ReopenAndUpload {
-        idx: usize,
-        model_meta: DiscoveredModel,
-        model: Box<Model<'static>>,
-        state: Box<InferenceState>,
-        parse_ms: u64,
-        load_ms: u64,
-    },
-}
-
-#[derive(Default)]
-pub(super) struct LoadProfile {
-    pub(super) started_ns: u64,
-    pub(super) max_pass_us: u64,
-    pub(super) max_stage: &'static str,
-    pub(super) gpu_init_us: u64,
-    pub(super) card_open_us: u64,
-    pub(super) stream_us: u64,
-    pub(super) parse_us: u64,
-    pub(super) zkv_us: u64,
-    pub(super) map_win_us: u64,
-    pub(super) upload_us: u64,
-}
-
-impl LoadProfile {
-    pub(super) fn new(now_ns: u64) -> Self {
-        Self {
-            started_ns: now_ns,
-            max_stage: "none",
-            ..Self::default()
-        }
-    }
-
-    pub(super) fn record(&mut self, stage: &'static str, dt_ns: u64) {
-        let us = dt_ns / 1_000;
-        if us > self.max_pass_us {
-            self.max_pass_us = us;
-            self.max_stage = stage;
-        }
-        match stage {
-            "init_gsp"
-            | "init_gsp_after_parse"
-            | "stop_idle_gpu"
-            | "probe_gpu_policy"
-            | "wait_shared_gpu" => self.gpu_init_us += us,
-            "open_card" | "close_lost_card" | "reopen_card" | "drain_prev_arena" => {
-                self.card_open_us += us
-            }
-            "stream_disk" => self.stream_us += us,
-            "parse" => self.parse_us += us,
-            "zero_kv" => self.zkv_us += us,
-            "map_window" => self.map_win_us += us,
-            "upload_gpu" => self.upload_us += us,
-            _ => {}
-        }
-    }
-
-    pub(super) fn log(&self, label: &str, outcome: &str) {
-        let wall_ms = cpu::now_nanos().saturating_sub(self.started_ns) / 1_000_000;
-        kprintln!(
-            "[llm-load-profile] model='{}' outcome={} wall_ms={} max_pass_us={} max_stage={} gpu_init_ms={} card_ms={} stream_ms={} parse_ms={} zkv_ms={} map_ms={} upload_ms={}",
-            label,
-            outcome,
-            wall_ms,
-            self.max_pass_us,
-            self.max_stage,
-            self.gpu_init_us / 1_000,
-            self.card_open_us / 1_000,
-            self.stream_us / 1_000,
-            self.parse_us / 1_000,
-            self.zkv_us / 1_000,
-            self.map_win_us / 1_000,
-            self.upload_us / 1_000,
-        );
-    }
-}
-
-pub(super) enum LoadStage {
-    Discovering {
-        look: Look<Vec<DiscoveredModel>>,
-        selector: String,
-    },
-    DrainingPreviousArena {
-        idx: usize,
-        model: DiscoveredModel,
-    },
-    ProbingGpuPolicy {
-        idx: usize,
-        model: DiscoveredModel,
-        look: Look<bool>,
-    },
-    StoppingIdleGpuService {
-        idx: usize,
-        model: DiscoveredModel,
-        deadline_ns: u64,
-    },
-    InitializingGsp {
-        idx: usize,
-        model: DiscoveredModel,
-        job: GspInitJob,
-    },
-    ClosingLostCard {
-        leave_job: SharedCardLeaveJob,
-        after: PostCloseAction,
-    },
-    OpeningSharedCard {
-        idx: usize,
-        model: DiscoveredModel,
-        job: SharedCardOpenJob,
-    },
-    StreamingDisk {
-        idx: usize,
-        model: DiscoveredModel,
-        arena_phys: u64,
-        streamer: DiskModelStreamer,
-        t_start: u64,
-        last_ui_ns: u64,
-    },
-    ParsingModel {
-        idx: usize,
-        model: DiscoveredModel,
-        job: ParseApJob,
-        load_ms: u64,
-    },
-    ZeroingKv {
-        idx: usize,
-        model_meta: DiscoveredModel,
-        model: Box<Model<'static>>,
-        slice: &'static mut [u16],
-        offset: usize,
-        parse_ms: u64,
-        load_ms: u64,
-    },
-    WaitingSharedGpuService {
-        idx: usize,
-        model_meta: DiscoveredModel,
-        model: Box<Model<'static>>,
-        state: Box<InferenceState>,
-        parse_ms: u64,
-        load_ms: u64,
-        deadline_ns: u64,
-    },
-    InitializingGspAfterParse {
-        idx: usize,
-        model_meta: DiscoveredModel,
-        model: Box<Model<'static>>,
-        state: Box<InferenceState>,
-        job: GspInitJob,
-        parse_ms: u64,
-        load_ms: u64,
-    },
-    ReopeningSharedCard {
-        idx: usize,
-        model_meta: DiscoveredModel,
-        model: Box<Model<'static>>,
-        state: Box<InferenceState>,
-        job: SharedCardOpenJob,
-        parse_ms: u64,
-        load_ms: u64,
-    },
-    UploadingGpu {
-        idx: usize,
-        model_meta: DiscoveredModel,
-        model: Box<Model<'static>>,
-        state: Box<InferenceState>,
-        job: GpuUploadJob,
-        parse_ms: u64,
-        load_ms: u64,
-        last_ui_ns: u64,
-    },
-    MappingWeightsWindow {
-        idx: usize,
-        model_meta: DiscoveredModel,
-        model: Box<Model<'static>>,
-        state: Box<InferenceState>,
-        parse_ms: u64,
-        load_ms: u64,
-    },
-    Empty,
-}
-
-impl LoadStage {
-    pub(super) fn label(&self) -> &'static str {
-        match self {
-            Self::Discovering { .. } => "discover",
-            Self::DrainingPreviousArena { .. } => "drain_prev_arena",
-            Self::ProbingGpuPolicy { .. } => "probe_gpu_policy",
-            Self::StoppingIdleGpuService { .. } => "stop_idle_gpu",
-            Self::InitializingGsp { .. } => "init_gsp",
-            Self::ClosingLostCard { .. } => "close_lost_card",
-            Self::OpeningSharedCard { .. } => "open_card",
-            Self::StreamingDisk { .. } => "stream_disk",
-            Self::ParsingModel { .. } => "parse",
-            Self::ZeroingKv { .. } => "zero_kv",
-            Self::WaitingSharedGpuService { .. } => "wait_shared_gpu",
-            Self::InitializingGspAfterParse { .. } => "init_gsp_after_parse",
-            Self::ReopeningSharedCard { .. } => "reopen_card",
-            Self::MappingWeightsWindow { .. } => "map_window",
-            Self::UploadingGpu { .. } => "upload_gpu",
-            Self::Empty => "empty",
-        }
-    }
-}
-
-pub(super) struct LoadTask {
-    pub(super) max_seq_len: usize,
-    pub(super) profile: BootProfile,
-    pub(super) http_client: Option<HttpClient>,
-    pub(super) arena_acquired: bool,
-    pub(super) shared_card_retried: bool,
-    pub(super) await_shared_service: bool,
-    pub(super) load_prof: LoadProfile,
-    pub(super) stage: LoadStage,
-}
-
-pub(super) static MODELS_SCANNING: core::sync::atomic::AtomicBool =
+pub(in crate::model_loader) static MODELS_SCANNING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-pub(super) static MODELS_SCANNED: core::sync::atomic::AtomicBool =
+pub(in crate::model_loader) static MODELS_SCANNED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-pub(super) static MODELS_OFF_UI_SCANS: core::sync::atomic::AtomicU64 =
+pub(in crate::model_loader) static MODELS_OFF_UI_SCANS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
 /// Records that GGUF model discovery completed during boot startup.
@@ -284,9 +55,9 @@ pub fn models_off_ui_scan_count() -> u64 {
 
 /// Main-loop orchestrator for non-blocking model loads and model-list rescans.
 pub struct ActiveModelLoad {
-    pub(super) task: Option<LoadTask>,
-    pub(super) rescan: Option<Look<Vec<DiscoveredModel>>>,
-    pub(super) http_list_waiters: Vec<HttpClient>,
+    pub(in crate::model_loader) task: Option<LoadTask>,
+    pub(in crate::model_loader) rescan: Option<Look<Vec<DiscoveredModel>>>,
+    pub(in crate::model_loader) http_list_waiters: Vec<HttpClient>,
 }
 
 impl ActiveModelLoad {
@@ -518,50 +289,4 @@ impl ActiveModelLoad {
         }
         true
     }
-}
-
-pub(super) fn detach_stage_for_async_reclaim(stage: LoadStage) {
-    let shared_active =
-        crate::nvgpu_exec::is_shared_compute_ready() || crate::nvgpu_exec::is_shared_compute_lost();
-    match stage {
-        LoadStage::UploadingGpu { mut job, .. } => {
-            if shared_active {
-                job.detach_for_async_reclaim();
-            }
-            drop(job);
-        }
-        LoadStage::ClosingLostCard { leave_job, .. } => {
-            mem::adopt_pending_leave_job(leave_job);
-        }
-        LoadStage::OpeningSharedCard { job, .. } | LoadStage::ReopeningSharedCard { job, .. } => {
-            if let Some(leave_job) = job.into_leave_job() {
-                mem::adopt_pending_leave_job(leave_job);
-            }
-        }
-        other => drop(other),
-    }
-}
-
-// Disk streaming borrows the same UI for both progress and error reporting.
-// Finish the card update here before either attach path starts the stream.
-pub(super) fn update_shared_card_status(shared: &RefCell<UiShared>, ready: bool) {
-    let mut s = shared.borrow_mut();
-    s.gpu_ready = ready;
-    s.gpu_status = crate::effective_gpu_status(ready, gpu_bridge::desktop_status());
-    if !ready {
-        s.desktop.show_toast(
-            cranos_runtime::user_message::gpu_busy_notice(),
-            cpu::now_nanos(),
-        );
-    }
-    s.notify();
-}
-
-pub(super) fn resolve_model_selector(
-    models: &[DiscoveredModel],
-    selector: &str,
-) -> Option<(usize, DiscoveredModel)> {
-    let idx =
-        resolve_model_selector_index(models, selector, |m| &m.title, |m| &m.filename, |m| &m.path)?;
-    Some((idx, models[idx].clone()))
 }

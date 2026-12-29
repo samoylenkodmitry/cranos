@@ -2,7 +2,7 @@ extern crate alloc;
 use std::sync::atomic::AtomicU64;
 
 #[allow(dead_code)]
-#[path = "../../cranos-kernel/src/net/listener.rs"]
+#[path = "../../cranos-kernel/src/net/listener/mod.rs"]
 mod listener;
 #[path = "../../cranos-kernel/src/net/transmit.rs"]
 mod transmit;

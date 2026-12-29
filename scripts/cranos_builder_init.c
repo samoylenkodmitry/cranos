@@ -676,7 +676,9 @@ void _start(void) {
             }
             sc1(SYS_close, fd);
         }
-        if (rc_mnt == 0 && ((ws_dev[0] && i >= 1) || i >= 3)) break;
+        /* Linux adds every disk before this program starts, so the first pass finds all of them. One more pass
+         * would let each program wait for 10 ms. */
+        if (rc_mnt == 0 && (ws_dev[0] || i >= 3)) break;
         sleep_ms(10);
     }
     sc2(SYS_umount2, (long)"/sys", 0);

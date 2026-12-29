@@ -35,6 +35,28 @@ pub(crate) unsafe fn zero_page_2m(hpa: u64) {
 }
 
 #[inline]
+pub(crate) unsafe fn copy_page_2m_unfenced(dst_hpa: u64, src_hpa: u64) {
+    #[cfg(not(test))]
+    unsafe {
+        crate::mem::copy_bytes_fast_nt_unfenced(
+            dst_hpa as *mut u8,
+            src_hpa as *const u8,
+            PAGE_2M as usize,
+        );
+    }
+    #[cfg(test)]
+    unsafe {
+        core::ptr::copy_nonoverlapping(src_hpa as *const u8, dst_hpa as *mut u8, PAGE_2M as usize);
+    }
+}
+
+#[inline]
+pub(crate) fn nt_store_fence() {
+    #[cfg(not(test))]
+    crate::mem::nt_store_fence();
+}
+
+#[inline]
 pub(crate) unsafe fn copy_page_2m(dst_hpa: u64, src_hpa: u64) {
     #[cfg(not(test))]
     unsafe {
@@ -56,6 +78,18 @@ unsafe fn copy_run_bytes(src: u64, dst: u64, len: usize, nt_threshold: usize) {
         return;
     }
     let _ = nt_threshold;
+    unsafe {
+        core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len);
+    }
+}
+
+#[inline]
+unsafe fn copy_run_bytes_nt_unfenced(src: u64, dst: u64, len: usize) {
+    #[cfg(not(test))]
+    unsafe {
+        crate::mem::copy_bytes_fast_nt_unfenced(dst as *mut u8, src as *const u8, len);
+    }
+    #[cfg(test)]
     unsafe {
         core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len);
     }
@@ -138,9 +172,12 @@ impl NptPageDir {
 }
 
 // Copies a sequence of `(src_pa, dst_pa)` 4 KiB page pairs, coalescing consecutive
-// contiguous runs into single wide copies (non-temporal AVX2 when `run_len >= nt_threshold`).
+// contiguous runs into single wide copies via `emit`.
 #[inline]
-pub(super) unsafe fn copy_page_runs(pairs: impl Iterator<Item = (u64, u64)>, nt_threshold: usize) {
+unsafe fn copy_page_runs_with(
+    pairs: impl Iterator<Item = (u64, u64)>,
+    mut emit: impl FnMut(u64, u64, usize),
+) {
     let mut run_src = 0u64;
     let mut run_dst = 0u64;
     let mut run_len = 0usize;
@@ -152,9 +189,7 @@ pub(super) unsafe fn copy_page_runs(pairs: impl Iterator<Item = (u64, u64)>, nt_
             run_len += PAGE_4K as usize;
         } else {
             if run_len != 0 {
-                unsafe {
-                    copy_run_bytes(run_src, run_dst, run_len, nt_threshold);
-                }
+                emit(run_src, run_dst, run_len);
             }
             run_src = src;
             run_dst = dst;
@@ -162,8 +197,26 @@ pub(super) unsafe fn copy_page_runs(pairs: impl Iterator<Item = (u64, u64)>, nt_
         }
     }
     if run_len != 0 {
-        unsafe {
-            copy_run_bytes(run_src, run_dst, run_len, nt_threshold);
-        }
+        emit(run_src, run_dst, run_len);
+    }
+}
+
+#[inline]
+pub(super) unsafe fn copy_page_runs(pairs: impl Iterator<Item = (u64, u64)>, nt_threshold: usize) {
+    unsafe {
+        copy_page_runs_with(pairs, |src, dst, len| {
+            copy_run_bytes(src, dst, len, nt_threshold);
+        });
+    }
+}
+
+// Pre-start batch copy: streams every >= 4 KiB run non-temporally without per-run `sfence`
+// (caller executes one trailing `nt_store_fence` after the full batch).
+#[inline]
+pub(super) unsafe fn copy_page_runs_nt_batch(pairs: impl Iterator<Item = (u64, u64)>) {
+    unsafe {
+        copy_page_runs_with(pairs, |src, dst, len| {
+            copy_run_bytes_nt_unfenced(src, dst, len);
+        });
     }
 }

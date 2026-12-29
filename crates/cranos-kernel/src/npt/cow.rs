@@ -14,7 +14,8 @@ use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
 use super::construct::NptTable;
 use super::pages::{
     NO_MEMORY, NPT_ADDR_MASK, NPT_DIRTY, NPT_PRESENT, NPT_PS_HUGE, NPT_TABLE_FLAGS, NPT_USER,
-    NPT_WRITABLE, NptPage, alloc_zeroed_page, copy_page, copy_page_2m, copy_page_runs,
+    NPT_WRITABLE, NptPage, alloc_zeroed_page, copy_page, copy_page_2m, copy_page_2m_unfenced,
+    copy_page_runs, copy_page_runs_nt_batch, nt_store_fence,
 };
 
 #[inline]
@@ -200,12 +201,52 @@ impl NptTable {
                 return;
             }
             if page_count > PageCopies::MANY {
-                if self
-                    .copy_piece(piece, gpa, &mut alloc_frame, || {})
-                    .is_err()
-                {
-                    failed = true;
+                if self.mem_table.is_split(piece) {
+                    if self
+                        .copy_piece(piece, gpa, &mut alloc_frame, || {})
+                        .is_err()
+                    {
+                        failed = true;
+                    }
+                    return;
                 }
+                let Some(src_hpa) = self.cow_source_hpa(gpa) else {
+                    return;
+                };
+                let start = gpa & !(PAGE_2M - 1);
+                let i2 = ((gpa >> 21) & 511) as usize;
+                let Ok(pd_pa) = self.ensure_pd_pa(start, None) else {
+                    failed = true;
+                    return;
+                };
+                let Some(to) = alloc_frame() else {
+                    failed = true;
+                    return;
+                };
+                if !to.is_multiple_of(PAGE_2M) {
+                    failed = true;
+                    return;
+                }
+                self.copy_frames += 1;
+                unsafe {
+                    copy_page_2m_unfenced(to, src_hpa);
+                }
+                let mem_table = &self.mem_table;
+                if let Some(small) = self.small.as_mut() {
+                    small.joined(piece, |page| mem_table.page_hpa(piece, page));
+                }
+                if let Ok(pd) = self.page_mut(pd_pa) {
+                    pd[i2] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
+                } else {
+                    failed = true;
+                    return;
+                }
+                self.mem_table.set_chunk_hpa(piece, to);
+                if let Some(ref cbm) = self.cow_shared {
+                    cbm.clear_chunk_mapped(piece);
+                }
+                self.cow_faults = self.cow_faults.saturating_add(1);
+                copied_any = true;
                 return;
             }
             let Some(src_base) = self.mem_table.chunk_hpa(piece) else {
@@ -255,7 +296,7 @@ impl NptTable {
                 }
             }
             unsafe {
-                copy_page_runs(copy_pairs[..n_pairs].iter().copied(), 16 * 1024);
+                copy_page_runs_nt_batch(copy_pairs[..n_pairs].iter().copied());
             }
             if !self.mem_table.split_chunk_with_pages(piece, &page_hpas) {
                 failed = true;
@@ -272,6 +313,7 @@ impl NptTable {
 
         self.pages.extend_and_sort(new_pts);
         if copied_any {
+            nt_store_fence();
             fence(Ordering::SeqCst);
         }
     }

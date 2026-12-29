@@ -444,8 +444,9 @@ impl StoredGuest {
 
     pub(super) unsafe fn draw_picture(&self, frames: &[u64; BOCHS_FB_FRAMES]) {
         for (&(_, from), &to) in self.picture.iter().zip(frames) {
-            unsafe { crate::npt::copy_page_2m(to, from) };
+            unsafe { crate::npt::copy_page_2m_unfenced(to, from) };
         }
+        crate::npt::nt_store_fence();
     }
 
     pub(super) fn load_devices(&self, exec: &mut UefiExecBox, now: Moment) -> Result<(), String> {

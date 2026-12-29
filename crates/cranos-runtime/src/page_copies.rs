@@ -56,6 +56,12 @@ impl PageSet {
                 .is_some_and(|bits| (bits[page / 64] >> (page % 64)) & 1 != 0)
     }
 
+    /// Returns the raw 512-page bitset for `piece`, if any pages in `piece` are set.
+    #[inline]
+    pub fn bits(&self, piece: usize) -> Option<&[u64; PAGES / 64]> {
+        self.0.get(&piece)
+    }
+
     /// Appends each set page index of `piece` into `out` after clearing it, reusing `out`.
     pub fn pages_into(&self, piece: usize, out: &mut Vec<usize>) {
         out.clear();

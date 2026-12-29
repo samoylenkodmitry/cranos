@@ -64,28 +64,24 @@ fn loop_wait_is_fast_during_launch_and_low_power_at_rest() {
         enum_remaining: ENUM_IDLE,
         next_capture_remaining: Some(SLOW),
     };
-    assert!(!idle.needs_fast_timer());
     assert_eq!(idle.max_wait(), ENUM_IDLE);
 
     let handshake = LoopWaitInput {
         hello_acked: false,
         ..idle
     };
-    assert!(handshake.needs_fast_timer());
     assert_eq!(handshake.max_wait(), ACTIVE_TICK);
 
     let win_mapped = LoopWaitInput {
         awaiting_win_mapped: true,
         ..idle
     };
-    assert!(win_mapped.needs_fast_timer());
     assert_eq!(win_mapped.max_wait(), ACTIVE_TICK);
 
     let launching = LoopWaitInput {
         awaiting_first_window: true,
         ..idle
     };
-    assert!(launching.needs_fast_timer());
     assert_eq!(launching.max_wait(), ENUM_LAUNCHING);
 
     let first_frame = LoopWaitInput {
@@ -93,20 +89,17 @@ fn loop_wait_is_fast_during_launch_and_low_power_at_rest() {
         next_capture_remaining: None,
         ..idle
     };
-    assert!(first_frame.needs_fast_timer());
     assert_eq!(first_frame.max_wait(), FIRST_FRAME_RETRY);
 
     let typing = LoopWaitInput {
         has_input_pending: true,
         ..idle
     };
-    assert!(!typing.needs_fast_timer());
     assert_eq!(typing.max_wait(), ACTIVE_TICK);
 
     let capture_due_soon = LoopWaitInput {
         next_capture_remaining: Some(Duration::from_millis(12)),
         ..idle
     };
-    assert!(!capture_due_soon.needs_fast_timer());
     assert_eq!(capture_due_soon.max_wait(), Duration::from_millis(12));
 }

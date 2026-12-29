@@ -51,14 +51,6 @@ pub struct LoopWaitInput {
 }
 
 impl LoopWaitInput {
-    // True while a launch or first-frame handshake benefits from 1 ms fallback timer precision.
-    pub fn needs_fast_timer(&self) -> bool {
-        !self.hello_acked
-            || self.awaiting_win_mapped
-            || self.awaiting_first_window
-            || self.awaiting_first_frame
-    }
-
     // Maximum blocking wait for the event multiplexer; native socket, capture, and WinEvent
     // signals wake the loop immediately ahead of this timeout.
     pub fn max_wait(&self) -> Duration {

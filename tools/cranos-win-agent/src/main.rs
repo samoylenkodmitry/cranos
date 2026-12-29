@@ -44,7 +44,7 @@ fn main() {
         attach_parent_console, capture_and_encode_window, come_before_programs, dispatch_win_event,
         enumerate_visible_windows_into, query_session_identity, release_modifier_keys,
     };
-    use win32_wait::{HighResTimer, SocketEvent, WakeEvent, WinShowHook, wait_for_events};
+    use win32_wait::{SocketEvent, WakeEvent, WinShowHook, wait_for_events};
 
     struct AgentLogger {
         path: Option<std::path::PathBuf>,
@@ -130,7 +130,6 @@ fn main() {
     let mut runs = RunTracker::new();
     let capture_wake = Arc::new(WakeEvent::new());
     let win_show_hook = WinShowHook::install();
-    let mut high_res_timer = HighResTimer::new();
     let capture_pool: CapturePool<u64, CompletedCapture> = CapturePool::with_wake(
         DEFAULT_CAPTURE_WORKERS,
         Some({
@@ -153,6 +152,7 @@ fn main() {
         last_frame_sig: Option<FrameSignature>,
         last_sent_w: u32,
         last_sent_h: u32,
+        pending_first_frame: Option<CompletedCapture>,
         created_at: Instant,
         last_capture_submit: Instant,
         pace: Pace,
@@ -160,6 +160,41 @@ fn main() {
     }
 
     impl TrackedWindow {
+        fn enqueue_completed(
+            &mut self,
+            comp: CompletedCapture,
+            tx_queue: &mut OutboundTxQueue,
+            host_caps: u32,
+        ) {
+            let frame_sig = comp.frame.signature();
+            let force_ack = self.resize.should_force_send(comp.resize_request);
+            if !force_ack && self.last_frame_sig == Some(frame_sig) {
+                return;
+            }
+            self.pace.changed();
+            let next_seq = self.commit_seq.saturating_add(1);
+            let hdr = encode_win_frame_header_for_caps(
+                self.local_win_id,
+                self.host_token,
+                next_seq,
+                comp.frame.wire_width,
+                comp.frame.wire_height,
+                comp.frame.encoding,
+                comp.resize_request,
+                host_caps,
+                comp.frame.data.len(),
+            );
+            if tx_queue.enqueue_win_frame(self.local_win_id, hdr, comp.frame.data) {
+                // Record raw-dimension signature + wire dims + ack ONLY after acceptance so
+                // backpressure retries on idle and equal-area resizes never get skipped.
+                self.resize.record_enqueued(comp.resize_request);
+                self.last_frame_sig = Some(frame_sig);
+                self.last_sent_w = comp.frame.wire_width;
+                self.last_sent_h = comp.frame.wire_height;
+                self.commit_seq = next_seq;
+            }
+        }
+
         fn is_awaiting_first_frame(&self, now: Instant) -> bool {
             self.commit_seq == 0
                 && now.saturating_duration_since(self.created_at) < LAUNCH_FAST_WINDOW
@@ -228,6 +263,7 @@ fn main() {
                     last_frame_sig: None,
                     last_sent_w: 0,
                     last_sent_h: 0,
+                    pending_first_frame: None,
                     created_at: Instant::now(),
                     last_capture_submit: Instant::now() - Duration::from_secs(1),
                     pace: Pace::awake(Instant::now()),
@@ -270,6 +306,7 @@ fn main() {
             w.host_token = 0;
             w.map_sent = false;
             w.last_frame_sig = None;
+            w.pending_first_frame = None;
             w.resize.reset();
         }
 
@@ -354,6 +391,13 @@ fn main() {
                             tw.commit_seq = tw.commit_seq.max(min_commit_seq);
                             tw.last_frame_sig = None;
                             tw.resize.reset();
+                            if last_state == Some(GuestSessionState::DesktopReadyUnlocked)
+                                && let Some(comp) = tw.pending_first_frame.take()
+                                && comp.epoch == capture_epoch
+                                && comp.local_win_id == tw.local_win_id
+                            {
+                                tw.enqueue_completed(comp, &mut tx_queue, host_caps);
+                            }
                         }
                     }
                     HostFrame::WinEvent {
@@ -434,6 +478,7 @@ fn main() {
                     tx_queue.clear_frames();
                     for tw in windows_by_hwnd.values_mut() {
                         tw.last_frame_sig = None;
+                        tw.pending_first_frame = None;
                         tw.resize.reset();
                     }
                 }
@@ -667,6 +712,7 @@ fn main() {
                                     last_frame_sig: None,
                                     last_sent_w: 0,
                                     last_sent_h: 0,
+                                    pending_first_frame: None,
                                     created_at: now_enum,
                                     last_capture_submit: now_enum - Duration::from_secs(1),
                                     pace: Pace::awake(now_enum),
@@ -688,10 +734,17 @@ fn main() {
                     let tx_busy = tx_queue.queued_frame_bytes() >= 512 * 1024;
                     candidates_buf.clear();
                     candidates_buf.extend(windows_by_hwnd.iter().filter_map(|(&hwnd, tw)| {
+                        let eager_first = tw.host_token == 0
+                            && tw.map_sent
+                            && tw.commit_seq == 0
+                            && tw.pending_first_frame.is_none()
+                            && !capture_pool.is_in_flight(hwnd);
                         let needs_ack = tw.resize.needs_ack();
                         let pause = tw.capture_pause(now, typing);
-                        if tw.host_token == 0
-                            || (!needs_ack && now.duration_since(tw.last_capture_submit) < pause)
+                        if !eager_first
+                            && (tw.host_token == 0
+                                || (!needs_ack
+                                    && now.duration_since(tw.last_capture_submit) < pause))
                         {
                             return None;
                         }
@@ -748,37 +801,21 @@ fn main() {
                     let Some(tw) = windows_by_hwnd.get_mut(&hwnd) else {
                         continue;
                     };
-                    let frame_sig = comp.frame.signature();
-                    let force_ack = tw.resize.should_force_send(comp.resize_request);
-                    if tw.local_win_id != comp.local_win_id
-                        || tw.host_token == 0
-                        || tw.host_token != comp.host_token
-                        || (!force_ack && tw.last_frame_sig == Some(frame_sig))
-                    {
+                    if tw.local_win_id != comp.local_win_id {
                         continue;
                     }
-                    tw.pace.changed();
-                    let next_seq = tw.commit_seq.saturating_add(1);
-                    let hdr = encode_win_frame_header_for_caps(
-                        tw.local_win_id,
-                        tw.host_token,
-                        next_seq,
-                        comp.frame.wire_width,
-                        comp.frame.wire_height,
-                        comp.frame.encoding,
-                        comp.resize_request,
-                        host_caps,
-                        comp.frame.data.len(),
-                    );
-                    if tx_queue.enqueue_win_frame(tw.local_win_id, hdr, comp.frame.data) {
-                        // Record raw-dimension signature + wire dims + ack ONLY after acceptance so
-                        // backpressure retries on idle and equal-area resizes never get skipped.
-                        tw.resize.record_enqueued(comp.resize_request);
-                        tw.last_frame_sig = Some(frame_sig);
-                        tw.last_sent_w = comp.frame.wire_width;
-                        tw.last_sent_h = comp.frame.wire_height;
-                        tw.commit_seq = next_seq;
+                    if tw.host_token == 0 {
+                        if comp.host_token == 0 && tw.commit_seq == 0 {
+                            tw.pending_first_frame = Some(comp);
+                        }
+                        continue;
                     }
+                    let token_matches = tw.host_token == comp.host_token
+                        || (comp.host_token == 0 && tw.commit_seq == 0);
+                    if !token_matches {
+                        continue;
+                    }
+                    tw.enqueue_completed(comp, &mut tx_queue, host_caps);
                 }
             }
 
@@ -850,7 +887,6 @@ fn main() {
                 enum_remaining,
                 next_capture_remaining,
             };
-            high_res_timer.set_active(wait_input.needs_fast_timer());
             let wait = if sock_event.is_valid() {
                 wait_input.max_wait()
             } else {
@@ -858,8 +894,6 @@ fn main() {
             };
             wait_for_events(&sock_event, &capture_wake, wait);
         }
-
-        high_res_timer.set_active(false);
 
         capture_epoch = capture_epoch.wrapping_add(1).max(1);
         capture_pool.clear_completed();

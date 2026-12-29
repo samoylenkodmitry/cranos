@@ -37,9 +37,23 @@ pub unsafe fn packet_page(mem: &GuestMemTable, cr3: u64, gva: u64) -> Option<u64
 
 unsafe fn fetch_guest_insn(mem: &GuestMemTable, cr3: u64, rip: u64) -> Option<[u8; 15]> {
     let mut buf = [0u8; 15];
-    for (i, slot) in buf.iter_mut().enumerate() {
-        let gpa = unsafe { translate_gva(mem, cr3, rip.wrapping_add(i as u64))? };
-        *slot = unsafe { mem.read_u8(gpa)? };
+    let mut copied = 0usize;
+    while copied < 15 {
+        let va = rip.wrapping_add(copied as u64);
+        let Some(gpa) = (unsafe { translate_gva(mem, cr3, va) }) else {
+            if copied > 0 {
+                break;
+            }
+            return None;
+        };
+        let page_rem = (4096 - (va & 0xFFF) as usize).min(15 - copied);
+        if !unsafe { mem.read_bytes(gpa, &mut buf[copied..copied + page_rem]) } {
+            if copied > 0 {
+                break;
+            }
+            return None;
+        }
+        copied += page_rem;
     }
     Some(buf)
 }
@@ -98,20 +112,32 @@ pub enum MmioOp {
     Write(u64, AccessWidth, u32),
 }
 
-/// Decodes and emulates a trapped 64-bit guest MMIO instruction at `rip` targeting `gpa` against
-/// a caller-supplied [`MmioOp`] handler (used for virtual PCIe ECAM and MSI-X traps).
+/// Guest fault location and VMCB address passed to [`emulate_npf_access`].
+#[derive(Clone, Copy)]
+pub struct NpfInsnSite {
+    pub vmcb: u64,
+    pub cr3: u64,
+    pub rip: u64,
+    pub gpa: u64,
+}
+
+/// Decodes and emulates a trapped 64-bit guest MMIO instruction at `site.rip` targeting `site.gpa`
+/// against a caller-supplied [`MmioOp`] handler (used for virtual PCIe ECAM and MSI-X traps).
 /// Supports 8/16/32-bit transfers and 64-bit `REX.W` loads/stores (split into two 32-bit accesses).
 pub unsafe fn emulate_npf_access(
     mem: &GuestMemTable,
-    cr3: u64,
-    rip: u64,
-    gpa: u64,
+    site: NpfInsnSite,
     rax: &mut u64,
     regs: &mut GuestRegs,
     mut handler: impl FnMut(MmioOp) -> Option<u32>,
 ) -> Option<u64> {
-    let code = unsafe { fetch_guest_insn(mem, cr3, rip)? };
-    let insn = decode_mmio_insn(&code)?;
+    let insn = unsafe { crate::svm::read_vmcb_decode_assist_insn(site.vmcb) }
+        .and_then(|(buf, len)| decode_mmio_insn(&buf).filter(|d| usize::from(d.len) <= len))
+        .or_else(|| {
+            let code = unsafe { fetch_guest_insn(mem, site.cr3, site.rip)? };
+            decode_mmio_insn(&code)
+        })?;
+    let gpa = site.gpa;
     match insn.kind {
         MmioInsnKind::Load {
             reg,
@@ -166,22 +192,19 @@ pub unsafe fn emulate_npf_access(
 /// host DMA reads/writes into demand-paged guest RAM so lazy NPF zeroing never clobbers DMA.
 /// The callback reports whether the range is private and writable. `false` leaves a request in its queue. The caller then
 /// runs the instruction again when the guest has memory.
-#[expect(clippy::too_many_arguments)]
 pub unsafe fn emulate_npf_with_ram(
     bus: &mut MmioBus<'_>,
     mem: &GuestMemTable,
-    cr3: u64,
-    rip: u64,
-    gpa: u64,
+    site: NpfInsnSite,
     rax: &mut u64,
     regs: &mut GuestRegs,
     ensure_ram: &mut impl FnMut(u64, usize) -> bool,
 ) -> Option<u64> {
-    if !MmioBus::handles(gpa) {
+    if !MmioBus::handles(site.gpa) {
         return None;
     }
     unsafe {
-        emulate_npf_access(mem, cr3, rip, gpa, rax, regs, |op| match op {
+        emulate_npf_access(mem, site, rax, regs, |op| match op {
             MmioOp::Read(addr, width) => {
                 if !MmioBus::handles(addr) {
                     return None;

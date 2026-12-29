@@ -176,6 +176,12 @@ impl SliceCtx<'_, '_> {
             let cr3 = rd_u64(v, SAVE_CR3);
             let rip = rd_u64(v, SAVE_RIP);
             let mut rax = rd_u64(v, SAVE_RAX);
+            let site = crate::svm_mmio::NpfInsnSite {
+                vmcb: v,
+                cr3,
+                rip,
+                gpa: exit_info2,
+            };
             if (LAPIC_BASE..LAPIC_END).contains(&exit_info2) {
                 self.local_exits.inc(ExitStat::NpfLapic);
                 // Lock-free per-vCPU virtual xAPIC register access.
@@ -184,9 +190,7 @@ impl SliceCtx<'_, '_> {
                 let irr_snap = notify.snapshot_irr();
                 let ilen = crate::svm_mmio::emulate_npf_access(
                     &shared.mem,
-                    cr3,
-                    rip,
-                    exit_info2,
+                    site,
                     &mut rax,
                     self.regs,
                     |op| match op {
@@ -231,9 +235,7 @@ impl SliceCtx<'_, '_> {
                     let ilen = if let Some(npt) = npt_guard.as_mut() {
                         crate::svm_mmio::emulate_npf_access(
                             &shared.mem,
-                            cr3,
-                            rip,
-                            exit_info2,
+                            site,
                             &mut rax,
                             self.regs,
                             |op| match op {
@@ -300,9 +302,7 @@ impl SliceCtx<'_, '_> {
                     crate::svm_mmio::emulate_npf_with_ram(
                         &mut dev.mmio_bus,
                         &shared.mem,
-                        cr3,
-                        rip,
-                        exit_info2,
+                        site,
                         &mut rax,
                         self.regs,
                         &mut ensure_ram,

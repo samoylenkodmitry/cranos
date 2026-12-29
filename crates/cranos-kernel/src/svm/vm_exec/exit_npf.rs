@@ -43,6 +43,12 @@ impl VmExecState<'_> {
         let cr3 = unsafe { rd_u64(v, SAVE_CR3) };
         let rip = unsafe { rd_u64(v, SAVE_RIP) };
         let mut rax = unsafe { rd_u64(v, SAVE_RAX) };
+        let site = crate::svm_mmio::NpfInsnSite {
+            vmcb: v,
+            cr3,
+            rip,
+            gpa: self.exit_info2,
+        };
         let pci_handled = if let (Some(pci), Some(npt)) =
             (self.pci_rt.as_mut(), self.dynamic_npt.as_mut())
             && pci.handles_mmio(self.exit_info2)
@@ -53,9 +59,7 @@ impl VmExecState<'_> {
             let ilen = unsafe {
                 crate::svm_mmio::emulate_npf_access(
                     &self.mem,
-                    cr3,
-                    rip,
-                    self.exit_info2,
+                    site,
                     &mut rax,
                     &mut self.regs,
                     |op| match op {
@@ -144,9 +148,7 @@ impl VmExecState<'_> {
                     crate::svm_mmio::emulate_npf_with_ram(
                         &mut self.mmio_bus,
                         &self.mem,
-                        cr3,
-                        rip,
-                        self.exit_info2,
+                        site,
                         &mut rax,
                         &mut self.regs,
                         &mut ensure_ram,

@@ -240,11 +240,6 @@ impl DesktopState {
         ended
     }
 
-    /// A message covers a part of the desktop.
-    pub fn has_banner(&self) -> bool {
-        !self.toast_text.is_empty() || self.notices.list.banners().next().is_some()
-    }
-
     pub fn focused(&self) -> Option<AppId> {
         self.z_order
             .iter()

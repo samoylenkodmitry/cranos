@@ -428,7 +428,8 @@ fn mock_hal_compositor_pacer_and_shell_placement() {
     assert_eq!(hal.recorded_cpu_us, vec![1250]);
     assert_eq!(hal.cursor_draws, vec![(400, 300)]);
 
-    // Fast-blit planner rejects obstructed windows and succeeds when unobstructed.
+    // Fast-blit planner rejects obstructed windows and succeeds when unobstructed, including when
+    // an overlay banner (with drop shadow) is present outside the guest body rectangle.
     let blocker = [Some(PixelRect::new(120, 120, 50, 50))];
     assert!(
         plan_fast_blit_rect(100, 100, 200, 140, 28, 200, 112, 8, 1920, 1080, &blocker).is_none()
@@ -438,6 +439,43 @@ fn mock_hal_compositor_pacer_and_shell_placement() {
     assert_eq!(fast.body_screen, PixelRect::new(100, 128, 200, 112));
     assert!(fast.corner_redraws[0].is_none());
     assert!(fast.corner_redraws[2].is_some());
+
+    let disjoint_banner = [Some(PixelRect::new(1492, 16, 428, 142))];
+    let centered_guest = plan_fast_blit_rect(
+        400,
+        154,
+        1120,
+        729,
+        29,
+        1120,
+        700,
+        10,
+        1920,
+        1080,
+        &disjoint_banner,
+    )
+    .expect("disjoint top-right banner must not block fast-blit");
+    assert_eq!(
+        centered_guest.body_screen,
+        PixelRect::new(400, 183, 1120, 700)
+    );
+    let overlapping_banner_shadow = [Some(PixelRect::new(1492, 86, 428, 142))];
+    assert!(
+        plan_fast_blit_rect(
+            400,
+            154,
+            1120,
+            729,
+            29,
+            1120,
+            700,
+            10,
+            1920,
+            1080,
+            &overlapping_banner_shadow,
+        )
+        .is_none()
+    );
 
     // Swapchain pacer and composite stats track GPU attach/detach and busy flip deferral.
     let mut pacer = SwapchainFramePacer::new(false);

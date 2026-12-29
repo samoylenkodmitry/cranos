@@ -160,8 +160,7 @@ pub fn sync(
             && w.origin.is_none()
             && w.focused
             && d.is_focused(AppId::Guest)
-            && !d.has_popover()
-            && !d.has_banner();
+            && !d.has_popover();
         pending_frame = w.channel.take();
     }
     drop(slot);

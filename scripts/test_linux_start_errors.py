@@ -106,16 +106,21 @@ def check(client, capture, log, vcpus):
     draws(2, "Good", restored=True)
     wait_released(d)
 
-    def warm():
+    if vcpus < 2:
         reply = d.post("/vm/warm_base", {"image": "desktop"})
-        return reply["ok"] and "already warm" in reply["message"]
-
-    d.post("/vm/warm_base", {"image": "desktop"})
-    wait(lambda: f"[warm-pool] base:desktop warm template ready ({vcpus} vcpus)" in text(), 60, "snapshot")
-    assert warm()
-    output = fails(1, "Broken", broken, 60)
-    assert "[guest-app-snap] 'Broken' restored from 'base:desktop'" in output, output
-    wait_released(d)
+        assert not reply["ok"] and "two guest processors" in reply.get("error", ""), reply
+    else:
+        reply = d.post("/vm/warm_base", {"image": "desktop"})
+        assert reply["ok"], reply
+        wait(
+            lambda: "base:@linux" in [s["name"] for s in d.get("/vm/snapshots")["snapshots"]],
+            90,
+            "snapshot",
+        )
+        assert d.post("/vm/warm_base", {"image": "desktop"})["ok"]
+        output = fails(1, "Broken", broken, 60)
+        assert "[guest-app-snap] 'Broken' restored from 'base:@linux'" in output, output
+        wait_released(d)
     print(f"PASS all starts with {vcpus} virtual processors", flush=True)
 
 

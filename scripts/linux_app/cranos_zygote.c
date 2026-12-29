@@ -26,6 +26,7 @@
 #include "gtk_renderer.h"
 #include "open_file_stage.h"
 #include "open_inbox.h"
+#include "session_services.h"
 
 #ifndef ZYGOTE_HOST_TEST
 #include <grp.h>
@@ -925,6 +926,11 @@ static void shutdown_all(uint8_t *buf) {
         struct timespec ts = {0, 5000000}; /* 5 ms */
         nanosleep(&ts, NULL);
     }
+    /* The programs and their children have the number of their launch. The bus tells its address to its services. */
+    char bus[400] = "";
+    const char *address = getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (address && *address) snprintf(bus, sizeof(bus), "DBUS_STARTER_ADDRESS=%s", address);
+    (void)end_services("/proc", 1000, (const char *const[]){"CRANOS_LAUNCH_ID=", bus, NULL});
     (void)send_all_writes();
     if (g_wm_pid > 0) kill(g_wm_pid, SIGTERM);
     if (g_xwayland_pid > 0) kill(g_xwayland_pid, SIGTERM);

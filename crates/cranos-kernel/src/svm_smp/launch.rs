@@ -6,6 +6,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use cranos_runtime::ap_service::ReplyWait;
+use cranos_runtime::cow_in_flight::CowInFlight;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_memory_wait::{GuestMemoryWait, MemoryWaitAction, ParkedVcpuMask};
@@ -272,6 +273,7 @@ pub(crate) async fn run_smp_guest<'a>(
         npt: SpinMutex::new(args.npt),
         demand_bitmap,
         cow_bitmap,
+        cow_in_flight: CowInFlight::new(),
         npt_gen: Changes::new(),
         has_deferred_frees: AtomicBool::new(false),
         deferred_frees: SpinMutex::new(Vec::new()),

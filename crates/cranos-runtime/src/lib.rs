@@ -45,6 +45,7 @@ pub mod container_net_firewall;
 pub mod container_shaders;
 pub mod controller_input_policy;
 pub mod core_idle;
+pub mod cow_in_flight;
 pub mod cow_snapshot_pool;
 pub mod cpu_topology_policy;
 pub mod crandesk_wire;

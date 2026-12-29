@@ -8,7 +8,7 @@ use cranos_runtime::start_record::Step;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::win_agent_proto::{
     AGENT_PROTO_VERSION, AgentFrame, CAP_FRAME_REQUEST, FIRST_PROOF_HOST_CAPS, GuestSessionState,
-    LaunchOutcome, decode_frame_to_rgba8,
+    LaunchOutcome, decode_frame_to_rgba8_into,
 };
 use cranos_runtime::win_lifecycle::{AgentGen, RequestId, RunId, SessionGen};
 use cranos_runtime::window_protocol_v2::{
@@ -242,9 +242,17 @@ impl WinAgentHost {
                     *encoding,
                     *request,
                 );
-                let Some(rgba) = decode_frame_to_rgba8(width, height, encoding, data) else {
+                if decode_frame_to_rgba8_into(
+                    width,
+                    height,
+                    encoding,
+                    data,
+                    &mut self.frame_scratch,
+                )
+                .is_none()
+                {
                     return;
-                };
+                }
                 let request = if (self.active_negotiated_caps & CAP_FRAME_REQUEST) != 0 {
                     request
                 } else {
@@ -269,7 +277,7 @@ impl WinAgentHost {
                     opaque_flags: PRESENT_FLAG_OPAQUE,
                     request,
                 };
-                if live_window::present_v2(b, &desc, rgba) == 0 {
+                if live_window::present_v2(b, &desc, &mut self.frame_scratch) == 0 {
                     self.frames_decoded = self.frames_decoded.saturating_add(1);
                     let at = *self
                         .first_picture_ns

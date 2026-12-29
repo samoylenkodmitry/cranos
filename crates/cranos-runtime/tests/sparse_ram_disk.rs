@@ -61,3 +61,30 @@ fn guest_writes_extend_prefix_and_roundtrip_through_crws_decoders() {
     assert!(!disk.write((8 << 20) - 2, b"1234"));
     assert_eq!(disk.allocated_bytes(), 512);
 }
+
+#[test]
+fn read_slices_and_write_from_avoid_intermediate_allocations_and_roll_back_on_error() {
+    let mut disk = SparseRamDisk::new(4096);
+    assert!(disk.write_from(64, 10, |dst| {
+        dst.copy_from_slice(b"0123456789");
+        true
+    }));
+    assert_eq!(disk.allocated_bytes(), 74);
+
+    // Spanning populated prefix + implicit zero tail.
+    let (written, zeros) = disk.read_slices(68, 20).expect("spanning slice");
+    assert_eq!(written, b"456789");
+    assert_eq!(zeros, 14);
+
+    // Pure zero tail beyond allocated prefix.
+    let (written, zeros) = disk.read_slices(128, 256).expect("zero tail");
+    assert!(written.is_empty());
+    assert_eq!(zeros, 256);
+
+    // Out of capacity returns None.
+    assert!(disk.read_slices(4090, 16).is_none());
+
+    // Failed write_from rolls back newly extended length.
+    assert!(!disk.write_from(500, 64, |_| false));
+    assert_eq!(disk.allocated_bytes(), 74);
+}

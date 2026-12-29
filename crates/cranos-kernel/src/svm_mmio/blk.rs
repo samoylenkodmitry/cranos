@@ -378,9 +378,61 @@ impl<'a> BlkDevice<'a> {
                             }
                             continue;
                         }
-                        Some(Request::Read(offset, len))
+                        match &self.backing {
+                            BlkBacking::Slice(disk) => {
+                                let ok = usize::try_from(offset)
+                                    .ok()
+                                    .and_then(|start| {
+                                        start.checked_add(len).map(|end| (start, end))
+                                    })
+                                    .and_then(|(start, end)| disk.get(start..end))
+                                    .is_some_and(|slice| unsafe {
+                                        put(&active.request, [slice], mem, self.record.as_deref())
+                                    });
+                                active.request.advance(len, ok);
+                                continue;
+                            }
+                            BlkBacking::RamRw(disk) => {
+                                let ok = disk.read_slices(offset, len).is_some_and(
+                                    |(written, zero_len)| unsafe {
+                                        put_sparse(
+                                            &active.request,
+                                            written,
+                                            zero_len,
+                                            mem,
+                                            self.record.as_deref(),
+                                        )
+                                    },
+                                );
+                                active.request.advance(len, ok);
+                                continue;
+                            }
+                            _ => Some(Request::Read(offset, len)),
+                        }
                     }
                     Step::Write { offset, len } => {
+                        if let BlkBacking::RamRw(disk) = &mut self.backing {
+                            let mut total = 0usize;
+                            let backed = active.request.memory(len).all(|(addr, part_len)| {
+                                total = total.saturating_add(part_len);
+                                mem.is_range_backed(addr, part_len)
+                            });
+                            let ok = backed
+                                && total == len
+                                && disk.write_from(offset, len, |mut dst| {
+                                    for (addr, part_len) in active.request.memory(len) {
+                                        let (part, next) =
+                                            core::mem::take(&mut dst).split_at_mut(part_len);
+                                        dst = next;
+                                        if !unsafe { mem.read_bytes(addr, part) } {
+                                            return false;
+                                        }
+                                    }
+                                    dst.is_empty()
+                                });
+                            active.request.advance(len, ok);
+                            continue;
+                        }
                         let data = unsafe { get(&active.request, len, mem) };
                         data.map(|data| Request::Write(offset, data))
                     }
@@ -516,6 +568,46 @@ unsafe fn put<'d>(
         }
         true
     });
+    if let Some(record) = record {
+        record.copied(0, clock().saturating_sub(began));
+    }
+    ok
+}
+
+unsafe fn put_sparse(
+    request: &virtio_blk::Request,
+    mut written: &[u8],
+    mut zero_len: usize,
+    mem: &GuestMemTable,
+    record: Option<&StartRecord>,
+) -> bool {
+    let record = record.filter(|record| !record.is_over());
+    let clock = || record.map_or(0, |_| crate::cpu::now_nanos());
+    let began = clock();
+    let total = written.len().saturating_add(zero_len);
+    let mut ok = true;
+    for (mut addr, mut avail) in request.memory(total) {
+        if !written.is_empty() {
+            let take = written.len().min(avail);
+            let (part, rest) = written.split_at(take);
+            if !unsafe { write_guest_part(mem, addr, part) } {
+                ok = false;
+                break;
+            }
+            written = rest;
+            addr += take as u64;
+            avail -= take;
+        }
+        if avail > 0 && zero_len > 0 {
+            let take = zero_len.min(avail);
+            if !unsafe { mem.zero_range(addr, take) } {
+                ok = false;
+                break;
+            }
+            zero_len -= take;
+        }
+    }
+    ok &= written.is_empty() && zero_len == 0;
     if let Some(record) = record {
         record.copied(0, clock().saturating_sub(began));
     }

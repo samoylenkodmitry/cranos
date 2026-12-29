@@ -160,6 +160,7 @@ impl VmExecState<'_> {
                         cr3,
                         self.regs.rbx,
                         self.regs.rcx as usize,
+                        &mut self.window_staging,
                     );
                     if res == 0 {
                         crate::boot_trace::maybe_record_first_app_pixel(id.surface);
@@ -259,39 +260,22 @@ impl VmExecState<'_> {
                 let mut copied = false;
                 if dims_ok {
                     self.window_staging.resize(row_bytes * h as usize, 0);
-                    let mut ok_rows = true;
-                    'rows: for y in 0..h as usize {
-                        let Some(row_gva) = base_gva.checked_add((y * stride) as u64) else {
-                            ok_rows = false;
-                            break;
-                        };
-                        let mut off = 0usize;
-                        while off < row_bytes {
-                            let Some(gva) = row_gva.checked_add(off as u64) else {
-                                ok_rows = false;
-                                break 'rows;
-                            };
-                            let page_rem = 0x1000usize - ((gva as usize) & 0xFFF);
-                            let chunk = (row_bytes - off).min(page_rem);
-                            let Some(gpa) =
-                                (unsafe { crate::svm_mmio::translate_gva(&self.mem, cr3, gva) })
-                            else {
-                                ok_rows = false;
-                                break 'rows;
-                            };
-                            if !unsafe {
-                                self.mem.read_bytes(
-                                    gpa,
-                                    &mut self.window_staging
-                                        [y * row_bytes + off..y * row_bytes + off + chunk],
-                                )
-                            } {
-                                ok_rows = false;
-                                break 'rows;
-                            }
-                            off += chunk;
-                        }
+                    let layout = cranos_runtime::guest_user::StridedLayout {
+                        gva: base_gva,
+                        stride,
+                        row_bytes,
+                        rows: h as usize,
+                    };
+                    let ok_rows = unsafe {
+                        cranos_runtime::guest_user::read_strided(
+                            &self.mem,
+                            cr3,
+                            layout,
+                            &mut self.window_staging,
+                            cranos_runtime::guest_user::Scope::Any,
+                        )
                     }
+                    .is_ok();
                     if ok_rows {
                         if hc == HC_WINDOW_XRGB_GVA
                             && let Some(id) = self.surface

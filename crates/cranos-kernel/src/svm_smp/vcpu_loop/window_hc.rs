@@ -123,6 +123,7 @@ impl SliceCtx<'_, '_> {
                             cr3,
                             self.regs.rbx,
                             self.regs.rcx as usize,
+                            self.present_buf,
                         );
                         if res == 0 {
                             shared.has_picture(id.surface);
@@ -227,39 +228,20 @@ impl SliceCtx<'_, '_> {
                             }
                         } else {
                             let cr3 = rd_u64(v, SAVE_CR3);
-                            let mut ok_rows = true;
-                            'rows: for y in 0..h as usize {
-                                let Some(row_gva) = self.regs.rbx.checked_add((y * stride) as u64)
-                                else {
-                                    ok_rows = false;
-                                    break;
-                                };
-                                let mut off = 0usize;
-                                while off < row_bytes {
-                                    let Some(gva) = row_gva.checked_add(off as u64) else {
-                                        ok_rows = false;
-                                        break 'rows;
-                                    };
-                                    let page_rem = 0x1000usize - ((gva as usize) & 0xFFF);
-                                    let chunk = (row_bytes - off).min(page_rem);
-                                    let Some(gpa) =
-                                        crate::svm_mmio::translate_gva(&shared.mem, cr3, gva)
-                                    else {
-                                        ok_rows = false;
-                                        break 'rows;
-                                    };
-                                    if !shared.mem.read_bytes(
-                                        gpa,
-                                        &mut self.present_buf
-                                            [y * row_bytes + off..y * row_bytes + off + chunk],
-                                    ) {
-                                        ok_rows = false;
-                                        break 'rows;
-                                    }
-                                    off += chunk;
-                                }
-                            }
-                            ok_copy = ok_rows;
+                            let layout = cranos_runtime::guest_user::StridedLayout {
+                                gva: self.regs.rbx,
+                                stride,
+                                row_bytes,
+                                rows: h as usize,
+                            };
+                            ok_copy = cranos_runtime::guest_user::read_strided(
+                                &shared.mem,
+                                cr3,
+                                layout,
+                                self.present_buf,
+                                cranos_runtime::guest_user::Scope::Any,
+                            )
+                            .is_ok();
                         }
                     }
                     if ok_copy {

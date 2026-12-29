@@ -100,38 +100,69 @@ impl SparseRamDisk {
         true
     }
 
-    /// Reads `len` bytes starting at `offset` into a freshly allocated `Vec<u8>`.
-    pub fn read_vec(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
-        let Ok(start) = usize::try_from(offset) else {
-            return None;
-        };
+    /// Returns the populated slice and trailing implicit zero byte count covering `[offset, offset + len)`
+    /// without allocating, or `None` when the range exceeds logical capacity.
+    pub fn read_slices(&self, offset: u64, len: usize) -> Option<(&[u8], usize)> {
+        let start = usize::try_from(offset).ok()?;
         let end = start.checked_add(len)?;
         if end > self.capacity {
             return None;
         }
-        let mut out = vec![0u8; len];
         let present = self.data.len().saturating_sub(start).min(len);
-        if present > 0 {
-            out[..present].copy_from_slice(&self.data[start..start + present]);
+        let written = if present > 0 {
+            &self.data[start..start + present]
+        } else {
+            &[]
+        };
+        Some((written, len - present))
+    }
+
+    /// Reads `len` bytes starting at `offset` into a freshly allocated `Vec<u8>`.
+    pub fn read_vec(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let (written, _) = self.read_slices(offset, len)?;
+        let mut out = vec![0u8; len];
+        if !written.is_empty() {
+            out[..written.len()].copy_from_slice(written);
         }
         Some(out)
     }
 
-    /// Writes `src` at `offset`, extending the backing prefix on demand up to `capacity`.
-    pub fn write(&mut self, offset: u64, src: &[u8]) -> bool {
+    /// Writes `len` bytes at `offset` by letting `fill` populate the destination slice directly
+    /// without an intermediate allocation.
+    pub fn write_from(
+        &mut self,
+        offset: u64,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> bool,
+    ) -> bool {
         let Ok(start) = usize::try_from(offset) else {
             return false;
         };
-        let Some(end) = start.checked_add(src.len()) else {
+        let Some(end) = start.checked_add(len) else {
             return false;
         };
         if end > self.capacity {
             return false;
         }
-        if end > self.data.len() {
+        if len == 0 {
+            return fill(&mut []);
+        }
+        let prev_len = self.data.len();
+        if end > prev_len {
             self.data.resize(end, 0);
         }
-        self.data[start..end].copy_from_slice(src);
+        if !fill(&mut self.data[start..end]) {
+            self.data.truncate(prev_len);
+            return false;
+        }
         true
+    }
+
+    /// Writes `src` at `offset`, extending the backing prefix on demand up to `capacity`.
+    pub fn write(&mut self, offset: u64, src: &[u8]) -> bool {
+        self.write_from(offset, src.len(), |dst| {
+            dst.copy_from_slice(src);
+            true
+        })
     }
 }

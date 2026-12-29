@@ -1365,6 +1365,21 @@ impl WindowSurfaceTableV2 {
         Ok((fmt, idx, projected))
     }
 
+    #[inline]
+    fn update_frame_meta(slot: &mut FrameV2, desc: &PresentV2, fmt: PixelFormatV2) {
+        slot.commit_seq = desc.commit_seq;
+        slot.pixel_format = fmt;
+        slot.raster_w = desc.raster_w;
+        slot.raster_h = desc.raster_h;
+        slot.logical_buffer_w = desc.logical_buffer_w;
+        slot.logical_buffer_h = desc.logical_buffer_h;
+        slot.geom_x = desc.geom_x as u32;
+        slot.geom_y = desc.geom_y as u32;
+        slot.geom_w = desc.geom_w;
+        slot.geom_h = desc.geom_h;
+        slot.opaque_flags = desc.opaque_flags;
+    }
+
     /// Commits a presented frame for `(desc.local_win_id, desc.host_token)` by copying `src_pixels`
     /// into a recycled frame/buffer from the internal pool (zero allocations / zero page faults in
     /// steady state at 60 Hz).
@@ -1376,22 +1391,37 @@ impl WindowSurfaceTableV2 {
         let frame = if let Some(mut arc) = self.take_recycled_frame(src_pixels.len())
             && let Some(slot) = Arc::get_mut(&mut arc)
         {
-            slot.commit_seq = desc.commit_seq;
-            slot.pixel_format = fmt;
-            slot.raster_w = desc.raster_w;
-            slot.raster_h = desc.raster_h;
-            slot.logical_buffer_w = desc.logical_buffer_w;
-            slot.logical_buffer_h = desc.logical_buffer_h;
-            slot.geom_x = desc.geom_x as u32;
-            slot.geom_y = desc.geom_y as u32;
-            slot.geom_w = desc.geom_w;
-            slot.geom_h = desc.geom_h;
-            slot.opaque_flags = desc.opaque_flags;
+            Self::update_frame_meta(slot, desc, fmt);
             slot.pixels.clear();
             slot.pixels.extend_from_slice(src_pixels);
             arc
         } else {
             Arc::new(Self::build_frame_value(desc, fmt, src_pixels.to_vec()))
+        };
+        self.commit_validated_arc(desc, idx, projected, frame)
+    }
+
+    /// Commits a presented frame for `(desc.local_win_id, desc.host_token)` by swapping `pixels`
+    /// with a recycled frame buffer in O(1), avoiding both allocation and pixel copying in steady
+    /// state. On rejection or out-of-order drop, `pixels` is left untouched.
+    pub fn present_swap(&mut self, desc: &PresentV2, pixels: &mut Vec<u8>) -> PresentResultV2 {
+        let (fmt, idx, projected) = match self.validate_present_target(desc, pixels.len()) {
+            Ok(v) => v,
+            Err(res) => return res,
+        };
+        let recycled = if pixels.is_empty() {
+            self.recycled_shells.pop()
+        } else {
+            self.take_recycled_frame(pixels.len())
+        };
+        let frame = if let Some(mut arc) = recycled
+            && let Some(slot) = Arc::get_mut(&mut arc)
+        {
+            Self::update_frame_meta(slot, desc, fmt);
+            core::mem::swap(&mut slot.pixels, pixels);
+            arc
+        } else {
+            Arc::new(Self::build_frame_value(desc, fmt, core::mem::take(pixels)))
         };
         self.commit_validated_arc(desc, idx, projected, frame)
     }

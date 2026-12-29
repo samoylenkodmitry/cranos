@@ -267,8 +267,8 @@ pub async fn run_installed_with_handoff_mode(
     // never share a copy, because it can hold random numbers and the names of a session.
     // A copy that does not fit this start leaves too, and CranOS makes a new one.
     let one_start = one_start.filter(|_| goes_on);
-    let stays = (one_start.is_some() || app_snap_candidate.is_some() && target.home.is_some())
-        && !crate::vm_snapshot_store::forget(&app_key).await;
+    let forgot_store = one_start.is_some() || app_snap_candidate.is_some() && target.home.is_some();
+    let stays = forgot_store && !crate::vm_snapshot_store::forget(&app_key).await;
     if let Some(one_start) = &one_start {
         with_app_snap_key(&app_key, |k| {
             let _ = crate::vm_snapshot_host::delete_snapshot(k);
@@ -282,7 +282,9 @@ pub async fn run_installed_with_handoff_mode(
         kept_card
     };
     if let Some(card) = kept_card {
-        let _ = crate::vm_snapshot_store::forget(&app_key).await;
+        if !forgot_store {
+            let _ = crate::vm_snapshot_store::forget(&app_key).await;
+        }
         let lease = match card {
             Ok(card) => card.attach().await,
             Err(why) => Err(why),

@@ -1545,3 +1545,83 @@ fn session_close_targets_preserves_open_child_and_run_modal_dialogs() {
     assert_eq!(preserved, None);
     assert_eq!(targets, vec![main1, main2, other_app, standalone_dlg]);
 }
+
+#[test]
+fn present_swap_recycles_buffers_in_place_and_keeps_caller_buffer_on_rejection() {
+    let mut table = WindowSurfaceTableV2::new(DEFAULT_SESSION_BYTE_BUDGET);
+    let meta = zero_meta(MetaOpV2::Map, 1);
+    let MetaResultV2::Mapped {
+        host_id,
+        host_token,
+    } = table.handle_meta(&meta, || HostWindowId(42))
+    else {
+        panic!("map failed");
+    };
+
+    let make_desc = |seq: u64, fmt: PixelFormatV2| PresentV2 {
+        version: WM_V2_VERSION,
+        local_win_id: 1,
+        host_token,
+        commit_seq: seq,
+        pixels_gva: 0x1000,
+        pixel_format: fmt as u32,
+        stride_bytes: 64 * 4,
+        raster_w: 64,
+        raster_h: 64,
+        logical_buffer_w: 64,
+        logical_buffer_h: 64,
+        geom_x: 0,
+        geom_y: 0,
+        geom_w: 64,
+        geom_h: 64,
+        opaque_flags: PRESENT_FLAG_OPAQUE,
+        request: 0,
+    };
+
+    let bytes = 64 * 64 * 4;
+    let mut scratch = vec![0x11u8; bytes];
+    assert!(matches!(
+        table.present_swap(&make_desc(1, PixelFormatV2::Xrgb8888), &mut scratch),
+        PresentResultV2::Accepted { commit_seq: 1, .. }
+    ));
+    assert_eq!(table.latch_front_ref(host_id).unwrap().pixels[0], 0x11);
+
+    // Frame 2 primes the second buffer; latching retires Frame 1 into the recycle pool.
+    scratch.resize(bytes, 0x22);
+    scratch.fill(0x22);
+    assert!(matches!(
+        table.present_swap(&make_desc(2, PixelFormatV2::Xrgb8888), &mut scratch),
+        PresentResultV2::Accepted { commit_seq: 2, .. }
+    ));
+    assert_eq!(table.latch_front_ref(host_id).unwrap().pixels[0], 0x22);
+
+    // Frame 3+ swaps back the retired buffer of identical size without dropping its allocation.
+    scratch.resize(bytes, 0x33);
+    scratch.fill(0x33);
+    let cap_before = scratch.capacity();
+    assert!(matches!(
+        table.present_swap(&make_desc(3, PixelFormatV2::Xrgb8888), &mut scratch),
+        PresentResultV2::Accepted { commit_seq: 3, .. }
+    ));
+    assert_eq!(scratch.len(), bytes);
+    assert!(scratch.capacity() >= cap_before);
+    assert_eq!(table.latch_front_ref(host_id).unwrap().pixels[0], 0x33);
+
+    // Out-of-order drop leaves caller scratch untouched.
+    scratch.fill(0x99);
+    assert_eq!(
+        table.present_swap(&make_desc(2, PixelFormatV2::Xrgb8888), &mut scratch),
+        PresentResultV2::DroppedOutOfOrder
+    );
+    assert_eq!(scratch[0], 0x99);
+    assert_eq!(scratch.len(), bytes);
+
+    // VenusResId (empty pixel buffer) uses recycled_shells and never steals a pixel buffer.
+    let mut venus_empty = Vec::new();
+    assert!(matches!(
+        table.present_swap(&make_desc(4, PixelFormatV2::VenusResId), &mut venus_empty),
+        PresentResultV2::Accepted { commit_seq: 4, .. }
+    ));
+    assert!(venus_empty.is_empty());
+    assert_eq!(venus_empty.capacity(), 0);
+}

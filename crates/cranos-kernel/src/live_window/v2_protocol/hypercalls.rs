@@ -133,14 +133,15 @@ pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {
     Some(w.v2.poll_event())
 }
 
-/// Commits a `HC_WINDOW_PRESENT_V2 (0xC4A0_0024)` frame into session `id`'s v2 table.
+/// Commits a `HC_WINDOW_PRESENT_V2 (0xC4A0_0024)` frame into session `id`'s v2 table by
+/// swapping `pixels` with a recycled frame buffer in O(1).
 /// Returns `0` on accept, `1` on out-of-order drop, or `u64::MAX` on rejection.
-pub fn present_v2(id: Binding, desc: &PresentV2, pixels: Vec<u8>) -> u64 {
+pub fn present_v2(id: Binding, desc: &PresentV2, pixels: &mut Vec<u8>) -> u64 {
     let mut slot = windows();
     let Some(w) = slot.find(id) else {
         return u64::MAX;
     };
-    match w.v2.present(desc, pixels) {
+    match w.v2.present_swap(desc, pixels) {
         PresentResultV2::Accepted { .. } => {
             w.meta_dirty = true;
             w.pictures += 1;

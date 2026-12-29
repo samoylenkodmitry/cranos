@@ -47,6 +47,7 @@ pub struct WinAgentHost {
     pub(super) rx_frame: AgentFrame,
     pub(super) rx_scratch: Vec<u8>,
     pub(super) tx_scratch: Vec<u8>,
+    pub(super) frame_scratch: Vec<u8>,
     pub(super) last_heartbeat_tx_ns: u64,
     // The look of the desktop that the agent has, or 0.
     pub(super) look: u64,
@@ -102,6 +103,7 @@ impl WinAgentHost {
             rx_frame: AgentFrame::Heartbeat { millis: 0 },
             rx_scratch: Vec::new(),
             tx_scratch: Vec::new(),
+            frame_scratch: Vec::new(),
             last_heartbeat_tx_ns: 0,
             look: 0,
             frames_decoded: 0,
@@ -153,6 +155,7 @@ impl WinAgentHost {
         self.rx_frame = AgentFrame::Heartbeat { millis: 0 };
         clear_with_bounded_retention(&mut self.rx_scratch, 64 * 1024);
         clear_with_bounded_retention(&mut self.tx_scratch, 4096);
+        clear_with_bounded_retention(&mut self.frame_scratch, 0);
         self.ctrl.on_vm_stopped();
         clear_global_state_for_binding(b);
         crate::smp::wake_bsp();
@@ -253,6 +256,7 @@ impl WinAgentHost {
         self.rx_frame = AgentFrame::Heartbeat { millis: 0 };
         clear_with_bounded_retention(&mut self.rx_scratch, 64 * 1024);
         clear_with_bounded_retention(&mut self.tx_scratch, 4096);
+        clear_with_bounded_retention(&mut self.frame_scratch, 0);
     }
 
     /// Processes a TCP lifecycle event returned by `GuestEthBridge::handle_tx_frame_with_tcp`.
@@ -290,6 +294,7 @@ impl WinAgentHost {
         self.rx_frame = AgentFrame::Heartbeat { millis: 0 };
         clear_with_bounded_retention(&mut self.rx_scratch, 64 * 1024);
         clear_with_bounded_retention(&mut self.tx_scratch, 4096);
+        clear_with_bounded_retention(&mut self.frame_scratch, 0);
         self.ctrl.on_agent_disconnected();
     }
 

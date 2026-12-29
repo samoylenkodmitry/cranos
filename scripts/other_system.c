@@ -91,6 +91,7 @@ int main(void) {
     struct timeval now = {.tv_sec = when};
     need(settimeofday(&now, NULL) == 0, "time");
     const char *disks[] = {"/dev/vda", "/dev/vdb"};
+    need(access(disks[0], F_OK) == 0, disks[0]);
     for (int i = 0; i < 2 && access(disks[i], F_OK) == 0; i++) {
         snprintf(fs, sizeof(fs), "%s", i == 0 ? "ext4" : "ntfs3");
         need(mount(disks[i], "/v", fs, 0, "") == 0, fs);

@@ -206,7 +206,7 @@ def main():
                         store=store)
         proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=4, memory_mib=10240)
         try:
-            session = Session(port, log, args.capture)
+            session = Session(proc, port, log, args.capture)
             wait_storage_ready(session.d)
             exercise(session, args.capture)
         finally:

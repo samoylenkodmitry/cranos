@@ -109,10 +109,10 @@ def exercise(d):
         c for c in d.controls(window="__notices", clickable=True) if c["tag"].startswith("notice:files:")])
     d.screen("list")
     d.click(d.center(button))
-    wait("folder of the disk in Files", 10, lambda: d.controls(window="Files & Search", tag="files:place:vol0"))
+    wait("folder of the disk in Files", 10, lambda: any(
+        c["selected"] for c in d.controls(window="Files & Search", tag="files:place:vol0")))
     wait("no list", 5, lambda: not d.controls(window="__notices"))
     d.screen("files")
-    assert any("vol0:/" in c["label"] for c in d.controls(window="Files & Search")), d.controls(window="Files & Search")
     print("PASS the button opens Files at the disk", flush=True)
 
     disk.delete(path)

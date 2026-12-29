@@ -94,14 +94,19 @@ def filled(state: dict) -> int:
 
 def start_and_starve(cranos: Cranos, free: int) -> dict:
     """The guest needs the last of the free memory. Then CranOS gives 32 MiB of it to a copy."""
-    cranos.start(free - REST_MIB)
+    # The desktop can take a block of 2 MiB between two starts.
+    cranos.start(free - REST_MIB - 4)
     cranos.until("the guest", lambda: cranos.status()["running"])
     made = cranos.call("/vm/snapshot/bench", {"keep": True})
     sums = {name: made.get(name) for name in ("snap_frames_exact", "cleanup_exact")}
     print(f"the copy: {made.get('error', 'made')}, the sums of the used memory agree: {sums}", flush=True)
     # The sums compare the used memory before and after. The guest takes memory at the same time, so they can differ.
-    parts = [*made.get("clones", []), made.get("parallel_cow", {})]
-    assert len(parts) == 4 and all(part.get("ok") for part in parts), f"CranOS made no copy: {made}"
+    # The part with two writers has such sums in its "ok" too. test_linux_snapshot_boot.py checks them without a guest.
+    clones, race = made.get("clones", []), made.get("parallel_cow", {})
+    assert len(clones) == 3 and all(clone.get("ok") for clone in clones), f"CranOS made no copy: {made}"
+    once = ("same_cow_wins", "same_cow_losses", "same_demand_wins", "same_demand_losses")
+    assert all(race.get(name) == 1 for name in once) and race.get("barrier_timeouts") == 0, f"two writers: {race}"
+    assert race.get("span_detected") and race.get("span_private_kept"), f"a write over two blocks: {race}"
     cranos.until("the end of the memory", lambda: cranos.status()["waits_for_memory"] or not cranos.status()["running"])
     state = cranos.status()
     assert state["running"], (state["shutdown_reason"], state["last_error"])

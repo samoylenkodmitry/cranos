@@ -407,12 +407,12 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
                         card_answer "$target"
                         if [[ -e ${target%.sh}.x11 && -x /usr/bin/Xwayland ]]; then
                             if [[ -z ${xwl_pid:-} ]] || ! kill -0 "$xwl_pid" 2>/dev/null; then
-                                Xwayland :0 -shm -geometry 1280x720 -nolisten tcp -noreset >/tmp/xwayland.log 2>&1 &
+                                __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null Xwayland :0 -shm -geometry 1280x720 -nolisten tcp -noreset >/tmp/xwayland.log 2>&1 &
                                 xwl_pid=$!
                                 wait_for_display "$xwl_pid" /tmp/.X11-unix/X0 || true
                             fi
                             set -m
-                            ( unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=1280x720 DISPLAY=:0 GDK_BACKEND=x11 MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG:-sw} exec /usr/bin/bash "$target" ) >> /tmp/output 2>&1 </dev/null &
+                            ( unset WAYLAND_DISPLAY CRANOS_WAYLAND; CRANOS_X11_GEOMETRY=1280x720 DISPLAY=:0 GDK_BACKEND=x11 MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG:-sw} LIBGL_KOPPER_DRI2=${LIBGL_KOPPER_DRI2:-1} exec /usr/bin/bash "$target" ) >> /tmp/output 2>&1 </dev/null &
                         else
                             set -m
                             /usr/bin/bash "$target" >> /tmp/output 2>&1 </dev/null &
@@ -437,20 +437,21 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
     # The fallback X server owns the display for all its clients.
     unset CRANOS_WAYLAND WAYLAND_DISPLAY
     # It has no DRI3, so it cannot take a picture from the graphics card. Mesa then copies each picture into
-    # shared memory. Without this a 3D program ends at its first picture.
-    export MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG:-sw}
+    # shared memory. Without this a 3D program ends at its first picture. The GLX library of Mesa refuses the card on a
+    # server without DRI3. LIBGL_KOPPER_DRI2 lets it draw with the card there too.
+    export MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG:-sw} LIBGL_KOPPER_DRI2=${LIBGL_KOPPER_DRI2:-1}
     if [[ -x /mnt/wl_headless && -x /usr/bin/Xwayland ]]; then
         /mnt/wl_headless --no-vulkan --width 1120 --height 700 --drm /dev/dri/renderD128 --socket xwayland-0 &
         wl_pid=$!
         wait_for_display "$wl_pid" "$XDG_RUNTIME_DIR/xwayland-0" || exit 12
-        WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm -geometry 1120x700 -nolisten tcp -noreset &
+        __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null WAYLAND_DISPLAY=xwayland-0 Xwayland :0 -shm -geometry 1120x700 -nolisten tcp -noreset &
         server=$!
     elif has_x11_randr; then
         x11_randr=1
-        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset +extension GLX &
+        __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset +extension GLX &
         server=$!
     else
-        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset +extension GLX &
+        __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset +extension GLX &
         server=$!
     fi
 else
@@ -461,9 +462,9 @@ else
     fi
     if has_x11_randr; then
         x11_randr=1
-        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset "${options[@]}" &
+        __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset "${options[@]}" &
     else
-        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset "${options[@]}" &
+        __EGL_VENDOR_LIBRARY_FILENAMES=/dev/null LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset "${options[@]}" &
     fi
     server=$!
 fi

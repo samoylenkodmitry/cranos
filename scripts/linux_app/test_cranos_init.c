@@ -365,6 +365,9 @@ static void test_empty_session(const char *self, const char *td) {
         put_file(paths.no_window, "");
         put_file(process, editor);
         assert(!is_empty_session(&cfg, &sess));
+        char names[8] = "";
+        assert(find_programs(&cfg, names, sizeof(names)) && strcmp(names, "editor") == 0);
+        assert(find_programs(&cfg, names, sizeof(names)) && strcmp(names, "editor ") == 0);
         wait_ms(FAILED_SESSION_MS + 10);
         assert(is_empty_session(&cfg, &sess) == status);
         assert(unlink(process) == 0);

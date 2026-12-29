@@ -114,6 +114,8 @@ pub(super) fn application_result(
         if target.has_persistent_home() {
             return Err("Linux session stopped. Check the home volume and guest image.".into());
         }
+    } else if let Some(left) = cranos_runtime::builder::programs_left(out_files) {
+        crate::kprintln!("[guest-app] '{}' ended by CranOS with these processes: {left}", target.label);
     }
     Ok(())
 }

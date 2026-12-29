@@ -12,7 +12,7 @@ use cranos_runtime::builder::{
     BackendStatus, BuildBackend, Builds, MAX_PINNED_BUILDS, NativeBuildSpec, NativeLayout,
     NativeToolRole, OutputKind, PreparedOutputs, RAM_MAX_FILE_BYTES, RAM_MAX_FILES,
     application_failure, classify_output, decode_application, decode_output,
-    format_backends_report, is_control_output, is_safe_workspace_path, log_tail,
+    format_backends_report, is_control_output, is_safe_workspace_path, log_tail, programs_left,
     normalize_ram_path, preflight_ram_writes, preflight_ram_writes_into, prepare_build_outputs,
     prepare_build_outputs_into, scan_workspace_entries, select_named_output,
     select_workspace_inputs, select_workspace_inputs_ref,
@@ -576,6 +576,12 @@ fn builder_workspace_ram_archive_and_pinning_parity() {
     );
     assert!(select_named_output(&ok_files, ".vm_log.txt").is_err());
     assert!(log_tail(&ok_files).is_some());
+
+    // A session that CranOS ended names its last processes. The output of the program comes before.
+    let log = |text: &[u8]| [(".vm_log.txt".into(), text.to_vec())];
+    assert_eq!(programs_left(&log(b"start\n[left] text\n[left] one two\n")), Some("one two"));
+    assert_eq!(programs_left(&log(b"start\n [left] one\n")), None);
+    assert_eq!(programs_left(&[]), None);
 
     // Duplicate & bad paths in CRWS0001 fail closed.
     let dup_archive = encode_crws0001(&[("a.txt", b"1"), ("a.txt", b"2")]);

@@ -1432,8 +1432,8 @@ static int started_by_bus(const char *proc_dir, const char *number) {
     return found;
 }
 
-/* See any_program_runs() in session.sh. */
-static int any_program_runs(const struct cranos_init_cfg *cfg) {
+/* See any_program_runs() in session.sh. With `names` the list goes on after the first program and collects all. */
+static int find_programs(const struct cranos_init_cfg *cfg, char *names, size_t size) {
     static const char *const services[] = {
         "cranos", "dbus-", "dconf-", "at-spi", "gvfs", "xdg-", "gnome-keyring", "gpg-agent",
         "ssh-agent", "pipewire", "wireplumber", "pulseaudio", "kded", "kiod", "kioworker",
@@ -1442,9 +1442,9 @@ static int any_program_runs(const struct cranos_init_cfg *cfg) {
     DIR *proc = opendir(cfg->proc_dir);
     if (!proc) return 0;
     const unsigned long long now = read_uptime(cfg->proc_dir);
-    int found = 0;
+    int found = 0, any = 0;
     struct dirent *entry;
-    while (!found && (entry = readdir(proc))) {
+    while ((names || !any) && (entry = readdir(proc))) {
         struct guest_process process;
         const char *number = entry->d_name;
         if (!isdigit((unsigned char)number[0]) || read_process(cfg->proc_dir, number, &process) <= 0) continue;
@@ -1455,10 +1455,18 @@ static int any_program_runs(const struct cranos_init_cfg *cfg) {
         if (found && started_by_bus(cfg->proc_dir, number)) {
             found = bus_process_works(cfg->proc_dir, number, &process, now);
         }
+        any |= found;
+        size_t used = found && names ? strlen(names) : size;
+        if (used < size) snprintf(names + used, size - used, "%s%s", used ? " " : "", process.name);
     }
     closedir(proc);
-    return found;
+    return any;
 }
+
+static int any_program_runs(const struct cranos_init_cfg *cfg) {
+    return find_programs(cfg, NULL, 0);
+}
+
 
 /* The session ends after this time without a window and without a program. The program can ask the message
  * bus for the process with its next window and end at once. The bus needs a moment to start this process. */
@@ -1584,6 +1592,8 @@ static int run_session_supervisor(
 
     if (sess->ctl_fd >= 0) close(sess->ctl_fd);
     free_ctl_apps(sess->ctl_apps, sess->n_ctl_apps);
+    char left[200] = "";
+    if (sess->seen_first_present && access(cfg->no_window_path, F_OK) == 0) (void)find_programs(cfg, left, sizeof(left));
     kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
                            sess->all_clients, sess->all_clients_cnt);
     dump_output_tail(cfg->output_path);
@@ -1603,6 +1613,10 @@ static int run_session_supervisor(
             rc = 13;
         }
     }
+    /* CranOS ends a session that does not end itself after a Quit. These processes are the reason, and the log of
+     * CranOS shows them. */
+    for (char *c = left; *c; c++) *c = isprint((unsigned char)*c) ? *c : '?';
+    if (rc == 0 && left[0]) printf("[left] %s\n", left);
     fflush(stdout);
     return rc;
 }

@@ -708,7 +708,11 @@ impl Entry {
             }
             _ => {}
         }
-        out.push_str("exec bash /mnt/launch.sh ");
+        // launch.sh starts cranos_root before all other work. This shell can do the same. An image with its own
+        // older tools can lack this program.
+        out.push_str("[ -x /mnt/cranos_root ] && exec /mnt/cranos_root ");
+        out.push_str(&self.program);
+        out.push_str(" /mnt/launch.sh\nexec bash /mnt/launch.sh ");
         out.push_str(&self.program);
         out.push('\n');
     }

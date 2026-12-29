@@ -58,6 +58,9 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
         return Err("model exceeds available physical RAM arena");
     }
     let start = base + guests.as_ref().map_or(0, FramePool::model_offset) as u64;
+    if let Some(pool) = guests.as_mut() {
+        pool.mark_dirty_range(start, aligned_bytes);
+    }
     memory_check::take_back(start, start + aligned_bytes as u64);
     if aligned_bytes > size_bytes {
         // SAFETY: `[start + size_bytes, start + aligned_bytes)` is identity-mapped physical RAM
@@ -85,7 +88,7 @@ pub fn acquire_model_arena(size_bytes: usize) -> Result<u64, &'static str> {
 pub unsafe fn reserve_dense_kv_unzeroed(
     elements: usize,
 ) -> Result<&'static mut [u16], &'static str> {
-    let guests = guest_ram();
+    let mut guests = guest_ram();
     let (base, capacity) = model_arena_cap_range();
     let offset = guests.as_ref().map_or(0, FramePool::model_offset);
     let (base, capacity) = (base + offset as u64, capacity - offset);
@@ -96,6 +99,9 @@ pub unsafe fn reserve_dense_kv_unzeroed(
     let vm = capacity.saturating_sub(limit);
     let range = cranos_runtime::dense_kv_range(used, elements, capacity, vm)
         .ok_or("insufficient model arena for dense KV cache")?;
+    if let Some(pool) = guests.as_mut() {
+        pool.mark_dirty_range(base + range.start as u64, range.end - range.start);
+    }
     memory_check::take_back(base + range.start as u64, base + range.end as u64);
     MODEL_ARENA_USED.store(range.end, Ordering::Release);
     drop(guests);

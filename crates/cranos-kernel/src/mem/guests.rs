@@ -1,16 +1,21 @@
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_runtime::frame_pool::{ContiguousLease, FRAME_2M, FramePool, GuestFrames, SparseVmId};
 use cranos_runtime::memory_check::BLOCK;
 
 use crate::memory_check;
+use crate::spare_work::{self, Work};
 
 use super::allocator::PAGE_SIZE;
 use super::arena::{MODEL_ARENA_BASE, MODEL_ARENA_CAP, MODEL_ARENA_USED};
 use super::init::HELD;
+use super::zero::zero_bytes_fast;
+
+const TARGET_PREZERO_FRAMES: usize = 96;
 
 static NEXT_SPARSE_VM_ID: AtomicU64 = AtomicU64::new(1);
 static GUEST_RAM: std::sync::Mutex<Option<FramePool>> = std::sync::Mutex::new(None);
+static PREZERO_QUEUED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn guest_ram() -> std::sync::MutexGuard<'static, Option<FramePool>> {
     let mut guard = GUEST_RAM.lock().unwrap_or_else(|e| e.into_inner());
@@ -81,11 +86,87 @@ pub fn alloc_sparse_guest_frame(vm_id: SparseVmId) -> Option<u64> {
     Some(frame)
 }
 
+/// Allocates one 2 MiB physical frame top-down above active GGUF model weights, preferring
+/// pre-zeroed free frames and returning `(hpa, already_zeroed)`.
+pub fn alloc_sparse_guest_frame_zeroed(vm_id: SparseVmId) -> Option<(u64, bool)> {
+    let mut guests = guest_ram();
+    let pool = guests.as_mut()?;
+    let (frame, zeroed) =
+        pool.alloc_sparse_frame_zeroed(vm_id, MODEL_ARENA_USED.load(Ordering::Acquire))?;
+    memory_check::take_back(frame, frame + BLOCK);
+    Some((frame, zeroed))
+}
+
 /// Returns one reclaimed 2 MiB physical frame back to the unified frame pool.
 pub fn free_sparse_guest_frame(vm_id: SparseVmId, hpa: u64) -> bool {
     guest_ram()
         .as_mut()
         .is_some_and(|pool| pool.free_sparse_frame(vm_id, hpa))
+}
+
+/// Returns one untouched pre-zeroed 2 MiB physical frame back to the unified frame pool while
+/// preserving its clean bit.
+pub fn free_sparse_guest_frame_clean(vm_id: SparseVmId, hpa: u64) -> bool {
+    guest_ram()
+        .as_mut()
+        .is_some_and(|pool| pool.free_sparse_frame_clean(vm_id, hpa))
+}
+
+fn prezero_step() -> Option<Work> {
+    let hpa = {
+        let mut guests = guest_ram();
+        let Some(pool) = guests.as_mut() else {
+            PREZERO_QUEUED.store(false, Ordering::Release);
+            return None;
+        };
+        let used = MODEL_ARENA_USED.load(Ordering::Acquire);
+        let Some(frame) = pool.claim_frame_for_zeroing(used, TARGET_PREZERO_FRAMES) else {
+            PREZERO_QUEUED.store(false, Ordering::Release);
+            return None;
+        };
+        memory_check::take_back(frame, frame + BLOCK);
+        frame
+    };
+    // SAFETY: `claim_frame_for_zeroing` exclusively owns this 2 MiB identity-mapped RAM frame
+    // in `FrameState::Zeroing` and `memory_check::take_back` ensured no checker accesses it.
+    unsafe {
+        zero_bytes_fast(hpa as *mut u8, FRAME_2M);
+    }
+    let need_more = {
+        let mut guests = guest_ram();
+        let Some(pool) = guests.as_mut() else {
+            PREZERO_QUEUED.store(false, Ordering::Release);
+            return None;
+        };
+        let _ = pool.finish_zeroing(hpa);
+        pool.clean_frames() < TARGET_PREZERO_FRAMES
+    };
+    if need_more {
+        Some(Work::new(prezero_step))
+    } else {
+        PREZERO_QUEUED.store(false, Ordering::Release);
+        None
+    }
+}
+
+/// Queues background 2 MiB frame pre-zeroing on an idle AP core while the desktop is idle.
+/// Pre-zeroed frames remain `FrameState::Free` (zero extra used RAM).
+pub fn prezero_idle_turn() {
+    if PREZERO_QUEUED.load(Ordering::Acquire) || crate::smp::sleeping_core().is_none() {
+        return;
+    }
+    let need = guest_ram()
+        .as_ref()
+        .is_some_and(|pool| pool.clean_frames() < TARGET_PREZERO_FRAMES);
+    if !need {
+        return;
+    }
+    if PREZERO_QUEUED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        spare_work::give(alloc::vec![Work::new(prezero_step)]);
+    }
 }
 
 /// Releases all sparse 2 MiB physical frames belonging to `vm_id` on VM exit.

@@ -72,7 +72,7 @@ impl Guest<'_> {
         let handled = if is_cow {
             npt.fault_cow_write_with(gpa, frame, || {})
         } else if is_demand {
-            npt.fault_demand_ram_with(gpa, frame)
+            npt.fault_demand_ram_with_zeroed(gpa, || mem::alloc_sparse_guest_frame_zeroed(vm_id))
         } else {
             // Another processor can have made the page private since the fault.
             Ok(npt.is_private_ram(gpa))

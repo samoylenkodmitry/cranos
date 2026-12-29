@@ -36,11 +36,11 @@ pub fn check_areas() -> std::vec::Vec<Area> {
 /// first. The last value tells that the part comes from the list of returned memory.
 pub fn claim_free(start: u64, end: u64, claim: impl FnOnce(u64, u64, bool)) -> Option<(u64, u64)> {
     if in_arena(start) {
-        let guests = guest_ram();
+        let mut guests = guest_ram();
         let used = MODEL_ARENA_USED.load(Ordering::Acquire);
         let free = guests
-            .as_ref()
-            .is_some_and(|pool| pool.has_free_frame(start, used));
+            .as_mut()
+            .is_some_and(|pool| pool.claim_free_for_check(start, used));
         return free.then(|| {
             claim(start, end, false);
             (start, end)

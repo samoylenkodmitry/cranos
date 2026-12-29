@@ -11,6 +11,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use cranos_win_agent::proto::{
     EV_BUTTON, EV_CLOSE_REQUEST, EV_FOCUS, EV_KEY, EV_MOTION, EV_RESIZE, EV_WHEEL, EncodedFrame,
@@ -518,8 +519,8 @@ impl SessionMonitor {
     pub fn pump_messages(&self) {
         unsafe {
             let mut msg: MSG = zeroed();
-            for _ in 0..32 {
-                if PeekMessageW(&mut msg, self.hwnd, 0, 0, PM_REMOVE) == 0 {
+            for _ in 0..128 {
+                if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
                     break;
                 }
                 let _ = TranslateMessage(&msg);
@@ -602,6 +603,7 @@ struct TrackedJob {
     job: HANDLE,
     root_proc: HANDLE,
     root_pid: u32,
+    launched_at: Instant,
 }
 
 impl Drop for TrackedJob {
@@ -705,9 +707,21 @@ impl RunTracker {
                 job,
                 root_proc: pi.hProcess,
                 root_pid: pid,
+                launched_at: Instant::now(),
             });
             Ok(pid)
         }
+    }
+
+    pub fn has_recent_launch_matching(
+        &self,
+        now: Instant,
+        max_age: Duration,
+        mut predicate: impl FnMut(u64) -> bool,
+    ) -> bool {
+        self.jobs.iter().any(|tj| {
+            now.saturating_duration_since(tj.launched_at) < max_age && predicate(tj.run_id)
+        })
     }
 
     pub fn pid_to_run_map_into(&self, out: &mut HashMap<u32, u64>) {

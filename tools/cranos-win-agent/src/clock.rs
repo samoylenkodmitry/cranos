@@ -71,6 +71,7 @@ mod win32 {
         fn CloseHandle(object: Handle) -> i32;
         fn GetCurrentProcess() -> Handle;
         fn SetPriorityClass(process: Handle, class: u32) -> i32;
+        fn SwitchToThread() -> i32;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
@@ -128,19 +129,33 @@ mod win32 {
     }
 
     pub fn wait_until_right() {
+        const SPIN_BUDGET: Duration = Duration::from_millis(10);
+        const RESIGNAL_GAP: Duration = Duration::from_millis(2);
         let begin = Instant::now();
+        let mut signaled_at: Option<Instant> = None;
         while right_ns().is_some_and(|right| is_wrong(own_ns(), right))
             && begin.elapsed().as_secs() < 1
         {
-            unsafe {
-                let event = OpenEventW(EVENT_MODIFY_STATE, 0, EVENT_W.as_ptr());
-                if event.is_null() {
-                    return;
+            if signaled_at.is_none_or(|t| t.elapsed() >= RESIGNAL_GAP) {
+                unsafe {
+                    let event = OpenEventW(EVENT_MODIFY_STATE, 0, EVENT_W.as_ptr());
+                    if event.is_null() {
+                        return;
+                    }
+                    SetEvent(event);
+                    CloseHandle(event);
                 }
-                SetEvent(event);
-                CloseHandle(event);
+                signaled_at = Some(Instant::now());
             }
-            std::thread::sleep(Duration::from_millis(2));
+            if begin.elapsed() < SPIN_BUDGET {
+                // Yield directly to the high-priority clock service instead of paying a 15.6 ms
+                // default Windows timer tick in `thread::sleep`.
+                unsafe {
+                    let _ = SwitchToThread();
+                }
+            } else {
+                std::thread::sleep(RESIGNAL_GAP);
+            }
         }
     }
 

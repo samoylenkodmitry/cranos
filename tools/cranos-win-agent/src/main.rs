@@ -2,6 +2,8 @@
 
 #[cfg(windows)]
 mod win32;
+#[cfg(windows)]
+mod win32_wait;
 
 #[cfg(not(windows))]
 fn main() {
@@ -15,10 +17,14 @@ fn main() {
     use std::collections::{HashMap, HashSet};
     use std::io::{ErrorKind, Read};
     use std::net::TcpStream;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use cranos_win_agent::capture_pool::{CapturePool, DEFAULT_CAPTURE_WORKERS};
-    use cranos_win_agent::pace::{Pace, TYPING};
+    use cranos_win_agent::pace::{
+        ACTIVE_TICK, ENUM_IDLE, ENUM_LAUNCHING, FIRST_FRAME_RETRY, LAUNCH_FAST_WINDOW,
+        LoopWaitInput, Pace, TYPING,
+    };
     use cranos_win_agent::proto::{
         AGENT_STREAM_MAGIC, CAP_FRAME_REQUEST, DEFAULT_EVENT_BATCH_LIMIT, DEFAULT_MAX_LOG_BYTES,
         EV_KEY, EV_RESIZE, EncodedFrame, FrameSignature, GuestSessionState, HostFrame,
@@ -38,6 +44,7 @@ fn main() {
         attach_parent_console, capture_and_encode_window, come_before_programs, dispatch_win_event,
         enumerate_visible_windows_into, query_session_identity, release_modifier_keys,
     };
+    use win32_wait::{HighResTimer, SocketEvent, WakeEvent, WinShowHook, wait_for_events};
 
     struct AgentLogger {
         path: Option<std::path::PathBuf>,
@@ -121,8 +128,16 @@ fn main() {
     }
 
     let mut runs = RunTracker::new();
-    let capture_pool: CapturePool<u64, CompletedCapture> =
-        CapturePool::new(DEFAULT_CAPTURE_WORKERS);
+    let capture_wake = Arc::new(WakeEvent::new());
+    let win_show_hook = WinShowHook::install();
+    let mut high_res_timer = HighResTimer::new();
+    let capture_pool: CapturePool<u64, CompletedCapture> = CapturePool::with_wake(
+        DEFAULT_CAPTURE_WORKERS,
+        Some({
+            let wake = Arc::clone(&capture_wake);
+            Arc::new(move || wake.signal())
+        }),
+    );
 
     struct TrackedWindow {
         local_win_id: u32,
@@ -138,9 +153,27 @@ fn main() {
         last_frame_sig: Option<FrameSignature>,
         last_sent_w: u32,
         last_sent_h: u32,
+        created_at: Instant,
         last_capture_submit: Instant,
         pace: Pace,
         resize: ResizeAckTracker,
+    }
+
+    impl TrackedWindow {
+        fn is_awaiting_first_frame(&self, now: Instant) -> bool {
+            self.commit_seq == 0
+                && now.saturating_duration_since(self.created_at) < LAUNCH_FAST_WINDOW
+        }
+
+        fn capture_pause(&self, now: Instant, typing: bool) -> Duration {
+            if typing {
+                TYPING
+            } else if self.is_awaiting_first_frame(now) {
+                FIRST_FRAME_RETRY
+            } else {
+                self.pace.pause()
+            }
+        }
     }
 
     let mut windows_by_hwnd: HashMap<u64, TrackedWindow> = HashMap::new();
@@ -195,6 +228,7 @@ fn main() {
                     last_frame_sig: None,
                     last_sent_w: 0,
                     last_sent_h: 0,
+                    created_at: Instant::now(),
                     last_capture_submit: Instant::now() - Duration::from_secs(1),
                     pace: Pace::awake(Instant::now()),
                     resize: ResizeAckTracker::new(),
@@ -219,6 +253,7 @@ fn main() {
         let connected = Instant::now();
         let _ = stream.set_nodelay(true);
         let _ = stream.set_nonblocking(true);
+        let sock_event = SocketEvent::attach(&stream);
         logger.log(&format!("connected to gateway {addr}"));
 
         boot_nonce = boot_nonce.wrapping_add(1);
@@ -264,6 +299,9 @@ fn main() {
 
         'conn: loop {
             monitor.pump_messages();
+
+            // Reset before draining so any packet/RST arriving during or after read re-arms it.
+            sock_event.reset();
 
             // 1. Drain inbound host frames.
             loop {
@@ -465,9 +503,25 @@ fn main() {
             }
 
             if hello_acked {
-                // 3. Reap exited runs and synchronize visible Win32 windows every 50 ms.
-                if last_enum.elapsed() >= Duration::from_millis(50) {
-                    last_enum = Instant::now();
+                // 3. Reap exited runs and synchronize visible Win32 windows: immediately on
+                //    `EVENT_OBJECT_SHOW` (or every 8 ms) while a launched app awaits its first
+                //    window, and every 50 ms at steady state.
+                let now_enum = Instant::now();
+                let awaiting_first_window =
+                    runs.has_recent_launch_matching(now_enum, LAUNCH_FAST_WINDOW, |rid| {
+                        !windows_by_hwnd.values().any(|tw| tw.run_id == rid)
+                    });
+                let show_hint = win_show_hook.take_hint();
+                let enum_interval = if awaiting_first_window {
+                    ENUM_LAUNCHING
+                } else {
+                    ENUM_IDLE
+                };
+                if last_enum.elapsed() >= enum_interval
+                    || (show_hint
+                        && (awaiting_first_window || last_enum.elapsed() >= ENUM_LAUNCHING))
+                {
+                    last_enum = now_enum;
                     runs.reap_exited_into(&mut exited_buf);
                     for &(rid, exit_code) in &exited_buf {
                         tx_queue.push_control_slice(&encode_run_exited_bytes(rid, exit_code));
@@ -613,8 +667,9 @@ fn main() {
                                     last_frame_sig: None,
                                     last_sent_w: 0,
                                     last_sent_h: 0,
-                                    last_capture_submit: Instant::now() - Duration::from_secs(1),
-                                    pace: Pace::awake(Instant::now()),
+                                    created_at: now_enum,
+                                    last_capture_submit: now_enum - Duration::from_secs(1),
+                                    pace: Pace::awake(now_enum),
                                     resize: ResizeAckTracker::new(),
                                 },
                             );
@@ -634,10 +689,9 @@ fn main() {
                     candidates_buf.clear();
                     candidates_buf.extend(windows_by_hwnd.iter().filter_map(|(&hwnd, tw)| {
                         let needs_ack = tw.resize.needs_ack();
+                        let pause = tw.capture_pause(now, typing);
                         if tw.host_token == 0
-                            || (!needs_ack
-                                && now.duration_since(tw.last_capture_submit)
-                                    < if typing { TYPING } else { tw.pace.pause() })
+                            || (!needs_ack && now.duration_since(tw.last_capture_submit) < pause)
                         {
                             return None;
                         }
@@ -743,8 +797,69 @@ fn main() {
                 }
             }
 
-            std::thread::sleep(Duration::from_millis(4));
+            let now_wait = Instant::now();
+            let awaiting_win_mapped = hello_acked
+                && windows_by_hwnd.values().any(|tw| {
+                    tw.host_token == 0
+                        && now_wait.saturating_duration_since(tw.created_at) < LAUNCH_FAST_WINDOW
+                });
+            let awaiting_first_window = hello_acked
+                && runs.has_recent_launch_matching(now_wait, LAUNCH_FAST_WINDOW, |rid| {
+                    !windows_by_hwnd.values().any(|tw| tw.run_id == rid)
+                });
+            let awaiting_first_frame = hello_acked
+                && last_state == Some(GuestSessionState::DesktopReadyUnlocked)
+                && windows_by_hwnd
+                    .values()
+                    .any(|tw| tw.host_token != 0 && tw.is_awaiting_first_frame(now_wait));
+            let enum_interval = if awaiting_first_window {
+                ENUM_LAUNCHING
+            } else {
+                ENUM_IDLE
+            };
+            let enum_remaining =
+                enum_interval.saturating_sub(now_wait.saturating_duration_since(last_enum));
+            let next_capture_remaining =
+                if hello_acked && last_state == Some(GuestSessionState::DesktopReadyUnlocked) {
+                    let typing = !event_queue.is_empty();
+                    windows_by_hwnd
+                        .iter()
+                        .filter_map(|(&hwnd, tw)| {
+                            if tw.host_token == 0 || capture_pool.is_in_flight(hwnd) {
+                                return None;
+                            }
+                            if tw.resize.needs_ack() {
+                                return Some(Duration::ZERO);
+                            }
+                            let pause = tw.capture_pause(now_wait, typing);
+                            Some(pause.saturating_sub(
+                                now_wait.saturating_duration_since(tw.last_capture_submit),
+                            ))
+                        })
+                        .min()
+                } else {
+                    None
+                };
+            let wait_input = LoopWaitInput {
+                hello_acked,
+                has_tx_pending: !tx_queue.is_empty(),
+                has_input_pending: !event_queue.is_empty(),
+                awaiting_win_mapped,
+                awaiting_first_window,
+                awaiting_first_frame,
+                enum_remaining,
+                next_capture_remaining,
+            };
+            high_res_timer.set_active(wait_input.needs_fast_timer());
+            let wait = if sock_event.is_valid() {
+                wait_input.max_wait()
+            } else {
+                wait_input.max_wait().min(ACTIVE_TICK)
+            };
+            wait_for_events(&sock_event, &capture_wake, wait);
         }
+
+        high_res_timer.set_active(false);
 
         capture_epoch = capture_epoch.wrapping_add(1).max(1);
         capture_pool.clear_completed();

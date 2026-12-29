@@ -1,7 +1,7 @@
 extern crate alloc;
 
-#[allow(dead_code)]
-#[path = "../../cranos-kernel/src/input.rs"]
+#[allow(dead_code, unused_imports)]
+#[path = "../../cranos-kernel/src/input/mod.rs"]
 mod input;
 #[allow(dead_code)]
 #[path = "../../cranos-kernel/src/sync.rs"]

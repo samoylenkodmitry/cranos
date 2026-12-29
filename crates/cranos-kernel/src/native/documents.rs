@@ -1,16 +1,20 @@
 //! Desktop-only selection. The process ABI cannot name a source, receiver or
 //! volume. Recheck both runs and the displayed choice before applying a click.
-use super::*;
+use super::app::{App, apps, dirty};
+use crate::app_window::AppWindow;
 use crate::private_volume::PrivateFiles;
 use cranos_runtime::kernel_session_docs_hotpath::{
     format_native_doc_access_into, format_native_doc_choice_into, format_native_doc_target_into,
     format_native_doc_title_into, format_native_doc_verified_into,
 };
 use cranos_runtime::kernel_wifi_pci_naga_tls_hotpath::SmallItemList;
+use cranos_runtime::surface::Binding;
 use cranos_runtime::{files, lifecycle::allocate_id};
 use cranos_shell::controls::{Action as Click, ButtonKind, PushButton};
 use cranos_shell::theme::{palette, size, space, strong, text};
+use cranpose::{prelude::*, rememberWindowStateAt};
 use std::boxed::Box as Heap;
+use std::rc::Rc;
 
 type Job = core::pin::Pin<Heap<dyn Future<Output = files::Result<Reply>> + Send>>;
 enum Reply {

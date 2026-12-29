@@ -1,7 +1,6 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use cranos_runtime::guest_mem::GuestMemTable;
@@ -10,7 +9,7 @@ use cranos_runtime::kernel_lib_npt_pass2_hotpath::{
 };
 use cranos_runtime::npt_plan::{PAGE_2M, PAGE_4K};
 use cranos_runtime::page_change;
-use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
+use cranos_runtime::page_copies::{BatchStep, PAGES, PageBatch, PageCopies, PageSet};
 
 use super::bitmap::DemandRamBitmap;
 use super::construct::{NptShootdown, NptTable};
@@ -104,16 +103,16 @@ impl NptTable {
             return Ok(false);
         };
         let piece = offset >> 21;
-        match small.step(piece, (offset >> 12) % PAGES) {
+        match small.step_batch(piece, (offset >> 12) % PAGES) {
             // The processor used an old entry of its TLB.
-            Step::Nothing => {
+            BatchStep::Nothing => {
                 flush_tlb();
                 Ok(true)
             }
             // The processors of the guest write into the private pages of this piece.
-            Step::Join => self.copy_piece(piece, gpa, alloc_frame, flush_tlb),
-            Step::Copy(pages) => {
-                self.copy_range_two_phase(piece, gpa, pages, alloc_frame)?;
+            BatchStep::Join => self.copy_piece(piece, gpa, alloc_frame, flush_tlb),
+            BatchStep::Copy(batch) => {
+                self.copy_batch_two_phase(piece, gpa, batch, alloc_frame)?;
                 flush_tlb();
                 Ok(true)
             }
@@ -217,15 +216,15 @@ impl NptTable {
         Ok(true)
     }
 
-    // Two-phase CoW for `Step::Copy(range)`: every page in `range` is guaranteed read-only in
+    // Two-phase CoW for `BatchStep::Copy(batch)`: every page in `batch` is guaranteed read-only in
     // the shared snapshot, so frame allocation, split-PT preparation, `NptPageDir` updates, and
     // all page copies run BEFORE `begin_commit()`. Sibling vCPUs stall only for direct PTE/PDE
     // and `GuestMemTable` publication plus the memory fence.
-    fn copy_range_two_phase(
+    fn copy_batch_two_phase(
         &mut self,
         piece: usize,
         gpa: u64,
-        range: Range<usize>,
+        batch: PageBatch,
         alloc_frame: impl FnOnce() -> Option<u64>,
     ) -> Result<(), String> {
         enum CommitTarget<'a> {
@@ -234,7 +233,7 @@ impl NptTable {
         }
 
         const NO_TABLE: &str = "internal NPT error: no table of the copies";
-        let count = range.len();
+        let count = batch.len();
         debug_assert!(count > 0 && count <= PageCopies::LONGEST);
         let start = gpa & !(PAGE_2M - 1);
         let i2 = ((gpa >> 21) & 511) as usize;
@@ -247,8 +246,15 @@ impl NptTable {
         } else {
             Some(build_split_ro_pt(pde)?)
         };
+        let mut pages_buf = [0usize; PageCopies::LONGEST];
+        let mut n_pages = 0usize;
+        batch.visit(|page| {
+            pages_buf[n_pages] = page;
+            n_pages += 1;
+        });
+        debug_assert_eq!(n_pages, count);
         let mut src_hpas = [0u64; PageCopies::LONGEST];
-        for (dst_slot, page) in src_hpas[..count].iter_mut().zip(range.clone()) {
+        for (dst_slot, &page) in src_hpas[..count].iter_mut().zip(&pages_buf[..count]) {
             *dst_slot = self
                 .mem_table
                 .page_hpa(piece, page)
@@ -257,9 +263,9 @@ impl NptTable {
         let mut dst_hpas = [0u64; PageCopies::LONGEST];
         let mut took_frame = false;
         let counted = || alloc_frame().inspect(|_| took_frame = true);
-        let claimed = self.small.as_mut().ok_or(NO_TABLE)?.reserve_and_take_range(
+        let claimed = self.small.as_mut().ok_or(NO_TABLE)?.reserve_and_take_batch(
             piece,
-            range.clone(),
+            batch,
             counted,
             &mut dst_hpas[..count],
         );
@@ -279,7 +285,7 @@ impl NptTable {
             );
         }
         let target = if let Some(mut pt) = pending_pt.take() {
-            for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
+            for (&page, &to) in pages_buf[..count].iter().zip(&dst_hpas[..count]) {
                 pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
             }
             let pt_pa = (&*pt as *const NptPage) as u64;
@@ -309,12 +315,12 @@ impl NptTable {
                     *pd_entry = pde_val;
                 }
                 CommitTarget::LeafPt(pt) => {
-                    for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
+                    for (&page, &to) in pages_buf[..count].iter().zip(&dst_hpas[..count]) {
                         pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
                     }
                 }
             }
-            for (page, &to) in range.zip(&dst_hpas[..count]) {
+            for (&page, &to) in pages_buf[..count].iter().zip(&dst_hpas[..count]) {
                 self.mem_table.set_page_hpa(piece, page, to);
             }
             fence(Ordering::SeqCst);

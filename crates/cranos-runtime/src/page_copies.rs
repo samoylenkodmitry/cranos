@@ -292,6 +292,244 @@ pub enum Step {
     Join,
 }
 
+/// Up to [`PageCopies::LONGEST`] shared pages inside one 2 MiB piece (across at most two adjacent
+/// 64-page words) to copy in a single CoW shootdown batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageBatch {
+    first_word: u8,
+    lo: u64,
+    hi: u64,
+}
+
+impl PageBatch {
+    /// Builds a batch from a contiguous page range (`1 <= range.len() <= PageCopies::LONGEST`).
+    #[inline]
+    pub fn from_range(range: Range<usize>) -> Self {
+        debug_assert!(
+            !range.is_empty() && range.len() <= PageCopies::LONGEST && range.end <= PAGES
+        );
+        let w0 = range.start >> 6;
+        let w1 = (range.end - 1) >> 6;
+        let b0 = range.start & 63;
+        if w0 == w1 {
+            let span = range.end - range.start;
+            let mask = if span == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << span) - 1) << b0
+            };
+            Self {
+                first_word: w0 as u8,
+                lo: mask,
+                hi: 0,
+            }
+        } else {
+            let lo = u64::MAX << b0;
+            let hi_bits = range.end - (w1 << 6);
+            let hi = if hi_bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << hi_bits) - 1
+            };
+            Self {
+                first_word: w0 as u8,
+                lo,
+                hi,
+            }
+        }
+    }
+
+    /// Builds a batch from a single 64-page word index (`0..8`) and non-zero bitmask.
+    #[inline]
+    pub const fn from_word_mask(word: usize, mask: u64) -> Self {
+        debug_assert!(word < PAGES / 64 && mask != 0);
+        Self {
+            first_word: word as u8,
+            lo: mask,
+            hi: 0,
+        }
+    }
+
+    /// Number of 4 KiB pages included in this batch.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        (self.lo.count_ones() + self.hi.count_ones()) as usize
+    }
+
+    /// Returns `true` when the batch contains no pages.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.lo == 0 && self.hi == 0
+    }
+
+    /// Returns `true` if `page` is included in this batch.
+    #[inline]
+    pub const fn contains(&self, page: usize) -> bool {
+        if page >= PAGES {
+            return false;
+        }
+        let w = page >> 6;
+        let b = page & 63;
+        let fw = self.first_word as usize;
+        if w == fw {
+            (self.lo >> b) & 1 != 0
+        } else if w == fw + 1 {
+            (self.hi >> b) & 1 != 0
+        } else {
+            false
+        }
+    }
+
+    /// Returns `(first_word, lo_mask, hi_mask)`.
+    #[inline]
+    pub const fn word_masks(&self) -> (usize, u64, u64) {
+        (self.first_word as usize, self.lo, self.hi)
+    }
+
+    /// Visits every page index in this batch in ascending order without allocating.
+    #[inline]
+    pub fn visit(&self, mut f: impl FnMut(usize)) {
+        let base0 = (self.first_word as usize) << 6;
+        let mut w = self.lo;
+        while w != 0 {
+            f(base0 + w.trailing_zeros() as usize);
+            w &= w - 1;
+        }
+        if self.hi != 0 {
+            let base1 = base0 + 64;
+            let mut w = self.hi;
+            while w != 0 {
+                f(base1 + w.trailing_zeros() as usize);
+                w &= w - 1;
+            }
+        }
+    }
+}
+
+/// Batched CoW plan returned by [`PageCopies::step_batch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchStep {
+    /// The faulting page is already private.
+    Nothing,
+    /// Copy these guaranteed-shared pages in one two-phase CoW shootdown.
+    Copy(PageBatch),
+    /// Promote the whole 2 MiB piece to a single private 2 MiB frame.
+    Join,
+}
+
+#[inline]
+fn count_contiguous_ones_before(bits: &[u64; PAGES / 64], limit: usize, cap: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let last = limit - 1;
+    let wi = last >> 6;
+    let bi = last & 63;
+    let in_hi = (bits[wi] << (63 - bi)).leading_ones() as usize;
+    if in_hi <= bi || wi == 0 || in_hi >= cap {
+        in_hi.min(cap)
+    } else {
+        (in_hi + bits[wi - 1].leading_ones() as usize).min(cap)
+    }
+}
+
+#[inline]
+fn count_contiguous_ones_after(bits: &[u64; PAGES / 64], start: usize, cap: usize) -> usize {
+    if start >= PAGES {
+        return 0;
+    }
+    let wi = start >> 6;
+    let bi = start & 63;
+    let in_lo = (bits[wi] >> bi).trailing_ones() as usize;
+    if in_lo < 64 - bi || wi + 1 >= PAGES / 64 || in_lo >= cap {
+        in_lo.min(cap)
+    } else {
+        (in_lo + bits[wi + 1].trailing_ones() as usize).min(cap)
+    }
+}
+
+#[inline]
+fn find_first_one_in(bits: &[u64; PAGES / 64], from: usize, end_limit: usize) -> usize {
+    if from >= end_limit {
+        return end_limit;
+    }
+    let w0 = from >> 6;
+    let w1 = (end_limit - 1) >> 6;
+    let tail0 = bits[w0] >> (from & 63);
+    if w0 == w1 {
+        let span = end_limit - from;
+        let masked = if span == 64 {
+            tail0
+        } else {
+            tail0 & ((1u64 << span) - 1)
+        };
+        if masked != 0 {
+            from + masked.trailing_zeros() as usize
+        } else {
+            end_limit
+        }
+    } else if tail0 != 0 {
+        from + tail0.trailing_zeros() as usize
+    } else {
+        let rem1 = end_limit - (w1 << 6);
+        let masked1 = if rem1 == 64 {
+            bits[w1]
+        } else {
+            bits[w1] & ((1u64 << rem1) - 1)
+        };
+        if masked1 != 0 {
+            (w1 << 6) + masked1.trailing_zeros() as usize
+        } else {
+            end_limit
+        }
+    }
+}
+
+#[inline]
+fn find_last_one_below(bits: &[u64; PAGES / 64], start_limit: usize, page: usize) -> usize {
+    if start_limit >= page {
+        return start_limit;
+    }
+    let last = page - 1;
+    let w1 = last >> 6;
+    let w0 = start_limit >> 6;
+    let b1 = last & 63;
+    if w0 == w1 {
+        let b0 = start_limit & 63;
+        let span = page - start_limit;
+        let mask = if span == 64 {
+            u64::MAX
+        } else {
+            ((1u64 << span) - 1) << b0
+        };
+        let prev = bits[w1] & mask;
+        if prev != 0 {
+            (w1 << 6) + (63 - prev.leading_zeros() as usize) + 1
+        } else {
+            start_limit
+        }
+    } else {
+        let hi_mask = if b1 == 63 {
+            u64::MAX
+        } else {
+            (1u64 << (b1 + 1)) - 1
+        };
+        let prev1 = bits[w1] & hi_mask;
+        if prev1 != 0 {
+            (w1 << 6) + (63 - prev1.leading_zeros() as usize) + 1
+        } else {
+            let b0 = start_limit & 63;
+            let lo_mask = u64::MAX << b0;
+            let prev0 = bits[w0] & lo_mask;
+            if prev0 != 0 {
+                (w0 << 6) + (63 - prev0.leading_zeros() as usize) + 1
+            } else {
+                start_limit
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct PageCopies {
     // The private pages of the pieces that the container shares in part.
@@ -311,6 +549,15 @@ impl PageCopies {
     /// A piece with more private pages becomes one private piece. The pages that it had stay with the container
     /// for later copies, so an early join costs memory: with 128 a container of Windows had twice as much.
     pub const MANY: usize = 384;
+
+    /// Minimum private pages in a 16-page (64 KiB) aligned block (37.5%) before
+    /// [`Self::step_batch`] coalesces the remaining shared holes in that block into one CoW
+    /// shootdown.
+    pub const HOT_BLOCK_TRIGGER: u32 = 6;
+    /// Minimum private pages in a 64-page (256 KiB) aligned slab (37.5%) before
+    /// [`Self::step_batch`] coalesces the remaining shared holes in that slab into one CoW
+    /// shootdown.
+    pub const HOT_SLAB_TRIGGER: u32 = 24;
 
     pub fn is_private(&self, piece: usize, page: usize) -> bool {
         self.private.contains(piece, page)
@@ -334,73 +581,68 @@ impl PageCopies {
         if (bits[page >> 6] >> (page & 63)) & 1 != 0 {
             return Step::Nothing;
         }
-        // `group` and `page` are in the same 4-page group and therefore always in the same `u64` word.
-        let first = if page == group {
-            group
-        } else {
-            let group_bit = group & 63;
-            let mask = ((1u64 << (page - group)) - 1) << group_bit;
-            let prev = bits[page >> 6] & mask;
-            if prev == 0 {
-                group
-            } else {
-                (page & !63) + (63 - prev.leading_zeros() as usize) + 1
-            }
-        };
-        let before = if first == 0 {
-            0
-        } else {
-            let last = first - 1;
-            let wi = last >> 6;
-            let bi = last & 63;
-            let in_hi = (bits[wi] << (63 - bi)).leading_ones() as usize;
-            if in_hi <= bi || wi == 0 || in_hi >= Self::LONGEST {
-                in_hi.min(Self::LONGEST)
-            } else {
-                (in_hi + bits[wi - 1].leading_ones() as usize).min(Self::LONGEST)
-            }
-        };
+        let first = find_last_one_below(bits, group, page);
+        let before = count_contiguous_ones_before(bits, first, Self::LONGEST);
         let end_limit = (first + before).max(group + Self::GROUP).min(PAGES);
-        let search_from = page + 1;
-        let end = if search_from >= end_limit {
-            end_limit
-        } else {
-            let w0 = search_from >> 6;
-            let w1 = (end_limit - 1) >> 6;
-            let tail0 = bits[w0] >> (search_from & 63);
-            if w0 == w1 {
-                let span = end_limit - search_from;
-                let masked = if span == 64 {
-                    tail0
-                } else {
-                    tail0 & ((1u64 << span) - 1)
-                };
-                if masked != 0 {
-                    search_from + masked.trailing_zeros() as usize
-                } else {
-                    end_limit
-                }
-            } else if tail0 != 0 {
-                search_from + tail0.trailing_zeros() as usize
-            } else {
-                let rem1 = end_limit - (w1 << 6);
-                let masked1 = if rem1 == 64 {
-                    bits[w1]
-                } else {
-                    bits[w1] & ((1u64 << rem1) - 1)
-                };
-                if masked1 != 0 {
-                    (w1 << 6) + masked1.trailing_zeros() as usize
-                } else {
-                    end_limit
-                }
-            }
-        };
+        let end = find_first_one_in(bits, page + 1, end_limit);
         let total = count(bits);
         if total + (end - first) > Self::MANY {
             Step::Join
         } else {
             Step::Copy(first..end)
+        }
+    }
+
+    /// Batched CoW step that preserves small 16 KiB copies on cold pieces while coalescing
+    /// Swiss-cheese holes in hot 64 KiB / 256 KiB slabs and growing symmetrically on downward
+    /// sequential writes (stacks, LIFO page allocators) to minimize stop-the-world NPT shootdowns
+    /// and full-ASID TLB flushes.
+    pub fn step_batch(&self, piece: usize, page: usize) -> BatchStep {
+        if page >= PAGES {
+            return BatchStep::Nothing;
+        }
+        let group = page & !(Self::GROUP - 1);
+        let Some(bits) = self.private.0.get(&piece) else {
+            return BatchStep::Copy(PageBatch::from_range(
+                group..(group + Self::GROUP).min(PAGES),
+            ));
+        };
+        let wi = page >> 6;
+        let bi = page & 63;
+        let word = bits[wi];
+        if (word >> bi) & 1 != 0 {
+            return BatchStep::Nothing;
+        }
+        let batch = if word.count_ones() >= Self::HOT_SLAB_TRIGGER {
+            PageBatch::from_word_mask(wi, !word)
+        } else {
+            let blk_mask = 0xFFFFu64 << (bi & !15);
+            if (word & blk_mask).count_ones() >= Self::HOT_BLOCK_TRIGGER {
+                PageBatch::from_word_mask(wi, blk_mask & !word)
+            } else {
+                let first = find_last_one_below(bits, group, page);
+                let group_end = (group + Self::GROUP).min(PAGES);
+                let end_in_group = find_first_one_in(bits, page + 1, group_end);
+                let before = count_contiguous_ones_before(bits, first, Self::LONGEST);
+                let after = count_contiguous_ones_after(bits, end_in_group, Self::LONGEST);
+                if before > 0 && before >= after {
+                    let end_limit = (first + before).max(group_end).min(PAGES);
+                    let end = find_first_one_in(bits, page + 1, end_limit);
+                    PageBatch::from_range(first..end)
+                } else if after > 0 {
+                    let start_limit = end_in_group.saturating_sub(after.max(Self::GROUP));
+                    let start = find_last_one_below(bits, start_limit, page);
+                    PageBatch::from_range(start..end_in_group)
+                } else {
+                    PageBatch::from_range(first..end_in_group)
+                }
+            }
+        };
+        let total = count(bits);
+        if total + batch.len() > Self::MANY {
+            BatchStep::Join
+        } else {
+            BatchStep::Copy(batch)
         }
     }
 
@@ -466,6 +708,38 @@ impl PageCopies {
                 .pop()
                 .expect("reserve ensured enough free 4 KiB slots");
             entry[page / 64] |= 1u64 << (page % 64);
+        }
+        true
+    }
+
+    /// Ensures at least `batch.len()` private 4 KiB slots exist, pops their addresses into
+    /// `out_hpas[..batch.len()]`, and marks every page in `batch` private in `piece` in one map
+    /// lookup.
+    pub fn reserve_and_take_batch(
+        &mut self,
+        piece: usize,
+        batch: PageBatch,
+        alloc_piece: impl FnOnce() -> Option<u64>,
+        out_hpas: &mut [u64],
+    ) -> bool {
+        let len = batch.len();
+        debug_assert!(len > 0 && len <= out_hpas.len());
+        if !self.reserve(len, alloc_piece) {
+            return false;
+        }
+        let (fw, lo, hi) = batch.word_masks();
+        let entry = self.private.0.entry(piece).or_default();
+        debug_assert_eq!(entry[fw] & lo, 0);
+        entry[fw] |= lo;
+        if hi != 0 {
+            debug_assert_eq!(entry[fw + 1] & hi, 0);
+            entry[fw + 1] |= hi;
+        }
+        for dst in &mut out_hpas[..len] {
+            *dst = self
+                .free
+                .pop()
+                .expect("reserve ensured enough free 4 KiB slots");
         }
         true
     }

@@ -3,7 +3,6 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::kernel_lib_npt_pass2_hotpath::fmt_npt_invalid_page_alloc_err;
 use cranos_runtime::npt_plan::{PAGE_2M, PAGE_4K};
 
@@ -130,19 +129,6 @@ pub(super) fn alloc_zeroed_page() -> Result<Box<NptPage>, String> {
         return Err(fmt_npt_invalid_page_alloc_err(pa));
     }
     Ok(unsafe { Box::from_raw(ptr) })
-}
-
-pub(super) fn copy_page(
-    table: &GuestMemTable,
-    piece: usize,
-    page: usize,
-    to: u64,
-) -> Result<(), String> {
-    let from = table
-        .page_hpa(piece, page)
-        .ok_or("internal NPT error: a shared page has no place")?;
-    unsafe { core::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, PAGE_4K as usize) };
-    Ok(())
 }
 
 // Flat sorted directory of owned 4 KiB NPT hierarchy pages keyed by physical address.

@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
+use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::kernel_lib_npt_pass2_hotpath::{
     fmt_npt_cow_frame_align_err, fmt_npt_untracked_table_page_err,
 };
@@ -11,12 +12,32 @@ use cranos_runtime::npt_plan::{PAGE_2M, PAGE_4K};
 use cranos_runtime::page_change;
 use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
 
-use super::construct::NptTable;
+use super::bitmap::DemandRamBitmap;
+use super::construct::{NptShootdown, NptTable};
 use super::pages::{
     CopyRun, NO_MEMORY, NPT_ADDR_MASK, NPT_DIRTY, NPT_PRESENT, NPT_PS_HUGE, NPT_TABLE_FLAGS,
-    NPT_USER, NPT_WRITABLE, NptPage, alloc_page_filled, coalesce_page_runs, copy_page,
-    copy_page_2m, copy_page_runs, copy_run_nt_unfenced, nt_store_fence,
+    NPT_USER, NPT_WRITABLE, NptPage, alloc_page_filled, coalesce_page_runs, copy_page_2m,
+    copy_page_runs, copy_run_nt_unfenced, nt_store_fence,
 };
+
+struct CommitGuard<'a>(Option<&'a dyn NptShootdown>);
+
+impl<'a> CommitGuard<'a> {
+    fn enter(shootdown: Option<&'a dyn NptShootdown>) -> Self {
+        if let Some(shootdown) = shootdown {
+            shootdown.begin_commit();
+        }
+        Self(shootdown)
+    }
+}
+
+impl Drop for CommitGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(shootdown) = self.0 {
+            shootdown.end_commit();
+        }
+    }
+}
 
 #[inline]
 fn split_pde_4k_flags(pde: u64) -> u64 {
@@ -31,6 +52,44 @@ fn build_split_ro_pt(pde: u64) -> Result<Box<NptPage>, String> {
     let base_hpa = pde & 0x000F_FFFF_FFE0_0000;
     let flags_4k = split_pde_4k_flags(pde);
     alloc_page_filled(|slot| (base_hpa + (slot as u64) * PAGE_4K) | flags_4k)
+}
+
+fn iter_bitset_pages(bits: [u64; PAGES / 64], invert: bool) -> impl Iterator<Item = usize> {
+    bits.into_iter().enumerate().flat_map(move |(wi, word)| {
+        let mut w = if invert { !word } else { word };
+        let base = wi * 64;
+        core::iter::from_fn(move || {
+            if w == 0 {
+                return None;
+            }
+            let page = base + w.trailing_zeros() as usize;
+            w &= w - 1;
+            Some(page)
+        })
+    })
+}
+
+fn publish_cow_pde(
+    entry: &mut u64,
+    mem_table: &GuestMemTable,
+    cow_shared: Option<&DemandRamBitmap>,
+    chunk_idx: usize,
+    dst_hpa: u64,
+    mut flush_tlb: impl FnMut(),
+) -> Option<u64> {
+    let rw_entry = (dst_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
+    // SAFETY: the entry stays where it is during the call. The processors of the guest read it.
+    let old = page_change::replace(unsafe { AtomicU64::from_ptr(entry) }, rw_entry, || {
+        flush_tlb();
+        mem_table.set_chunk_hpa(chunk_idx, dst_hpa);
+    });
+    // Publish copied bytes, GuestMemTable HPA, and writable leaf before clearing CoW bit.
+    fence(Ordering::SeqCst);
+    if let Some(cbm) = cow_shared {
+        cbm.clear_chunk_mapped(chunk_idx);
+    }
+    fence(Ordering::SeqCst);
+    ((old & NPT_PRESENT) != 0 && (old & NPT_PS_HUGE) == 0).then_some(old & NPT_ADDR_MASK)
 }
 
 impl NptTable {
@@ -52,9 +111,7 @@ impl NptTable {
                 Ok(true)
             }
             // The processors of the guest write into the private pages of this piece.
-            Step::Join => {
-                self.with_others_commit(|this| this.copy_piece(piece, gpa, alloc_frame, flush_tlb))
-            }
+            Step::Join => self.copy_piece(piece, gpa, alloc_frame, flush_tlb),
             Step::Copy(pages) => {
                 self.copy_range_two_phase(piece, gpa, pages, alloc_frame)?;
                 flush_tlb();
@@ -70,29 +127,100 @@ impl NptTable {
         alloc_frame: impl FnOnce() -> Option<u64>,
         flush_tlb: impl FnMut(),
     ) -> Result<bool, String> {
+        const MISSING_PAGE: &str = "internal NPT error: a shared page has no place";
+        let is_mapped = self
+            .cow_shared
+            .as_ref()
+            .is_some_and(|bm| piece < bm.chunk_count && bm.is_chunk_mapped(piece));
+        if !is_mapped {
+            return Ok(false);
+        }
+        // Allocate the private 2 MiB frame, copy all immutable shared pages, and resolve the PD
+        // entry before pausing sibling vCPUs.
         let to = alloc_frame().ok_or_else(|| String::from(NO_MEMORY))?;
+        if !to.is_multiple_of(PAGE_2M) {
+            return Err(fmt_npt_cow_frame_align_err(to));
+        }
+        let pd_pa = self.ensure_pd_pa(gpa, None)?;
         self.copy_frames += 1;
-        if !self.mem_table.is_split(piece)
+        let remaining_private = if !self.mem_table.is_split(piece)
             && let Some(src_hpa) = self.cow_source_hpa(gpa)
         {
             unsafe {
                 copy_page_2m(to, src_hpa);
             }
+            None
         } else {
             for page in 0..PAGES {
-                copy_page(&self.mem_table, piece, page, to + page as u64 * PAGE_4K)?;
+                if self.mem_table.page_hpa(piece, page).is_none() {
+                    return Err(String::from(MISSING_PAGE));
+                }
             }
-        }
+            let private_bits = self
+                .small
+                .as_ref()
+                .and_then(|s| s.private().0.bits(piece))
+                .copied()
+                .unwrap_or([u64::MAX; PAGES / 64]);
+            // Shared (non-private) pages remain read-only while we hold `&mut self`, so copy
+            // them outside the shootdown pause window.
+            unsafe {
+                copy_page_runs(
+                    iter_bitset_pages(private_bits, true).filter_map(|page| {
+                        self.mem_table
+                            .page_hpa(piece, page)
+                            .map(|from| (from, to + page as u64 * PAGE_4K))
+                    }),
+                    64 * 1024,
+                );
+            }
+            Some(private_bits)
+        };
+        let pd = self
+            .pages
+            .get_mut(&pd_pa)
+            .ok_or_else(|| fmt_npt_untracked_table_page_err(pd_pa))?;
+        let entry = &mut pd.0[((gpa >> 21) & 0x1FF) as usize];
+        // Recycle old private 4 KiB slots before entering the pause window; `&mut self` ensures
+        // no other caller can reuse them until after the shootdown commit finishes.
         let mem_table = &self.mem_table;
         if let Some(small) = self.small.as_mut() {
             small.joined(piece, |page| mem_table.page_hpa(piece, page));
         }
-        self.commit_cow_frame(gpa, to, flush_tlb)
+        let old_pt_pa = {
+            let _commit = CommitGuard::enter(self.others_leave.as_deref());
+            if let Some(private_bits) = remaining_private {
+                unsafe {
+                    copy_page_runs(
+                        iter_bitset_pages(private_bits, false).filter_map(|page| {
+                            self.mem_table
+                                .page_hpa(piece, page)
+                                .map(|from| (from, to + page as u64 * PAGE_4K))
+                        }),
+                        64 * 1024,
+                    );
+                }
+            }
+            self.cow_faults = self.cow_faults.saturating_add(1);
+            publish_cow_pde(
+                entry,
+                &self.mem_table,
+                self.cow_shared.as_deref(),
+                piece,
+                to,
+                flush_tlb,
+            )
+        };
+        if let Some(old_pt_pa) = old_pt_pa {
+            self.pages.remove(&old_pt_pa);
+        }
+        Ok(true)
     }
 
     // Two-phase CoW for `Step::Copy(range)`: every page in `range` is guaranteed read-only in
-    // the shared snapshot, so frame allocation, split-PT preparation, and all page copies run
-    // BEFORE `others_leave()`. Sibling vCPUs stall only for the ~50 ns PTE + `GuestMemTable` commit.
+    // the shared snapshot, so frame allocation, split-PT preparation, `NptPageDir` updates, and
+    // all page copies run BEFORE `begin_commit()`. Sibling vCPUs stall only for direct PTE/PDE
+    // and `GuestMemTable` publication plus the memory fence.
     fn copy_range_two_phase(
         &mut self,
         piece: usize,
@@ -100,12 +228,18 @@ impl NptTable {
         range: Range<usize>,
         alloc_frame: impl FnOnce() -> Option<u64>,
     ) -> Result<(), String> {
+        enum CommitTarget<'a> {
+            SplitPde { pd_entry: &'a mut u64, pde_val: u64 },
+            LeafPt(&'a mut NptPage),
+        }
+
         const NO_TABLE: &str = "internal NPT error: no table of the copies";
         let count = range.len();
         debug_assert!(count > 0 && count <= PageCopies::LONGEST);
         let start = gpa & !(PAGE_2M - 1);
         let i2 = ((gpa >> 21) & 511) as usize;
-        // Phase 1 (fallible allocations & immutable RO copies) runs while sibling vCPUs keep executing.
+        // Phase 1 (fallible allocations, immutable RO copies, and `NptPageDir` lookups/inserts)
+        // runs while sibling vCPUs keep executing.
         let pd_pa = self.ensure_pd_pa(start, None)?;
         let pde = self.page_mut(pd_pa)?[i2];
         let mut pending_pt = if (pde & NPT_PRESENT) != 0 && (pde & NPT_PS_HUGE) == 0 {
@@ -144,32 +278,49 @@ impl NptTable {
                 64 * 1024,
             );
         }
-        // Phase 2: pause sibling vCPUs only for the PTE publication + fence.
-        self.with_others_commit(|this| -> Result<(), String> {
-            if let Some(mut pt) = pending_pt.take() {
-                for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
-                    pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+        let target = if let Some(mut pt) = pending_pt.take() {
+            for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
+                pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+            }
+            let pt_pa = (&*pt as *const NptPage) as u64;
+            // Invisible to sibling vCPUs until `pd[i2]` points to `pt_pa` inside the commit window.
+            self.pages.insert(pt_pa, pt);
+            let pd = self
+                .pages
+                .get_mut(&pd_pa)
+                .ok_or_else(|| fmt_npt_untracked_table_page_err(pd_pa))?;
+            CommitTarget::SplitPde {
+                pd_entry: &mut pd.0[i2],
+                pde_val: pt_pa | NPT_TABLE_FLAGS,
+            }
+        } else {
+            let pt_pa = pde & NPT_ADDR_MASK;
+            let pt = self
+                .pages
+                .get_mut(&pt_pa)
+                .ok_or_else(|| fmt_npt_untracked_table_page_err(pt_pa))?;
+            CommitTarget::LeafPt(pt)
+        };
+        // Phase 2: pause sibling vCPUs only for direct PTE/PDE publication + fence.
+        {
+            let _commit = CommitGuard::enter(self.others_leave.as_deref());
+            match target {
+                CommitTarget::SplitPde { pd_entry, pde_val } => {
+                    *pd_entry = pde_val;
                 }
-                let pt_pa = (&*pt as *const NptPage) as u64;
-                this.pages.insert(pt_pa, pt);
-                this.page_mut(pd_pa)?[i2] = pt_pa | NPT_TABLE_FLAGS;
-            } else {
-                let pt_pa = pde & NPT_ADDR_MASK;
-                let pt = this
-                    .pages
-                    .get_mut(&pt_pa)
-                    .ok_or_else(|| fmt_npt_untracked_table_page_err(pt_pa))?;
-                for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
-                    pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+                CommitTarget::LeafPt(pt) => {
+                    for (page, &to) in range.clone().zip(&dst_hpas[..count]) {
+                        pt.0[page] = (to & NPT_ADDR_MASK) | NPT_TABLE_FLAGS;
+                    }
                 }
             }
             for (page, &to) in range.zip(&dst_hpas[..count]) {
-                this.mem_table.set_page_hpa(piece, page, to);
+                self.mem_table.set_page_hpa(piece, page, to);
             }
             fence(Ordering::SeqCst);
-            this.cow_faults += 1;
-            Ok(())
-        })
+            self.cow_faults += 1;
+        }
+        Ok(())
     }
 
     pub fn prepare_copy_before_start(
@@ -389,7 +540,7 @@ impl NptTable {
         &mut self,
         gpa: u64,
         dst_hpa: u64,
-        mut flush_tlb: impl FnMut(),
+        flush_tlb: impl FnMut(),
     ) -> Result<bool, String> {
         let Some(off) = self.ram.gpa_to_offset(gpa, 1) else {
             return Ok(false);
@@ -405,29 +556,24 @@ impl NptTable {
         if !dst_hpa.is_multiple_of(PAGE_2M) {
             return Err(fmt_npt_cow_frame_align_err(dst_hpa));
         }
-        let rw_entry = (dst_hpa & NPT_ADDR_MASK) | NPT_TABLE_FLAGS | NPT_PS_HUGE;
         let pd_pa = self.ensure_pd_pa(gpa, None)?;
-        let mem_table = &self.mem_table;
         let pd = self
             .pages
             .get_mut(&pd_pa)
             .ok_or_else(|| fmt_npt_untracked_table_page_err(pd_pa))?;
         let entry = &mut pd.0[((gpa >> 21) & 0x1FF) as usize];
-        // SAFETY: the entry stays where it is during the call. The processors of the guest read it.
-        let old = page_change::replace(unsafe { AtomicU64::from_ptr(entry) }, rw_entry, || {
-            flush_tlb();
-            mem_table.set_chunk_hpa(chunk_idx, dst_hpa);
-        });
-        if (old & NPT_PRESENT) != 0 && (old & NPT_PS_HUGE) == 0 {
-            self.pages.remove(&(old & NPT_ADDR_MASK));
-        }
-        // Publish copied bytes, GuestMemTable HPA, and writable leaf before clearing CoW bit.
-        fence(Ordering::SeqCst);
-        if let Some(ref cbm) = self.cow_shared {
-            cbm.clear_chunk_mapped(chunk_idx);
-        }
-        fence(Ordering::SeqCst);
+        let old_pt_pa = publish_cow_pde(
+            entry,
+            &self.mem_table,
+            self.cow_shared.as_deref(),
+            chunk_idx,
+            dst_hpa,
+            flush_tlb,
+        );
         self.cow_faults = self.cow_faults.saturating_add(1);
+        if let Some(old_pt_pa) = old_pt_pa {
+            self.pages.remove(&old_pt_pa);
+        }
         Ok(true)
     }
 
@@ -451,12 +597,37 @@ impl NptTable {
         if !dst_hpa.is_multiple_of(PAGE_2M) {
             return Err(fmt_npt_cow_frame_align_err(dst_hpa));
         }
+        let Some(off) = self.ram.gpa_to_offset(gpa, 1) else {
+            return Ok(false);
+        };
+        let chunk_idx = off >> 21;
+        let pd_pa = self.ensure_pd_pa(gpa, None)?;
         self.copy_frames += 1;
-        // `src_hpa` is an immutable read-only snapshot frame, so the 2 MiB copy runs before
-        // pausing sibling vCPUs for the atomic PDE/GuestMemTable swap.
+        // `src_hpa` is an immutable read-only snapshot frame, so the 2 MiB copy and PD lookup run
+        // before pausing sibling vCPUs for the atomic PDE/GuestMemTable swap.
         unsafe {
             copy_page_2m(dst_hpa, src_hpa);
         }
-        self.with_others_commit(|this| this.commit_cow_frame(gpa, dst_hpa, flush_tlb))
+        let pd = self
+            .pages
+            .get_mut(&pd_pa)
+            .ok_or_else(|| fmt_npt_untracked_table_page_err(pd_pa))?;
+        let entry = &mut pd.0[((gpa >> 21) & 0x1FF) as usize];
+        let old_pt_pa = {
+            let _commit = CommitGuard::enter(self.others_leave.as_deref());
+            self.cow_faults = self.cow_faults.saturating_add(1);
+            publish_cow_pde(
+                entry,
+                &self.mem_table,
+                self.cow_shared.as_deref(),
+                chunk_idx,
+                dst_hpa,
+                flush_tlb,
+            )
+        };
+        if let Some(old_pt_pa) = old_pt_pa {
+            self.pages.remove(&old_pt_pa);
+        }
+        Ok(true)
     }
 }

@@ -1624,3 +1624,154 @@ fn changed_pages_and_insert_mask_track_only_dirty_split_and_whole_pieces() {
     pool.release_all_sparse(src_vm);
     unsafe { std::alloc::dealloc(raw, layout) };
 }
+
+#[test]
+fn shootdown_commit_brackets_only_publication_on_cow_copy_join_and_whole() {
+    use cranos_runtime::frame_pool::{FRAME_2M, FramePool, SparseVmId};
+    use cranos_runtime::page_copies::{PAGES, PageCopies};
+    use npt::{NptShootdown, NptTable};
+    use std::alloc::Layout;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SpyShootdown {
+        in_commit: Arc<AtomicBool>,
+        begins: Arc<AtomicUsize>,
+        ends: Arc<AtomicUsize>,
+    }
+
+    impl NptShootdown for SpyShootdown {
+        fn begin_commit(&self) {
+            assert!(!self.in_commit.swap(true, Ordering::SeqCst));
+            self.begins.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn end_commit(&self) {
+            assert!(self.in_commit.swap(false, Ordering::SeqCst));
+            self.ends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let total_bytes = 12 * FRAME_2M;
+    let layout = Layout::from_size_align(total_bytes, FRAME_2M).unwrap();
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+    assert!(!raw.is_null());
+    let mut pool = FramePool::new(raw as u64, total_bytes);
+    let (src_vm, small_vm, whole_vm) = (SparseVmId(901), SparseVmId(902), SparseVmId(903));
+
+    let mut stored = Vec::new();
+    let mut expected_piece0 = vec![0u8; FRAME_2M];
+    let mut expected_piece1 = vec![0u8; FRAME_2M];
+    for piece in 0..2usize {
+        let frame = pool.alloc_sparse_frame(src_vm, 0).unwrap();
+        let slice = unsafe { std::slice::from_raw_parts_mut(frame as *mut u8, FRAME_2M) };
+        for (i, b) in slice.iter_mut().enumerate() {
+            *b = ((piece * 73) ^ (i >> 12).wrapping_mul(17) ^ (i & 0xFF)) as u8;
+        }
+        if piece == 0 {
+            expected_piece0.copy_from_slice(slice);
+        } else {
+            expected_piece1.copy_from_slice(slice);
+        }
+        stored.push((piece, frame));
+    }
+
+    // 1. Small-copy NPT: verify Step::Copy (PDE split + existing PT) and Step::Join (shared
+    //    copied before pause, private copied during pause, old PT reclaimed after pause).
+    let in_commit = Arc::new(AtomicBool::new(false));
+    let begins = Arc::new(AtomicUsize::new(0));
+    let ends = Arc::new(AtomicUsize::new(0));
+    let mut npt = NptTable::new_guest_ram_cow_snapshot(2 * FRAME_2M, &stored)
+        .unwrap()
+        .with_small_copies()
+        .with_shootdown(SpyShootdown {
+            in_commit: Arc::clone(&in_commit),
+            begins: Arc::clone(&begins),
+            ends: Arc::clone(&ends),
+        });
+    let base_tables = npt.table_page_count();
+    let mut alloc_outside_commit = || {
+        assert!(
+            !in_commit.load(Ordering::SeqCst),
+            "frame allocation must happen before begin_commit()"
+        );
+        pool.alloc_sparse_frame(small_vm, 0)
+    };
+
+    // Trigger PDE split + repeated leaf-PT copies up to Step::Join, mutating every private page
+    // so both private (mutated) and shared (untouched) bytes must survive the 2 MiB join intact.
+    for page in 0..=PageCopies::MANY {
+        let gpa = (page as u64) * PAGE_4K;
+        let (mut entry, mut hpa) = leaf_of(npt.root_pa(), gpa);
+        if (entry & 2) == 0 {
+            assert_eq!(
+                npt.fault_cow_write_with(gpa, &mut alloc_outside_commit, || {}),
+                Ok(true)
+            );
+            (entry, hpa) = leaf_of(npt.root_pa(), gpa);
+            assert_eq!(entry & 2, 2);
+        }
+        let marker = (page as u8).wrapping_mul(3).wrapping_add(1);
+        unsafe { *(hpa as *mut u8) = marker };
+        expected_piece0[page * PAGE_4K as usize] = marker;
+    }
+
+    assert!(!in_commit.load(Ordering::SeqCst));
+    assert!(begins.load(Ordering::SeqCst) > 1);
+    assert_eq!(begins.load(Ordering::SeqCst), ends.load(Ordering::SeqCst));
+    assert!(!npt.is_cow_gpa(0), "piece 0 must have joined to 2 MiB RW");
+    assert_eq!(
+        npt.table_page_count(),
+        base_tables,
+        "split 4 KiB PT page must be reclaimed after Step::Join"
+    );
+
+    let mem = npt.mem_table();
+    let mut got_piece0 = vec![0u8; FRAME_2M];
+    assert!(unsafe { mem.read_bytes(0, &mut got_piece0) });
+    assert_eq!(got_piece0, expected_piece0);
+    for page in 0..PAGES {
+        let (_, hpa) = leaf_of(npt.root_pa(), (page as u64) * PAGE_4K);
+        assert_eq!(mem.page_hpa(0, page), Some(hpa));
+    }
+    drop((npt, mem));
+
+    // 2. Whole-chunk NPT (without small copies): verify flush_tlb runs inside commit while
+    //    allocation runs before begin_commit().
+    let in_commit2 = Arc::new(AtomicBool::new(false));
+    let begins2 = Arc::new(AtomicUsize::new(0));
+    let ends2 = Arc::new(AtomicUsize::new(0));
+    let mut whole_npt = NptTable::new_guest_ram_cow_snapshot(2 * FRAME_2M, &stored)
+        .unwrap()
+        .with_shootdown(SpyShootdown {
+            in_commit: Arc::clone(&in_commit2),
+            begins: Arc::clone(&begins2),
+            ends: Arc::clone(&ends2),
+        });
+    let mut flushed_inside = false;
+    assert_eq!(
+        whole_npt.fault_cow_write_with(
+            PAGE_2M,
+            || {
+                assert!(!in_commit2.load(Ordering::SeqCst));
+                pool.alloc_sparse_frame(whole_vm, 0)
+            },
+            || {
+                flushed_inside = in_commit2.load(Ordering::SeqCst);
+            },
+        ),
+        Ok(true)
+    );
+    assert!(flushed_inside);
+    assert_eq!(begins2.load(Ordering::SeqCst), 1);
+    assert_eq!(ends2.load(Ordering::SeqCst), 1);
+    let mut got_piece1 = vec![0u8; FRAME_2M];
+    assert!(unsafe { whole_npt.mem_table().read_bytes(PAGE_2M, &mut got_piece1) });
+    assert_eq!(got_piece1, expected_piece1);
+
+    drop(whole_npt);
+    pool.release_all_sparse(small_vm);
+    pool.release_all_sparse(whole_vm);
+    pool.release_all_sparse(src_vm);
+    unsafe { std::alloc::dealloc(raw, layout) };
+}

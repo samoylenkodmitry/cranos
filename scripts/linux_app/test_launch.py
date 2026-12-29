@@ -2584,8 +2584,40 @@ class CranosInitParityTests(unittest.TestCase):
                     rc, _, errors, root = future.result()
                     self.assertEqual((rc, (root / "order").read_text().split()), (0, expected), errors)
 
+    @unittest.skipUnless(Path("/proc/self/environ").exists(), "the session finds its services in /proc")
+    def test_a_session_ends_its_services_after_its_programs(self) -> None:
+        """A service writes its last changes when it gets SIGTERM. A process of another session gets no signal."""
+        loop = "for ((n = 0; n < 300; n++)); do sleep .02; done"
+        bridge = ("until [[ -e $HOME/ready ]]; do sleep .01; done; "
+                  f"trap 'echo display >>\"$HOME/order\"; exit 0' TERM; kill -s TERM $CRANOS_SESSION_PID; {loop}")
+        own = shlex.quote(sys.executable) + " -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])'"
+        address, here = "unix:path=/run/cranos-test-bus", 'env -i "HOME=$HOME" "PATH=$PATH"'
+
+        def start(environment: str, action: str) -> str:
+            script = f"trap {shlex.quote(action)} TERM; echo >>\"$HOME/started\"; {loop}"
+            return f"{own} {environment} bash -c {shlex.quote(script)} >/dev/null 2>&1 &\n"
+
+        def says(word: str, pause: str = "0") -> str:
+            return f"sleep {pause}; echo {word} >>\"$HOME/order\"; exit 0"
+
+        others = (start("env", says("child")) + start(f"{here} DBUS_STARTER_ADDRESS={address},guid=7", says("service", ".2"))
+                  + start(f"{here} DBUS_STARTER_ADDRESS={address}2,guid=7", says("other bus"))
+                  + start(f"{here} CRANOS_SESSION_PID=${{CRANOS_SESSION_PID}}0", says("other session")))
+        program = (f"trap 'sleep .3; echo saved >>\"$HOME/order\"; exit 0' TERM\n%s"
+                   f"until [[ $(wc -l <$HOME/started) -ge %d ]]; do sleep .01; done; touch $HOME/ready; {loop}")
+        for runner in ("session.sh", "cranos_init"):
+            for name, more, expected in (("all answer", "", ["saved", "child", "service", "display"]),
+                                         ("one is deaf", start("env", ""), ["saved", "child", "service", "display"])):
+                with self.subTest(name, runner=runner):
+                    began = time.monotonic()
+                    rc, _, errors, root = self._prepare_dual_keep_alive(
+                        runner, bridge, "20", {"client": program % (others + more, 5 if more else 4)},
+                        {"DBUS_SESSION_BUS_ADDRESS": address}, real_processes=True)()
+                    self.assertEqual((rc, (root / "order").read_text().splitlines()), (0, expected), errors)
+                    self.assertLess(time.monotonic() - began, 5)
+
     def _prepare_dual_keep_alive(self, runner: str, bridge: str, seconds: str, clients: dict[str, str],
-                                 extra_env: dict[str, str] | None = None, others: tuple = ()):
+                                 extra_env: dict[str, str] | None = None, others: tuple = (), real_processes: bool = False):
         """`others` are the processes outside the groups of the clients: (name, from the bus, start). They
         have the numbers from 700. Their start is in hundredths of a second after the start of Linux."""
         server = f"#!{sys.executable}\n" + """
@@ -2619,8 +2651,11 @@ sys.exit(4)
                     (root / f"proc/{number}/{part}").mkdir(exist_ok=True)
                 (root / f"proc/{number}/fd/{fd}").symlink_to(HERE / "session.sh")
                 (root / f"proc/{number}/fdinfo/{fd}").write_text(f"pos:\t7\nflags:\t{flags}\nino:\t9\n", encoding="utf-8")
-        (root / "proc").mkdir(exist_ok=True)
-        (root / "proc/uptime").write_text("5000.08 1.00\n", encoding="utf-8")
+        if real_processes:
+            (root / "proc").symlink_to("/proc")
+        else:
+            (root / "proc").mkdir(exist_ok=True)
+            (root / "proc/uptime").write_text("5000.08 1.00\n", encoding="utf-8")
 
         first_name = next(iter(clients))
         env = {

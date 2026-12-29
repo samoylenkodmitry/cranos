@@ -40,6 +40,7 @@
 #include "child_exec.h"
 #include "files_written.h"
 #include "open_file_stage.h"
+#include "session_services.h"
 #include "x_server.h"
 #include "gtk_renderer.h"
 
@@ -1130,8 +1131,8 @@ static size_t add_later_programs(const char *path, pid_t *groups, size_t n, size
     return n;
 }
 
-/* The programs end first, so they can write their files and still have their display. Each client is
- * the first process of its own process group. */
+/* The programs end first, so they can write their files and still have their display. The services end next, because
+ * the programs use them. Each client is the first process of its own process group. */
 static void kill_all_session_procs(
     const struct cranos_init_cfg *cfg,
     pid_t primary,
@@ -1146,6 +1147,12 @@ static void kill_all_session_procs(
     if (end_groups(groups, n, SIGTERM, PROGRAM_QUIET_MS) > 0) {
         (void)end_groups(groups, n, SIGKILL, 500);
     }
+    /* The programs and their children have the number of this session. The bus tells its address to its services. */
+    char session[48], bus[400] = "";
+    const char *address = getenv("DBUS_SESSION_BUS_ADDRESS");
+    snprintf(session, sizeof(session), "CRANOS_SESSION_PID=%ld", (long)getpid());
+    if (address && *address) snprintf(bus, sizeof(bus), "DBUS_STARTER_ADDRESS=%s", address);
+    (void)end_services(cfg->proc_dir, geteuid(), (const char *const[]){session, bus, NULL});
     const pid_t display[] = {bridge, xwl_pid, primary};
     for (size_t i = 0; i < 3; i++) {
         if (display[i] > 1 && kill(display[i], 0) == 0) terminate_and_reap_child(display[i], 250);
@@ -1312,34 +1319,6 @@ static void record_reaped_child(
     }
 }
 
-struct guest_process {
-    char name[32];
-    char state;
-    int group;
-    unsigned long long start; /* In ticks since the start of this Linux. */
-};
-
-static int read_process(const char *proc_dir, const char *number, struct guest_process *p) {
-    char path[640], line[512];
-    struct stat owner;
-    snprintf(path, sizeof(path), "%s/%s/stat", proc_dir, number);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return -1;
-    ssize_t n = fstat(fd, &owner) == 0 ? read(fd, line, sizeof(line) - 1) : -1;
-    close(fd);
-    line[n > 0 ? n : 0] = '\0';
-    char *name = strchr(line, '('), *rest = strrchr(line, ')');
-    p->start = ULLONG_MAX;
-    if (!name || !rest ||
-        sscanf(rest + 1, " %c %*s %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu", &p->state,
-               &p->group, &p->start) < 2) {
-        return -1;
-    }
-    *rest = '\0';
-    snprintf(p->name, sizeof(p->name), "%s", name + 1);
-    return owner.st_uid == geteuid();
-}
-
 /* The time since the start of this Linux, in ticks as in /proc/<number>/stat. */
 static unsigned long long read_uptime(const char *proc_dir) {
     char path[640];
@@ -1417,21 +1396,6 @@ static int bus_process_works(const char *proc_dir, const char *number, const str
     return p->start + BUS_WINDOW_TICKS > now || known[at].changed + BUS_REST_TICKS > now;
 }
 
-/* See started_by_bus() in session.sh. */
-static int started_by_bus(const char *proc_dir, const char *number) {
-    char path[640], *entry = NULL;
-    size_t size = 0;
-    int found = 0;
-    snprintf(path, sizeof(path), "%s/%s/environ", proc_dir, number);
-    FILE *file = fopen(path, "re");
-    while (file && !found && getdelim(&entry, &size, '\0', file) >= 0) {
-        found = strncmp(entry, "DBUS_STARTER_", 13) == 0;
-    }
-    free(entry);
-    if (file) fclose(file);
-    return found;
-}
-
 /* See any_program_runs() in session.sh. With `names` the list goes on after the first program and collects all. */
 static int find_programs(const struct cranos_init_cfg *cfg, char *names, size_t size) {
     static const char *const services[] = {
@@ -1439,6 +1403,8 @@ static int find_programs(const struct cranos_init_cfg *cfg, char *names, size_t 
         "ssh-agent", "pipewire", "wireplumber", "pulseaudio", "kded", "kiod", "kioworker",
         "kglobalaccel", "kwalletd", "ksecretd", "xfconfd", "ibus-", "tumblerd",
     };
+    /* The message bus puts these names into the environment of a process. It does not stay its parent. */
+    static const char *const from_bus[] = {"DBUS_STARTER_ADDRESS=", "DBUS_STARTER_BUS_TYPE=", NULL};
     DIR *proc = opendir(cfg->proc_dir);
     if (!proc) return 0;
     const unsigned long long now = read_uptime(cfg->proc_dir);
@@ -1447,12 +1413,12 @@ static int find_programs(const struct cranos_init_cfg *cfg, char *names, size_t 
     while ((names || !any) && (entry = readdir(proc))) {
         struct guest_process process;
         const char *number = entry->d_name;
-        if (!isdigit((unsigned char)number[0]) || read_process(cfg->proc_dir, number, &process) <= 0) continue;
-        found = process.state != 'Z' && process.group != (int)getpgrp() && process.start >= session_began;
+        if (!isdigit((unsigned char)number[0]) || !read_process(cfg->proc_dir, number, &process)) continue;
+        found = process.user == geteuid() && process.state != 'Z' && process.group != (int)getpgrp() && process.start >= session_began;
         for (size_t i = 0; found && i < sizeof(services) / sizeof(services[0]); i++) {
             found = strncmp(process.name, services[i], strlen(services[i])) != 0;
         }
-        if (found && started_by_bus(cfg->proc_dir, number)) {
+        if (found && has_entry(cfg->proc_dir, number, from_bus)) {
             found = bus_process_works(cfg->proc_dir, number, &process, now);
         }
         any |= found;

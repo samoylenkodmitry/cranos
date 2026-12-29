@@ -116,8 +116,39 @@ count_writes() {
     ((busy))
 } 2>/dev/null
 
+# Ends the services of this session, as a logout does. A process belongs to it when it has the number of this
+# session or the address of its bus. session_services.h tells why, and it does the same for the other supervisors.
+end_services() {
+    local stat line fields pid entry left=() still quiet written seen=
+    local bus=DBUS_STARTER_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-none}
+    for stat in /proc/[0-9]*/stat; do
+        { [[ -O $stat ]] && read -r line <"$stat"; } 2>/dev/null || continue
+        fields=(${line##*) }) pid=${line%% *}
+        [[ ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
+        while IFS= read -r -d '' entry; do
+            if [[ $entry == "CRANOS_SESSION_PID=$$" || $entry == "$bus" || $entry == "$bus,"* ]]; then
+                kill -s TERM "$pid" && left+=("$pid")
+                break
+            fi
+        done 2>/dev/null <"/proc/$pid/environ" || true
+    done
+    (( ${#left[@]} )) || return 0
+    # A service that writes no file for half a second does not answer.
+    for (( quiet = 0; quiet < 25; quiet++ )); do
+        still=()
+        for pid in "${left[@]}"; do
+            { read -r line <"/proc/$pid/stat"; } 2>/dev/null || continue
+            [[ ${line##*) } == Z* ]] || still+=("$pid")
+        done
+        (( ${#still[@]} )) || return 0
+        if count_writes || [[ $written != "$seen" ]]; then quiet=0; fi
+        seen=$written
+        sleep .02
+    done
+}
+
 # The programs end first, so they can write their files and still have their display. A program that
-# writes no file for 5 seconds ends by force.
+# writes no file for 5 seconds ends by force. The services end next, because the programs use them.
 cleanup() {
     # The request to end can come during "IFS= read". Bash then runs this function without IFS, and no line
     # falls into its words.
@@ -142,6 +173,7 @@ cleanup() {
             done
         done
     fi
+    end_services
     kill ${bridge:-} ${xwl_pid:-} ${server:-} ${wl_pid:-} 2>/dev/null || true
 }
 trap cleanup EXIT

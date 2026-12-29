@@ -11,6 +11,8 @@ quit    A person quits a program that goes on to write. Each file from before th
 shared  Two programs share one home. One writes many small files and ends. The other one stays open and saves
         a small file to the drive again and again. The test shows how long its saves take before, during and
         after the end of the first program.
+service A program leaves a service that holds a change in its memory. The service writes it when it gets SIGTERM,
+        as the settings service of XFCE does. One program has its own container, the other one a shared container.
 slow    The disk answers each flush late. The program is gone from the screen at once, and it can start again.
         CranOS says that it still saves. A stop of the storage service, as before a restart, waits for the disk.
 refused The disk refuses each write. The person reads that the program could not save.
@@ -79,13 +81,23 @@ while [[ ! -e stop ]]; do
   sleep 0.01
 done
 """
-PROGRAMS = {"writer": WRITER, "owner": WRITER, "runner": RUNNER, "first": FIRST, "second": SECOND}
+# The service has its own process group, so the end of the program does not reach it.
+SERVICE = """/usr/bin/setsid /usr/bin/bash -c 'trap "echo kept >held; exit 0" TERM; echo yes >ready; while :; do sleep .05; done' &
+while [[ ! -e ready ]]; do sleep .05; done
+"""
+KEEPER = MAKE + WINDOW + SERVICE + "wait $window\n"
+HOLDER = MAKE + "# xcalc\n" + SERVICE
+PROGRAMS = {"writer": WRITER, "owner": WRITER, "runner": RUNNER, "first": FIRST, "second": SECOND, "keeper": KEEPER, "holder": HOLDER, "spare": SECOND}
 ROWS = """guest writer+home=dir:/vol0/homes/writer Writer
 guest runner+home=dir:/vol0/homes/runner Runner
 guest first+share=work+home=dir:/vol0/homes/work First
 #group-home
 guest second+share=work Second
 guest owner+home=VOLUME Owner
+guest keeper+home=dir:/vol0/homes/keeper Keeper
+guest holder+share=held+home=dir:/vol0/homes/holder Holder
+#group-home
+guest spare+share=held Spare
 """
 
 
@@ -225,6 +237,19 @@ def shared(run):
     return faults
 
 
+def service(run):
+    faults, before = [], surfaces(run.d.get("/vm/window"))
+    for index, name in ((5, "keeper"), (6, "holder")):
+        surface = start_entry(run.d, index, saved=True)
+        if name == "keeper":
+            wait("service", 60, lambda: text(run.d, "/vol0/homes/keeper/ready"))
+            run.d.post("/desktop", {"action": "quit", "app": "guest", "surface_id": surface})
+        wait(f"end of {name}", 90, lambda: surfaces(run.d.get("/vm/window")) == before and not run.saving())
+        if text(run.d, f"/vol0/homes/{name}/held") != "kept\n":
+            faults.append(f"the change in the memory of the service of {name} is lost")
+    return faults
+
+
 def slow(run):
     must(vfs(run.d, "read", "/vol0/homes/writer/state"))
     surface = start_entry(run.d, 0, saved=True)
@@ -279,7 +304,7 @@ def own(run):
     return faults_in(home_of(copy, "/files", run.tmp / "home", HEADER) / "run1", FILES)
 
 
-CASES = {"exit": exit_, "quit": quit_, "shared": shared, "slow": slow, "refused": refused, "own": own}
+CASES = {"exit": exit_, "quit": quit_, "shared": shared, "service": service, "slow": slow, "refused": refused, "own": own}
 
 
 def main():
@@ -293,7 +318,7 @@ def main():
         tmp = Path(directory)
         build_initrd(tmp / "CRANOSBL.CPO")
         build_storage_initrd(tmp / "STORAGE.CPO")
-        build_guest(tmp / "guest.img", PROGRAMS, ("mkdir", "mv", "sleep", "sync"))
+        build_guest(tmp / "guest.img", PROGRAMS, ("mkdir", "mv", "setsid", "sleep", "sync"))
         (tmp / "LINUX.CFG").write_text(ROWS.replace("VOLUME", create(tmp / "own.img", 256)))
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])

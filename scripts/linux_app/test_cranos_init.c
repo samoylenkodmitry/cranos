@@ -342,6 +342,15 @@ static void test_empty_session(const char *self, const char *td) {
         assert(!is_empty_session(&cfg, &sess));
         wait_ms(EMPTY_SESSION_MS + 10);
         assert(is_empty_session(&cfg, &sess));
+        /* The number 7 is no part of the number 71. The bus adds its own number after a comma. */
+        put_file(envpath, "DBUS_STARTER_ADDRESS=unix:path=/bus,guid=1");
+        assert(has_entry(paths.proc, "700", (const char *const[]){"", "DBUS_STARTER_ADDRESS=unix:path=/bus", NULL}));
+        assert(!has_entry(paths.proc, "700", (const char *const[]){"DBUS_STARTER_ADDRESS=unix:path=/bu", NULL}));
+        put_file(envpath, "CRANOS_SESSION_PID=71");
+        assert(has_entry(paths.proc, "700", (const char *const[]){"CRANOS_SESSION_PID=71", NULL}));
+        assert(!has_entry(paths.proc, "700", (const char *const[]){"CRANOS_SESSION_PID=7", "", NULL}));
+        assert(has_entry(paths.proc, "700", (const char *const[]){"CRANOS_SESSION_PID=", NULL}));
+        assert(!has_entry(paths.proc, "701", (const char *const[]){"CRANOS_SESSION_PID=", NULL}));
         assert(unlink(envpath) == 0 && unlink(process) == 0 && unlink(paths.no_window) == 0);
     }
 

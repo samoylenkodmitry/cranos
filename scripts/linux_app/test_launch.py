@@ -2380,7 +2380,7 @@ class CranosInitParityTests(unittest.TestCase):
 
     def test_an_older_image_gets_the_start_without_a_shell(self) -> None:
         import guest_tools
-        files = guest_tools.entries({name: b"" for name in ("init", "cranos_tools", "keyboard", *guest_tools.DYNAMIC)})
+        files = guest_tools.entries(dict.fromkeys(guest_tools.PROGRAMS, b""))
         lines = files["tools/list"][0].decode().splitlines()
         self.assertIn("cranos_init launch.sh", lines)
         self.assertIn("etc/cran-init-v1 launch.sh", lines)
@@ -2388,7 +2388,7 @@ class CranosInitParityTests(unittest.TestCase):
     def test_an_older_image_gets_the_keyboard_table_and_a_new_one_keeps_its_own(self) -> None:
         import guest_tools
         table = b"XKM table"
-        programs = {name: b"" for name in ("init", "cranos_tools", *guest_tools.DYNAMIC)} | {"keyboard": table}
+        programs = dict.fromkeys(guest_tools.PROGRAMS, b"") | {"keyboard": table}
         files = guest_tools.entries(programs)
         lines = files["tools/list"][0].decode().splitlines()
         for name in ("xkbcomp", "default.spec", "default.xkm", "default.meta"):

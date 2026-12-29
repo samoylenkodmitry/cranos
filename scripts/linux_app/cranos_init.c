@@ -1636,6 +1636,9 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
     pid_t server = fork();
     if (server < 0) return 10;
     if (server == 0) {
+        char fresh[320];
+        snprintf(fresh, sizeof(fresh), "%s/cranos/fresh_screen.so", cfg->mnt_dir);
+        setenv("LD_PRELOAD", fresh, 1);
         char *argv[] = {
             (char *)cfg->xvfb_bin, ":0",
             "-screen", "0", use_randr ? "3840x2160x24" : "1120x700x24",

@@ -115,6 +115,8 @@ PORTAL_FILES = {
 }
 # The first keyboard table of each X server (xkbcomp_cache.c). An image with its own copy keeps it.
 KEYBOARD = "usr/bin/xkbcomp !etc/xkb-cache/default.meta"
+# What compile_tools() makes.
+PROGRAMS = ("cranos_tools", *DYNAMIC, "init", "keyboard", "fresh_screen")
 # The start scripts look for a marker before they use a feature. It comes with the tool.
 MARKERS = {
     "etc/cran-vfs-ro-v1": "vfs_ro",
@@ -153,10 +155,11 @@ def compile_tools(temp):
     run("cc", *FLAGS, "-Wl,--as-needed", "vr_audio.c", "-o", temp / "vr_audio", "-lasound")
     run("cc", "-Os", "-ffreestanding", "-fno-stack-protector", "-static", "-nostdlib", "-mstackrealign",
         "-Wl,--build-id=none", "-s", "cranos_builder_init.c", "-o", temp / "init", cwd=HERE.parent)
-    for name in DYNAMIC:
+    run("cc", *FLAGS, "-shared", "-fPIC", "-fvisibility=hidden", "fresh_screen.c", "-o", temp / "fresh_screen")
+    for name in (*DYNAMIC, "fresh_screen"):
         check_glibc(temp / name)
     compile_keyboard(temp / "keyboard")
-    return {name: (temp / name).read_bytes() for name in ("cranos_tools", *DYNAMIC, "init", "keyboard")}
+    return {name: (temp / name).read_bytes() for name in PROGRAMS}
 
 
 def compile_keyboard(out):
@@ -215,6 +218,8 @@ def entries(programs):
     for name, (text, need) in SERVICES.items():
         files[f"tools/cranos/bus/{name}.service"] = (text.encode(), 0o100644)
         lines.append(f"cranos/bus/{name}.service {need}")
+    files["tools/cranos/fresh_screen.so"] = (programs["fresh_screen"], 0o100644)
+    lines.append("cranos/fresh_screen.so usr/bin/Xvfb")
     spec, table = DEFAULT_XKB_SPEC.encode(), programs["keyboard"]
     meta = f"{len(table)} {fnv1a64(table):016x} {len(spec)} {fnv1a64(spec):016x}\n".encode()
     for name, data in ("spec", spec), ("xkm", table), ("meta", meta):

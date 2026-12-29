@@ -550,6 +550,7 @@ static void start_warm_display_stack(void) {
         pid_t xp = fork();
         if (xp == 0) {
             if (setgroups(0, NULL) != 0 || setgid(1000) != 0 || setuid(1000) != 0) _exit(126);
+            setenv("LD_PRELOAD", "/mnt/cranos/fresh_screen.so", 1);
             char *argv[] = {
                 "/usr/bin/Xvfb", ":0",
                 "-screen", "0", use_randr ? "3840x2160x24" : "1120x700x24",

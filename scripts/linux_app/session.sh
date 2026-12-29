@@ -444,10 +444,10 @@ if [[ ( ${CRANOS_VENUS:-0} == 1 || ${CRANOS_DIRECT_GPU:-0} == 1 ) && -c /dev/dri
         server=$!
     elif has_x11_randr; then
         x11_randr=1
-        Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset +extension GLX &
+        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset +extension GLX &
         server=$!
     else
-        Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset +extension GLX &
+        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset +extension GLX &
         server=$!
     fi
 else
@@ -458,9 +458,9 @@ else
     fi
     if has_x11_randr; then
         x11_randr=1
-        Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset "${options[@]}" &
+        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 3840x2160x24 -nolisten tcp -noreset "${options[@]}" &
     else
-        Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset "${options[@]}" &
+        LD_PRELOAD=/mnt/cranos/fresh_screen.so Xvfb :0 -screen 0 1120x700x24 -nolisten tcp -noreset "${options[@]}" &
     fi
     server=$!
 fi

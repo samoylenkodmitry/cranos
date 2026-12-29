@@ -14,7 +14,7 @@ use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
 use super::construct::NptTable;
 use super::pages::{
     NO_MEMORY, NPT_ADDR_MASK, NPT_DIRTY, NPT_PRESENT, NPT_PS_HUGE, NPT_TABLE_FLAGS, NPT_USER,
-    NPT_WRITABLE, NptPage, alloc_zeroed_page, copy_page, copy_page_runs,
+    NPT_WRITABLE, NptPage, alloc_zeroed_page, copy_page, copy_page_2m, copy_page_runs,
 };
 
 #[inline]
@@ -80,11 +80,7 @@ impl NptTable {
             && let Some(src_hpa) = self.cow_source_hpa(gpa)
         {
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    src_hpa as *const u8,
-                    to as *mut u8,
-                    PAGE_2M as usize,
-                );
+                copy_page_2m(to, src_hpa);
             }
         } else {
             for page in 0..PAGES {
@@ -141,12 +137,15 @@ impl NptTable {
         if !claimed || !(self.mem_table.is_split(piece) || self.mem_table.split_chunk(piece)) {
             return Err(String::from(NO_MEMORY));
         }
+        // Live 4 KiB CoW faults keep small runs (< 64 KiB) cached for the immediately retried
+        // guest write instruction, while larger sequential bursts stream non-temporally.
         unsafe {
             copy_page_runs(
                 src_hpas[..count]
                     .iter()
                     .copied()
                     .zip(dst_hpas[..count].iter().copied()),
+                64 * 1024,
             );
         }
         // Phase 2: pause sibling vCPUs only for the PTE publication + fence.
@@ -256,7 +255,7 @@ impl NptTable {
                 }
             }
             unsafe {
-                copy_page_runs(copy_pairs[..n_pairs].iter().copied());
+                copy_page_runs(copy_pairs[..n_pairs].iter().copied(), 16 * 1024);
             }
             if !self.mem_table.split_chunk_with_pages(piece, &page_hpas) {
                 failed = true;
@@ -390,11 +389,7 @@ impl NptTable {
         // `src_hpa` is an immutable read-only snapshot frame, so the 2 MiB copy runs before
         // pausing sibling vCPUs for the atomic PDE/GuestMemTable swap.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                src_hpa as *const u8,
-                dst_hpa as *mut u8,
-                PAGE_2M as usize,
-            );
+            copy_page_2m(dst_hpa, src_hpa);
         }
         self.others_leave();
         self.commit_cow_frame(gpa, dst_hpa, flush_tlb)

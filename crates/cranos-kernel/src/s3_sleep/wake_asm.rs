@@ -1,0 +1,201 @@
+use core::arch::naked_asm;
+
+use super::state::{S3SleepIo, S3WakeState};
+
+#[unsafe(naked)]
+pub(super) unsafe extern "sysv64" fn enter_s3_and_wait_resume(
+    state: *mut S3WakeState,
+    io: *const S3SleepIo,
+) -> u64 {
+    naked_asm!(
+        "cli",
+        // Save stack pointer (pointing at return address) and callee-saved GPRs.
+        "mov [rdi + 0x28], rsp",
+        "mov [rdi + 0x30], rbp",
+        "mov [rdi + 0x38], rbx",
+        "mov [rdi + 0x40], r12",
+        "mov [rdi + 0x48], r13",
+        "mov [rdi + 0x50], r14",
+        "mov [rdi + 0x58], r15",
+        // Save RFLAGS.
+        "pushfq",
+        "pop rax",
+        "mov [rdi + 0x60], rax",
+        // Save CR3, CR0, CR4.
+        "mov rax, cr3",
+        "mov [rdi + 0x00], rax",
+        "mov rax, cr0",
+        "mov [rdi + 0x08], rax",
+        "mov rax, cr4",
+        "mov [rdi + 0x10], rax",
+        // Save IA32_EFER (0xC000_0080).
+        "mov ecx, 0xC0000080",
+        "rdmsr",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "mov [rdi + 0x18], rax",
+        // Save 64-bit higher-half resume stub entry address.
+        "lea rax, [rip + {resume_64}]",
+        "mov [rdi + 0x20], rax",
+        // Save IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_PAT.
+        "mov ecx, 0xC0000100",
+        "rdmsr",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "mov [rdi + 0x68], rax",
+        "mov ecx, 0xC0000101",
+        "rdmsr",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "mov [rdi + 0x70], rax",
+        "mov ecx, 0xC0000102",
+        "rdmsr",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "mov [rdi + 0x78], rax",
+        "mov ecx, 0x277",
+        "rdmsr",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "mov [rdi + 0x80], rax",
+        // Save XCR0 if CR4.OSXSAVE (bit 18) is enabled.
+        "mov rax, [rdi + 0x10]",
+        "test eax, 0x40000",
+        "jz 2f",
+        "xor ecx, ecx",
+        "xgetbv",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "mov [rdi + 0x88], rax",
+        "2:",
+        // Save GDTR, IDTR, MXCSR, x87 FCW, CS, DS.
+        "sgdt [rdi + 0x90]",
+        "sidt [rdi + 0xA0]",
+        "stmxcsr [rdi + 0xB0]",
+        "fnstcw [rdi + 0xB4]",
+        "mov ax, cs",
+        "mov [rdi + 0xB6], ax",
+        "mov ax, ds",
+        "mov [rdi + 0xB8], ax",
+        "mov dword ptr [rdi + 0xBC], 0",
+        // Flush all dirty cache lines (trampoline, S3WakeState, FACS, kernel RAM) to DRAM.
+        "wbinvd",
+        // Clear WAK_STS (bit 15, W1C) in PM1a_STS and PM1b_STS.
+        "movzx edx, word ptr [rsi + 0x00]",
+        "test dx, dx",
+        "jz 3f",
+        "mov ax, 0x8000",
+        "out dx, ax",
+        "3:",
+        "movzx edx, word ptr [rsi + 0x02]",
+        "test dx, dx",
+        "jz 4f",
+        "mov ax, 0x8000",
+        "out dx, ax",
+        "4:",
+        // Step 1: write SLP_TYP (without SLP_EN) to PM1a_CNT and optional PM1b_CNT.
+        "movzx edx, word ptr [rsi + 0x04]",
+        "movzx eax, word ptr [rsi + 0x06]",
+        "out dx, ax",
+        "movzx edx, word ptr [rsi + 0x0A]",
+        "test dx, dx",
+        "jz 5f",
+        "movzx eax, word ptr [rsi + 0x0C]",
+        "out dx, ax",
+        "5:",
+        // Step 2: write SLP_TYP | SLP_EN to PM1a_CNT and optional PM1b_CNT.
+        "movzx edx, word ptr [rsi + 0x04]",
+        "movzx eax, word ptr [rsi + 0x08]",
+        "out dx, ax",
+        "movzx edx, word ptr [rsi + 0x0A]",
+        "test dx, dx",
+        "jz 6f",
+        "movzx eax, word ptr [rsi + 0x0E]",
+        "out dx, ax",
+        "6:",
+        // Bounded wait in case chipset needs a few milliseconds to power off rails.
+        "mov ecx, 250000",
+        "7:",
+        "in al, 0x80",
+        "pause",
+        "dec ecx",
+        "jnz 7b",
+        // Platform did not enter S3; return 0 cleanly with callee-saved GPRs intact.
+        "xor eax, eax",
+        "ret",
+        resume_64 = sym s3_resume_64,
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "sysv64" fn s3_resume_64() {
+    naked_asm!(
+        // Restore CR0 and CR4.
+        "mov rax, [rdi + 0x08]",
+        "mov cr0, rax",
+        "mov rax, [rdi + 0x10]",
+        "mov cr4, rax",
+        // Restore XCR0 if CR4.OSXSAVE (bit 18) was enabled.
+        "test dword ptr [rdi + 0x10], 0x40000",
+        "jz 2f",
+        "xor ecx, ecx",
+        "mov eax, [rdi + 0x88]",
+        "mov edx, [rdi + 0x8C]",
+        "xsetbv",
+        "2:",
+        // Restore IA32_PAT (0x277).
+        "mov ecx, 0x277",
+        "mov eax, [rdi + 0x80]",
+        "mov edx, [rdi + 0x84]",
+        "wrmsr",
+        // Switch back to saved higher-half kernel stack, load kernel GDTR, and reload CS.
+        "mov rsp, [rdi + 0x28]",
+        "lgdt [rdi + 0x90]",
+        "movzx eax, word ptr [rdi + 0xB6]",
+        "push rax",
+        "lea rax, [rip + 3f]",
+        "push rax",
+        "retfq",
+        "3:",
+        // Reload DS/ES/SS and zero FS/GS BEFORE writing IA32_FS_BASE / IA32_GS_BASE.
+        "mov ax, [rdi + 0xB8]",
+        "mov ds, ax",
+        "mov es, ax",
+        "mov ss, ax",
+        "xor eax, eax",
+        "mov fs, ax",
+        "mov gs, ax",
+        // Restore IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE.
+        "mov ecx, 0xC0000100",
+        "mov eax, [rdi + 0x68]",
+        "mov edx, [rdi + 0x6C]",
+        "wrmsr",
+        "mov ecx, 0xC0000101",
+        "mov eax, [rdi + 0x70]",
+        "mov edx, [rdi + 0x74]",
+        "wrmsr",
+        "mov ecx, 0xC0000102",
+        "mov eax, [rdi + 0x78]",
+        "mov edx, [rdi + 0x7C]",
+        "wrmsr",
+        // Restore kernel IDTR and x87/SSE control registers.
+        "lidt [rdi + 0xA0]",
+        "fninit",
+        "fldcw [rdi + 0xB4]",
+        "ldmxcsr [rdi + 0xB0]",
+        // Restore saved RFLAGS with IF cleared (Rust re-enables IF only after full resume).
+        "mov rax, [rdi + 0x60]",
+        "and rax, -0x201",
+        "push rax",
+        "popfq",
+        // Restore callee-saved GPRs and return 1 to the caller of `enter_s3_and_wait_resume`.
+        "mov rbp, [rdi + 0x30]",
+        "mov rbx, [rdi + 0x38]",
+        "mov r12, [rdi + 0x40]",
+        "mov r13, [rdi + 0x48]",
+        "mov r14, [rdi + 0x50]",
+        "mov r15, [rdi + 0x58]",
+        "mov eax, 1",
+        "ret",
+    );
+}

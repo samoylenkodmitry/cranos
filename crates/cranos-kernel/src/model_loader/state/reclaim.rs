@@ -1,0 +1,57 @@
+use core::cell::RefCell;
+
+use cranos_runtime::tools_script_mload_hotpath::resolve_model_selector_index;
+
+use crate::cpu;
+use crate::ext4::DiscoveredModel;
+use crate::gpu_bridge;
+use crate::mem;
+use crate::ui::UiShared;
+
+use super::stages::LoadStage;
+
+pub(in crate::model_loader) fn detach_stage_for_async_reclaim(stage: LoadStage) {
+    let shared_active =
+        crate::nvgpu_exec::is_shared_compute_ready() || crate::nvgpu_exec::is_shared_compute_lost();
+    match stage {
+        LoadStage::UploadingGpu { mut job, .. } => {
+            if shared_active {
+                job.detach_for_async_reclaim();
+            }
+            drop(job);
+        }
+        LoadStage::ClosingLostCard { leave_job, .. } => {
+            mem::adopt_pending_leave_job(leave_job);
+        }
+        LoadStage::OpeningSharedCard { job, .. } | LoadStage::ReopeningSharedCard { job, .. } => {
+            if let Some(leave_job) = job.into_leave_job() {
+                mem::adopt_pending_leave_job(leave_job);
+            }
+        }
+        other => drop(other),
+    }
+}
+
+// Disk streaming borrows the same UI for both progress and error reporting.
+// Finish the card update here before either attach path starts the stream.
+pub(in crate::model_loader) fn update_shared_card_status(shared: &RefCell<UiShared>, ready: bool) {
+    let mut s = shared.borrow_mut();
+    s.gpu_ready = ready;
+    s.gpu_status = crate::effective_gpu_status(ready, gpu_bridge::desktop_status());
+    if !ready {
+        s.desktop.show_toast(
+            cranos_runtime::user_message::gpu_busy_notice(),
+            cpu::now_nanos(),
+        );
+    }
+    s.notify();
+}
+
+pub(in crate::model_loader) fn resolve_model_selector(
+    models: &[DiscoveredModel],
+    selector: &str,
+) -> Option<(usize, DiscoveredModel)> {
+    let idx =
+        resolve_model_selector_index(models, selector, |m| &m.title, |m| &m.filename, |m| &m.path)?;
+    Some((idx, models[idx].clone()))
+}

@@ -9,6 +9,7 @@ pub const DEFAULT_CAPTURE_WORKERS: usize = 4;
 const MAX_PENDING_JOBS: usize = 64;
 
 type JobFn<R> = Box<dyn FnOnce() -> Option<R> + Send + 'static>;
+type WakeFn = Arc<dyn Fn() + Send + Sync + 'static>;
 
 struct PoolJob<K, R> {
     key: K,
@@ -38,6 +39,10 @@ where
     R: Send + 'static,
 {
     pub fn new(worker_count: usize) -> Self {
+        Self::with_wake(worker_count, None)
+    }
+
+    pub fn with_wake(worker_count: usize, wake: Option<WakeFn>) -> Self {
         let count = worker_count.clamp(1, 16);
         let state = Arc::new((
             Mutex::new(SharedState {
@@ -51,9 +56,10 @@ where
         let mut workers = Vec::with_capacity(count);
         for idx in 0..count {
             let shared = Arc::clone(&state);
+            let worker_wake = wake.clone();
             let handle = thread::Builder::new()
                 .name(format!("cranos-cap-{idx}"))
-                .spawn(move || worker_loop(shared))
+                .spawn(move || worker_loop(shared, worker_wake))
                 .expect("spawn capture worker");
             workers.push(handle);
         }
@@ -143,7 +149,7 @@ where
     }
 }
 
-fn worker_loop<K, R>(shared: Arc<(Mutex<SharedState<K, R>>, Condvar)>)
+fn worker_loop<K, R>(shared: Arc<(Mutex<SharedState<K, R>>, Condvar)>, wake: Option<WakeFn>)
 where
     K: Copy + Eq + Hash + Send + 'static,
     R: Send + 'static,
@@ -164,19 +170,24 @@ where
             continue;
         };
         let result = (job.work)();
-        let mut st = lock.lock().unwrap();
-        st.in_flight.remove(&job.key);
-        if let Some(res) = result {
-            // Latest-only per key: supersede an older unconsumed frame in place so stale frames
-            // stay strictly bounded to at most one per window without starving sibling windows.
-            if let Some(slot) = st.completed.iter_mut().find(|(k, _, _)| *k == job.key) {
-                *slot = (job.key, job.seq, res);
-            } else {
-                if st.completed.len() >= MAX_PENDING_JOBS {
-                    st.completed.pop_front();
+        {
+            let mut st = lock.lock().unwrap();
+            st.in_flight.remove(&job.key);
+            if let Some(res) = result {
+                // Latest-only per key: supersede an older unconsumed frame in place so stale frames
+                // stay strictly bounded to at most one per window without starving sibling windows.
+                if let Some(slot) = st.completed.iter_mut().find(|(k, _, _)| *k == job.key) {
+                    *slot = (job.key, job.seq, res);
+                } else {
+                    if st.completed.len() >= MAX_PENDING_JOBS {
+                        st.completed.pop_front();
+                    }
+                    st.completed.push_back((job.key, job.seq, res));
                 }
-                st.completed.push_back((job.key, job.seq, res));
             }
+        }
+        if let Some(ref notify) = wake {
+            notify();
         }
     }
 }

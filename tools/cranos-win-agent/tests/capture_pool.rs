@@ -1429,3 +1429,46 @@ fn resize_ack_tracker_isolates_inflight_captures_idle_siblings_and_tx_backpressu
     assert_eq!(win1_tracker.applied_request(), 0);
     pool.shutdown();
 }
+
+#[test]
+fn capture_pool_wake_callback_fires_on_frame_and_empty_completions() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let state = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let wake_state = Arc::clone(&state);
+    let pool: CapturePool<u64, u32> = CapturePool::with_wake(
+        2,
+        Some(Arc::new(move || {
+            let (lock, cv) = &*wake_state;
+            let mut n = lock.lock().unwrap();
+            *n += 1;
+            cv.notify_all();
+        })),
+    );
+
+    let wait_for = |target: usize| {
+        let (lock, cv) = &*state;
+        let guard = lock.lock().unwrap();
+        let (guard, _) = cv
+            .wait_timeout_while(guard, Duration::from_secs(2), |n| *n < target)
+            .unwrap();
+        assert!(
+            *guard >= target,
+            "expected >= {target} wakes, got {}",
+            *guard
+        );
+    };
+
+    assert_eq!(*state.0.lock().unwrap(), 0);
+    assert!(pool.try_submit(1, 1, || Some(42)));
+    wait_for(1);
+    let done = pool.drain_completed();
+    assert_eq!(done, vec![(1, 1, 42)]);
+
+    // Returning `None` (window not painted yet) still signals the main loop so first-frame retry
+    // does not wait for a coarse fallback tick.
+    assert!(pool.try_submit(2, 1, || None));
+    wait_for(2);
+    assert!(pool.drain_completed().is_empty());
+    pool.shutdown();
+}

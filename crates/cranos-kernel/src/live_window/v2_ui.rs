@@ -373,8 +373,7 @@ pub(super) fn sync_v2_windows(
                     && same_size
                     && st.focused == Some(sn.host_id)
                     && !is_overlay
-                    && !s.desktop.has_popover()
-                    && !s.desktop.has_banner();
+                    && !s.desktop.has_popover();
                 scratch.frames_to_build.push(FrameToBuild {
                     host_id: sn.host_id,
                     commit_seq: frame.commit_seq,

@@ -401,6 +401,58 @@ impl PageCopies {
         true
     }
 
+    /// Ensures at least `count` private 4 KiB slots exist, claims the pages set in `bits`
+    /// for `piece` in a single `BTreeMap` update, and writes each claimed page's address into
+    /// `out_hpas[page]`. Returns `false` without mutating `private` if `alloc_piece` fails.
+    pub fn reserve_and_claim_piece(
+        &mut self,
+        piece: usize,
+        bits: &[u64; PAGES / 64],
+        page_count: usize,
+        alloc_piece: impl FnOnce() -> Option<u64>,
+        out_hpas: &mut [u64; PAGES],
+    ) -> bool {
+        if !self.reserve(page_count, alloc_piece) {
+            return false;
+        }
+        let entry = self.private.0.entry(piece).or_default();
+        for word in 0..(PAGES / 64) {
+            entry[word] |= bits[word];
+        }
+        visit_bits(bits, |page| {
+            out_hpas[page] = self
+                .free
+                .pop()
+                .expect("reserve ensured enough free 4 KiB slots");
+        });
+        true
+    }
+
+    /// Ensures at least `range.len()` private 4 KiB slots exist, pops their addresses into
+    /// `out_hpas[..range.len()]`, and marks `range` private in `piece` in one map lookup.
+    pub fn reserve_and_take_range(
+        &mut self,
+        piece: usize,
+        range: Range<usize>,
+        alloc_piece: impl FnOnce() -> Option<u64>,
+        out_hpas: &mut [u64],
+    ) -> bool {
+        let len = range.len();
+        debug_assert!(len <= out_hpas.len() && range.end <= PAGES);
+        if !self.reserve(len, alloc_piece) {
+            return false;
+        }
+        let entry = self.private.0.entry(piece).or_default();
+        for (dst, page) in out_hpas[..len].iter_mut().zip(range) {
+            *dst = self
+                .free
+                .pop()
+                .expect("reserve ensured enough free 4 KiB slots");
+            entry[page / 64] |= 1u64 << (page % 64);
+        }
+        true
+    }
+
     /// A free place for the private copy of `page`.
     pub fn take(&mut self, piece: usize, page: usize) -> Option<u64> {
         let place = self.free.pop()?;

@@ -37,9 +37,10 @@ pub(crate) use slots::{
 pub use slots::{
     SMP_APP_BLK_CHANNELS, SMP_APP_VOL_CHANNELS, active_app_surface, any_smp_app_pending,
     for_each_pending_smp_app_instance, give_order, release_smp_app_slot, save_order,
-    set_background, set_ending, set_still, try_acquire_smp_app_slot, waits_for_disk, waits_for_memory,
-    works_now,
+    set_background, set_ending, set_still, try_acquire_smp_app_slot, waits_for_disk,
+    waits_for_memory, works_now,
 };
 pub(crate) use snapshot::SmpSnapshotCaptureCfg;
-use vcpu::{ApHostContext, ApHostTimer, VcpuExecContext, VcpuSliceResult};
+pub(crate) use vcpu::ApHostTimer;
+use vcpu::{ApHostContext, VcpuExecContext, VcpuSliceResult};
 use vcpu_loop::run_vcpu_slice;

@@ -130,6 +130,25 @@ impl GuestMemTable {
         if old == IN_PAGES { 0 } else { old & !SHARED }
     }
 
+    /// Gives each page of the piece a place of its own, populated directly from `hpas`.
+    pub fn split_chunk_with_pages(&self, chunk_idx: usize, hpas: &[u64; PAGES]) -> bool {
+        let Some(list) = self.lists.get(chunk_idx) else {
+            return false;
+        };
+        let old = list.load(Ordering::Acquire);
+        if old.is_null() {
+            let new: Box<PageList> =
+                Box::new(core::array::from_fn(|page| AtomicU64::new(hpas[page])));
+            list.store(Box::into_raw(new), Ordering::Release);
+        } else {
+            for (page, slot) in unsafe { &*old }.iter().enumerate() {
+                slot.store(hpas[page], Ordering::Release);
+            }
+        }
+        self.set_chunk_hpa(chunk_idx, IN_PAGES);
+        true
+    }
+
     /// Gives each page of the piece a place of its own. At first these are the places of today.
     pub fn split_chunk(&self, chunk_idx: usize) -> bool {
         let (Some(base), Some(list)) = (self.chunk_hpa(chunk_idx), self.lists.get(chunk_idx))
@@ -252,12 +271,7 @@ impl GuestMemTable {
 
     /// The places for a write, see [`Self::visit_translated`] and [`Self::translate_for_write`]. The places before a
     /// shared piece are visited.
-    pub fn visit_for_write(
-        &self,
-        gpa: u64,
-        len: usize,
-        f: impl FnMut(u64, usize) -> bool,
-    ) -> bool {
+    pub fn visit_for_write(&self, gpa: u64, len: usize, f: impl FnMut(u64, usize) -> bool) -> bool {
         self.visit(gpa, len, false, f)
     }
 

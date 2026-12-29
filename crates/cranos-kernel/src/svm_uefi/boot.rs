@@ -429,6 +429,8 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
                 asid: 1,
                 flush: true,
                 policy_epoch: 0,
+                host_timer: svm_smp::ApHostTimer::Periodic1ms,
+                host_ticks_per_ms: 0,
             };
             // One core runs all processors in turns. They share the number of the address space.
             for id in (0..guest.count()).cycle() {

@@ -374,32 +374,61 @@ pub fn next_look_ns(id: Binding, now_ns: u64) -> Option<u64> {
     })
 }
 
-fn pop_packet(id: Binding, st: Option<&NetStack>, page: &mut [u8]) -> Option<usize> {
+/// Returns `true` when at least one guest network lease has bound a host interface and may
+/// receive inbound packets.
+#[inline]
+pub fn has_bound_slots() -> bool {
+    BOUND_SLOTS.load(Ordering::Acquire) > 0
+}
+
+enum PopPacket {
+    Delivered(usize),
+    EmptyBound,
+    Pending,
+    Missing,
+}
+
+fn pop_packet_status(id: Binding, st: Option<&NetStack>, page: &mut [u8]) -> PopPacket {
     let mut routers = active();
-    let slot = routers
+    let Some(slot) = routers
         .iter_mut()
-        .find(|s| s.as_ref().is_some_and(|entry| entry.id() == id))?;
-    match slot.as_mut()? {
-        GuestNetSlot::Pending { .. } => Some(0),
-        GuestNetSlot::Bound {
+        .find(|s| s.as_ref().is_some_and(|entry| entry.id() == id))
+    else {
+        return PopPacket::Missing;
+    };
+    match slot.as_mut() {
+        None => PopPacket::Missing,
+        Some(GuestNetSlot::Pending { .. }) => PopPacket::Pending,
+        Some(GuestNetSlot::Bound {
             iface: slot_iface,
             router: r,
             ..
-        } => {
+        }) => {
             if let Some(st) = st
                 && link_for(st, *slot_iface) != Some(r.link)
             {
                 set_slot(slot, None);
-                return None;
+                return PopPacket::Missing;
             }
             match r.pop() {
-                Some(packet) => {
-                    page.get_mut(..packet.len())?.copy_from_slice(&packet);
-                    Some(packet.len())
-                }
-                None => Some(0),
+                Some(packet) => match page.get_mut(..packet.len()) {
+                    Some(dst) => {
+                        dst.copy_from_slice(&packet);
+                        PopPacket::Delivered(packet.len())
+                    }
+                    None => PopPacket::Missing,
+                },
+                None => PopPacket::EmptyBound,
             }
         }
+    }
+}
+
+fn pop_packet(id: Binding, st: Option<&NetStack>, page: &mut [u8]) -> Option<usize> {
+    match pop_packet_status(id, st, page) {
+        PopPacket::Delivered(n) => Some(n),
+        PopPacket::EmptyBound | PopPacket::Pending => Some(0),
+        PopPacket::Missing => None,
     }
 }
 
@@ -418,12 +447,15 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
         return None;
     }
     if !send {
-        // Fast path: pop an already-queued RX packet without contending on `NET_STATE`.
-        let fast = pop_packet(id, None, page)?;
-        if fast > 0 {
-            return Some(fast);
+        // Fast path: pop an already-queued RX packet without contending on `NET_STATE`, and
+        // never poll host NICs/Wi-Fi for an unbound (`Pending`) guest that cannot receive packets.
+        match pop_packet_status(id, None, page) {
+            PopPacket::Delivered(n) => return Some(n),
+            PopPacket::Pending => return Some(0),
+            PopPacket::Missing => return None,
+            PopPacket::EmptyBound => {}
         }
-        // Queue was empty: opportunistically drain fresh NIC RX frames directly on this core
+        // Bound queue was empty: opportunistically drain fresh NIC RX frames directly on this core
         // (`NET_STATE` -> `ACTIVE`) so VR tracking/control packets never wait for BSP UI redraws.
         if let Some(mut guard) = NET_STATE.try_lock()
             && let Some(st) = guard.as_mut()

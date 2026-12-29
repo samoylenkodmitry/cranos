@@ -163,10 +163,11 @@ impl Guest<'_> {
         // Pump Intel 82540EM RX (local ARP/DHCP/ICMP/agent TCP + host `net::guest` lease)
         // independently of window/pointer activity so inbound traffic always wakes a halted vCPU.
         let e1000_rx_refilled = exec.e1000.take_rx_refilled();
+        let host_net_bound = crate::net::guest::has_bound_slots();
         let poll_host_net = self.net_lease.is_some()
             && (p.hlt.is_halted()
                 || p.slice_exits == 0
-                || e1000_rx_refilled
+                || (host_net_bound && e1000_rx_refilled)
                 || now_ns.saturating_sub(b.last_net_rx_poll_ns) >= NET_RX_POLL_INTERVAL_NS);
         if poll_host_net {
             b.last_net_rx_poll_ns = now_ns;

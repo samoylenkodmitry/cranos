@@ -151,6 +151,7 @@ struct PendingSlice {
 struct ApWorkerSlot {
     active: bool,
     apic_id: u32,
+    l3_domain: u32,
     sleeping: bool,
     wake_sent: bool,
     // The time at which a sleeping worker wakes up by itself.
@@ -168,6 +169,7 @@ impl ApWorkerSlot {
         Self {
             active: false,
             apic_id: u32::MAX,
+            l3_domain: 0,
             sleeping: false,
             wake_sent: false,
             alarm: None,
@@ -412,10 +414,17 @@ impl PoolScheduler {
 
     /// Adds a physical AP worker to the pool and returns its pool `ap_idx`.
     pub fn add_worker(&mut self, apic_id: u32) -> Option<usize> {
+        self.add_worker_with_domain(apic_id, 0)
+    }
+
+    /// Adds a physical AP worker with its hardware L3 cache domain ID to the pool and returns
+    /// its pool `ap_idx`.
+    pub fn add_worker_with_domain(&mut self, apic_id: u32, l3_domain: u32) -> Option<usize> {
         let idx = self.workers.iter().position(|w| !w.active)?;
         self.workers[idx] = ApWorkerSlot {
             active: true,
             apic_id,
+            l3_domain,
             sleeping: true,
             wake_sent: false,
             alarm: None,
@@ -1060,7 +1069,8 @@ impl PoolScheduler {
         self.push_runq(tier, VcpuKey::new(slot, vcpu_id));
         self.record_current_demand();
         self.wakeups = self.wakeups.saturating_add(1);
-        self.wake_sleeping_worker(u8::MAX, true)
+        let sibling_domain = self.vm_sibling_l3_domain(slot, vcpu_id);
+        self.wake_sleeping_worker_in_domain(u8::MAX, sibling_domain, true)
     }
 
     /// Wakes `(slot, vcpu_id)` for an incoming IPI, Venus completion, or device IRQ.
@@ -1920,10 +1930,71 @@ impl PoolScheduler {
             .count()
     }
 
+    fn vm_sibling_l3_domain(&self, slot: usize, except_vcpu: usize) -> Option<u32> {
+        let vm = self.vm(slot).filter(|vm| vm.active)?;
+        let count = vm.vcpu_count as usize;
+        for (v, vc) in vm.vcpus.iter().enumerate().take(count) {
+            if v == except_vcpu {
+                continue;
+            }
+            if let VcpuRunState::Running { ap_idx } = vc.state {
+                let w = &self.workers[ap_idx as usize];
+                if w.active {
+                    return Some(w.l3_domain);
+                }
+            }
+        }
+        for (v, vc) in vm.vcpus.iter().enumerate().take(count) {
+            if v == except_vcpu {
+                continue;
+            }
+            let ap = vc.last_ap_idx as usize;
+            if ap < MAX_POOL_APS && self.workers[ap].active {
+                return Some(self.workers[ap].l3_domain);
+            }
+        }
+        None
+    }
+
+    fn choose_idle_cluster_domain(&self, needed: usize) -> Option<u32> {
+        if needed < 2 {
+            return None;
+        }
+        let mut domains = [(0u32, 0usize); MAX_POOL_APS];
+        let mut len = 0usize;
+        for w in &self.workers {
+            if !(w.is_idle() && !w.wake_sent) {
+                continue;
+            }
+            if let Some(entry) = domains[..len].iter_mut().find(|(d, _)| *d == w.l3_domain) {
+                entry.1 += 1;
+            } else if len < MAX_POOL_APS {
+                domains[len] = (w.l3_domain, 1);
+                len += 1;
+            }
+        }
+        if len <= 1 {
+            return None;
+        }
+        if let Some(&(domain, _)) = domains[..len].iter().find(|&&(_, free)| free >= needed) {
+            return Some(domain);
+        }
+        domains[..len]
+            .iter()
+            .max_by_key(|&&(_, free)| free)
+            .map(|&(domain, _)| domain)
+    }
+
     fn wake_idle_workers_into(&mut self, needed: usize, prefs: &[u8], wakes: &mut Vec<u32>) {
+        let cluster_domain = if prefs.is_empty() {
+            self.choose_idle_cluster_domain(needed)
+        } else {
+            None
+        };
         for i in 0..needed {
             let pref = prefs.get(i).copied().unwrap_or(u8::MAX);
-            let Some(idx) = self.find_sleeping_worker_idx(pref, true) else {
+            let Some(idx) = self.find_sleeping_worker_idx_in_domain(pref, cluster_domain, true)
+            else {
                 break;
             };
             if self.workers[idx].wake_sent {
@@ -1935,12 +2006,34 @@ impl PoolScheduler {
     }
 
     fn wake_sleeping_worker(&mut self, preferred_ap: u8, prefer_unnotified: bool) -> Option<u32> {
-        let idx = self.find_sleeping_worker_idx(preferred_ap, prefer_unnotified)?;
+        self.wake_sleeping_worker_in_domain(preferred_ap, None, prefer_unnotified)
+    }
+
+    fn wake_sleeping_worker_in_domain(
+        &mut self,
+        preferred_ap: u8,
+        preferred_domain: Option<u32>,
+        prefer_unnotified: bool,
+    ) -> Option<u32> {
+        let idx = self.find_sleeping_worker_idx_in_domain(
+            preferred_ap,
+            preferred_domain,
+            prefer_unnotified,
+        )?;
         self.workers[idx].wake_sent = true;
         Some(self.workers[idx].apic_id)
     }
 
     fn find_sleeping_worker_idx(&self, preferred_ap: u8, prefer_unnotified: bool) -> Option<usize> {
+        self.find_sleeping_worker_idx_in_domain(preferred_ap, None, prefer_unnotified)
+    }
+
+    fn find_sleeping_worker_idx_in_domain(
+        &self,
+        preferred_ap: u8,
+        preferred_domain: Option<u32>,
+        prefer_unnotified: bool,
+    ) -> Option<usize> {
         let pref_idx = (preferred_ap as usize)
             .lt(&MAX_POOL_APS)
             .then_some(preferred_ap as usize);
@@ -1950,6 +2043,20 @@ impl PoolScheduler {
                 && !self.workers[idx].wake_sent
             {
                 return Some(idx);
+            }
+            if let Some(dom) = preferred_domain {
+                if let Some(idx) = self.workers.iter().position(|w| {
+                    w.is_idle() && !w.wake_sent && w.l3_domain == dom && w.alarm.is_none()
+                }) {
+                    return Some(idx);
+                }
+                if let Some(idx) = self
+                    .workers
+                    .iter()
+                    .position(|w| w.is_idle() && !w.wake_sent && w.l3_domain == dom)
+                {
+                    return Some(idx);
+                }
             }
             if let Some(idx) = self
                 .workers
@@ -1970,6 +2077,22 @@ impl PoolScheduler {
             && self.workers[idx].is_idle()
         {
             return Some(idx);
+        }
+        if let Some(dom) = preferred_domain {
+            if let Some(idx) = self
+                .workers
+                .iter()
+                .position(|w| w.is_idle() && w.l3_domain == dom && w.alarm.is_none())
+            {
+                return Some(idx);
+            }
+            if let Some(idx) = self
+                .workers
+                .iter()
+                .position(|w| w.is_idle() && w.l3_domain == dom)
+            {
+                return Some(idx);
+            }
         }
         if let Some(idx) = self
             .workers

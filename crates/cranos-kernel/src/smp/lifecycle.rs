@@ -26,8 +26,8 @@ use super::idle::{
 };
 use super::lapic::{
     ALL_AP_APIC_IDS, ALL_AP_COUNT, BSP_APIC_ID, LAPIC_MMIO, LAPIC_READY, LAPIC_TICKS_PER_MS,
-    LAPIC_TIMER_READY, LAPIC_TIMER_VECTOR, LAPIC_X2APIC, Lapic, PRIMARY_APIC_IDS, current_lapic,
-    wake_all_primary_aps,
+    LAPIC_TIMER_READY, LAPIC_TIMER_VECTOR, LAPIC_X2APIC, Lapic, PRIMARY_APIC_IDS, PRIMARY_L3_IDS,
+    current_lapic, wake_all_primary_aps,
 };
 use super::trampoline;
 
@@ -53,6 +53,50 @@ static WARM_PARK_REQUEST: AtomicBool = AtomicBool::new(false);
 static WARM_PARKED_APS: AtomicU32 = AtomicU32::new(0);
 
 static AP_BOOT_LIST: SpinMutex<SavedApList<MAX_WORKERS>> = SpinMutex::new(SavedApList::new());
+static L3_SHARING_THREADS: AtomicU32 = AtomicU32::new(0);
+
+fn detect_l3_sharing_threads() -> u32 {
+    let probe_leaf = |leaf: u32| -> Option<u32> {
+        for sub in 0u32..16 {
+            let res = __cpuid_count(leaf, sub);
+            let cache_type = res.eax & 0x1F;
+            if cache_type == 0 {
+                break;
+            }
+            let level = (res.eax >> 5) & 0x7;
+            if level == 3 {
+                return Some(((res.eax >> 14) & 0xFFF) + 1);
+            }
+        }
+        None
+    };
+    let max_ext = __cpuid(0x8000_0000).eax;
+    if max_ext >= 0x8000_001D
+        && (__cpuid(0x8000_0001).ecx & (1 << 22)) != 0
+        && let Some(sharing) = probe_leaf(0x8000_001D)
+    {
+        return sharing;
+    }
+    if __cpuid(0).eax >= 0x04
+        && let Some(sharing) = probe_leaf(0x04)
+    {
+        return sharing;
+    }
+    0
+}
+
+fn distinct_l3_domains(phys: usize) -> usize {
+    let mut seen = [0u32; MAX_WORKERS];
+    let mut len = 0usize;
+    for l3 in &PRIMARY_L3_IDS[..phys.min(MAX_WORKERS)] {
+        let dom = l3.load(Ordering::Acquire);
+        if !seen[..len].contains(&dom) {
+            seen[len] = dom;
+            len += 1;
+        }
+    }
+    len.max(1)
+}
 
 fn is_smt_secondary_thread() -> bool {
     // 1. CPUID leaf 0xB subleaf 0: SMT level width in EAX[4:0], x2APIC ID in EDX
@@ -337,9 +381,15 @@ pub fn begin_init(rsdp_addr: u64, pml4_phys: u64) -> Option<PendingInit> {
 
     let cal_start_ns = lapic.begin_oneshot_calibration();
 
+    let l3_sharing = detect_l3_sharing_threads();
+    L3_SHARING_THREADS.store(l3_sharing, Ordering::Release);
     let bsp_id = lapic.current_id();
     BSP_APIC_ID.store(bsp_id, Ordering::Release);
     PRIMARY_APIC_IDS[0].store(bsp_id, Ordering::Release);
+    PRIMARY_L3_IDS[0].store(
+        cranos_runtime::ap_service::l3_domain_from_sharing_threads(bsp_id, l3_sharing),
+        Ordering::Release,
+    );
     CORE_IDLE[0].apic_id.store(bsp_id, Ordering::Release);
 
     // Exclude the broadcast ID and IDs that would truncate in xAPIC mode.
@@ -456,7 +506,12 @@ pub fn finish_init(pending: Option<PendingInit>, pml4_phys: u64) {
                 return false;
             };
             if primary {
+                let l3_sharing = L3_SHARING_THREADS.load(Ordering::Acquire);
                 PRIMARY_APIC_IDS[slot].store(id, Ordering::Release);
+                PRIMARY_L3_IDS[slot].store(
+                    cranos_runtime::ap_service::l3_domain_from_sharing_threads(id, l3_sharing),
+                    Ordering::Release,
+                );
                 PHYSICAL_CORES.store(slot + 1, Ordering::Release);
             }
             let _ = AP_BOOT_LIST.lock().push(SavedApRecord {
@@ -479,9 +534,10 @@ pub fn finish_init(pending: Option<PendingInit>, pml4_phys: u64) {
     // Keep the CC6 probe off the boot critical path (two 4 ms timer sleeps add up to 8 ms before
     // the first desktop frame).
     kprintln!(
-        "[smp] Online: {} logical cores ({} physical cores), BSP apic_id={}, x2apic={}, mwait={}, cc6_port={:#x}, cc6_cfg={:#x}, cc6_sleep_us=skipped, ap_cstate_synced={}, bsp_hlt_timer={}",
+        "[smp] Online: {} logical cores ({} physical cores, l3_domains={}), BSP apic_id={}, x2apic={}, mwait={}, cc6_port={:#x}, cc6_cfg={:#x}, cc6_sleep_us=skipped, ap_cstate_synced={}, bsp_hlt_timer={}",
         online_cores(),
         physical_cores(),
+        distinct_l3_domains(physical_cores()),
         bsp_id,
         lapic.x2apic,
         USE_MWAIT_IDLE.load(Ordering::Relaxed),
@@ -615,7 +671,14 @@ pub fn resume_after_s3(pml4_phys: u64) -> usize {
                 if primary {
                     let slot = ap.worker_id as usize;
                     if slot < MAX_WORKERS {
+                        let l3_sharing = L3_SHARING_THREADS.load(Ordering::Acquire);
                         PRIMARY_APIC_IDS[slot].store(ap.apic_id, Ordering::Release);
+                        PRIMARY_L3_IDS[slot].store(
+                            cranos_runtime::ap_service::l3_domain_from_sharing_threads(
+                                ap.apic_id, l3_sharing,
+                            ),
+                            Ordering::Release,
+                        );
                     }
                     phys += 1;
                 }

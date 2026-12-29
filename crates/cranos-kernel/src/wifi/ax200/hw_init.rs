@@ -146,6 +146,10 @@ impl Ax200Hw {
         }
     }
 
+    pub fn has_pending_rx_in_ram(&self) -> bool {
+        self.irq_reg_view(false).has_pending_rx_descriptor()
+    }
+
     pub fn irq_stats(&self) -> NicIrqStats {
         self.irq.stats()
     }

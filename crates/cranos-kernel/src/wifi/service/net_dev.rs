@@ -7,7 +7,7 @@ use crate::cpu;
 use crate::net::NetDevice;
 
 use super::power::shutdown_for_reboot;
-use super::types::{WIFI_LINK_EPOCH, WIFI_STATE, WIFI_STOPPED};
+use super::types::{WIFI_DATA_PORT_OPEN, WIFI_LINK_EPOCH, WIFI_STATE, WIFI_STOPPED};
 
 pub(super) struct Ax200NetDevice {
     pub(super) pci_loc: (u8, u8, u8),
@@ -76,12 +76,15 @@ impl NetDevice for Ax200NetDevice {
     }
 
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize> {
-        if WIFI_STOPPED.load(Ordering::Acquire) {
+        if WIFI_STOPPED.load(Ordering::Acquire) || !WIFI_DATA_PORT_OPEN.load(Ordering::Acquire) {
             return None;
         }
         let mut guard = WIFI_STATE.lock();
         let svc = guard.as_mut()?;
-        if svc.ctrl.rx_queue_len() == 0 {
+        // Avoid non-posted AX200 PCIe MMIO reads when the host-RAM RX status ring has no
+        // completed descriptor (matching RTL8168's zero-MMIO idle poll). BSP's `wifi::poll_tick`
+        // handles MLME timers and hardware error interrupts independently.
+        if svc.ctrl.rx_queue_len() == 0 && svc.ctrl.hw().has_pending_rx_in_ram() {
             svc.poll_once(cpu::now_nanos());
         }
         let frame = svc.ctrl.pop_rx_eth()?;

@@ -46,6 +46,8 @@ pub(super) static LAPIC_TICKS_PER_MS: AtomicU32 = AtomicU32::new(0);
 pub(super) static BSP_APIC_ID: AtomicU32 = AtomicU32::new(0);
 pub(super) static PRIMARY_APIC_IDS: [AtomicU32; MAX_WORKERS] =
     [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
+pub(super) static PRIMARY_L3_IDS: [AtomicU32; MAX_WORKERS] =
+    [const { AtomicU32::new(0) }; MAX_WORKERS];
 pub(super) static ALL_AP_APIC_IDS: [AtomicU32; MAX_WORKERS] =
     [const { AtomicU32::new(u32::MAX) }; MAX_WORKERS];
 pub(super) static ALL_AP_COUNT: AtomicUsize = AtomicUsize::new(0);

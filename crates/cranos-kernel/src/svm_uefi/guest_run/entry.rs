@@ -106,6 +106,11 @@ impl Guest<'_> {
             || b.periph_dirty
             || cfg.role == Role::Preparation
             || b.exec.eth_bridge.has_local_rx()
+            || self.agent_host.has_pending_work()
+            || self
+                .agent_host
+                .next_work_ns()
+                .is_some_and(|due| now_ns >= due)
             || b.exec.e1000.irq_due_ns().is_some_and(|due| now_ns >= due)
             || (need_periph_poll
                 && (p.slice_exits == 0

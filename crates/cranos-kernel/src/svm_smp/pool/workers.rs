@@ -27,16 +27,8 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
         return Ok(current_workers);
     }
     let mut new_handles = [None::<ApHandle>; MAX_POOL_APS];
-    let mut new_count = 0usize;
     let target = add_count.min(MAX_POOL_APS);
-    for _ in 0..target {
-        if let Some(h) = crate::smp::alloc_dedicated_ap() {
-            new_handles[new_count] = Some(h);
-            new_count += 1;
-        } else {
-            break;
-        }
-    }
+    let new_count = crate::smp::alloc_dedicated_aps_clustered(target, &mut new_handles);
     let Some(seed_handle) = new_handles[0] else {
         return Ok(current_workers);
     };
@@ -49,7 +41,11 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
         ));
     let res: Result<(), String> = with_pool(|inner| {
         for handle in new_handles[..new_count].iter().flatten() {
-            let Some(ap_idx) = inner.sched.add_worker(handle.apic_id) else {
+            let l3_domain = crate::smp::ap_l3_domain(handle.slot);
+            let Some(ap_idx) = inner
+                .sched
+                .add_worker_with_domain(handle.apic_id, l3_domain)
+            else {
                 break;
             };
             if inner.worker_dma[ap_idx].is_none() {

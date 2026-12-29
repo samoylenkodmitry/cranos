@@ -18,9 +18,9 @@ use crate::{cpu, kprintln};
 use super::net_dev::Ax200NetDevice;
 use super::rng::snonce_for_profile;
 use super::types::{
-    WIFI_AIRGAP_BLOCKED, WIFI_DMA_SHUTDOWN, WIFI_INIT, WIFI_INIT_ERROR, WIFI_LINK_EPOCH,
-    WIFI_NET_REGISTERED, WIFI_S3_RESUME_ACTIVE, WIFI_S3_RESUME_PROGRESSED, WIFI_S3_STATE,
-    WIFI_S3_STORE, WIFI_STATE, WIFI_STOPPED, WIFI_UI_REV, WifiService, WifiUiSig,
+    WIFI_AIRGAP_BLOCKED, WIFI_DATA_PORT_OPEN, WIFI_DMA_SHUTDOWN, WIFI_INIT, WIFI_INIT_ERROR,
+    WIFI_LINK_EPOCH, WIFI_NET_REGISTERED, WIFI_S3_RESUME_ACTIVE, WIFI_S3_RESUME_PROGRESSED,
+    WIFI_S3_STATE, WIFI_S3_STORE, WIFI_STATE, WIFI_STOPPED, WIFI_UI_REV, WifiService, WifiUiSig,
 };
 
 const FW_DECODE_BUDGET_NS: u64 = 2_000_000;
@@ -251,6 +251,7 @@ fn publish_ready_hw(mut hw: Ax200Hw) -> bool {
     } else {
         // Roll back live hardware cleanly so no orphan DMA device remains in WIFI_STATE.
         WIFI_STOPPED.store(true, Ordering::Release);
+        WIFI_DATA_PORT_OPEN.store(false, Ordering::Release);
         if let Some(mut rolled_back) = WIFI_STATE.lock().take() {
             rolled_back.ctrl.hw_mut().teardown_bss();
             rolled_back.ctrl.hw_mut().shutdown_dma();
@@ -267,6 +268,7 @@ fn publish_ready_hw(mut hw: Ax200Hw) -> bool {
 /// Returns `true` immediately when Wi-Fi is airgapped, absent, or failed PCI validation.
 pub fn begin_init(pml4_phys: u64, airgap_mode: bool) -> bool {
     WIFI_STOPPED.store(false, Ordering::Release);
+    WIFI_DATA_PORT_OPEN.store(false, Ordering::Release);
     WIFI_DMA_SHUTDOWN.store(false, Ordering::Release);
     WIFI_AIRGAP_BLOCKED.store(false, Ordering::Release);
     *WIFI_INIT_ERROR.lock() = None;

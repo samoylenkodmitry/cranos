@@ -154,17 +154,24 @@ impl<'a> PooledRun<'a> {
                 || boot.periph_dirty
                 || run.guest.cfg.role == Role::Preparation
                 || boot.exec.eth_bridge.has_local_rx()
+                || run.guest.agent_host.has_pending_work()
                 || UEFI_STORE_REQ.load(Ordering::Acquire)
             {
                 0
             } else {
-                let periph_dl = if need_periph_poll {
-                    due_ns_to_tsc(
-                        boot.last_periph_poll_ns
-                            .saturating_add(PERIPH_POLL_INTERVAL_NS),
-                    )
+                let mut due_ns = if need_periph_poll {
+                    boot.last_periph_poll_ns
+                        .saturating_add(PERIPH_POLL_INTERVAL_NS)
                 } else {
                     u64::MAX
+                };
+                if let Some(next) = run.guest.agent_host.next_work_ns() {
+                    due_ns = due_ns.min(next);
+                }
+                let periph_dl = if due_ns == u64::MAX {
+                    u64::MAX
+                } else {
+                    due_ns_to_tsc(due_ns)
                 };
                 let dl = earliest_hw_tsc.min(periph_dl);
                 if dl <= now_tsc { 0 } else { dl }

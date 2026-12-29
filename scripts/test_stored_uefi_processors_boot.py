@@ -253,7 +253,7 @@ def choose_two(cranos: Cranos, is_told: bool) -> None:
     desktop.post("/desktop", {"action": "open", "app": "triage"})
     desktop.press(tag="settings:apps")
     assert "Two" in desktop.control(tag="windows:processors")["label"], "Windows has another number without a choice"
-    for name, count in (("One", 1), ("Two", 2)):
+    for name, count in (("One", 1), ("Four", 4), ("Two", 2)):
         desktop.press(tag="windows:processors")
         desktop.press(label=name)
         end = time.monotonic() + 10
@@ -270,7 +270,7 @@ def choose_two(cranos: Cranos, is_told: bool) -> None:
 def with_the_setting(cranos: Cranos, image: str, cores: int) -> None:
     """The person chooses two processors. A computer with too few cores for them gives Windows one of them."""
     count = 1 if too_few(cores) else 2
-    for wrong in (0, 3, "two"):
+    for wrong in (0, 5, "two"):
         try:
             cranos.call("/config", {"windows_processors": wrong})
         except HTTPError as err:

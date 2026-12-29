@@ -38,7 +38,7 @@ SCRIPTS = Path(__file__).resolve().parent
 VOLUME_MIB = 64
 NONE = 0xFFFFFFFF
 LINE = re.compile(r"SETTINGS_PROBE disk=(\d+) mib=(\d+) shell=(\d+) explorer=(\d+) letter=(\d+) place=(\d+) "
-                  r"update=(\d+) service=(\d+) agent=(\d+)")
+                  r"update=(\d+) maintenance=(\d+) service=(\d+) agent=(\d+)")
 CASES = {
     "asleep": "not fully shut down",
     "open": "did not close this disk",
@@ -167,9 +167,9 @@ def exercise(cranos: Cranos) -> None:
     found = [tuple(map(int, line)) for line in LINE.findall(state["serial_tail"])]
     print(f"closed: {found}", flush=True)
     windows, agent = found
-    # shell, explorer, letter, place, update, service. The old place of `explorer.exe` is a free cell now.
-    assert windows[2] == 1 and windows[4:8] == (1, 1, 1, 1), windows
-    assert agent[8] == 1, agent
+    # shell, explorer, letter, place, update, maintenance, service. The old place of `explorer.exe` is a free cell now.
+    assert windows[2] == 1 and windows[4:9] == (1, 1, 1, 1, 1), windows
+    assert agent[9] == 1, agent
     cranos.stop()
     print("PASS closed: the guest finds the settings and the disk with the agent", flush=True)
 

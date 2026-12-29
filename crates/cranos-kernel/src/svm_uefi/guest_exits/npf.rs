@@ -2,13 +2,15 @@ use alloc::string::String;
 use core::arch::x86_64::_rdtsc;
 
 use cranos_runtime::guest_acpi::{ACPI_ECAM_BASE, ACPI_ECAM_SIZE};
+use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE};
 use cranos_runtime::kernel_svm_uefi_mmio_pass2_hotpath::{
     write_uefi_guest_mem_err_into, write_uefi_mmio_insn_err_into, write_uefi_npf_exec_err_into,
     write_uefi_npf_fetch_err_into,
 };
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::uefi_mmio::{UefiMmioContext, emulate_uefi_mmio};
-use cranos_runtime::win_platform::BOCHS_FB_SIZE;
+use cranos_runtime::virtual_nvme::VIRTUAL_NVME_BAR0_SIZE;
+use cranos_runtime::win_platform::{BOCHS_FB_SIZE, HPET_MMIO_BASE, HPET_MMIO_SIZE};
 
 use super::super::api::*;
 use super::super::platform::*;
@@ -98,7 +100,6 @@ impl Guest<'_> {
             return Ok(Some(Slice::Ended));
         }
 
-        *periph_dirty = true;
         device_places[self.device_uses % device_places.len()] = gpa;
         self.device_uses += 1;
         // Emulate MMIO trap across 16-bit Real, 32-bit PEI, and 64-bit DXE/Windows!
@@ -140,6 +141,16 @@ impl Guest<'_> {
         let mmio_now = cpu::now_nanos();
         let mmio_tsc = unsafe { _rdtsc() };
         let nvme_bar = exec.pci.nvme_bar();
+        // Only MMIO targeting window/network/USB/PCI-config devices needs an immediate peripheral
+        // poll; LAPIC timer, HPET, IOAPIC, and NVMe accesses never produce display/network work
+        // and must not trigger 8k+ redundant polls or disable the lock-free private-MSR fast path.
+        let non_periph_mmio = (LAPIC_BASE..LAPIC_END).contains(&gpa)
+            || (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE).contains(&gpa)
+            || (IOAPIC_MMIO_BASE..IOAPIC_MMIO_BASE + IOAPIC_MMIO_SIZE).contains(&gpa)
+            || (nvme_bar != 0 && (nvme_bar..nvme_bar + VIRTUAL_NVME_BAR0_SIZE).contains(&gpa));
+        if !non_periph_mmio {
+            *periph_dirty = true;
+        }
         let xhci_bar = exec.pci.xhci_bar();
         let e1000_bar = exec.pci.e1000_bar();
         let bochs_mmio_bar = exec.pci.bochs_mmio_bar();

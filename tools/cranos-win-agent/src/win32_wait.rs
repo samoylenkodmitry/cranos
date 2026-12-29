@@ -12,6 +12,7 @@ use crate::win32::{BOOL, DWORD, HANDLE, HINSTANCE, HWND, LONG};
 
 const FALSE: BOOL = 0;
 const FD_READ: i32 = 0x01;
+const FD_WRITE: i32 = 0x02;
 const FD_CLOSE: i32 = 0x20;
 const EVENT_OBJECT_SHOW: DWORD = 0x8002;
 const WINEVENT_OUTOFCONTEXT: DWORD = 0x0000;
@@ -132,7 +133,7 @@ impl SocketEvent {
         let sock = stream.as_raw_socket() as usize;
         let handle = unsafe { WSACreateEvent() };
         if !handle.is_null() {
-            let rc = unsafe { WSAEventSelect(sock, handle, FD_READ | FD_CLOSE) };
+            let rc = unsafe { WSAEventSelect(sock, handle, FD_READ | FD_WRITE | FD_CLOSE) };
             if rc != 0 {
                 unsafe {
                     let _ = WSACloseEvent(handle);

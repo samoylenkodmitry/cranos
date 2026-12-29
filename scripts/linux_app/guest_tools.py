@@ -18,16 +18,16 @@ import subprocess
 import sys
 import tempfile
 
-from build import (BACKEND_SERVICE, CHROME_TYPES, GTK3_NO_BUTTONS, GTK4_NO_BUTTONS, LINK_DEFAULTS, LINK_ENTRY,
-                   LOOK_SERVICE, MESSAGE_SERVICE, NO_BUTTONS, PORTAL, PORTAL_BACKEND, PORTALS, build_compositor,
-                   build_look, build_notify)
+from build import (BACKEND_SERVICE, CHROME_TYPES, DEFAULT_XKB_SPEC, GTK3_NO_BUTTONS, GTK4_NO_BUTTONS, LINK_DEFAULTS,
+                   LINK_ENTRY, LOOK_SERVICE, MESSAGE_SERVICE, NO_BUTTONS, PORTAL, PORTAL_BACKEND, PORTALS,
+                   build_compositor, build_look, build_notify, fnv1a64, resolve_real_xkbcomp)
 
 HERE = Path(__file__).resolve().parent
 # The oldest C library in an installed image. A tool with libraries can use nothing newer.
 IMAGE_GLIBC = (2, 38)
 # Tools without libraries. They are one program with many names.
 STATIC = ("guest_tools", "vfs_ro", "cranos_root", "cranos_init", "cranos_snap_wait", "cranos_zygote", "xdg_open",
-          "net", "cranos_commands")
+          "net", "xkbcomp_cache", "cranos_commands")
 # The commands of the start scripts that an image from an early builder lacks. launch.sh looks for a
 # command in the image first.
 COMMANDS = ("insmod", "rm", "umount")
@@ -113,6 +113,8 @@ PORTAL_FILES = {
     "cranos/window/xdg-desktop-portal/portals/cranos.portal": PORTAL.encode(),
     "cranos/window/xdg-desktop-portal/portals.conf": PORTALS.encode(),
 }
+# The first keyboard table of each X server (xkbcomp_cache.c). An image with its own copy keeps it.
+KEYBOARD = "usr/bin/xkbcomp !etc/xkb-cache/default.meta"
 # The start scripts look for a marker before they use a feature. It comes with the tool.
 MARKERS = {
     "etc/cran-vfs-ro-v1": "vfs_ro",
@@ -153,7 +155,19 @@ def compile_tools(temp):
         "-Wl,--build-id=none", "-s", "cranos_builder_init.c", "-o", temp / "init", cwd=HERE.parent)
     for name in DYNAMIC:
         check_glibc(temp / name)
-    return {name: (temp / name).read_bytes() for name in ("cranos_tools", *DYNAMIC, "init")}
+    compile_keyboard(temp / "keyboard")
+    return {name: (temp / name).read_bytes() for name in ("cranos_tools", *DYNAMIC, "init", "keyboard")}
+
+
+def compile_keyboard(out):
+    """Write the table that an X server asks for at its start."""
+    command = resolve_real_xkbcomp()
+    if not command.is_file():
+        raise SystemExit("The guest tools need xkbcomp and its data (x11-xkb-utils and xkb-data).")
+    table = out.with_suffix(".xkm")
+    subprocess.run([command, "-w", "1", "-R/usr/share/X11/xkb", "-xkm", "-", table], input=DEFAULT_XKB_SPEC.encode(),
+                   check=True)
+    os.replace(table, out)
 
 
 def check_glibc(path):
@@ -167,12 +181,13 @@ def entries(programs):
     """Return each entry of the archive as its name with its bytes and mode."""
     lines = []
     files = {"init": (programs["init"], 0o100755), "tools/cranos_tools": (programs["cranos_tools"], 0o100755)}
-    places = {name: name for name in STATIC if name not in ("xdg_open", "cranos_commands")}
+    places = {name: name for name in STATIC if name not in ("xdg_open", "xkbcomp_cache", "cranos_commands")}
     # The start script cannot work without this program, so each image with the script gets it.
     places["cranos_root"] = "launch.sh"
     # An image from an older builder has only the start script. This program starts a session without a shell.
     places["cranos_init"] = "launch.sh"
     places |= {f"cranos/commands/{name}": "launch.sh" for name in COMMANDS} | {"cranos/bin/xdg-open": "launch.sh"}
+    places["cranos/xkb/xkbcomp"] = KEYBOARD
     for path, need in places.items():
         files[f"tools/{path}"] = (b"/tools/cranos_tools", 0o120777)
         if path != "guest_tools":
@@ -200,6 +215,11 @@ def entries(programs):
     for name, (text, need) in SERVICES.items():
         files[f"tools/cranos/bus/{name}.service"] = (text.encode(), 0o100644)
         lines.append(f"cranos/bus/{name}.service {need}")
+    spec, table = DEFAULT_XKB_SPEC.encode(), programs["keyboard"]
+    meta = f"{len(table)} {fnv1a64(table):016x} {len(spec)} {fnv1a64(spec):016x}\n".encode()
+    for name, data in ("spec", spec), ("xkm", table), ("meta", meta):
+        files[f"tools/cranos/xkb/default.{name}"] = (data, 0o100644)
+        lines.append(f"cranos/xkb/default.{name} {KEYBOARD}")
     for path, tool in MARKERS.items():
         files[f"tools/{path}"] = (b"1\n", 0o100644)
         lines.append(f"{path} {tool}")

@@ -9,6 +9,9 @@
  * On any mismatch, non-default flag, missing/corrupt/truncated cache, or write error, it
  * losslessly replays the full original stdin into `/usr/bin/xkbcomp.real` preserving its
  * exact argv, streams, and exit status.
+ *
+ * An image from an older builder has no cache. The guest tools bring one for it, and `cranos_root`
+ * shows this program in the place of its `/usr/bin/xkbcomp`.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -42,6 +45,14 @@ static const struct xkb_cache_cfg PROD_XKB_CFG = {
     .spec_path = "/mnt/etc/xkb-cache/default.spec",
     .xkm_path = "/mnt/etc/xkb-cache/default.xkm",
     .meta_path = "/mnt/etc/xkb-cache/default.meta",
+};
+/* `/mnt/usr` still shows the program of the image. */
+static const struct xkb_cache_cfg TOOLS_XKB_CFG = {
+    .real_bin = "/mnt/usr/bin/xkbcomp",
+    .expected_root = "/usr/share/X11/xkb",
+    .spec_path = "/mnt/cranos/xkb/default.spec",
+    .xkm_path = "/mnt/cranos/xkb/default.xkm",
+    .meta_path = "/mnt/cranos/xkb/default.meta",
 };
 #endif
 
@@ -329,6 +340,7 @@ static int run_xkbcomp_cache(const struct xkb_cache_cfg *cfg, int argc, char **a
 
 #ifndef XKBCOMP_CACHE_TEST
 int main(int argc, char **argv) {
-    return run_xkbcomp_cache(&PROD_XKB_CFG, argc, argv);
+    int own = access(PROD_XKB_CFG.real_bin, X_OK) == 0;
+    return run_xkbcomp_cache(own ? &PROD_XKB_CFG : &TOOLS_XKB_CFG, argc, argv);
 }
 #endif

@@ -23,8 +23,8 @@ mod controller;
 #[path = "../../cranos-kernel/src/nvme/disk.rs"]
 #[allow(dead_code)] // The kernel uses the rest.
 mod disk;
-#[path = "../../cranos-kernel/src/guest_volume.rs"]
-#[allow(dead_code)] // The kernel uses the rest.
+#[path = "../../cranos-kernel/src/guest_volume/mod.rs"]
+#[allow(dead_code, unused_imports)] // The kernel uses the rest.
 mod guest_volume;
 #[path = "../../cranos-kernel/src/nvme/io.rs"]
 mod io;

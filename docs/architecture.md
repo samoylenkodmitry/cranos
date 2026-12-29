@@ -188,7 +188,7 @@ The [hardware tests for point 102](https://github.com/samoylenkodmitry/cranos/is
 
 #### How CranOS prepares a program
 
-The [Linux preparation worker](../crates/cranos-kernel/src/prepare.rs) can also start an app from the common base before a click. A prepared app contains no work by the user. A kept session can contain unsaved work. The [store](../crates/cranos-kernel/src/vm_snapshot_store.rs) must never evict a kept session to make room for a prepared app.
+The [Linux preparation worker](../crates/cranos-kernel/src/prepare/mod.rs) can also start an app from the common base before a click. A prepared app contains no work by the user. A kept session can contain unsaved work. The [store](../crates/cranos-kernel/src/vm_snapshot_store.rs) must never evict a kept session to make room for a prepared app.
 
 - **Eligibility.** The [policy](../crates/cranos-runtime/src/prepare.rs) considers only apps installed through CranOS or opened by a person. Discovery alone never starts an app. The most recently used app goes first. Preparation requires memory retention. It skips folder grants, headset use and direct GPU access. Shared GPU preparation needs a running service with two free places.
 - **Timing.** One app can start after ten seconds without input with at least 4 GiB free and two guest slots. Preparation pauses during a launch, install, build, file operation, full-screen session or VR use. It also pauses from a CPU temperature of 95 °C, where the quiet fans get loud, and goes on below 94 °C. A lower target temperature lowers both limits. The worker can discard its guest when a foreground request needs its resources.

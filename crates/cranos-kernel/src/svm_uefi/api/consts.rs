@@ -42,6 +42,7 @@ pub(in crate::svm_uefi) const NO_COPY: &str = "no stored Windows fits: ";
 
 pub(in crate::svm_uefi) static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
 pub(in crate::svm_uefi) static UEFI_IN_POOL: AtomicU64 = AtomicU64::new(0);
+pub(in crate::svm_uefi) static UEFI_HOST_WAKES: AtomicU64 = AtomicU64::new(0);
 pub(in crate::svm_uefi) static UEFI_WAKES: [AtomicU64; MOST_PROCESSORS] =
     [const { AtomicU64::new(0) }; MOST_PROCESSORS];
 pub(in crate::svm_uefi) static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);

@@ -335,6 +335,7 @@ impl Guest<'_> {
             draws: false,
             last_periph_poll_ns: 0,
             periph_dirty: true,
+            host_wakes: UEFI_HOST_WAKES.load(Ordering::Acquire),
             last_net_rx_poll_ns: 0,
             logged_vbe: false,
             logged_nvme: false,

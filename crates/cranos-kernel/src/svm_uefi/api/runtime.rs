@@ -108,6 +108,7 @@ pub(in crate::svm_uefi) struct Boot {
     pub(in crate::svm_uefi) draws: bool,
     pub(in crate::svm_uefi) last_periph_poll_ns: u64,
     pub(in crate::svm_uefi) periph_dirty: bool,
+    pub(in crate::svm_uefi) host_wakes: u64,
     pub(in crate::svm_uefi) last_net_rx_poll_ns: u64,
     pub(in crate::svm_uefi) logged_vbe: bool,
     pub(in crate::svm_uefi) logged_nvme: bool,

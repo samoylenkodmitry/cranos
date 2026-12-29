@@ -13,7 +13,7 @@ use super::slots::{SMP_VFS_PENDING, SmpSlot, app_slot_entry};
 use crate::svm::{
     DecodedVfsHypercall, decode_vfs_ro_hypercall, handle_vfs_ro_hypercall, write_vfs_ro_reply,
 };
-use crate::sync::SpinMutex;
+use crate::sync::{CachePadded, SpinMutex};
 
 #[repr(align(64))]
 pub(super) struct VcpuNotify {
@@ -23,7 +23,9 @@ pub(super) struct VcpuNotify {
     pub(super) polling: AtomicBool,
     pub(super) seen_npt_gen: AtomicU64,
     pub(super) inside: Inside,
-    pub(super) irr: [AtomicU64; 4],
+    // Keep remote-written IRQ bits on a second cache line so IPI delivery never bounces the
+    // owning core's `inside` / `seen_npt_gen` VMRUN entry/exit line.
+    pub(super) irr: CachePadded<[AtomicU64; 4]>,
 }
 
 impl VcpuNotify {
@@ -35,7 +37,7 @@ impl VcpuNotify {
             polling: AtomicBool::new(false),
             seen_npt_gen: AtomicU64::new(u64::MAX),
             inside: Inside::new(),
-            irr: [const { AtomicU64::new(0) }; 4],
+            irr: CachePadded::new([const { AtomicU64::new(0) }; 4]),
         }
     }
 

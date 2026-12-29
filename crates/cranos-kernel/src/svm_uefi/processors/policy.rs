@@ -11,9 +11,36 @@ use super::super::stored;
 use super::super::windows_base;
 use crate::cpu;
 
-pub(super) static LOCK_WAITS: AtomicU64 = AtomicU64::new(0);
-pub(super) static LOCK_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
-pub(super) static LONGEST_LOCK_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
+#[repr(align(64))]
+pub(super) struct LockWaitCounters {
+    pub(super) waits: AtomicU64,
+    pub(super) wait_ticks: AtomicU64,
+    pub(super) longest_ticks: AtomicU64,
+}
+
+impl LockWaitCounters {
+    const fn new() -> Self {
+        Self {
+            waits: AtomicU64::new(0),
+            wait_ticks: AtomicU64::new(0),
+            longest_ticks: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn reset(&self) {
+        self.waits.store(0, Ordering::Relaxed);
+        self.wait_ticks.store(0, Ordering::Relaxed);
+        self.longest_ticks.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn record(&self, ticks: u64) {
+        self.waits.fetch_add(1, Ordering::Relaxed);
+        self.wait_ticks.fetch_add(ticks, Ordering::Relaxed);
+        self.longest_ticks.fetch_max(ticks, Ordering::Relaxed);
+    }
+}
+
+pub(super) static LOCK_WAIT_COUNTERS: LockWaitCounters = LockWaitCounters::new();
 
 /// The processors of the one stored Windows for all programs.
 pub struct Setting {
@@ -60,9 +87,10 @@ pub(in crate::svm_uefi) fn with_status_json<R>(
     let ticks_per_us = (cpu::tsc_hz() / 1_000_000).max(1);
     let (setting, guest_aps, next) = poll_core_policy();
     let stored = stored::processors();
-    let lock_waits = LOCK_WAITS.load(Ordering::Relaxed);
-    let lock_wait_us = LOCK_WAIT_TICKS.load(Ordering::Relaxed) / ticks_per_us;
-    let longest_lock_wait_us = LONGEST_LOCK_WAIT_TICKS.load(Ordering::Relaxed) / ticks_per_us;
+    let lock_waits = LOCK_WAIT_COUNTERS.waits.load(Ordering::Relaxed);
+    let lock_wait_us = LOCK_WAIT_COUNTERS.wait_ticks.load(Ordering::Relaxed) / ticks_per_us;
+    let longest_lock_wait_us =
+        LOCK_WAIT_COUNTERS.longest_ticks.load(Ordering::Relaxed) / ticks_per_us;
     let mut buf = [0u8; 384];
     let res = windows_base::with_last_end(|preparation| {
         format_uefi_processors_status_json_into_stack(

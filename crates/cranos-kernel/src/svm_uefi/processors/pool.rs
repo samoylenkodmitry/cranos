@@ -7,13 +7,13 @@ use cranos_runtime::start_record::{Part, StartRecord};
 use cranos_runtime::vcpu_sched::YieldOutcome;
 
 use super::super::api::{LONGEST_REST_NS, PERIPH_POLL_INTERVAL_NS, Role, Slice, UEFI_STORE_REQ};
-use super::policy::{LOCK_WAIT_TICKS, LOCK_WAITS, LONGEST_LOCK_WAIT_TICKS};
+use super::policy::LOCK_WAIT_COUNTERS;
 use super::run::Run;
 use super::vcpu::Processors;
 use crate::cpu;
 use crate::svm::HostXsaveCaps;
 use crate::svm_smp::{self, PooledGuest, Turn};
-use crate::sync::SpinMutex;
+use crate::sync::{CachePadded, SpinMutex};
 
 pub(super) struct FastWindow {
     pub(super) fast_deadline_tsc: u64,
@@ -36,7 +36,7 @@ impl Default for FastWindow {
 }
 
 pub(in crate::svm_uefi) struct PooledRun<'a> {
-    pub(super) run: SpinMutex<Run<'a>>,
+    pub(super) run: CachePadded<SpinMutex<Run<'a>>>,
     pub(super) all: Processors,
     pub(super) host_xsave: Option<HostXsaveCaps>,
     pub(super) vmcb_clean_supported: bool,
@@ -53,9 +53,7 @@ unsafe impl Sync for PooledRun<'_> {}
 
 impl<'a> PooledRun<'a> {
     pub(in crate::svm_uefi) fn new(run: Run<'a>, all: Processors, start: Arc<StartRecord>) -> Self {
-        for count in [&LOCK_WAITS, &LOCK_WAIT_TICKS, &LONGEST_LOCK_WAIT_TICKS] {
-            count.store(0, Ordering::Relaxed);
-        }
+        LOCK_WAIT_COUNTERS.reset();
         Self {
             host_xsave: run.guest.host_xsave,
             vmcb_clean_supported: run.guest.vmcb_clean_supported,
@@ -63,7 +61,7 @@ impl<'a> PooledRun<'a> {
             host_ucode_rev: run.guest.host_ucode_rev,
             tsc_hz: run.guest.tsc_hz,
             start,
-            run: SpinMutex::new(run),
+            run: CachePadded::new(SpinMutex::new(run)),
             all,
             stop: AtomicBool::new(false),
             ended: AtomicBool::new(false),
@@ -77,6 +75,7 @@ impl<'a> PooledRun<'a> {
     pub(in crate::svm_uefi) fn into_result(self) -> Result<String, String> {
         self.run
             .into_inner()
+            .into_inner()
             .result
             .expect("the guest ends with a result")
     }
@@ -88,9 +87,7 @@ impl<'a> PooledRun<'a> {
         let since = unsafe { _rdtsc() };
         let run = self.run.lock();
         let ticks = unsafe { _rdtsc() }.saturating_sub(since);
-        LOCK_WAITS.fetch_add(1, Ordering::Relaxed);
-        LOCK_WAIT_TICKS.fetch_add(ticks, Ordering::Relaxed);
-        LONGEST_LOCK_WAIT_TICKS.fetch_max(ticks, Ordering::Relaxed);
+        LOCK_WAIT_COUNTERS.record(ticks);
         self.start.part(Part::Lock, || self.ns(ticks));
         run
     }

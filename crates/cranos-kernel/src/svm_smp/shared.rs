@@ -30,7 +30,7 @@ use crate::smp::ApHandle;
 use crate::storage_bridge::Service;
 use crate::svm::{Uart16550, VMCB_CLEAN_NP, VMCB_TLB_CONTROL, Window, pending_device_irq, wr_u8};
 use crate::svm_mmio::{ApBlkChannel, MmioBus};
-use crate::sync::SpinMutex;
+use crate::sync::{CachePadded, SpinMutex};
 
 pub(crate) struct SmpDevices<'a> {
     pub pci_rt: Option<GpuPassthroughRuntime>,
@@ -97,17 +97,17 @@ pub(super) struct SmpShared<'a> {
     pub(crate) has_gpu_ctrl: bool,
     pub(crate) venus_grant: Option<crate::gpu_bridge::VenusGuestInfo>,
     // Drop order matches `svm.rs`: `devices` (`pci_rt`) drops before `npt`.
-    pub(crate) devices: SpinMutex<SmpDevices<'a>>,
-    pub(crate) npt: SpinMutex<Option<NptTable>>,
+    pub(crate) devices: CachePadded<SpinMutex<SmpDevices<'a>>>,
+    pub(crate) npt: CachePadded<SpinMutex<Option<NptTable>>>,
     pub(crate) demand_bitmap: Option<Arc<DemandRamBitmap>>,
     pub(crate) cow_bitmap: Option<Arc<DemandRamBitmap>>,
     pub(super) cow_in_flight: CowInFlight,
-    pub(super) npt_gen: Changes,
+    pub(super) npt_gen: CachePadded<Changes>,
     pub(super) has_deferred_frees: AtomicBool,
     pub(super) deferred_frees: SpinMutex<Vec<(u64, u64)>>,
     pub(crate) vcpu0_pit_runs: AtomicBool,
-    pub(crate) vcpu0_dev_irq_hint: AtomicBool,
-    pub(super) blk_wait: ReplyWait,
+    pub(crate) vcpu0_dev_irq_hint: CachePadded<AtomicBool>,
+    pub(super) blk_wait: CachePadded<ReplyWait>,
     pub(crate) stop: AtomicBool,
     pub(crate) memory_wait: AtomicBool,
     pub(super) memory_wait_parked: ParkedVcpuMask,

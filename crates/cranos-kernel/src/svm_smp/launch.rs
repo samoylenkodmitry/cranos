@@ -38,7 +38,7 @@ use crate::npt::NptTable;
 use crate::smp::ApHandle;
 use crate::storage_bridge::Service;
 use crate::svm::{SvmProbePages, Window};
-use crate::sync::SpinMutex;
+use crate::sync::{CachePadded, SpinMutex};
 
 pub(crate) struct SmpRunArgs<'a> {
     /// The begin of the work for this guest.
@@ -270,17 +270,17 @@ pub(crate) async fn run_smp_guest<'a>(
         storage_service: args.storage_service,
         has_gpu_ctrl,
         venus_grant: args.venus_grant,
-        npt: SpinMutex::new(args.npt),
+        npt: CachePadded::new(SpinMutex::new(args.npt)),
         demand_bitmap,
         cow_bitmap,
         cow_in_flight: CowInFlight::new(),
-        npt_gen: Changes::new(),
+        npt_gen: CachePadded::new(Changes::new()),
         has_deferred_frees: AtomicBool::new(false),
         deferred_frees: SpinMutex::new(Vec::new()),
         vcpu0_pit_runs: AtomicBool::new(args.devices.pit_runs()),
-        vcpu0_dev_irq_hint: AtomicBool::new(true),
-        blk_wait: ReplyWait::new(),
-        devices: SpinMutex::new(args.devices),
+        vcpu0_dev_irq_hint: CachePadded::new(AtomicBool::new(true)),
+        blk_wait: CachePadded::new(ReplyWait::new()),
+        devices: CachePadded::new(SpinMutex::new(args.devices)),
         stop: AtomicBool::new(false),
         memory_wait: AtomicBool::new(false),
         memory_wait_parked: ParkedVcpuMask::new(),
@@ -527,7 +527,7 @@ pub(crate) async fn run_smp_guest<'a>(
 
         let npt = shared.npt.lock().take();
         let shared = *shared;
-        let devices = shared.devices.into_inner();
+        let devices = shared.devices.into_inner().into_inner();
         return Ok((npt, devices));
     }
 
@@ -672,6 +672,6 @@ pub(crate) async fn run_smp_guest<'a>(
 
     let npt = shared.npt.lock().take();
     let shared = *shared;
-    let devices = shared.devices.into_inner();
+    let devices = shared.devices.into_inner().into_inner();
     Ok((npt, devices))
 }

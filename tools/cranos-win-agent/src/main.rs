@@ -44,7 +44,7 @@ fn main() {
         attach_parent_console, capture_and_encode_window, come_before_programs, dispatch_win_event,
         enumerate_visible_windows_into, query_session_identity, release_modifier_keys,
     };
-    use win32_wait::{HighResTimer, SocketEvent, WakeEvent, WinShowHook, wait_for_events};
+    use win32_wait::{SocketEvent, WakeEvent, WinShowHook, wait_for_events};
 
     struct AgentLogger {
         path: Option<std::path::PathBuf>,
@@ -130,7 +130,6 @@ fn main() {
     let mut runs = RunTracker::new();
     let capture_wake = Arc::new(WakeEvent::new());
     let win_show_hook = WinShowHook::install();
-    let mut high_res_timer = HighResTimer::new();
     let capture_pool: CapturePool<u64, CompletedCapture> = CapturePool::with_wake(
         DEFAULT_CAPTURE_WORKERS,
         Some({
@@ -850,7 +849,6 @@ fn main() {
                 enum_remaining,
                 next_capture_remaining,
             };
-            high_res_timer.set_active(wait_input.needs_fast_timer());
             let wait = if sock_event.is_valid() {
                 wait_input.max_wait()
             } else {
@@ -858,8 +856,6 @@ fn main() {
             };
             wait_for_events(&sock_event, &capture_wake, wait);
         }
-
-        high_res_timer.set_active(false);
 
         capture_epoch = capture_epoch.wrapping_add(1).max(1);
         capture_pool.clear_completed();

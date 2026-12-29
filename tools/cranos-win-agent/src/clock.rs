@@ -67,11 +67,11 @@ mod win32 {
         ) -> Handle;
         fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
         fn SetEvent(event: Handle) -> i32;
+        fn ResetEvent(event: Handle) -> i32;
         fn WaitForSingleObject(object: Handle, millis: u32) -> u32;
         fn CloseHandle(object: Handle) -> i32;
         fn GetCurrentProcess() -> Handle;
         fn SetPriorityClass(process: Handle, class: u32) -> i32;
-        fn SwitchToThread() -> i32;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
@@ -93,11 +93,14 @@ mod win32 {
 
     const SERVICE: &str = "CranOS";
     const EVENT: &str = r"Global\CranOSClock";
-    const RIGHTS: &str = "D:(A;;GA;;;SY)(A;;0x2;;;AU)";
+    const DONE: &str = r"Global\CranOSClockDone";
+    const RIGHTS: &str = "D:(A;;GA;;;SY)(A;;0x00100002;;;AU)";
     const SERVICE_W: [u16; SERVICE.len() + 1] = ascii_to_utf16_nul(SERVICE.as_bytes());
     const EVENT_W: [u16; EVENT.len() + 1] = ascii_to_utf16_nul(EVENT.as_bytes());
+    const DONE_W: [u16; DONE.len() + 1] = ascii_to_utf16_nul(DONE.as_bytes());
     const RIGHTS_W: [u16; RIGHTS.len() + 1] = ascii_to_utf16_nul(RIGHTS.as_bytes());
     const EVENT_MODIFY_STATE: u32 = 2;
+    const EVENT_SYNC_AND_MODIFY: u32 = 0x0010_0002;
     const EPOCH: u64 = 116_444_736_000_000_000;
     const STOPPED: u32 = 1;
     const RUNNING: u32 = 4;
@@ -129,33 +132,36 @@ mod win32 {
     }
 
     pub fn wait_until_right() {
-        const SPIN_BUDGET: Duration = Duration::from_millis(10);
-        const RESIGNAL_GAP: Duration = Duration::from_millis(2);
+        if !right_ns().is_some_and(|right| is_wrong(own_ns(), right)) {
+            return;
+        }
+        let wake = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, EVENT_W.as_ptr()) };
+        if wake.is_null() {
+            return;
+        }
+        let done = unsafe { OpenEventW(EVENT_SYNC_AND_MODIFY, 0, DONE_W.as_ptr()) };
         let begin = Instant::now();
-        let mut signaled_at: Option<Instant> = None;
         while right_ns().is_some_and(|right| is_wrong(own_ns(), right))
             && begin.elapsed().as_secs() < 1
         {
-            if signaled_at.is_none_or(|t| t.elapsed() >= RESIGNAL_GAP) {
+            if !done.is_null() {
                 unsafe {
-                    let event = OpenEventW(EVENT_MODIFY_STATE, 0, EVENT_W.as_ptr());
-                    if event.is_null() {
-                        return;
-                    }
-                    SetEvent(event);
-                    CloseHandle(event);
-                }
-                signaled_at = Some(Instant::now());
-            }
-            if begin.elapsed() < SPIN_BUDGET {
-                // Yield directly to the high-priority clock service instead of paying a 15.6 ms
-                // default Windows timer tick in `thread::sleep`.
-                unsafe {
-                    let _ = SwitchToThread();
+                    let _ = ResetEvent(done);
+                    let _ = SetEvent(wake);
+                    let _ = WaitForSingleObject(done, 20);
                 }
             } else {
-                std::thread::sleep(RESIGNAL_GAP);
+                unsafe {
+                    let _ = SetEvent(wake);
+                }
+                std::thread::sleep(Duration::from_millis(2));
             }
+        }
+        unsafe {
+            if !done.is_null() {
+                let _ = CloseHandle(done);
+            }
+            let _ = CloseHandle(wake);
         }
     }
 
@@ -183,6 +189,7 @@ mod win32 {
             );
             // Without the rights the event has the rights of a service, and only the service uses it.
             let wake = CreateEventW(&rights, 0, 0, EVENT_W.as_ptr());
+            let done = CreateEventW(&rights, 1, 0, DONE_W.as_ptr());
             LocalFree(rights.descriptor);
             WAKE.store(wake, Ordering::SeqCst);
             let service = RegisterServiceCtrlHandlerW(SERVICE_W.as_ptr(), control);
@@ -207,11 +214,17 @@ mod win32 {
             tell(RUNNING);
             while !STOPS.load(Ordering::SeqCst) {
                 correct();
+                if !done.is_null() {
+                    let _ = SetEvent(done);
+                }
                 if wake.is_null() {
                     std::thread::sleep(Duration::from_secs(1));
                 } else {
                     WaitForSingleObject(wake, 1000);
                 }
+            }
+            if !done.is_null() {
+                let _ = CloseHandle(done);
             }
             tell(STOPPED);
         }

@@ -8,11 +8,10 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::win32::{BOOL, DWORD, HANDLE, HINSTANCE, HWND, LONG, UINT};
+use crate::win32::{BOOL, DWORD, HANDLE, HINSTANCE, HWND, LONG};
 
 const FALSE: BOOL = 0;
 const FD_READ: i32 = 0x01;
-const FD_WRITE: i32 = 0x02;
 const FD_CLOSE: i32 = 0x20;
 const EVENT_OBJECT_SHOW: DWORD = 0x8002;
 const WINEVENT_OUTOFCONTEXT: DWORD = 0x0000;
@@ -21,6 +20,12 @@ const OBJID_WINDOW: LONG = 0;
 const CHILDID_SELF: LONG = 0;
 const QS_ALLINPUT: DWORD = 0x04FF;
 const MWMO_INPUTAVAILABLE: DWORD = 0x0004;
+
+#[repr(C)]
+struct WsaNetworkEvents {
+    lNetworkEvents: i32,
+    iErrorCode: [i32; 10],
+}
 
 type WinEventProc = unsafe extern "system" fn(
     hWinEventHook: HANDLE,
@@ -50,8 +55,12 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn WSACreateEvent() -> HANDLE;
     fn WSACloseEvent(hEvent: HANDLE) -> BOOL;
-    fn WSAResetEvent(hEvent: HANDLE) -> BOOL;
     fn WSAEventSelect(s: usize, hEventObject: HANDLE, lNetworkEvents: i32) -> i32;
+    fn WSAEnumNetworkEvents(
+        s: usize,
+        hEventObject: HANDLE,
+        lpNetworkEvents: *mut WsaNetworkEvents,
+    ) -> i32;
 }
 
 #[link(name = "user32")]
@@ -73,12 +82,6 @@ unsafe extern "system" {
         dwWakeMask: DWORD,
         dwFlags: DWORD,
     ) -> DWORD;
-}
-
-#[link(name = "winmm")]
-unsafe extern "system" {
-    fn timeBeginPeriod(uPeriod: UINT) -> UINT;
-    fn timeEndPeriod(uPeriod: UINT) -> UINT;
 }
 
 pub struct WakeEvent {
@@ -129,7 +132,7 @@ impl SocketEvent {
         let sock = stream.as_raw_socket() as usize;
         let handle = unsafe { WSACreateEvent() };
         if !handle.is_null() {
-            let rc = unsafe { WSAEventSelect(sock, handle, FD_READ | FD_WRITE | FD_CLOSE) };
+            let rc = unsafe { WSAEventSelect(sock, handle, FD_READ | FD_CLOSE) };
             if rc != 0 {
                 unsafe {
                     let _ = WSACloseEvent(handle);
@@ -145,8 +148,12 @@ impl SocketEvent {
 
     pub fn reset(&self) {
         if !self.handle.is_null() {
+            let mut events = WsaNetworkEvents {
+                lNetworkEvents: 0,
+                iErrorCode: [0; 10],
+            };
             unsafe {
-                let _ = WSAResetEvent(self.handle);
+                let _ = WSAEnumNetworkEvents(self.sock, self.handle, &mut events);
             }
         }
     }
@@ -219,38 +226,6 @@ impl Drop for WinShowHook {
             }
             self.hook = null_mut();
         }
-    }
-}
-
-pub struct HighResTimer {
-    active: bool,
-}
-
-impl HighResTimer {
-    pub fn new() -> Self {
-        Self { active: false }
-    }
-
-    pub fn set_active(&mut self, active: bool) {
-        if self.active == active {
-            return;
-        }
-        if active {
-            if unsafe { timeBeginPeriod(1) } == 0 {
-                self.active = true;
-            }
-        } else {
-            unsafe {
-                let _ = timeEndPeriod(1);
-            }
-            self.active = false;
-        }
-    }
-}
-
-impl Drop for HighResTimer {
-    fn drop(&mut self) {
-        self.set_active(false);
     }
 }
 

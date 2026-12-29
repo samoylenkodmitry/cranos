@@ -1279,6 +1279,14 @@ static int apply_x11_resize(Display *d, Window root, struct x11_randr *rr,
     return 1;
 }
 
+/* On a usual desktop the window manager made these names before the first program started. Some programs only look
+ * for a name that is there. Such a program could not say that it takes a request to close. */
+static void make_window_names(Display *d) {
+    char *names[] = {"WM_PROTOCOLS", "WM_DELETE_WINDOW", "WM_TAKE_FOCUS", "WM_STATE"};
+    Atom atoms[sizeof(names) / sizeof(names[0])];
+    XInternAtoms(d, names, sizeof(names) / sizeof(names[0]), False, atoms);
+}
+
 static int run_x11(const char *ctl_fifo, const char *first_frame) {
     struct desktop_mirror mirror = mirror_watch();
     Display *d = NULL;
@@ -1292,6 +1300,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         return 2;
     }
     XSetErrorHandler(x11_error);
+    make_window_names(d);
     Window root = DefaultRootWindow(d);
     struct x11_canvas c = {
         .w = (unsigned)DisplayWidth(d, 0),

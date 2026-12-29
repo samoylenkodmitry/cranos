@@ -21,7 +21,7 @@ const PLACES: [&str; 9] = [
 
 const LEFT: [(&str, &str); 3] = [
     // This folder is inside the image with the graphics driver.
-    ("cranos-kernel/src/ring0.rs", "usr/lib/firmware/nvidia"),
+    ("cranos-kernel/src/ring0/gpu.rs", "usr/lib/firmware/nvidia"),
     // Until the image with the graphics driver has its own kernel (steps B and C).
     (
         "cranos-kernel/src/svm/services/boot_assets.rs",

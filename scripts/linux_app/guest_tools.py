@@ -144,7 +144,7 @@ def compile_static(temp):
 def compile_tools(temp):
     """Return the bytes of each program by its name."""
     compile_static(temp)
-    run("cc", *FLAGS, "-Wl,--as-needed", "x11.c", "-o", temp / "x11", "-lX11", "-lXtst", "-lXdamage")
+    run("cc", *FLAGS, "-Wl,--as-needed", "x11.c", "-o", temp / "x11", "-lX11", "-lXtst", "-lXdamage", "-lXext")
     build_compositor(temp, FLAGS)
     build_notify(temp, FLAGS)
     build_look(temp, FLAGS)

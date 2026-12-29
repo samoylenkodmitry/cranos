@@ -129,7 +129,7 @@ def main():
         tmp = Path(directory)
         server, client, bridge = args.server or build_compositor(tmp), build_client(tmp), tmp / "x11"
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "linux_app/x11.c",
-                        "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
+                        "-o", bridge, "-lX11", "-lXtst", "-lXdamage", "-lXext"], check=True)
         starts = {}
         for name, arguments in (("three", ""), ("dialog", "own")):
             starts[f"/apps/{name}.sh"] = script = tmp / f"{name}.sh"

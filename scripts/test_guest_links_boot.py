@@ -96,7 +96,7 @@ def images(tmp, bundle):
     server, client = build_compositor(tmp), build_client(tmp)
     flags = ["cc", "-O2", "-Wall", "-Wextra", "-Werror"]
     bridge, link = tmp / "x11", tmp / "xdg-open"
-    subprocess.run([*flags, "-Wl,--as-needed", GUEST / "x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage"],
+    subprocess.run([*flags, "-Wl,--as-needed", GUEST / "x11.c", "-o", bridge, "-lX11", "-lXtst", "-lXdamage", "-lXext"],
                    check=True)
     subprocess.run([*flags, GUEST / "xdg_open.c", "-o", link], check=True)
     keeper, files, net = (tmp / name for name in ("cranos_snap_wait", "vfs_ro", "net"))

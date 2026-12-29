@@ -40,7 +40,7 @@ def fixture(tmp, source):
     image = tmp / "desktop.img"
     shutil.copyfile(source, image)
     subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", HERE / "linux_app/x11.c",
-                    "-o", tmp / "x11", "-lX11", "-lXtst", "-lXdamage"], check=True)
+                    "-o", tmp / "x11", "-lX11", "-lXtst", "-lXdamage", "-lXext"], check=True)
     shutil.copyfile(HERE / "linux_app/session.sh", tmp / "session.sh")
     commands = "rm /x11\nwrite x11 /x11\nrm /session.sh\nwrite session.sh /session.sh\n"
     for name, script in CLIENTS.items():

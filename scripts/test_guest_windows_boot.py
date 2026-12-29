@@ -995,7 +995,7 @@ def run(doc, programs, exercise, scripts={}, old_server=lambda source: None, bri
         bridge, source = tmp / "x11", tmp / "x11.c"
         source.write_text(bridge_source((HERE / "linux_app/x11.c").read_text()))
         subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wl,--as-needed", f"-I{HERE / 'linux_app'}",
-                        source, "-o", bridge, "-lX11", "-lXtst", "-lXdamage"], check=True)
+                        source, "-o", bridge, "-lX11", "-lXtst", "-lXdamage", "-lXext"], check=True)
         starts = {}
         texts = {}
         for name in (name.split("+")[0] for name, _ in programs if name not in x11_programs):

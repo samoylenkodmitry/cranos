@@ -10,7 +10,8 @@
 #include <sys/un.h>
 #include "../linux_app/frame_probe.h"
 
-static unsigned tick, elapsed, reads, frames;
+static unsigned tick, elapsed, reads, sent, frames;
+static Bool sharing;
 static uint64_t call(uint64_t, uintptr_t, uint64_t, uint64_t);
 
 // Each empty input poll must give the guest scheduler a turn. Queued
@@ -26,7 +27,10 @@ static int mirror_sleep(useconds_t usec) {
 #define usleep mirror_sleep
 #define CRANOS_X11_TEST
 #define probe_clock() ((tick + elapsed) * 10000000ULL)
-#define XGetImage(...) (++reads, XGetImage(__VA_ARGS__))
+// Each read of the display starts with one copy in the X server.
+#define XCopyArea(...) (++reads, XCopyArea(__VA_ARGS__))
+// These reads send the pixels through the connection. An X server with MIT-SHM needs none.
+#define XGetImage(...) (++sent, XGetImage(__VA_ARGS__))
 // The bridge clears the display at its start. The first client paints after that.
 static void paint(unsigned color);
 static int pending(Display *d) {
@@ -105,7 +109,8 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
         // 100 distinct repaints over one second. No catch-up burst.
         assert(reads == (paced ? 5U : 103U) && frames == reads);
         assert(pixel == (paced ? 54U : 103U));
-        printf("100 repaints, %u XGetImage calls during stream\n", reads - 3);
+        assert(sent == (sharing ? 0 : reads));
+        printf("100 repaints, %u reads of the display during stream\n", reads - 3);
         break;
     case 103:
         assert(pixel == 104);
@@ -188,6 +193,7 @@ int main(void) {
     writer = XOpenDisplay(NULL);
     assert(writer);
     root = DefaultRootWindow(writer);
+    sharing = XShmQueryExtension(writer);
     XSelectInput(writer, root, ButtonPressMask | ButtonReleaseMask);
     int fd = mkstemp(first_frame);
     assert(fd >= 0 && !close(fd) && !unlink(first_frame));

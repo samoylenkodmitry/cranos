@@ -3,6 +3,7 @@
 #include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/XKBlib.h>
+#include <X11/extensions/XShm.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xdamage.h>
 #include <fcntl.h>
@@ -14,6 +15,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "frame_probe.h"
@@ -1015,12 +1018,122 @@ static void close_windows(Display *d, Window root, struct x11_front *front) {
         XFree(children);
 }
 
+/* The copy of the display. The X server writes it into memory that it shares with this program, so the pixels need no
+ * way through the connection. `shared` is empty when the X server cannot share memory. */
+struct display_copy {
+    Pixmap pixmap;
+    GC gc;
+    XImage *shared;
+    XShmSegmentInfo memory;
+};
+
+static int g_share_failed;
+
+static int share_error(Display *d, XErrorEvent *error) {
+    (void)d;
+    (void)error;
+    g_share_failed = 1;
+    return 0;
+}
+
+static Pixmap share_pixmap(Display *d, Window root, unsigned w, unsigned h, struct display_copy *copy) {
+    int major, minor;
+    Bool pixmaps = False;
+    const unsigned depth = (unsigned)DefaultDepth(d, 0);
+    if (!XShmQueryVersion(d, &major, &minor, &pixmaps) || !pixmaps || XShmPixmapFormat(d) != ZPixmap)
+        return None;
+    XImage *image = XShmCreateImage(d, DefaultVisual(d, 0), depth, ZPixmap, NULL, &copy->memory, w, h);
+    if (!image)
+        return None;
+    Pixmap pixmap = None;
+    copy->memory.shmid = shmget(IPC_PRIVATE, (size_t)image->bytes_per_line * h, IPC_CREAT | 0600);
+    if (copy->memory.shmid >= 0) {
+        copy->memory.shmaddr = image->data = shmat(copy->memory.shmid, NULL, 0);
+        copy->memory.readOnly = False;
+        if (image->data != (char *)-1) {
+            XSync(d, False);
+            g_share_failed = 0;
+            XErrorHandler before = XSetErrorHandler(share_error);
+            XShmAttach(d, &copy->memory);
+            XSync(d, False);
+            if (!g_share_failed) {
+                pixmap = XShmCreatePixmap(d, root, image->data, &copy->memory, w, h, depth);
+                XSync(d, False);
+                if (g_share_failed) {
+                    XShmDetach(d, &copy->memory);
+                    XSync(d, False);
+                    pixmap = None;
+                }
+            }
+            XSetErrorHandler(before);
+            if (!pixmap)
+                shmdt(image->data);
+        }
+        // The memory ends with the last program that uses it.
+        shmctl(copy->memory.shmid, IPC_RMID, NULL);
+    }
+    if (pixmap)
+        copy->shared = image;
+    else {
+        image->data = NULL;
+        XDestroyImage(image);
+    }
+    return pixmap;
+}
+
+static int open_copy(Display *d, Window root, unsigned w, unsigned h, struct display_copy *copy) {
+    memset(copy, 0, sizeof(*copy));
+    copy->pixmap = share_pixmap(d, root, w, h, copy);
+    if (!copy->pixmap)
+        copy->pixmap = XCreatePixmap(d, root, w, h, (unsigned)DefaultDepth(d, 0));
+    if (!copy->pixmap)
+        return 0;
+    XGCValues all = {.subwindow_mode = IncludeInferiors, .graphics_exposures = False};
+    copy->gc = XCreateGC(d, copy->pixmap, GCSubwindowMode | GCGraphicsExposures, &all);
+    return 1;
+}
+
+static void close_copy(Display *d, struct display_copy *copy) {
+    XFreeGC(d, copy->gc);
+    XFreePixmap(d, copy->pixmap);
+    if (copy->shared) {
+        XShmDetach(d, &copy->memory);
+        XSync(d, False);
+        copy->shared->data = NULL;
+        XDestroyImage(copy->shared);
+        shmdt(copy->memory.shmaddr);
+    }
+}
+
 // Reads a copy of the display. The X server paints a window with an alpha channel at the moment of the
 // read. That sends an XDamageNotify event. In XGetImage of the display the event lands between the
 // pixels, and libX11 ends the program.
-static XImage *read_display(Display *d, Window root, Pixmap copy, GC gc, unsigned w, unsigned h) {
-    XCopyArea(d, root, copy, gc, 0, 0, w, h, 0, 0);
-    return XGetImage(d, copy, 0, 0, w, h, AllPlanes, ZPixmap);
+static XImage *read_display(Display *d, Window root, struct display_copy *copy, unsigned w, unsigned h) {
+    XCopyArea(d, root, copy->pixmap, copy->gc, 0, 0, w, h, 0, 0);
+    if (!copy->shared)
+        return XGetImage(d, copy->pixmap, 0, 0, w, h, AllPlanes, ZPixmap);
+    XSync(d, False);
+    return copy->shared;
+}
+
+static void end_picture(const struct display_copy *copy, XImage *image) {
+    if (image != copy->shared)
+        XDestroyImage(image);
+}
+
+static int has_window(Display *d, Window root) {
+    Window top, parent, *children = NULL;
+    unsigned count = 0;
+    int found = 0;
+    if (!XQueryTree(d, root, &top, &parent, &children, &count))
+        return 1;
+    for (unsigned i = 0; i < count && !found; ++i) {
+        XWindowAttributes attr;
+        found = XGetWindowAttributes(d, children[i], &attr) && attr.map_state == IsViewable;
+    }
+    if (children)
+        XFree(children);
+    return found;
 }
 
 // Load a keymap with one group for each layout into the X server.
@@ -1065,8 +1178,7 @@ struct x11_canvas {
     int native;
     uint32_t *last;
     uint32_t *rgba;
-    Pixmap copy;
-    GC gc;
+    struct display_copy copy;
     Damage damage;
     int has_damage;
     struct placed_list placed;
@@ -1087,26 +1199,22 @@ static int apply_x11_resize(Display *d, Window root, struct x11_randr *rr,
         (void)x11_randr_resize(rr, d, root, c->w, c->h, &new_w, &new_h);
         return 0;
     }
-    Pixmap new_copy = XCreatePixmap(d, root, new_w, new_h, (unsigned)DefaultDepth(d, 0));
-    if (!new_copy) {
+    struct display_copy new_copy;
+    if (!open_copy(d, root, new_w, new_h, &new_copy)) {
         free(new_last);
         free(new_rgba);
         (void)x11_randr_resize(rr, d, root, c->w, c->h, &new_w, &new_h);
         return 0;
     }
-    XGCValues all = {.subwindow_mode = IncludeInferiors, .graphics_exposures = False};
-    GC new_gc = XCreateGC(d, new_copy, GCSubwindowMode | GCGraphicsExposures, &all);
 #ifndef CRANOS_X11_TEST
     keep_picture(0, NULL, 0, 0);
 #endif
     free(c->last);
     free(c->rgba);
-    XFreeGC(d, c->gc);
-    XFreePixmap(d, c->copy);
+    close_copy(d, &c->copy);
     c->last = new_last;
     c->rgba = new_rgba;
     c->copy = new_copy;
-    c->gc = new_gc;
     c->w = new_w;
     c->h = new_h;
     c->n = new_n;
@@ -1185,9 +1293,8 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
     if (!front_open(&front))
         return 2;
     unsigned idle = 0;
-    c.copy = XCreatePixmap(d, root, c.w, c.h, (unsigned)DefaultDepth(d, 0));
-    XGCValues all = {.subwindow_mode = IncludeInferiors, .graphics_exposures = False};
-    c.gc = XCreateGC(d, c.copy, GCSubwindowMode | GCGraphicsExposures, &all);
+    if (!open_copy(d, root, c.w, c.h, &c.copy))
+        return 4;
     XSetWindowBackground(d, root, BACKGROUND);
     XClearWindow(d, root);
     // A program sends its answer to _NET_WM_PING to the root window. Qt does this with StructureNotifyMask.
@@ -1221,9 +1328,12 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
         }
 #endif
         // Keep polling input when the display is idle. A periodic refresh
-        // covers servers that omit notifications for child windows.
-        if (!c.damage || ++idle >= (started ? 30u : 10u))
-            dirty = 1;
+        // covers servers that omit notifications for child windows. A display without a window
+        // has no first picture.
+        if (!c.damage || ++idle >= (started ? 30u : 10u)) {
+            idle = 0;
+            dirty |= started || has_window(d, root);
+        }
         while (XPending(d)) {
             XEvent ev;
             XNextEvent(d, &ev);
@@ -1299,9 +1409,9 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
             // the image. Place the window and read again, so no frame shows it at the old place. A
             // program that opens windows all the time must not hold up the frames.
             int tries = 8;
-            while ((x = read_display(d, root, c.copy, c.gc, c.w, c.h)) && tries-- &&
+            while ((x = read_display(d, root, &c.copy, c.w, c.h)) && tries-- &&
                    XCheckTypedEvent(d, MapNotify, &map)) {
-                XDestroyImage(x);
+                end_picture(&c.copy, x);
                 place_windows(d, root, (int)c.w, (int)c.h, &c.placed, 0);
             }
             if (!x || x->bits_per_pixel != 32 || x->bytes_per_line != (int)c.w * 4 || x->byte_order != LSBFirst)
@@ -1323,7 +1433,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                         c.rgba[i] = 0xff000000 | (src[i] & 0xff) << 16 |
                                     (src[i] & 0xff00) | ((src[i] >> 16) & 0xff);
                 }
-                // XGetImage is synchronous. The request begins both the
+                // The read is synchronous. The request begins both the
                 // producer observation and readback phases on this path.
                 if (probe_frame(&probe, src, begin, begin, copied, call) < 0)
                     return 7;
@@ -1341,7 +1451,7 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                     first_frame = NULL;
                 }
             }
-            XDestroyImage(x);
+            end_picture(&c.copy, x);
         }
         XFlush(d);
         unsigned pending_rw = 0, pending_rh = 0;

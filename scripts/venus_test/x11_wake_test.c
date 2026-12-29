@@ -1,5 +1,6 @@
 // Run on a private Xvfb. A click on a program that CranOS keeps wakes the bridge before the X server. The bridge
 // must show its last picture although the X server does not answer, and a new one after the X server goes on.
+// Before the first window the bridge must leave the empty display alone.
 #define _GNU_SOURCE
 #include <assert.h>
 #include <signal.h>
@@ -12,6 +13,10 @@
 
 static uint64_t call(uint64_t, uintptr_t, uint64_t, uint64_t);
 #define CRANOS_X11_CALL_TEST
+#include <X11/Xlib.h>
+static unsigned reads;
+// Each read of the display starts with one copy in the X server.
+#define XCopyArea(...) (++reads, XCopyArea(__VA_ARGS__))
 #include "../linux_app/x11.c"
 
 enum { W = 320, H = 200, OLD = 0x3366cc, NEW = 0xcc6633 };
@@ -19,7 +24,7 @@ enum { W = 320, H = 200, OLD = 0x3366cc, NEW = 0xcc6633 };
 static Display *client;
 static Window window;
 static pid_t server, bridge;
-static int stage, polls;
+static int stage = -1, polls;
 static volatile unsigned pictures, last_color; // The signal changes them.
 
 static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride) {
@@ -34,7 +39,15 @@ static uint64_t call(uint64_t op, uintptr_t ptr, uint64_t dims, uint64_t stride)
     if (op != 0xc4a00002ULL)
         return 0;
     ++polls;
-    if (stage == 0 && last_color == OLD && polls > 20) {
+    if (stage == -1 && polls == 100) {
+        // One read at the start, one for the background of the display.
+        assert(!pictures && reads <= 2);
+        puts("PASS the bridge does not read a display without a window");
+        XMapWindow(client, window);
+        XSync(client, False);
+        stage = 0;
+        polls = 0;
+    } else if (stage == 0 && last_color == OLD && polls > 20) {
         // The program draws something new, and all processes stop before the bridge reads it.
         XSetWindowBackground(client, window, NEW);
         XClearWindow(client, window);
@@ -77,7 +90,6 @@ int main(int argc, char **argv) {
     raise(SIGHUP);
     assert(!pictures);
     window = XCreateSimpleWindow(client, DefaultRootWindow(client), 0, 0, W, H, 0, 0, OLD);
-    XMapWindow(client, window);
     XSync(client, False);
     assert(!run_x11(NULL, NULL) && stage == 2);
     return 0;

@@ -52,13 +52,14 @@ impl Guest<'_> {
 
         // 1. Reuse BSP-parallelized CoW NPT + Bochs FB if prebuilt, else build sparse 2 MiB
         //    demand-paged NPT (fresh sparse VM ID per boot generation; guard stays live on error).
-        let (vm_id, frames_guard, mut npt, prebuilt_fb) = match prebuilt {
+        let (vm_id, frames_guard, mut npt, prebuilt_fb, start_prebuilt) = match prebuilt {
             Some(PrebuiltMemory {
                 vm_id,
                 npt,
                 fb_frames,
+                stats,
                 frames,
-            }) => (vm_id, frames, npt, Some(fb_frames)),
+            }) => (vm_id, frames, npt, Some(fb_frames), Some(stats)),
             None => {
                 let vm_id = mem::next_sparse_vm_id();
                 let frames_guard = SparseVmFramesGuard(vm_id);
@@ -68,10 +69,11 @@ impl Guest<'_> {
                         mem::alloc_sparse_guest_frame(vm_id)
                     })?,
                 };
-                (vm_id, frames_guard, npt, None)
+                (vm_id, frames_guard, npt, None, None)
             }
         };
         let guest_mem: Arc<GuestMemTable> = npt.mem_table();
+        let t_flash0 = cpu::now_nanos();
 
         // 2. Allocate 2 MiB-aligned frames for OVMF firmware flash aligned to end at 4 GiB.
         //    Preserves same-session OVMF NVRAM (`0..fw_varstore_len`) across warm resets while
@@ -175,6 +177,7 @@ impl Guest<'_> {
         // The building of the devices takes a while, so it does not lie between two readings.
         let start = cpu::moment();
         let boot_start_ns = start.ns;
+        let start_flash_us = boot_start_ns.saturating_sub(t_flash0) / 1000;
         let fw_cfg_init = if copy.is_some() {
             FwCfg::new_restored(all.count() as u8)
         } else {
@@ -213,6 +216,7 @@ impl Guest<'_> {
         if let Some(copy) = &copy {
             copy.load_devices(&mut exec, start)?;
         }
+        let start_devices_us = cpu::now_nanos().saturating_sub(boot_start_ns) / 1000;
         UEFI_ACPI_POWER_BUTTON_READY.store(exec.acpi_pm.power_button_enabled(), Ordering::Release);
         if self.warm_resets.count() == 0 {
             {
@@ -361,7 +365,12 @@ impl Guest<'_> {
             logged_nvme: false,
             logged_tablet: false,
             logged_e1000: false,
+            logged_mmio: false,
             looks_at_start: copy.is_some(),
+            mmio_counts: MmioCounts::default(),
+            start_prebuilt,
+            start_flash_us,
+            start_devices_us,
             shutdown_reason: String::new(),
             reset_req: None,
             _frames: frames_guard,

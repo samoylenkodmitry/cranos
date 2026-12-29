@@ -21,6 +21,8 @@ pub(super) struct FastWindow {
     pub(super) host_timer_cap_ms: u32,
     pub(super) irr_unmask_prio: u8,
     pub(super) fast_eoi_safe: bool,
+    pub(super) nvme_bar: u64,
+    pub(super) xhci_bar: u64,
 }
 
 impl Default for FastWindow {
@@ -31,6 +33,8 @@ impl Default for FastWindow {
             host_timer_cap_ms: 4,
             irr_unmask_prio: 16,
             fast_eoi_safe: false,
+            nvme_bar: 0,
+            xhci_bar: 0,
         }
     }
 }
@@ -188,6 +192,8 @@ impl<'a> PooledRun<'a> {
                         .lapic
                         .highest_isr()
                         .is_some_and(|vec| !boot.exec.ioapic.needs_eoi(vec)),
+                nvme_bar: boot.exec.pci.nvme_bar(),
+                xhci_bar: boot.exec.pci.xhci_bar(),
             }
         })
     }

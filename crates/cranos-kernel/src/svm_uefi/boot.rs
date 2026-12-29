@@ -394,11 +394,12 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
     {
         let vm_id = crate::mem::next_sparse_vm_id();
         let frames = SparseVmFramesGuard(vm_id);
-        let (npt, fb_frames) = copy_ref.memory_parallel(vm_id).await?;
+        let (npt, fb_frames, stats) = copy_ref.memory_parallel(vm_id).await?;
         Some(PrebuiltMemory {
             vm_id,
             npt,
             fb_frames,
+            stats,
             frames,
         })
     } else {

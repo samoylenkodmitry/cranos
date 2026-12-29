@@ -50,7 +50,35 @@ pub(super) struct MmioDispatchCtx<'a> {
     pub(super) net_lease: &'a mut Option<crate::net::guest::Lease>,
     pub(super) net_recovery: &'a mut GuestNetRecovery,
     pub(super) nvme_trace: &'a mut Vec<String>,
+    pub(super) mmio_counts: &'a mut MmioCounts,
     pub(super) pci_bar_changed: &'a mut bool,
+}
+
+#[inline]
+fn record_mmio_hit(addr: u64, ctx: &mut MmioDispatchCtx<'_>) {
+    if (LAPIC_BASE..LAPIC_END).contains(&addr) {
+        ctx.mmio_counts.record_lapic((addr - LAPIC_BASE) as u32);
+    } else if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE).contains(&addr) {
+        ctx.mmio_counts.record_hpet(addr - HPET_MMIO_BASE);
+    } else if ctx.nvme_bar != 0
+        && (ctx.nvme_bar..ctx.nvme_bar + VIRTUAL_NVME_BAR0_SIZE).contains(&addr)
+    {
+        ctx.mmio_counts.nvme += 1;
+    } else if ctx.e1000_bar != 0
+        && (ctx.e1000_bar..ctx.e1000_bar + VIRTUAL_E1000_BAR0_SIZE).contains(&addr)
+    {
+        ctx.mmio_counts.e1000 += 1;
+    } else if (IOAPIC_MMIO_BASE..IOAPIC_MMIO_BASE + IOAPIC_MMIO_SIZE).contains(&addr) {
+        ctx.mmio_counts.ioapic += 1;
+    } else if ctx.xhci_bar != 0
+        && (ctx.xhci_bar..ctx.xhci_bar + VIRTUAL_XHCI_BAR0_SIZE).contains(&addr)
+    {
+        ctx.mmio_counts.xhci += 1;
+    } else if (ctx.ecam_base..ctx.ecam_base + ctx.ecam_size).contains(&addr) {
+        ctx.mmio_counts.ecam += 1;
+    } else {
+        ctx.mmio_counts.other += 1;
+    }
 }
 
 pub(super) fn dispatch_mmio_op(
@@ -58,6 +86,13 @@ pub(super) fn dispatch_mmio_op(
     npt: &mut NptTable,
     ctx: &mut MmioDispatchCtx<'_>,
 ) -> Option<u64> {
+    let addr = match op {
+        UefiMmioOp::Read64(addr)
+        | UefiMmioOp::Write64(addr, _)
+        | UefiMmioOp::Read(addr, _)
+        | UefiMmioOp::Write(addr, _, _) => addr,
+    };
+    record_mmio_hit(addr, ctx);
     match op {
         UefiMmioOp::Read64(addr) => handle_read64(addr, ctx),
         UefiMmioOp::Write64(addr, val64) => handle_write64(addr, val64, npt, ctx),

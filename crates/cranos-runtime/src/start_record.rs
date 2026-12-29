@@ -122,6 +122,26 @@ impl Stop {
             _ => Self::Other,
         }
     }
+
+    /// Like [`Self::of`], also classifying 64-bit PCI BAR nested-page faults (`disk_bar` as
+    /// [`Self::Disk`], `device_bar` as [`Self::Device`]) when a guest places MMIO above 4 GiB.
+    pub fn of_with_bars(
+        code: u64,
+        address: u64,
+        msr: u32,
+        disk_bar: Option<core::ops::Range<u64>>,
+        device_bar: Option<core::ops::Range<u64>>,
+    ) -> Self {
+        if code == 0x400 {
+            if disk_bar.is_some_and(|range| range.contains(&address)) {
+                return Self::Disk;
+            }
+            if device_bar.is_some_and(|range| range.contains(&address)) {
+                return Self::Device;
+            }
+        }
+        Self::of(code, address, msr)
+    }
 }
 
 /// A request of a program to the graphics card. The driver of the card runs in another guest.
@@ -299,17 +319,29 @@ impl Wait {
     }
 
     fn write_into(self, out: &mut String, numbers: Numbers) {
-        let (ms, from, pieces) = ((self.0 >> 42) / 1000, self.0 >> 26 & 0xFFFF, self.0 >> 8 & 0xFFFF);
+        let (ms, from, pieces) = (
+            (self.0 >> 42) / 1000,
+            self.0 >> 26 & 0xFFFF,
+            self.0 >> 8 & 0xFFFF,
+        );
         push_u64_dec(out, ms);
         out.push_str(" ms");
         if pieces != 1 {
             out.push_str(" in ");
             push_u64_dec(out, pieces);
-            out.push_str(if pieces == 0xFFFF { " or more pieces" } else { " pieces" });
+            out.push_str(if pieces == 0xFFFF {
+                " or more pieces"
+            } else {
+                " pieces"
+            });
         }
         out.push_str(" from ");
         push_u64_dec(out, from);
-        out.push_str(if pieces == 1 { " until " } else { ", most until " });
+        out.push_str(if pieces == 1 {
+            " until "
+        } else {
+            ", most until "
+        });
         match self.0 as u8 {
             NO_VECTOR => out.push_str("a step without an interrupt"),
             PICTURE => out.push_str("the picture"),
@@ -402,7 +434,11 @@ impl Clock {
 
     fn write_into(self, out: &mut String) {
         push_u64_dec(out, u64::from(self.mhz));
-        out.push_str(if self.boost { " MHz or more at " } else { " MHz at " });
+        out.push_str(if self.boost {
+            " MHz or more at "
+        } else {
+            " MHz at "
+        });
         push_u64_dec(out, u64::from(self.celsius));
         out.push_str(" C");
     }
@@ -428,7 +464,8 @@ impl LastWait {
 
     /// The requests that were open for most of the time.
     fn open(&self) -> u8 {
-        let most = (0..OPEN.len() as u8).max_by_key(|&open| self.open[usize::from(open)].load(Relaxed));
+        let most =
+            (0..OPEN.len() as u8).max_by_key(|&open| self.open[usize::from(open)].load(Relaxed));
         most.unwrap_or(0)
     }
 }
@@ -451,9 +488,17 @@ impl StartRecord {
 
     /// The whole description of a start that reached its first picture.
     pub fn lines(&self) -> impl Iterator<Item = String> {
-        [self.line(), self.stops(), self.waits(), self.ends(), self.clock(), self.card(), self.sizes()]
-            .into_iter()
-            .flatten()
+        [
+            self.line(),
+            self.stops(),
+            self.waits(),
+            self.ends(),
+            self.clock(),
+            self.card(),
+            self.sizes(),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     /// Costs one load after the first time. Returns true at the first time.
@@ -483,8 +528,13 @@ impl StartRecord {
             && self.awake.load(Relaxed) & bit != 0
             && self.awake.fetch_and(!bit, Relaxed) == bit
         {
-            let card = if self.card_open.load(Relaxed) { OPEN_CARD } else { 0 };
-            self.asleep_open.store(card | if disk() { OPEN_DISK } else { 0 }, Relaxed);
+            let card = if self.card_open.load(Relaxed) {
+                OPEN_CARD
+            } else {
+                0
+            };
+            self.asleep_open
+                .store(card | if disk() { OPEN_DISK } else { 0 }, Relaxed);
             self.asleep_since.store(now().max(1), Relaxed);
         }
     }
@@ -611,7 +661,10 @@ impl StartRecord {
         if self.is_over() {
             return;
         }
-        let kind = SIZES.iter().position(|&(most, _)| bytes <= most).unwrap_or(SIZES.len() - 1);
+        let kind = SIZES
+            .iter()
+            .position(|&(most, _)| bytes <= most)
+            .unwrap_or(SIZES.len() - 1);
         let (count, sum) = &self.sizes[kind];
         count.fetch_add(1, Relaxed);
         sum.fetch_add(bytes, Relaxed);
@@ -632,7 +685,11 @@ impl StartRecord {
     /// Describes the requests to the image. A start without one has no line.
     pub fn sizes(&self) -> Option<String> {
         self.at(Step::Picture).filter(|_| self.asked != 0)?;
-        let count: u64 = self.sizes.iter().map(|(count, _)| count.load(Relaxed)).sum();
+        let count: u64 = self
+            .sizes
+            .iter()
+            .map(|(count, _)| count.load(Relaxed))
+            .sum();
         if count == 0 {
             return None;
         }
@@ -704,7 +761,8 @@ impl StartRecord {
         line.push_str("the processors worked at ");
         push_u64_dec(&mut line, mhz as u64);
         line.push_str(" MHz");
-        let [first, last] = [&self.clocks[0], &self.clocks[1]].map(|clock| Clock::unpack(clock.load(Relaxed)));
+        let [first, last] =
+            [&self.clocks[0], &self.clocks[1]].map(|clock| Clock::unpack(clock.load(Relaxed)));
         if let (Some(first), Some(last)) = (first, last) {
             line.push_str(", CranOS wanted first ");
             first.write_into(&mut line);
@@ -771,7 +829,9 @@ impl StartRecord {
     /// Describes the requests to the card. A program without the card has no line.
     pub fn card(&self) -> Option<String> {
         self.at(Step::Picture).filter(|_| self.asked != 0)?;
-        self.requests.iter().find(|(count, _)| count.load(Relaxed) != 0)?;
+        self.requests
+            .iter()
+            .find(|(count, _)| count.load(Relaxed) != 0)?;
         let mut line = String::with_capacity(160);
         line.push_str("the card had a request for ");
         push_ms(&mut line, self.card_ns.load(Relaxed));

@@ -16,10 +16,20 @@ fn a_start_names_its_steps_and_its_waits() {
             all.spawn(|| (0..100).for_each(|_| start.ran(MS, None)));
         }
     });
-    for (part, count, ms) in [(Part::Inside, 300, 1), (Part::Copy, 40, 2), (Part::Wait, 5, 3), (Part::Taken, 2, 1), (Part::Direct, 7, 1)] {
+    for (part, count, ms) in [
+        (Part::Inside, 300, 1),
+        (Part::Copy, 40, 2),
+        (Part::Wait, 5, 3),
+        (Part::Taken, 2, 1),
+        (Part::Direct, 7, 1),
+    ] {
         (0..count).for_each(|_| start.part(part, || ms * MS));
     }
-    for (stop, count, ns) in [(Stop::Io, 4182, 2_500), (Stop::Device, 3370, 12_000), (Stop::Hlt, 1, 0)] {
+    for (stop, count, ns) in [
+        (Stop::Io, 4182, 2_500),
+        (Stop::Device, 3370, 12_000),
+        (Stop::Hlt, 1, 0),
+    ] {
         (0..count).for_each(|_| start.answered(stop, ns));
     }
     assert_eq!(start.line(), None, "the start has no picture yet");
@@ -33,7 +43,9 @@ fn a_start_names_its_steps_and_its_waits() {
     // The work of the open program is no part of its start.
     start.read(4096, MS);
     start.ran(MS, None);
-    start.part(Part::Copy, || panic!("nobody reads the clock for an open program"));
+    start.part(Part::Copy, || {
+        panic!("nobody reads the clock for an open program")
+    });
     start.answered(Stop::Io, MS);
     assert!(!start.mark(Step::Picture, || 9000 * MS));
     assert_eq!(start.line().as_deref(), Some(line));
@@ -52,8 +64,17 @@ fn a_start_names_the_times_in_which_no_processor_worked() {
     start.sleeps(1, || false, || 520 * MS);
     start.sleeps(1, || false, || panic!("the processor sleeps already"));
     start.works(0, || Some(0xEC), || 580 * MS);
-    start.works(0, || panic!("the processor works already"), || panic!("the processor works already"));
-    for (at, ms, end) in [(600, 12, Some(0x35)), (620, 1, Some(0x35)), (640, 30, None), (680, 5, Some(0xFD))] {
+    start.works(
+        0,
+        || panic!("the processor works already"),
+        || panic!("the processor works already"),
+    );
+    for (at, ms, end) in [
+        (600, 12, Some(0x35)),
+        (620, 1, Some(0x35)),
+        (640, 30, None),
+        (680, 5, Some(0xFD)),
+    ] {
         start.sleeps(0, || false, || at * MS);
         start.works(0, || end, || (at + ms) * MS);
     }
@@ -85,7 +106,12 @@ fn a_record_keeps_the_longest_waits() {
     }
     assert!(start.mark(Step::Picture, || 30_000 * MS));
     let line = start.waits().expect("the start has its picture");
-    assert!(line.starts_with("no processor worked for 250 ms: 22 ms from 19999 until the timer, 21 ms from"), "{line}");
+    assert!(
+        line.starts_with(
+            "no processor worked for 250 ms: 22 ms from 19999 until the timer, 21 ms from"
+        ),
+        "{line}"
+    );
     assert_eq!(line.matches("the timer").count(), 8, "{line}");
     assert!(line.ends_with("15 ms from 12999 until the timer"), "{line}");
 }
@@ -98,11 +124,19 @@ fn a_wait_goes_on_after_a_short_work() {
     start.works(0, || None, || 550 * MS);
     start.sleeps(0, || false, || 550 * MS);
     for look in 1..=50 {
-        start.works(0, || Some(if look == 50 { 0x32 } else { 0xEC }), || (550 + look * 4) * MS);
+        start.works(
+            0,
+            || Some(if look == 50 { 0x32 } else { 0xEC }),
+            || (550 + look * 4) * MS,
+        );
         if look == 50 {
             start.card_worked(200 * MS);
         }
-        start.sleeps(0, || look == 50, || (550 + look * 4) * MS + if look == 50 { 10 * MS } else { MS / 5 });
+        start.sleeps(
+            0,
+            || look == 50,
+            || (550 + look * 4) * MS + if look == 50 { 10 * MS } else { MS / 5 },
+        );
     }
     start.works(0, || Some(0xEC), || 763 * MS);
     assert!(start.mark(Step::Picture, || 800 * MS));
@@ -118,7 +152,14 @@ fn a_wait_goes_on_after_a_short_work() {
 #[test]
 fn a_start_names_the_sizes_of_its_requests_to_the_image() {
     let start = StartRecord::new(500 * MS);
-    for (count, bytes, pieces) in [(3, 4096, 1), (2, 4097, 2), (40, 131_072, 32), (5, 253_952, 62), (1, 1 << 20, 4), (1, 4 << 20, 62)] {
+    for (count, bytes, pieces) in [
+        (3, 4096, 1),
+        (2, 4097, 2),
+        (40, 131_072, 32),
+        (5, 253_952, 62),
+        (1, 1 << 20, 4),
+        (1, 4 << 20, 62),
+    ] {
         (0..count).for_each(|_| start.answered_read(bytes, pieces, pieces >= 62));
     }
     start.copied(2 * MS, 7 * MS);
@@ -146,8 +187,16 @@ fn a_start_without_a_request_to_the_image_names_no_sizes() {
 #[test]
 fn a_start_names_the_clock_of_its_processors() {
     let start = StartRecord::new(500 * MS);
-    let slow = Clock { mhz: 2200, boost: false, celsius: 85 };
-    let fast = Clock { mhz: 3500, boost: true, celsius: 83 };
+    let slow = Clock {
+        mhz: 2200,
+        boost: false,
+        celsius: 85,
+    };
+    let fast = Clock {
+        mhz: 3500,
+        boost: true,
+        celsius: 83,
+    };
     // One processor works on a slow core for 3 ms. The other one gets the wanted clock after 1 ms.
     start.wants(|| slow);
     start.ran(3 * MS, Some(6_600_000));
@@ -170,7 +219,11 @@ fn a_start_names_the_clock_of_its_processors() {
 #[test]
 fn a_core_without_a_count_has_no_clock() {
     let start = StartRecord::new(500 * MS);
-    start.wants(|| Clock { mhz: 0, boost: false, celsius: 0 });
+    start.wants(|| Clock {
+        mhz: 0,
+        boost: false,
+        celsius: 0,
+    });
     start.ran(MS, None);
     assert!(start.mark(Step::Picture, || 900 * MS));
     assert_eq!(start.clock(), None);
@@ -180,7 +233,13 @@ fn a_core_without_a_count_has_no_clock() {
 fn a_start_names_its_requests_to_the_card() {
     let start = StartRecord::new(500 * MS);
     // Two requests can wait at the same time.
-    for (kind, ns) in [(0x010C, 2 * MS), (0x0207, 5 * MS), (0x0207, 7 * MS), (0x0208, MS / 5), (0x0202, 0)] {
+    for (kind, ns) in [
+        (0x010C, 2 * MS),
+        (0x0207, 5 * MS),
+        (0x0207, 7 * MS),
+        (0x0208, MS / 5),
+        (0x0202, 0),
+    ] {
         start.requested(Request::of(kind), ns);
     }
     start.card_worked(9 * MS);
@@ -219,14 +278,38 @@ fn a_stop_has_the_name_of_its_work() {
         (0x400, 0x1_0000_0000, 0, Stop::Memory),
         (0x77, 0, 0, Stop::Other),
     ] {
-        assert_eq!(Stop::of(code, address, msr), stop, "{code:#x} {address:#x} {msr:#x}");
+        assert_eq!(
+            Stop::of(code, address, msr),
+            stop,
+            "{code:#x} {address:#x} {msr:#x}"
+        );
     }
+    let nvme_bar = Some(0x7_FFFF_C000..0x8_0000_0000);
+    let xhci_bar = Some(0x7_FFFF_8000..0x7_FFFF_C000);
+    assert_eq!(
+        Stop::of_with_bars(0x400, 0x7_FFFF_D010, 0, nvme_bar.clone(), xhci_bar.clone()),
+        Stop::Disk
+    );
+    assert_eq!(
+        Stop::of_with_bars(0x400, 0x7_FFFF_8020, 0, nvme_bar.clone(), xhci_bar.clone()),
+        Stop::Device
+    );
+    assert_eq!(
+        Stop::of_with_bars(0x400, 0x1_0000_0000, 0, nvme_bar.clone(), xhci_bar.clone()),
+        Stop::Memory
+    );
+    assert_eq!(
+        Stop::of_with_bars(0x7C, 0x7_FFFF_D010, 0x48, nvme_bar, xhci_bar),
+        Stop::SpecCtrlMsr
+    );
 }
 
 #[test]
 fn a_guest_without_a_person_who_waits_has_no_record() {
     let start = StartRecord::new(0);
-    start.part(Part::Inside, || panic!("nobody reads the clock for this guest"));
+    start.part(Part::Inside, || {
+        panic!("nobody reads the clock for this guest")
+    });
     start.answered(Stop::Io, MS);
     start.mark(Step::Picture, || 5 * MS);
     assert_eq!((start.line(), start.stops()), (None, None));
@@ -250,10 +333,13 @@ fn a_start_in_another_system_names_only_what_happened() {
     assert_eq!(start.lines().count(), 0, "the start has no picture yet");
     assert!(start.mark(Step::Picture, || 900 * MS));
     let lines: Vec<_> = start.lines().collect();
-    assert_eq!(lines, [
-        "first picture after 400 ms: guest runs 40, first read -, told the system 60, program opened 230, window -, \
+    assert_eq!(
+        lines,
+        [
+            "first picture after 400 ms: guest runs 40, first read -, told the system 60, program opened 230, window -, \
          0 reads with 0 KiB took 0 ms, processors worked 0 ms, 1 runs of the guest 1 ms, 2 waits for another processor 7 ms",
-        "work of CranOS for the stops of the guest",
-        "no processor worked for 60 ms: 40 ms from 100 until interrupt 0xec, 20 ms from 200 until interrupt 0x35",
-    ]);
+            "work of CranOS for the stops of the guest",
+            "no processor worked for 60 ms: 40 ms from 100 until interrupt 0xec, 20 ms from 200 until interrupt 0x35",
+        ]
+    );
 }

@@ -216,6 +216,8 @@ def run_test(
                         break
                     assert lx_code == 200 and lx["ok"] is True, (run_idx, lx_code, lx)
                     assert "Linux version" in lx["serial"], lx
+                    # Without these registers Linux maps shared card memory uncached.
+                    assert "MTRRs disabled" not in lx["serial"], lx
                     assert lx["virtio_blk_detected"] is True, lx
                     assert lx["userspace_reached"] is True, lx
                     assert "CRANOS_VTX_USERSPACE_OK" in lx["serial"], lx

@@ -1,7 +1,7 @@
 // Fills memory of the graphics card once and compares it again and again. The title of its window names the
-// run, the round and the number of wrong words. The content is only on the card, so a program that wakes with
-// another card finds wrong words. See test_kept_card_boot.py. Built with NO_WINDOW it prints the same text for
-// gpu_service/suspend_test.sh.
+// run, the round, the number of wrong words and the time to read them. The content is only on the card, so a
+// program that wakes with another card finds wrong words. See test_kept_card_boot.py. Built with NO_WINDOW it
+// prints the same text for gpu_service/suspend_test.sh.
 #define _GNU_SOURCE
 #include <stdarg.h>
 #include <stdint.h>
@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -123,6 +124,12 @@ static __attribute__((format(printf, 1, 2))) void say(const char *format, ...) {
     show(text);
 }
 
+static double now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1e3 + now.tv_nsec / 1e6;
+}
+
 static VkPhysicalDevice physical;
 static VkDevice device;
 
@@ -212,10 +219,11 @@ int main(int argc, char **argv) {
         CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
         CHECK(vkResetFences(device, 1, &fence));
         size_t bad = 0;
+        double began = now_ms();
         for (size_t i = 0; round && i < BYTES / 4; i++)
             bad += seen[i] != run;
         if (round)
-            say("run=%08x round=%u bad=%zu foreign=%zu", run, round, bad, foreign);
+            say("run=%08x round=%u bad=%zu foreign=%zu read=%.0f ms", run, round, bad, foreign, now_ms() - began);
         memset(seen, 0, BYTES);
         usleep(500000);
     }

@@ -9,6 +9,14 @@
 /// Size in bytes of an AMD `SVM` MSR Permission Map (four 2 KiB regions).
 pub const MSRPM_BYTES: usize = 8192;
 
+/// `IA32_MTRR_DEF_TYPE`, the memory type of an address without a type register of its own.
+pub const MSR_MTRR_DEF_TYPE: u32 = 0x0000_02FF;
+
+/// The answer to a Linux guest that reads [`MSR_MTRR_DEF_TYPE`]: the type registers are on (bit 11), and memory is
+/// cached (type 6). After the answer 0 Linux maps everything outside of its RAM uncached. The memory that a program
+/// shares with the graphics card is there.
+pub const GUEST_MTRR_DEF_TYPE: u64 = 1 << 11 | 6;
+
 const MSR_IA32_TSC: u32 = 0x0000_0010;
 const MSR_IA32_SPEC_CTRL: u32 = 0x0000_0048;
 const MSR_SYSENTER_CS: u32 = 0x0000_0174;

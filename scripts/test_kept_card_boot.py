@@ -68,6 +68,8 @@ echo $((starts + 1)) >"$HOME/starts"
 LIBGL_ALWAYS_SOFTWARE=1 exec eglgears_wayland
 """
 WINDOW = {"stays": "run=", "wide": "run=", "gears": "eglgears"}
+# The program reads 32 MiB of its card memory. This took 1144 ms in the emulator while the memory was uncached.
+MOST_READ_MS = 100
 NEW = "CranOS could not keep the picture memory of {}. It starts new."
 
 
@@ -103,9 +105,10 @@ class Session:
     def check(self, run=None):
         """The run and the round of a memory check on the screen."""
         titles = [window["title"] for window in self.windows()]
-        found = re.findall(r"run=(\w+) round=(\d+) bad=(\d+) foreign=(\d+)", " ".join(titles))
-        assert all(bad == foreign == "0" for _, _, bad, foreign in found), titles
-        return next(((own, int(number)) for own, number, _, _ in found if run in (None, own)), None)
+        found = re.findall(r"run=(\w+) round=(\d+) bad=(\d+) foreign=(\d+) read=(\d+)", " ".join(titles))
+        assert all(bad == foreign == "0" for _, _, bad, foreign, _ in found), titles
+        assert all(int(ms) < MOST_READ_MS for *_, ms in found), f"the memory of the card is not cached: {titles}"
+        return next(((own, int(number)) for own, number, *_ in found if run in (None, own)), None)
 
     def start(self, name, seconds=120, known=(), temporary=False):
         """Start the program. Return its surface and its run. `known` are the runs of other open programs."""

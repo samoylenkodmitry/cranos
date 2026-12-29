@@ -2,20 +2,21 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 
-use cranos_runtime::builder::{decode_output, pack_workspace_into, required_workspace_disk_mib};
+use cranos_runtime::builder::{decode_output, required_workspace_disk_mib};
 use cranos_runtime::builder_volumes::{
     BUILDER_CACHE_MMIO_GPA, BUILDER_CACHE_SERIAL, BUILDER_TOOLCHAIN_MMIO_GPA,
     BUILDER_TOOLCHAIN_SERIAL,
 };
 use cranos_runtime::guest_kernel;
 use cranos_runtime::npt_plan::PAGE_2M;
+use cranos_runtime::sparse_ram_disk::SparseRamDisk;
 use cranos_runtime::vtx_devices::VtxDeviceBus;
 use cranos_runtime::vtx_ept::{
     EptMemoryType, EptPermissions, EptPlan, EptRangeRequest, EptViolationInfo, IoExitInfo,
     MsrExitInfo, VTX_LINUX_MAX_RAM_BYTES, VTX_LINUX_MIN_RAM_BYTES, VmcsField, VmxExitReason,
     VtxLinuxBootPlan, advance_guest_rip,
 };
-use cranos_runtime::vtx_virtio::{VtxBlkStorage, VtxMemDisk, VtxVirtioBlk};
+use cranos_runtime::vtx_virtio::{VtxBlkStorage, VtxVirtioBlk};
 
 use crate::builder_volumes::BuilderScratchDisk;
 use crate::svm::VmExecOutput;
@@ -191,10 +192,51 @@ struct WorkspaceRunStats {
     error: Option<String>,
 }
 
+struct SparseRwBacking {
+    disk: SparseRamDisk,
+    device_id: [u8; 20],
+}
+
+impl SparseRwBacking {
+    fn new(disk: SparseRamDisk, id: &str) -> Self {
+        let mut device_id = [0u8; 20];
+        let raw = id.as_bytes();
+        let n = raw.len().min(device_id.len());
+        device_id[..n].copy_from_slice(&raw[..n]);
+        Self { disk, device_id }
+    }
+
+    fn as_written_bytes(&self) -> &[u8] {
+        self.disk.as_written_bytes()
+    }
+}
+
+impl VtxBlkStorage for SparseRwBacking {
+    fn byte_len(&self) -> u64 {
+        self.disk.byte_len()
+    }
+
+    fn is_read_only(&self) -> bool {
+        false
+    }
+
+    fn device_id(&self) -> &[u8; 20] {
+        &self.device_id
+    }
+
+    fn read_range(&mut self, offset: u64, dst: &mut [u8]) -> bool {
+        self.disk.read_into(offset, dst)
+    }
+
+    fn write_range(&mut self, offset: u64, src: &[u8]) -> bool {
+        self.disk.write(offset, src)
+    }
+}
+
 fn run_vtx_workspace_loop(
     vcpu: &mut VtxVcpu,
     blk_ro: &mut VtxVirtioBlk<RoDiskBacking>,
-    blk_rw: &mut VtxVirtioBlk<VtxMemDisk>,
+    blk_rw: &mut VtxVirtioBlk<SparseRwBacking>,
     blk_cache: &mut Option<VtxVirtioBlk<CacheDiskBacking>>,
     blk_toolchain: &mut Option<VtxVirtioBlk<RoDiskBacking>>,
     max_exits: u32,
@@ -524,14 +566,14 @@ pub fn exec_workspace_in_linux_vm_with_volumes(
 
     let ro_backing = RoDiskBacking::from_path(blk_ro_path)?;
     let disk_bytes = required_workspace_disk_mib(files, disk_mib) << 20;
-    let mut ws_disk = vec![0u8; disk_bytes];
-    pack_workspace_into(files, &mut ws_disk).map_err(String::from)?;
+    let mut ws_disk = SparseRamDisk::new(disk_bytes);
+    ws_disk.pack_workspace(files).map_err(String::from)?;
 
     let mut blk_ro = VtxVirtioBlk::with_storage(VTX_WS_BLK_RO_GPA, VTX_WS_BLK_RO_GSI, ro_backing);
-    let mut blk_rw = VtxVirtioBlk::new(
+    let mut blk_rw = VtxVirtioBlk::with_storage(
         VTX_WS_BLK_RW_GPA,
         VTX_WS_BLK_RW_GSI,
-        VtxMemDisk::from_bytes(ws_disk, false).with_device_id("cranos-blk-rw"),
+        SparseRwBacking::new(ws_disk, "cranos-blk-rw"),
     );
     let mut blk_cache = cache_disk.map(|disk| {
         VtxVirtioBlk::with_storage(
@@ -615,7 +657,7 @@ pub fn exec_workspace_in_linux_vm_with_volumes(
             "VT-x Linux workspace leaked guest RAM (before={arena_baseline} after={arena_bytes_after})"
         ));
     }
-    let out_files = decode_output(blk_rw.disk().as_bytes(), stats.shutdown_code)?;
+    let out_files = decode_output(blk_rw.storage().as_written_bytes(), stats.shutdown_code)?;
     Ok(VmExecOutput {
         exit_code: stats.shutdown_code.unwrap_or(0),
         total_exits: stats.exits,

@@ -152,6 +152,14 @@ impl GuestDiskFile {
         }
     }
 
+    pub fn ext4_with_path(file: OpenFile, path: &str) -> Self {
+        let path = Some(file.path_with_volume(path));
+        Self {
+            path,
+            ..Self::ext4(file)
+        }
+    }
+
     /// Opens a guest container image path, falling back to `storage-service` `/<vol>/cranos/images/`.
     pub fn open(path: &str) -> Result<Self, String> {
         Self::open_checked(path, None)

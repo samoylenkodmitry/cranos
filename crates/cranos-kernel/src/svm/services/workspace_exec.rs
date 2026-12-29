@@ -7,6 +7,7 @@ use crate::ring0;
 use cranos_runtime::guest::Window;
 use cranos_runtime::guest_kernel;
 use cranos_runtime::guest_memory::GuestRamLayout;
+use cranos_runtime::sparse_ram_disk::SparseRamDisk;
 
 use super::super::guest_run::{RunGuestExtras, run_guest_sliced_ex};
 use super::super::hw::{
@@ -14,7 +15,6 @@ use super::super::hw::{
 };
 use super::super::hypercalls::MAX_INITRD_BYTES;
 use super::super::linux_base;
-use super::super::linux_launch::pack_crws_disk;
 use super::super::vm_exec::{GuestLaunch, PciPassthroughMode};
 use super::boot_assets::{GUEST_TOOLS, parse_bzimage, read_guest_kernel, read_vm_boot_asset};
 use super::workspace_api::workspace_files;
@@ -125,7 +125,7 @@ pub(super) async fn workspace_job_with_blk_and_volumes(
     let mem_mib = mem_mib.clamp(min_mib, cranos_runtime::guest_memory::MAX_GUEST_RAM_MIB);
     let max_exits = max_exits.clamp(10_000, 20_000_000);
     let disk_bytes = cranos_runtime::builder::required_workspace_disk_mib(files, disk_mib) << 20;
-    let mut ws_disk = alloc::vec![0u8; disk_bytes];
+    let mut ws_disk = SparseRamDisk::new(disk_bytes);
     // Only start the guest snapshot supervisor if the host can capture this image.
     if smp_snapshot_capture.is_some()
         && let Some(cmd) = capture_command
@@ -136,9 +136,9 @@ pub(super) async fn workspace_job_with_blk_and_volumes(
             .find(|(path, _)| *path == ".cmd.sh")
             .ok_or("missing command for live snapshot")?;
         *body = cmd.as_bytes();
-        pack_crws_disk(&inputs, &mut ws_disk)?;
+        ws_disk.pack_workspace(&inputs).map_err(String::from)?;
     } else {
-        pack_crws_disk(files, &mut ws_disk)?;
+        ws_disk.pack_workspace(files).map_err(String::from)?;
     }
     cranos_runtime::checkpoint().await;
 
@@ -281,7 +281,7 @@ pub(super) async fn workspace_job_with_blk_and_volumes(
         )
         .await?
     };
-    let out_files = workspace_files(&ws_disk, &res, label)?;
+    let out_files = workspace_files(ws_disk.as_written_bytes(), &res, label)?;
     let arena_bytes_after = mem::vm_arena_used_bytes();
     Ok(VmExecOutput {
         exit_code: res.exit_code,

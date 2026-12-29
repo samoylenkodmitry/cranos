@@ -4,6 +4,7 @@ use core::sync::atomic::Ordering;
 
 use cranos_runtime::guest::Window;
 use cranos_runtime::kernel_svm_uefi_mmio_pass2_hotpath::with_app_snap_key;
+use cranos_runtime::sparse_ram_disk::SparseRamDisk;
 
 use super::super::guest_run::{RunGuestExtras, run_guest_sliced_ex};
 use super::super::services::workspace_files;
@@ -93,7 +94,7 @@ pub(super) async fn try_restore_installed_snapshot<L>(
         return RestoreOutcome::NotRestored;
     }
 
-    let mut ws_disk = alloc::vec![0u8; 8 << 20];
+    let mut ws_disk = SparseRamDisk::new(8 << 20);
     let restore_gen = snap.clones_spawned.load(Ordering::Relaxed) + 1;
     let group = snap
         .manifest
@@ -212,7 +213,8 @@ pub(super) async fn try_restore_installed_snapshot<L>(
             Ok(r) => r,
             Err(err) => return RestoreOutcome::Finished(Err(err)),
         };
-        let out_files = match workspace_files(&ws_disk, &res, Some(&target.label)) {
+        let out_files = match workspace_files(ws_disk.as_written_bytes(), &res, Some(&target.label))
+        {
             Ok(files) => files,
             Err(err) => return RestoreOutcome::Finished(Err(err)),
         };

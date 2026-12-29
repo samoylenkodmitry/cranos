@@ -713,10 +713,11 @@ pub(super) fn write_guest(
     gpa: u64,
     bytes: &[u8],
 ) -> bool {
+    const DISK_NT_MIN: usize = 32 * 1024;
     let frame = || mem::alloc_sparse_guest_frame(vm_id);
     npt.ensure_ram_range_writable_with(gpa, bytes.len(), frame, || {})
         .is_ok()
-        && unsafe { mem.write_bytes(gpa, bytes) }
+        && unsafe { mem::write_guest_bytes_nt(mem, gpa, bytes, DISK_NT_MIN) }
 }
 
 pub(super) struct SharedNvmeMem<'a> {

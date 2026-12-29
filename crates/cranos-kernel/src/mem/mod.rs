@@ -27,4 +27,4 @@ pub use guests::{
 };
 pub use init::{held_bad_pages, init};
 pub use memory_check_ops::{check_areas, claim_free, may_use, retire_page};
-pub use zero::{copy_bytes_fast_nt, zero_bytes_fast};
+pub use zero::{copy_bytes_fast_nt, write_guest_bytes_nt, zero_bytes_fast};

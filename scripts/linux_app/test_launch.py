@@ -2233,6 +2233,8 @@ class CranosInitParityTests(unittest.TestCase):
                 ("app_a", {"CRANOS_GRANTS": "0"}, 0),
                 ("app_a", {"CRANOS_WEB": "1", "CRANOS_LIVE_SNAP": "1", "CRANOS_OPEN_FILE": "/grants/doc.pdf"}, 0),
                 ("chrome", {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1", "CRANOS_WEB": "1", "CRANOS_LIVE_SNAP": "1", "CRANOS_OPEN_FILE": "/grants/doc.pdf"}, 1),
+                ("app_a", {"CRANOS_VENUS": "1"}, 0),
+                ("app_x", {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1", "CRANOS_OPEN_FILE": "/grants/doc.pdf"}, 0),
             ):
                 with self.subTest(native=(prog, extra)):
                     rc, out = check(prog, extra)
@@ -2255,9 +2257,10 @@ class CranosInitParityTests(unittest.TestCase):
                 ("app_a", {"CRANOS_DIRECT_GPU": "1"}),
                 ("app_a", {"CRANOS_NVENC": "1"}),
                 ("app_a", {"CRANOS_VFS_RO": "1"}),
-                ("app_a", {"CRANOS_VENUS": "1"}),
                 ("app_a", {"CRANOS_WAYLAND": "1"}),
-                ("app_x", {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1"}),
+                # A direct start of a VR game uses Wayland, also when apps/<program>.x11 exists.
+                ("app_x", {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1", "CRANVR_LAUNCH_APPID": "1"}),
+                ("app_x", {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1", "CRANOS_OPEN_FILE": "/grants/cranvr_launch.env"}),
                 ("app_a", {"CRANOS_SNAPSHOT_PREPARE": "1"}),
                 ("app_a", {"WINEPREFIX": "/tmp/home/prefix"}),
                 ("app_a", {"CRANOS_MOUNTS": "alpha:cow"}),
@@ -2295,9 +2298,10 @@ class CranosInitParityTests(unittest.TestCase):
 
             # Missing renderD128 or missing wl_headless falls back cleanly before any side effects.
             (mnt / "dri/renderD128").unlink()
-            rc, out = check("chrome", {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1", "CRANOS_WEB": "1"})
-            self.assertEqual(rc, 1, out)
-            self.assertIn("ELIG=FALLBACK", out)
+            for prog in ("chrome", "app_x"):
+                rc, out = check(prog, {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1", "CRANOS_WEB": "1"})
+                self.assertEqual(rc, 1, out)
+                self.assertIn("ELIG=FALLBACK", out)
             (mnt / "dri/renderD128").write_text("", encoding="utf-8")
             (mnt / "wl_headless").unlink()
             rc, out = check("chrome", {"CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1", "CRANOS_WEB": "1"})
@@ -3697,6 +3701,74 @@ sleep .1
                         self.assertEqual(lines[:2], ["bridge-ready", "client-start"], (label, runner, lines))
                     else:
                         self.assertEqual(got_ready, "UNSET", (label, runner))
+
+    @unittest.skipIf(sys.platform == "darwin", "The bash of macOS has no `wait -n`.")
+    def test_an_x11_program_with_the_card_has_the_session_of_session_sh(self) -> None:
+        # Each display process writes its name, its arguments and its variables. Then it opens its socket.
+        display = f"#!{sys.executable}\n" + """
+import json, os, signal, socket, sys
+from pathlib import Path
+name = Path(sys.argv[0]).name
+names = ("WAYLAND_DISPLAY", "CRANOS_WAYLAND", "GALLIUM_DRIVER", "MESA_LOADER_DRIVER_OVERRIDE", "VK_DRIVER_FILES")
+with open(os.environ["LOG"], "a") as log:
+    log.write(json.dumps([name, sys.argv[1:], {key: os.environ.get(key) for key in names}]) + "\\n")
+if os.environ.get("BROKEN") == name:
+    sys.exit(3)
+s = socket.socket(socket.AF_UNIX)
+s.bind(os.environ["HOME"] + ("/xwayland-0" if name == "wl_headless" else "/Xvfb.socket"))
+s.listen(1)
+signal.sigwait({signal.SIGTERM})
+"""
+        note = f"""#!/bin/bash
+printf '["%s", [], {{"WAYLAND_DISPLAY": "%s", "CRANOS_WAYLAND": "%s", "GALLIUM_DRIVER": "%s"}}]\\n' \\
+    "${{0##*/}}" "${{WAYLAND_DISPLAY:-}}" "${{CRANOS_WAYLAND:-}}" "${{GALLIUM_DRIVER:-}}" >>"$LOG"
+"""
+        cases = (("xwayland", True, "", 7), ("xvfb", False, "", 7), ("broken wl_headless", True, "wl_headless", 12),
+                 ("broken xwayland", True, "Xwayland", 10), ("broken xvfb", False, "Xvfb", 10))
+        for label, xwayland, broken, status in cases:
+            logs = {}
+            for runner in ("session.sh", "cranos_init"):
+                with self.subTest(case=label, runner=runner), tempfile.TemporaryDirectory(dir="/tmp") as td:
+                    root = Path(td)
+                    for folder in ("apps", "etc", "dri"):
+                        (root / folder).mkdir()
+                    for file in ("apps/demo.x11", "dri/renderD128", "etc/cran-x11-randr-v1", "libXrandr.so.2"):
+                        (root / file).write_text("", encoding="utf-8")
+                    programs = {"Xvfb": display, "wl_headless": display, "x11": note + "exec sleep 20\n",
+                                "apps/demo.sh": note + "sleep .2; exit 7\n"}
+                    if xwayland:
+                        programs["Xwayland"] = display
+                    for name, text in programs.items():
+                        (root / name).write_text(text, encoding="utf-8")
+                        (root / name).chmod(0o755)
+                    env = {"HOME": td, "XDG_RUNTIME_DIR": td, "PATH": f"{td}:/usr/bin:/bin", "LOG": f"{td}/log",
+                           "CRANOS_VENUS": "1", "CRANOS_WAYLAND": "1", "BROKEN": broken,
+                           "CRANOS_TEST_XRANDR_LIB": f"{td}/libXrandr.so.2"}
+                    if runner == "session.sh":
+                        script = (HERE / "session.sh").read_text(encoding="utf-8")
+                        for old, new in (('test "$UID" = 1000', ":"), ("/usr/bin/bash", "/bin/bash"), ("/tmp/", td + "/"),
+                                         (f"{td}/.X11-unix/X0", f"{td}/Xvfb.socket"), ("/mnt/", td + "/"),
+                                         ("-c /dev/dri/renderD128", f"-e {td}/dri/renderD128"),
+                                         ("/dev/dri/", f"{td}/dri/"), ("/usr/bin/Xwayland", f"{td}/Xwayland"),
+                                         ("/usr/lib/libXrandr.so.2", f"{td}/libXrandr.so.2")):
+                            script = script.replace(old, new)
+                        command = ["bash", "-c", script, "session", f"{td}/apps/demo.sh"]
+                    else:
+                        command = [str(self._bin), "--session", td, "demo"]
+                    done = subprocess.run(command, env=env, text=True, capture_output=True, timeout=15)
+                    self.assertEqual(done.returncode, status, done.stderr)
+                    lines = (root / "log").read_text(encoding="utf-8").replace(td, "").splitlines()
+                    # The bridge of an Xwayland and the program start at the same time.
+                    logs[runner] = [*lines[:2], *sorted(lines[2:], reverse=True)] if xwayland else lines
+                    left = subprocess.run(["pgrep", "-f", td + "/"], capture_output=True, text=True).stdout
+                    self.assertEqual(left, "")
+            self.assertEqual(logs["session.sh"], logs["cranos_init"], label)
+            names = [json.loads(line)[0] for line in logs["cranos_init"]]
+            servers = ["wl_headless", "Xwayland"] if xwayland else ["Xvfb"]
+            self.assertEqual(names, servers[:servers.index(broken) + 1] if broken else [*servers, "x11", "demo.sh"], label)
+            if label == "xvfb":
+                self.assertIn('"+extension", "GLX"', logs["cranos_init"][0])
+                self.assertIn('"GALLIUM_DRIVER": "zink"', logs["cranos_init"][-1])
 
 
 class OpenAgainTests(unittest.TestCase):

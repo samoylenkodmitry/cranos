@@ -358,6 +358,22 @@ static int should_use_wayland(const struct cranos_init_cfg *cfg, const char *pro
     return !path_exists(x11_flag);
 }
 
+/* A direct start of a VR game has no window of the program itself. launch.sh shows its mirror window with Wayland. */
+static int starts_vr_game(void) {
+    const char *file = getenv("CRANOS_OPEN_FILE");
+    const char *name = file ? strrchr(file, '/') : NULL;
+    return env_nonempty("CRANVR_LAUNCH_APPID") || (file && strcmp(name ? name + 1 : file, "cranvr_launch.env") == 0);
+}
+
+/* A program with the graphics card that uses X11. */
+static int should_use_x11_with_card(const struct cranos_init_cfg *cfg, const char *prog) {
+    if (!env_eq_one("CRANOS_VENUS") || !dri_node_ready(cfg, cfg->dri_render_path)) return 0;
+    if (!env_eq_one("CRANOS_WAYLAND")) return 1;
+    char x11_flag[320];
+    snprintf(x11_flag, sizeof(x11_flag), "%s/apps/%s.x11", cfg->mnt_dir, prog);
+    return path_exists(x11_flag) && !starts_vr_game();
+}
+
 static int resolve_venus_output(
     const struct cranos_init_cfg *cfg,
     const char *prog,
@@ -463,8 +479,8 @@ static enum init_elig check_hot_path_eligibility(
         if (want_venus) {
             if (should_use_wayland(cfg, prog)) {
                 *out_use_wayland = 1;
-            } else {
-                /* Venus + .x11 / missing wl_headless / missing renderD128 stays on session.sh. */
+            } else if (!should_use_x11_with_card(cfg, prog)) {
+                /* A missing wl_headless or renderD128 stays on session.sh. */
                 return needs_shell("CRANOS_VENUS without Wayland");
             }
         } else if (want_wayland) {
@@ -1133,6 +1149,7 @@ struct session_supervisor {
     const char *primary_name;
     pid_t bridge_pid;
     const char *bridge_name;
+    /* The second display process: Xwayland of a Wayland session, or wl_headless below the Xwayland of an X11 session. */
     pid_t xwl_pid;
     char **ctl_apps;
     size_t n_ctl_apps;
@@ -1467,6 +1484,7 @@ static int run_session_supervisor(
             }
             if (w == sess->primary_pid ||
                 (sess->bridge_pid > 0 && w == sess->bridge_pid) ||
+                (sess->xwl_pid > 0 && w == sess->xwl_pid) ||
                 w == first_client) {
                 rc = status_to_code(st);
                 break;
@@ -1621,11 +1639,53 @@ static void wait_for_x11_ready(pid_t bridge, const char *ready_path, int timeout
     }
 }
 
-/* Native X11 session launcher matching session.sh keep-alive & exit-10/13/14 contracts. */
+static void use_card_drivers(void) {
+    setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/virtio_icd.json", 1);
+    setenv("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/virtio_icd.json", 1);
+    setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
+    setenv("GALLIUM_DRIVER", "zink", 1);
+    setenv("LIBGL_ALWAYS_SOFTWARE", "0", 1);
+}
+
+/* Starts wl_headless for the Xwayland of an X11 session. It needs no graphics card itself. */
+static pid_t start_display_below_xwayland(const struct cranos_init_cfg *cfg) {
+    char *argv[] = {
+        (char *)cfg->wl_headless_bin, "--no-vulkan", "--width", "1120", "--height", "700",
+        "--drm", (char *)cfg->dri_render_path, "--socket", "xwayland-0", NULL,
+    };
+    pid_t display = fork();
+    if (display == 0) {
+        exec_guest_child(argv);
+        _exit(127);
+    }
+    return display;
+}
+
+/* Native X11 session launcher matching session.sh keep-alive & exit-10/12/13/14 contracts. */
 static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char *prog) {
     if (prepare_session_process(cfg) != 0) return 126;
 
-    int use_randr = x11_randr_enabled(cfg);
+    int card = should_use_x11_with_card(cfg, prog);
+    pid_t below = -1;
+    if (card) {
+        use_card_drivers();
+        unsetenv("CRANOS_WAYLAND");
+        unsetenv("WAYLAND_DISPLAY");
+        if (cfg->wl_headless_bin && access(cfg->wl_headless_bin, X_OK) == 0 &&
+            cfg->xwayland_bin && access(cfg->xwayland_bin, X_OK) == 0) {
+            const char *run = getenv("XDG_RUNTIME_DIR");
+            char socket[384];
+            snprintf(socket, sizeof(socket), "%s/xwayland-0", run && run[0] ? run : cfg->run_dir);
+            below = start_display_below_xwayland(cfg);
+            if (below < 0) return 12;
+            if (wait_for_display_inproc(below, socket, DISPLAY_WAIT_MS, NULL) != 0) {
+                terminate_and_reap_child(below, 200);
+                return 12;
+            }
+        }
+    }
+
+    int use_randr = below < 0 && x11_randr_enabled(cfg);
     char ready_buf[320];
     const char *ready_path = cfg->x11_ready_path;
     if (!ready_path || !ready_path[0]) {
@@ -1634,7 +1694,18 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
     }
 
     pid_t server = fork();
-    if (server < 0) return 10;
+    if (server < 0) {
+        if (below > 0) terminate_and_reap_child(below, 200);
+        return 10;
+    }
+    if (server == 0 && below > 0) {
+        setenv("WAYLAND_DISPLAY", "xwayland-0", 1);
+        char *argv[] = {
+            (char *)cfg->xwayland_bin, ":0", "-shm", "-geometry", "1120x700", "-nolisten", "tcp", "-noreset", NULL,
+        };
+        exec_guest_child(argv);
+        _exit(127);
+    }
     if (server == 0) {
         char fresh[320];
         snprintf(fresh, sizeof(fresh), "%s/cranos/fresh_screen.so", cfg->mnt_dir);
@@ -1643,7 +1714,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
             (char *)cfg->xvfb_bin, ":0",
             "-screen", "0", use_randr ? "3840x2160x24" : "1120x700x24",
             "-nolisten", "tcp", "-noreset",
-            "-extension", "GLX",
+            card ? "+extension" : "-extension", "GLX",
             NULL,
         };
         exec_guest_child(argv);
@@ -1653,6 +1724,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
     int server_st = 0;
     if (wait_for_display_inproc(server, cfg->x11_sock_path, DISPLAY_WAIT_MS, &server_st) != 0) {
         terminate_and_reap_child(server, 200);
+        if (below > 0) terminate_and_reap_child(below, 200);
         return 10;
     }
 
@@ -1660,6 +1732,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
     pid_t bridge = fork();
     if (bridge < 0) {
         terminate_and_reap_child(server, 200);
+        if (below > 0) terminate_and_reap_child(below, 200);
         return 13;
     }
     if (bridge == 0) {
@@ -1684,7 +1757,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
     sess.primary_name = "X server";
     sess.bridge_pid = bridge;
     sess.bridge_name = "X11 bridge";
-    sess.xwl_pid = -1;
+    sess.xwl_pid = below;
     return run_session_supervisor(cfg, &sess);
 }
 
@@ -1692,11 +1765,7 @@ static int run_native_x11_session(const struct cranos_init_cfg *cfg, const char 
 static int run_native_wayland_session(const struct cranos_init_cfg *cfg, const char *prog) {
     if (prepare_session_process(cfg) != 0) return 126;
 
-    setenv("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/virtio_icd.json", 1);
-    setenv("VK_DRIVER_FILES", "/usr/share/vulkan/icd.d/virtio_icd.json", 1);
-    setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1);
-    setenv("GALLIUM_DRIVER", "zink", 1);
-    setenv("LIBGL_ALWAYS_SOFTWARE", "0", 1);
+    use_card_drivers();
     setenv("GBM_BACKEND", "venus", 1);
     setenv("GBM_BACKENDS_PATH", "/usr/lib/gbm", 1);
     setenv("WAYLAND_DISPLAY", "wayland-0", 1);

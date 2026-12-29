@@ -2515,8 +2515,9 @@ int main(int argc, char **argv) {
             }
             close_client_slot(slot);
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, hdr.client_generation, hdr.seq, NULL, 0);
-            /* The next program often starts right after this end, so a planned worker keeps its time. */
-            if (g_ready.pid <= 0 && !g_ready_at) plan_ready_worker();
+            /* The next program often starts right after this end, so a planned worker keeps its time. With a ready worker
+             * the plan only removes the files of this program, see start_ready_worker. */
+            if (!g_ready_at) plan_ready_worker();
             continue;
         }
 

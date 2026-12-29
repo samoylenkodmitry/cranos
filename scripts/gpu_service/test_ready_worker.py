@@ -75,9 +75,10 @@ def is_empty(folder):
     return not any(path.is_file() for path in folder.rglob("*"))
 
 
-def delay_of_next(service, known):
-    """Milliseconds from now to the start of the next worker."""
+def delay_of_next(service, known, do):
+    """Milliseconds from a step of a program to the start of the next worker."""
     begin = time.monotonic()
+    do()
     wait_for("next worker", lambda: children(service.proc.pid) - known)
     return (time.monotonic() - begin) * 1000
 
@@ -153,6 +154,8 @@ def run(exe, env, store):
     assert nameless.worker == nameless_worker
     place = store / str(nameless.user() - FIRST_USER)
     assert files(place)
+    # The next worker is ready before the end of this program.
+    service.ready(nameless.worker)
     end(nameless)
     wait_for("end of the files of a temporary program", lambda: is_empty(place))
     assert take(service, 7) == saved
@@ -172,14 +175,15 @@ def run(exe, env, store):
     known = children(service.proc.pid)
     short = Container(service, 7, 7)
     time.sleep(DELAY / 2000)
-    end(short)
-    assert (delay := delay_of_next(service, known)) < DELAY * 0.9, f"the end of a program costs the next one {delay} ms"
+    delay = delay_of_next(service, known, lambda: end(short))
+    assert delay < DELAY * 0.9, f"the end of a program costs the next one {delay} ms"
     service.ready()
     known = children(service.proc.pid)
     slow = Container(service, 8, 7)
     time.sleep(DELAY / 2000)
-    slow.ask(OP_CTX_CREATE, u32(2, CAPSET_VENUS, 5, 0) + b"probe")
-    assert (delay := delay_of_next(service, known)) > DELAY * 0.9, f"a setup comes {delay} ms after a new context"
+    context = u32(2, CAPSET_VENUS, 5, 0) + b"probe"
+    delay = delay_of_next(service, known, lambda: slow.ask(OP_CTX_CREATE, context))
+    assert delay >= DELAY, f"a setup comes {delay} ms after a new context"
     end(slow)
     print("PASS the next worker starts after the last context of a start, and the end of a program does not move it")
 

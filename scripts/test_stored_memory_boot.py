@@ -21,7 +21,7 @@ from test_task_boot import probe
 PROGRAMS = {"one/program": 128, "two/program": 390}
 READ_SECONDS = 0.01
 PIECE_MIB = 0.5
-DONE = re.compile(r"prefetched '([^']+)' \((\d+) MiB, vcpus=1\) in (\d+) ms(?:, (\d+) requests)?")
+DONE = re.compile(r"prefetched '([^']+)' \((\d+) MiB, vcpus=1\) in (\d+) ms(?:, (\d+) requests)?[^\n]*\n")
 
 
 def exercise(port, disk, log):

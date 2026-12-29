@@ -83,6 +83,7 @@ pub mod frame_pool;
 pub mod fs_hotpath;
 pub mod futex;
 pub mod generated_app;
+pub mod global_timer_owner;
 pub mod gpu_audio_session_hotpath;
 #[forbid(unsafe_code)]
 pub mod gpu_driver_sdk;

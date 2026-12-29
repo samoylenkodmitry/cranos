@@ -180,9 +180,21 @@ impl PooledRun<'_> {
             // so processor-private MSR exits (`0x48`/`0x49`/`0xC000_0103`), safe `HV_X64_MSR_TPR`
             // accesses, `PAUSE`, and physical `INTR` / NPT shootdown exits can loop lock-free,
             // and so dedicated AP cores arm stable oneshot LAPIC timers.
+            let mut handoff_wake = None;
             let fast = if slice.is_none() && core.worker.is_some() {
-                self.compute_fast_deadlines(&run, id)
+                self.compute_fast_deadlines(&mut run, id)
             } else {
+                if matches!(slice, Some(Slice::Preempted)) {
+                    let global_dl = Self::global_deadline_ns(&run);
+                    if let Some(boot) = run.now.as_ref() {
+                        handoff_wake = boot.global_timer.handoff_on_preempt(
+                            id,
+                            global_dl,
+                            boot.halted,
+                            self.all.count(),
+                        );
+                    }
+                }
                 FastWindow::default()
             };
             // This processor is outside the guest, so nobody waits for it during the read or learn.
@@ -192,6 +204,9 @@ impl PooledRun<'_> {
             let pending_learn = run.now.as_mut().and_then(|boot| boot.pending_learn.take());
             drop(run);
             for other in wakes {
+                svm_smp::wake_processor(UEFI_SLOT, other);
+            }
+            if let Some(other) = handoff_wake {
                 svm_smp::wake_processor(UEFI_SLOT, other);
             }
             if let Some((copy, changed)) = pending_learn {

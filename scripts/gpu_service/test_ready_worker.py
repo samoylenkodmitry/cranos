@@ -15,15 +15,16 @@ import struct
 import tempfile
 import time
 
-from test_gpu_service import HDR_FMT, HDR_SIZE, MAGIC, OK, OP_CLIENT_OPEN, OP_RENDERER_DRAIN, VERSION, recv_exact
-from test_parked_card import OP_POLL_FENCES, Service
+from test_gpu_service import (HDR_FMT, HDR_SIZE, MAGIC, OK, OP_CLIENT_OPEN, OP_CTX_CREATE, OP_RENDERER_DRAIN, VERSION,
+                              recv_exact)
+from test_parked_card import CAPSET_VENUS, OP_POLL_FENCES, Service, u32
 from test_ready_instance import alive, children, has_driver, wait_for
 from test_shader_store import FIRST_USER, Container, files, give, take
 from test_worker_users import become_root, library, status
 
 OP_FENCE_READY = 27
 WITH_EVENTS = 2
-# Milliseconds from a start or an end to the next ready worker.
+# Milliseconds from a start to the next ready worker.
 DELAY = 400
 # The processes of a ready worker.
 READY = 6
@@ -72,6 +73,13 @@ def end(program):
 def is_empty(folder):
     """The files can go during the look."""
     return not any(path.is_file() for path in folder.rglob("*"))
+
+
+def delay_of_next(service, known):
+    """Milliseconds from now to the start of the next worker."""
+    begin = time.monotonic()
+    wait_for("next worker", lambda: children(service.proc.pid) - known)
+    return (time.monotonic() - begin) * 1000
 
 
 def user(pid):
@@ -159,6 +167,21 @@ def run(exe, env, store):
         assert files(store / str(fresh.user() - FIRST_USER)) == kept
         end(fresh)
     print("PASS a program starts its own worker after the end of the ready one or of its renderer")
+
+    service.ready()
+    known = children(service.proc.pid)
+    short = Container(service, 7, 7)
+    time.sleep(DELAY / 2000)
+    end(short)
+    assert (delay := delay_of_next(service, known)) < DELAY * 0.9, f"the end of a program costs the next one {delay} ms"
+    service.ready()
+    known = children(service.proc.pid)
+    slow = Container(service, 8, 7)
+    time.sleep(DELAY / 2000)
+    slow.ask(OP_CTX_CREATE, u32(2, CAPSET_VENUS, 5, 0) + b"probe")
+    assert (delay := delay_of_next(service, known)) > DELAY * 0.9, f"a setup comes {delay} ms after a new context"
+    end(slow)
+    print("PASS the next worker starts after the last context of a start, and the end of a program does not move it")
 
     # The service ends without a program, although a worker waits.
     last, server, waiting = service.ready()

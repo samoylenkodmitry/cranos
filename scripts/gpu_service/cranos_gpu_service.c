@@ -1181,8 +1181,8 @@ struct worker {
 
 static struct worker g_ready = {.sock_fd = -1, .events = -1};
 static struct shader_store *g_ready_shaders;
-/* The service makes the next one some time after the last start or end of a program, because two setups of the driver
- * at once take longer. A negative time stands for a service without a ready worker. */
+/* The service makes the next one some time after the last start of a program, because two setups of the driver at once
+ * take longer. A negative time stands for a service without a ready worker. */
 static int g_ready_delay_ms = -1;
 static int64_t g_ready_at;
 static struct host_pool g_host_pools[CRANOS_GPU_HOST_CHANNELS];
@@ -2515,7 +2515,8 @@ int main(int argc, char **argv) {
             }
             close_client_slot(slot);
             send_msg(out_fd, hdr.opcode, CRANOS_GPU_OK, hdr.client_generation, hdr.seq, NULL, 0);
-            plan_ready_worker();
+            /* The next program often starts right after this end, so a planned worker keeps its time. */
+            if (g_ready.pid <= 0 && !g_ready_at) plan_ready_worker();
             continue;
         }
 
@@ -2532,6 +2533,9 @@ int main(int argc, char **argv) {
                      hdr.client_generation, hdr.seq, NULL, 0);
             continue;
         }
+
+        /* A program that opens one more context still starts. */
+        if (hdr.opcode == CRANOS_GPU_OP_CTX_CREATE && g_ready_at) plan_ready_worker();
 
         struct nvenc_link *nv = slot->encoder;
         if (hdr.opcode == CRANOS_GPU_OP_ALLOC_HOST_SLOT ||

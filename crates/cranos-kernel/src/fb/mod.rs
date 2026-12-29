@@ -16,7 +16,7 @@ use core::arch::x86_64::{
 use core::ops::Range;
 #[cfg(feature = "avx2")]
 use core::sync::atomic::AtomicU8;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_boot_info::{FramebufferInfo, PixelFormat};
 #[cfg(feature = "avx2")]
@@ -33,7 +33,7 @@ use cranos_runtime::host_desktop::{CursorSnapshot, DesktopPixelFormat};
 use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::encode_topdown_bmp_into;
 use cranos_runtime::kernel_fb_comp_vram_dbridge_hotpath::{
     fb_clip_signed_rect_i32, fb_clip_signed_rect_i64, fb_darken_shadow_row_u32,
-    fb_step_live_pointer, fb_ui_present_avg_us,
+    fb_ui_present_avg_us,
 };
 
 use crate::sync::SpinMutex;

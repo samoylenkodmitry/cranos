@@ -1480,3 +1480,45 @@ fn tiered_runqueues_handle_background_toggle_freeze_stop_and_high_slots() {
     assert!(!sched.has_work());
     assert_eq!(sched.worker_to_wake(), None);
 }
+
+#[test]
+fn multi_vcpu_registration_and_sipi_prefer_same_l3_domain_workers() {
+    let mut sched = PoolScheduler::new(64);
+    // Worker 0 sits alone in L3 domain 3; workers 1..=2 share L3 domain 2.
+    let ap0 = sched.add_worker_with_domain(24, 3).unwrap();
+    let ap1 = sched.add_worker_with_domain(22, 2).unwrap();
+    let ap2 = sched.add_worker_with_domain(20, 2).unwrap();
+
+    // Registering a 2-vCPU VM on a warm multi-CCX pool must wake both workers in domain 2
+    // instead of splitting across domains 3 and 2.
+    let (_, wakes) = sched
+        .register_vm_with_states(
+            UEFI_SLOT,
+            &[InitialVcpuState::Runnable, InitialVcpuState::Runnable],
+        )
+        .unwrap();
+    assert_eq!(wakes, vec![22, 20]);
+
+    // Cleanly stop/unregister UEFI_SLOT, then verify `deliver_sipi` wakes a sibling in the
+    // running vCPU's L3 domain when domain 2 runs vCPU 0 and both domain 3 & domain 2 have an
+    // idle worker.
+    let _ = sched.stop_vm(UEFI_SLOT);
+    assert!(sched.unregister_vm(UEFI_SLOT));
+
+    let (_, wake0) = sched.register_vm(0, 2).unwrap();
+    assert_eq!(wake0, Some(24));
+    // Suppose ap1 (domain 2) picks up vCPU 0 first while ap0 (domain 3) and ap2 (domain 2) sleep.
+    let PickDecision::Run { key: k0, .. } = sched.pick_next(ap1, 100) else {
+        panic!("expected vCPU 0");
+    };
+    assert_eq!(k0, VcpuKey::new(0, 0));
+    let _ = sched.pick_next(ap0, 100);
+    let _ = sched.pick_next(ap2, 100);
+
+    // SIPI for vCPU 1 must prefer ap2 (APIC 20, domain 2) over ap0 (APIC 24, domain 3).
+    assert_eq!(sched.deliver_sipi(0, 1), Some(20));
+
+    let _ = sched.stop_vm(0);
+    sched.yield_vcpu_at(ap1, k0, YieldOutcome::Exited, 200);
+    assert!(sched.unregister_vm(0));
+}

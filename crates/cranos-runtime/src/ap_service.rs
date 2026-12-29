@@ -406,6 +406,108 @@ pub const fn unpack_slot_assignment(packed: u64) -> (u64, u8) {
     (packed >> 8, (packed & 0xFF) as u8)
 }
 
+/// Computes a logical L3 cache domain ID from `apic_id` and the CPUID cache-sharing count
+/// (`(eax[25:14]) + 1` from AMD leaf `0x8000_001D` or Intel leaf `0x04` for cache level 3).
+///
+/// Falls back to domain `0` when `sharing_threads <= 1`.
+#[inline]
+pub const fn l3_domain_from_sharing_threads(apic_id: u32, sharing_threads: u32) -> u32 {
+    if sharing_threads <= 1 {
+        return 0;
+    }
+    let shift = sharing_threads.next_power_of_two().trailing_zeros();
+    if shift >= 32 { 0 } else { apic_id >> shift }
+}
+
+/// Selects up to `count` free physical AP slots from `available_slots` (ordered in preference
+/// order, typically top-down `(slot, l3_domain)`), packing them into the fewest distinct L3 cache
+/// domains so multi-vCPU VMs and services share one L3/CCX instead of straddling inter-CCX fabric.
+///
+/// Rules:
+/// - For `count == 1`, picks `available_slots[0]` (preserves top-down single-AP allocation).
+/// - When one or more L3 domains have at least `count` free slots, picks the domain with the
+///   highest `slot` index (keeping lower slots near BSP free for desktop/audio/`parallel_run`).
+/// - Otherwise repeatedly picks the remaining domain with the most free slots (tie-breaking by
+///   highest `slot` index) until `count` slots are collected.
+pub fn select_clustered_ap_slots(
+    available_slots: &[(usize, u32)],
+    count: usize,
+    out: &mut [usize],
+) -> usize {
+    let want = count.min(available_slots.len()).min(out.len());
+    if want == 0 {
+        return 0;
+    }
+    if want == 1 {
+        out[0] = available_slots[0].0;
+        return 1;
+    }
+
+    // Collect distinct L3 domains: `(domain_id, free_count, max_slot)`.
+    let mut domains = [(0u32, 0usize, 0usize); MAX_SPARSE_SLOTS];
+    let mut domain_count = 0usize;
+    for &(slot, domain) in available_slots {
+        if let Some(entry) = domains[..domain_count]
+            .iter_mut()
+            .find(|(d, _, _)| *d == domain)
+        {
+            entry.1 += 1;
+            if slot > entry.2 {
+                entry.2 = slot;
+            }
+        } else if domain_count < MAX_SPARSE_SLOTS {
+            domains[domain_count] = (domain, 1, slot);
+            domain_count += 1;
+        }
+    }
+
+    let mut picked = 0usize;
+
+    // Fast path: a single L3 domain can satisfy the entire request. Prefer the domain with the
+    // highest max slot so lower cores near BSP remain available.
+    if let Some(&(best_domain, _, _)) = domains[..domain_count]
+        .iter()
+        .filter(|(_, free, _)| *free >= want)
+        .max_by_key(|(_, _, max_slot)| *max_slot)
+    {
+        for &(slot, domain) in available_slots {
+            if domain == best_domain {
+                out[picked] = slot;
+                picked += 1;
+                if picked == want {
+                    break;
+                }
+            }
+        }
+        return picked;
+    }
+
+    // Spillover path: cover `want` using the largest available domains first (fewest CCXs),
+    // breaking ties by highest max slot.
+    let mut used = [false; MAX_SPARSE_SLOTS];
+    while picked < want {
+        let Some((best_idx, &(best_domain, _, _))) = domains[..domain_count]
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !used[*i])
+            .max_by_key(|(_, (_, free, max_slot))| (*free, *max_slot))
+        else {
+            break;
+        };
+        used[best_idx] = true;
+        for &(slot, domain) in available_slots {
+            if domain == best_domain {
+                out[picked] = slot;
+                picked += 1;
+                if picked == want {
+                    break;
+                }
+            }
+        }
+    }
+    picked
+}
+
 /// Resolves an AP's worker rank for `seen_epoch` from its atomically loaded packed slot word.
 ///
 /// Returns `Some(rank)` **only** when the packed epoch matches `seen_epoch` exactly, `rank` is

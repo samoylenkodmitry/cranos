@@ -7,9 +7,9 @@ use crate::kprintln;
 
 use super::init::{begin_init, step_init};
 use super::types::{
-    WIFI_AIRGAP_BLOCKED, WIFI_DMA_SHUTDOWN, WIFI_INIT, WIFI_LINK_EPOCH, WIFI_NET_REGISTERED,
-    WIFI_S3_RESUME_ACTIVE, WIFI_S3_RESUME_PROGRESSED, WIFI_S3_STATE, WIFI_S3_STORE, WIFI_STATE,
-    WIFI_STOPPED, WIFI_UI_REV,
+    WIFI_AIRGAP_BLOCKED, WIFI_DATA_PORT_OPEN, WIFI_DMA_SHUTDOWN, WIFI_INIT, WIFI_LINK_EPOCH,
+    WIFI_NET_REGISTERED, WIFI_S3_RESUME_ACTIVE, WIFI_S3_RESUME_PROGRESSED, WIFI_S3_STATE,
+    WIFI_S3_STORE, WIFI_STATE, WIFI_STOPPED, WIFI_UI_REV,
 };
 
 /// Quiesces Intel AX200 DMA, masks RX MSI interrupts, and preserves the active connection
@@ -17,6 +17,7 @@ use super::types::{
 pub fn suspend_for_s3() {
     let airgap = WIFI_AIRGAP_BLOCKED.load(Ordering::Acquire);
     let was_stopped = WIFI_STOPPED.swap(true, Ordering::AcqRel);
+    WIFI_DATA_PORT_OPEN.store(false, Ordering::Release);
     WIFI_S3_RESUME_ACTIVE.store(false, Ordering::Release);
     WIFI_S3_RESUME_PROGRESSED.store(false, Ordering::Release);
 
@@ -106,6 +107,7 @@ pub fn resume_after_s3(pml4_phys: u64) -> bool {
 /// hardware afterward, and uses `try_lock` so a panic/fault reboot can never deadlock.
 pub fn shutdown_for_reboot() {
     WIFI_STOPPED.store(true, Ordering::Release);
+    WIFI_DATA_PORT_OPEN.store(false, Ordering::Release);
     WIFI_S3_RESUME_ACTIVE.store(false, Ordering::Release);
     WIFI_S3_RESUME_PROGRESSED.store(false, Ordering::Release);
     if let Some(mut s3) = WIFI_S3_STATE.try_lock() {

@@ -6,10 +6,11 @@ mod lifecycle;
 mod trampoline;
 
 pub use dispatch::{
-    ApHandle, alloc_dedicated_ap, available_dedicated_aps, cancel_unstarted_ap, cpu_relax,
-    dedicated_ap_apic_id, guest_aps, has_reserved_dedicated_aps, is_ap_done, is_dedicated_ap_done,
-    parallel_run, parallel_worker_snapshot, release_dedicated_ap, release_dedicated_ap_handle,
-    sleeping_core, spawn_dedicated_ap, start_dedicated_aps, wake_dedicated_ap, wake_for_spare_work,
+    ApHandle, alloc_dedicated_ap, alloc_dedicated_aps_clustered, ap_l3_domain,
+    available_dedicated_aps, cancel_unstarted_ap, cpu_relax, dedicated_ap_apic_id, guest_aps,
+    has_reserved_dedicated_aps, is_ap_done, is_dedicated_ap_done, parallel_run,
+    parallel_worker_snapshot, release_dedicated_ap, release_dedicated_ap_handle, sleeping_core,
+    spawn_dedicated_ap, start_dedicated_aps, wake_dedicated_ap, wake_for_spare_work,
     wake_reserved_dedicated_aps, wake_sleeping_core,
 };
 pub use idle::{

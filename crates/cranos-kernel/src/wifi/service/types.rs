@@ -137,6 +137,7 @@ pub(super) static WIFI_S3_STATE: SpinMutex<WifiS3State> = SpinMutex::new(WifiS3S
 pub(super) static WIFI_S3_STORE: SpinMutex<Option<WifiProfileStore>> = SpinMutex::new(None);
 pub(super) static WIFI_AIRGAP_BLOCKED: AtomicBool = AtomicBool::new(false);
 pub(super) static WIFI_STOPPED: AtomicBool = AtomicBool::new(false);
+pub(super) static WIFI_DATA_PORT_OPEN: AtomicBool = AtomicBool::new(false);
 pub(super) static WIFI_DMA_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 pub(super) static WIFI_NET_REGISTERED: AtomicBool = AtomicBool::new(false);
 pub(super) static WIFI_S3_RESUME_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -163,6 +164,7 @@ impl WifiService {
 
     pub(super) fn note_ui_change(&mut self) {
         let sig = self.ui_sig();
+        WIFI_DATA_PORT_OPEN.store(sig.data_port_open, Ordering::Release);
         if sig != self.last_ui_sig {
             self.last_ui_sig = sig;
             WIFI_UI_REV.fetch_add(1, Ordering::Release);

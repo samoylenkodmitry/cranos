@@ -109,14 +109,11 @@ pub async fn run_gpu_service_vm(instance_id: u64) -> Result<(), String> {
     let svc_smp_handles: Vec<crate::smp::ApHandle> = if target_svc_vcpus >= 2
         && crate::svm_smp::try_acquire_smp_slot_for(crate::svm_smp::SmpSlot::GpuService)
     {
-        let mut handles = Vec::with_capacity(target_svc_vcpus);
-        for _ in 0..target_svc_vcpus {
-            if let Some(h) = crate::smp::alloc_dedicated_ap() {
-                handles.push(h);
-            } else {
-                break;
-            }
-        }
+        let mut raw_handles =
+            [None::<crate::smp::ApHandle>; cranos_runtime::mp_table::GPU_SERVICE_MAX_VCPUS];
+        let claimed = crate::smp::alloc_dedicated_aps_clustered(target_svc_vcpus, &mut raw_handles);
+        let handles: Vec<crate::smp::ApHandle> =
+            raw_handles[..claimed].iter().flatten().copied().collect();
         if handles.len() >= 2 {
             crate::kprintln!(
                 "[gpu-service] launching {}-vCPU SMP micro-VM on dedicated APs (vcpu0_apic={}, phys_cores={})",

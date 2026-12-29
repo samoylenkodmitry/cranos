@@ -324,3 +324,75 @@ fn dynamic_slot_reservation_transitions_and_delayed_ap_epoch_skew_never_double_e
     assert!(rank_next.is_some());
     assert!(rank_next.unwrap() < w_next);
 }
+
+#[test]
+fn l3_domain_derivation_matches_zen2_zen3_and_fallback_topologies() {
+    use cranos_runtime::ap_service::l3_domain_from_sharing_threads;
+
+    // 4-core SMT CCX (8 logical threads per L3, e.g. Ryzen 9 3950X): APICs 0..31 -> 4 domains.
+    assert_eq!(l3_domain_from_sharing_threads(0, 8), 0);
+    assert_eq!(l3_domain_from_sharing_threads(6, 8), 0);
+    assert_eq!(l3_domain_from_sharing_threads(8, 8), 1);
+    assert_eq!(l3_domain_from_sharing_threads(14, 8), 1);
+    assert_eq!(l3_domain_from_sharing_threads(16, 8), 2);
+    assert_eq!(l3_domain_from_sharing_threads(22, 8), 2);
+    assert_eq!(l3_domain_from_sharing_threads(24, 8), 3);
+    assert_eq!(l3_domain_from_sharing_threads(30, 8), 3);
+
+    // Non-power-of-two 3-core SMT CCX (6 logical threads -> rounds up to 8-thread stride).
+    assert_eq!(l3_domain_from_sharing_threads(6, 6), 0);
+    assert_eq!(l3_domain_from_sharing_threads(8, 6), 1);
+
+    // 8-core SMT CCD (16 logical threads per L3): APICs 0..15 -> 0, 16..31 -> 1.
+    assert_eq!(l3_domain_from_sharing_threads(14, 16), 0);
+    assert_eq!(l3_domain_from_sharing_threads(16, 16), 1);
+
+    // Fallback when CPUID reports 0 or 1 sharing threads.
+    assert_eq!(l3_domain_from_sharing_threads(24, 0), 0);
+    assert_eq!(l3_domain_from_sharing_threads(24, 1), 0);
+}
+
+#[test]
+fn select_clustered_ap_slots_avoids_cross_ccx_split_after_gpu_service() {
+    use cranos_runtime::ap_service::select_clustered_ap_slots;
+
+    // 16 physical cores across 4 CCXs: CCX 3 holds slots 12..=15, CCX 2 holds 8..=11,
+    // CCX 1 holds 4..=7, CCX 0 holds 0..=3 (BSP on 0).
+    // After gpu-service claims 3 dedicated APs (15, 14, 13), only slot 12 remains in CCX 3.
+    let available: [(usize, u32); 12] = [
+        (12, 3),
+        (11, 2),
+        (10, 2),
+        (9, 2),
+        (8, 2),
+        (7, 1),
+        (6, 1),
+        (5, 1),
+        (4, 1),
+        (3, 0),
+        (2, 0),
+        (1, 0),
+    ];
+
+    // 2-vCPU guest must co-locate in CCX 2 ([11, 10]) rather than straddling CCX 3/2 ([12, 11]).
+    let mut win_out = [0usize; 4];
+    assert_eq!(select_clustered_ap_slots(&available, 2, &mut win_out), 2);
+    assert_eq!(&win_out[..2], &[11, 10]);
+
+    // 8-vCPU Linux guest packs cleanly into 2 full CCXs (CCX 2 + CCX 1), not 3 fragmented CCXs.
+    let mut linux_out = [0usize; 8];
+    assert_eq!(select_clustered_ap_slots(&available, 8, &mut linux_out), 8);
+    assert_eq!(&linux_out, &[11, 10, 9, 8, 7, 6, 5, 4]);
+
+    // Single-AP request keeps top-down behavior (takes isolated slot 12 first).
+    let mut single_out = [0usize; 1];
+    assert_eq!(select_clustered_ap_slots(&available, 1, &mut single_out), 1);
+    assert_eq!(single_out[0], 12);
+
+    // Fragmented spillover across multiple partially-filled CCXs still returns all requested slots
+    // starting from the largest CCX first.
+    let fragmented = [(12, 3), (9, 2), (8, 2), (6, 1), (5, 1), (4, 1)];
+    let mut spill_out = [0usize; 5];
+    assert_eq!(select_clustered_ap_slots(&fragmented, 5, &mut spill_out), 5);
+    assert_eq!(&spill_out, &[6, 5, 4, 9, 8]);
+}

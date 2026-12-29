@@ -2,7 +2,9 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::idle::{AP_IN_CC6, wake_sleeping_ap};
-use super::lapic::{LAPIC_TICKS_PER_MS, PRIMARY_APIC_IDS, lapic_timer_ready, wake_ap};
+use super::lapic::{
+    LAPIC_TICKS_PER_MS, PRIMARY_APIC_IDS, PRIMARY_L3_IDS, lapic_timer_ready, wake_ap,
+};
 use super::lifecycle::physical_cores;
 
 pub(super) const MAX_WORKERS: usize = 64;
@@ -116,6 +118,16 @@ fn count_aps(wanted: impl Fn(usize) -> bool) -> usize {
     count
 }
 
+/// Returns the hardware L3 cache domain ID recorded for physical core `slot`.
+#[inline]
+pub fn ap_l3_domain(slot: usize) -> u32 {
+    if slot < MAX_WORKERS {
+        PRIMARY_L3_IDS[slot].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
 /// Reserves one physical AP core top-down (`phys - 1` down to `1`) for dedicated VM execution.
 /// Must be called on BSP. Every returned handle must either be cancelled via
 /// [`cancel_unstarted_ap`] or started via [`start_dedicated_aps`] and later released via
@@ -136,6 +148,48 @@ pub fn alloc_dedicated_ap() -> Option<ApHandle> {
         }
     }
     None
+}
+
+/// Reserves up to `count` physical AP cores clustered into the fewest distinct L3 cache domains
+/// (preferring high-slot domains away from BSP), writing allocated handles into `out` and
+/// returning the number claimed. Must be called on BSP.
+pub fn alloc_dedicated_aps_clustered(count: usize, out: &mut [Option<ApHandle>]) -> usize {
+    let want = count.min(out.len());
+    if want == 0 {
+        return 0;
+    }
+    let phys = physical_cores().min(MAX_WORKERS);
+    if phys < 2 || !lapic_timer_ready() || LAPIC_TICKS_PER_MS.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let mut avail = [(0usize, 0u32); MAX_WORKERS];
+    let mut avail_len = 0usize;
+    for slot in (1..phys).rev() {
+        let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+        if apic_id < 0xFF && !DEDICATED_SLOTS[slot].gate.is_reserved() {
+            avail[avail_len] = (slot, PRIMARY_L3_IDS[slot].load(Ordering::Acquire));
+            avail_len += 1;
+        }
+    }
+    let mut chosen = [0usize; MAX_WORKERS];
+    let chosen_len = cranos_runtime::ap_service::select_clustered_ap_slots(
+        &avail[..avail_len],
+        want,
+        &mut chosen,
+    );
+    let mut claimed = 0usize;
+    for &slot in &chosen[..chosen_len] {
+        let apic_id = PRIMARY_APIC_IDS[slot].load(Ordering::Acquire);
+        if apic_id < 0xFF && DEDICATED_SLOTS[slot].gate.try_claim() {
+            DEDICATED_SLOTS[slot].fn_ptr.store(0, Ordering::Release);
+            DEDICATED_SLOTS[slot]
+                .ctx_ptr
+                .store(core::ptr::null_mut(), Ordering::Release);
+            out[claimed] = Some(ApHandle { slot, apic_id });
+            claimed += 1;
+        }
+    }
+    claimed
 }
 
 /// Cancels a freshly allocated AP handle that was never passed to [`start_dedicated_aps`].

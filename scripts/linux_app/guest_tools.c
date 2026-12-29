@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -262,6 +263,29 @@ static int show_look(const char *tools, uint64_t answer, char *shown) {
     return changed;
 }
 
+static sigjmp_buf no_host;
+
+static void leave_question(int sig) {
+    (void)sig;
+    siglongjmp(no_host, 1);
+}
+
+/* The question goes into the lowest byte: 4 asks if all tools start in the image, 5 says that they do.
+ * A computer without CranOS stops the program at this call. Then the answer is 0 and the tools get their
+ * tests. */
+static uint64_t tell_tests(uint64_t question, uint64_t name) {
+    struct sigaction leave = {.sa_handler = leave_question}, before;
+    volatile uint64_t told = 0;
+    if (sigaction(SIGILL, &leave, &before)) return 0;
+    if (!sigsetjmp(no_host, 1)) {
+        uint64_t answer = HC_CLOCK;
+        __asm__ volatile("vmmcall" : "+a"(answer) : "b"(0ULL), "c"(question | name << 8) : "memory", "cc");
+        told = answer;
+    }
+    (void)sigaction(SIGILL, &before, NULL);
+    return told;
+}
+
 #ifndef CRANOS_TEST
 /* The programs wait for a message of dconf on their bus. */
 static void tell_programs(void) {
@@ -310,13 +334,6 @@ static void follow_clock(void) {
         follow_look(&shown);
         sleep(1);
     }
-}
-
-/* The question goes into the lowest byte: 4 asks if all tools start in the image, 5 says that they do. */
-static uint64_t tell_tests(uint64_t question, uint64_t name) {
-    uint64_t answer = HC_CLOCK;
-    __asm__ volatile("vmmcall" : "+a"(answer) : "b"(0ULL), "c"(question | name << 8) : "memory", "cc");
-    return answer;
 }
 
 int main(void) {

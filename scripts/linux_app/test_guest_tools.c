@@ -82,6 +82,8 @@ static void clock_steps(void) {
 }
 
 int main(void) {
+    /* A computer without CranOS has no answer. The program goes on after each question. */
+    assert(tell_tests(4, 1) != 1 && tell_tests(5, 1) != 1);
     clock_steps();
     own_mounts();
     assert(mkdtemp(g_root));

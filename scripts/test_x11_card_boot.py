@@ -9,7 +9,7 @@ Vulkan headers for test_card_type_layer.c. With this layer the OpenGL program ta
 The X server needs no driver for the card. The first start of the Vulkan program must read only a small part of the
 image. A server that loads the drivers of Mesa and LLVM reads about 200 MiB.
 
-The Wayland server below Xwayland has no keyboard. The third program ends when it gets the right letters.
+Each program must also follow a new size of its window. The third program ends when it gets the right letters.
 """
 from pathlib import Path
 import json
@@ -32,6 +32,7 @@ while read -r -u 3 text; do
 done
 """)}
 MOST_READ_MIB = 100
+SIZE = 1000, 600
 
 
 def changed(old, new):
@@ -64,6 +65,13 @@ def show(session, name, turn):
         read = wait_for("size of the reads", lambda: image_read_mib(session.text()[start:]), 10)
         print(f"  the first start read {read:.0f} MiB of the image", flush=True)
         assert read < MOST_READ_MIB
+    if turn == 0:
+        desktop.post("/desktop", dict(action="focus", app="guest", surface_id=surface, x=60, y=40, w=SIZE[0], h=SIZE[1]))
+        wait_for("new size", lambda: (window := desktop.get("/vm/window"))["viewport"][0] == SIZE[0] and
+                 [window["width"], window["height"]] == window["viewport"], 10)
+        wait_for("moving picture in the new size", lambda: changed(
+            desktop.screen(f"{name}-size"), desktop.screen(f"{name}-size-later", settle=0.5)) > 2000, 30)
+        print(f"  {name}: the program follows the new size", flush=True)
     desktop.post("/desktop", {"action": "focus", "app": "guest", "surface_id": surface})
     desktop.post("/desktop", {"action": "close", "app": "guest", "surface_id": surface})
     session.gone(surface)

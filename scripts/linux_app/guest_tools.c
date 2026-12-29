@@ -31,6 +31,7 @@
 #define CRANOS_NO_HOST
 #endif
 #include "host_clock.h"
+#include "x_server.h"
 
 enum { MAX_FAILED = 8, MAX_TESTS = 8, TEST_MS = 3000 };
 
@@ -341,12 +342,23 @@ static void follow_clock(void) {
     }
 }
 
+/* The X server of the common Linux reads the fonts and the keyboards of the image (x_server.h). */
+static void show_image_to_x_server(const char *image) {
+    char usr[PATH_MAX];
+    if (access(X_SERVER_SOCKETS, F_OK)) return;
+    if (join(usr, image, "usr") || mount(usr, X_SERVER_ROOT "/usr", NULL, MS_BIND, NULL)) end_x_server();
+}
+
 int main(void) {
     follow_clock();
     const struct place at = {"/image", "/tools", "/mnt"};
-    if (keeps_own_tools(at.out)) return 0;
+    if (keeps_own_tools(at.out)) {
+        end_x_server();
+        return 0;
+    }
     if (mkdir(at.image, 0755) || mount(at.out, at.image, NULL, MS_MOVE, NULL)) {
         perror("CranOS cannot move the image");
+        end_x_server();
         return 0;
     }
     if (!mount("tools", at.out, "tmpfs", 0, "mode=0755,size=1m")) {
@@ -354,11 +366,13 @@ int main(void) {
         int known = name && tell_tests(4, name) == 1, passed = 0;
         if (!set_up(&at, known, &passed) && !mount(NULL, at.out, NULL, MS_REMOUNT | MS_RDONLY, NULL)) {
             if (name && passed) (void)tell_tests(5, name);
+            show_image_to_x_server(at.image);
             return 0;
         }
         perror("CranOS uses the tools of the image");
         umount2(at.out, MNT_DETACH);
     }
+    end_x_server();
     return mount(at.image, at.out, NULL, MS_MOVE, NULL) ? 1 : 0;
 }
 #endif

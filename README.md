@@ -106,7 +106,7 @@ The AMD tests ran on a Ryzen 9 3950X with 64 GiB of RAM and an RTX 2070 Mobile w
 
 > **Dual-boot Windows safety warning**: Shut Windows down completely (`Shift + Shut down` or `shutdown /s /t 0`) before booting CranOS. Windows Fast Startup leaves dirty state on NTFS/exFAT/FAT volumes; CranOS inspects `hiberfil.sys`, volume dirty flags, and `$LogFile` (`windows_disk.rs`) and mounts unclosed Windows volumes **read-only** to prevent data loss.
 
-- **Toolchain**: `.github/workflows/cranos.yml` pins `CRANOS_BUILD_TOOLCHAIN` (nightly with `rust-src` and `x86_64-unknown-uefi`). On x86_64 Linux, `scripts/build.sh` compiles embedded guest tools (`CRANOS_GUEST_TOOLS`), the Linux guest kernel (`CRANOS_GUEST_KERNEL`), and the Windows guest agent (`CRANOS_WINDOWS_AGENT` via MinGW-w64); on other hosts, pass those prebuilt CI artifacts via environment variables.
+- **Toolchain**: `.github/workflows/cranos.yml` pins `CRANOS_BUILD_TOOLCHAIN` (nightly with `rust-src` and `x86_64-unknown-uefi`). On x86_64 Linux, `scripts/build.sh` compiles embedded guest tools (`CRANOS_GUEST_TOOLS`) with their X server (`CRANOS_X_SERVER`), the Linux guest kernel (`CRANOS_GUEST_KERNEL`), and the Windows guest agent (`CRANOS_WINDOWS_AGENT` via MinGW-w64); on other hosts, pass those prebuilt CI artifacts via environment variables.
 
 ```bash
 # Build single-binary UEFI image (dist/cranos.efi)

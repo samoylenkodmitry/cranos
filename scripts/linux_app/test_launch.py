@@ -2143,7 +2143,8 @@ class CranosInitParityTests(unittest.TestCase):
         if sys.platform == "linux":
             cflags.insert(0, "-D_FORTIFY_SOURCE=3")
         subprocess.run(
-            ["cc", *cflags, str(HERE / "test_cranos_init.c"), "-o", str(cls._bin)],
+            # The X server of the common Linux is in this folder of the current one. Only one test makes it.
+            ["cc", *cflags, '-DX_SERVER_ROOT="stored"', str(HERE / "test_cranos_init.c"), "-o", str(cls._bin)],
             check=True,
         )
 
@@ -3703,6 +3704,76 @@ sleep .1
                         self.assertEqual(lines[:2], ["bridge-ready", "client-start"], (label, runner, lines))
                     else:
                         self.assertEqual(got_ready, "UNSET", (label, runner))
+
+    @unittest.skipUnless(sys.platform == "linux", "Only Linux names the process of a socket.")
+    def test_a_session_takes_the_x_server_of_the_common_linux(self) -> None:
+        display = f"""#!{sys.executable}
+import os, socket, sys, time
+path = sys.argv[1] if len(sys.argv) == 2 else sys.argv[0] + ".socket"
+s = socket.socket(socket.AF_UNIX)
+s.bind(path)
+s.listen(8)
+open(path + ".started", "w").close()
+time.sleep(20)
+"""
+        cases = (
+            # The state of the stored server, the bridge can change the screen, the end of the session, own server.
+            ("runs", True, 0, False),
+            ("ends during the program", True, 13, False),
+            ("runs", False, 0, True),
+            ("ended before", True, 0, True),
+            ("none", True, 0, True),
+        )
+        for state, randr, wanted, own in cases:
+            with self.subTest(state=state, randr=randr), tempfile.TemporaryDirectory(dir="/tmp") as td:
+                root = Path(td)
+                for folder in ("apps", "etc", "stored/tmp/.X11-unix"):
+                    (root / folder).mkdir(parents=True)
+                (root / "etc/cran-x11-randr-v1").write_text("1\n", encoding="utf-8")
+                if randr:
+                    (root / "libXrandr.so.2").touch()
+                ready = '[[ -z ${CRANOS_X11_READY:-} ]] || : >"$CRANOS_X11_READY"'
+                for name, text in (("Xvfb", display), ("x11", f"#!/bin/bash\n{ready}\nexec sleep 20\n"),
+                                   ("apps/demo.sh", f"#!/bin/bash\n: >{td}/program\nsleep .6\n")):
+                    (root / name).write_text(text, encoding="utf-8")
+                    (root / name).chmod(0o755)
+                socket_path = root / "stored/tmp/.X11-unix/X0"
+                stored = None
+                if state != "none":
+                    stored = subprocess.Popen([root / "Xvfb", socket_path], start_new_session=True)
+                    self.addCleanup(stored.wait)
+                    self.addCleanup(stored.kill)
+                    self.wait_until(Path(f"{socket_path}.started").exists)
+                    if state == "ended before":
+                        stored.kill()
+                        stored.wait()
+                    elif not own:
+                        # The programs see the folder of the socket at the usual place.
+                        (root / "Xvfb.socket").symlink_to(socket_path)
+                env = {"HOME": td, "XDG_RUNTIME_DIR": td, "PATH": "/usr/bin:/bin",
+                       "CRANOS_TEST_XRANDR_LIB": str(root / "libXrandr.so.2")}
+                if state == "ends during the program":
+                    # Such a session names the part that ended.
+                    env["CRANOS_KEEP_ALIVE"] = "1"
+                session = subprocess.Popen([self._bin, "--session", td, "demo"], env=env, cwd=td, text=True,
+                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.wait_until((root / "program").exists)
+                self.assertEqual((root / "Xvfb.socket.started").exists(), own)
+                if state == "ends during the program":
+                    stored.kill()
+                told, _ = session.communicate(timeout=10)
+                self.assertEqual(session.returncode, wanted, told)
+                if stored:
+                    # The server ends with the session at the latest.
+                    self.assertIsNotNone(stored.wait(timeout=5))
+                self.assertEqual("X server ended with status 1" in told, wanted != 0, told)
+
+    def wait_until(self, done) -> None:
+        for _ in range(500):
+            if done():
+                return
+            time.sleep(.01)
+        self.fail("no answer in 5 s")
 
     @unittest.skipIf(sys.platform == "darwin", "The bash of macOS has no `wait -n`.")
     def test_an_x11_program_with_the_card_has_the_session_of_session_sh(self) -> None:

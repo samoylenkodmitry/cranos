@@ -341,6 +341,14 @@ static int run_xkbcomp_cache(const struct xkb_cache_cfg *cfg, int argc, char **a
 #ifndef XKBCOMP_CACHE_TEST
 int main(int argc, char **argv) {
     int own = access(PROD_XKB_CFG.real_bin, X_OK) == 0;
-    return run_xkbcomp_cache(own ? &PROD_XKB_CFG : &TOOLS_XKB_CFG, argc, argv);
+    struct xkb_cache_cfg cfg = own ? PROD_XKB_CFG : TOOLS_XKB_CFG;
+    /* The X server of the common Linux sees only `/usr` of the image and the table of the tools (x_server.h). */
+    if (own && access(cfg.meta_path, F_OK)) {
+        cfg = TOOLS_XKB_CFG;
+        cfg.real_bin = PROD_XKB_CFG.real_bin;
+    } else if (!own && access(cfg.real_bin, X_OK)) {
+        cfg.real_bin = "/usr/bin/xkbcomp";
+    }
+    return run_xkbcomp_cache(&cfg, argc, argv);
 }
 #endif

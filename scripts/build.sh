@@ -21,7 +21,16 @@ fi
 # machine can name an archive from CI in CRANOS_GUEST_TOOLS.
 if [[ -z "${CRANOS_GUEST_TOOLS:-}" && "$(uname -sm)" == "Linux x86_64" ]]; then
     export CRANOS_GUEST_TOOLS="$ROOT/target/guest-tools.cpio.gz"
-    python3 -B "$ROOT/scripts/linux_app/guest_tools.py" "$CRANOS_GUEST_TOOLS"
+    # The common Linux starts this X server before CranOS stores it. The first build downloads its sources.
+    if [[ -z "${CRANOS_X_SERVER:-}" ]]; then
+        CRANOS_X_SERVER="$(python3 -B "$ROOT/scripts/x_server/build.py" --cached)" || CRANOS_X_SERVER=none
+    fi
+    if [[ "$CRANOS_X_SERVER" == none ]]; then
+        echo "WARNING: this EFI has no X server. Each X11 program starts the one of its image and needs more time." >&2
+        python3 -B "$ROOT/scripts/linux_app/guest_tools.py" "$CRANOS_GUEST_TOOLS"
+    else
+        python3 -B "$ROOT/scripts/linux_app/guest_tools.py" "$CRANOS_GUEST_TOOLS" --x-server "$CRANOS_X_SERVER"
+    fi
 elif [[ -z "${CRANOS_GUEST_TOOLS:-}" ]]; then
     echo "WARNING: this EFI has no guest tools. Linux programs run with the tools of their image." >&2
     echo "         Set CRANOS_GUEST_TOOLS to guest-tools.cpio.gz from CI before you install it." >&2

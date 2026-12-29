@@ -13,9 +13,9 @@ use cranos_runtime::page_copies::{PAGES, PageCopies, PageSet, Step};
 
 use super::construct::NptTable;
 use super::pages::{
-    NO_MEMORY, NPT_ADDR_MASK, NPT_DIRTY, NPT_PRESENT, NPT_PS_HUGE, NPT_TABLE_FLAGS, NPT_USER,
-    NPT_WRITABLE, NptPage, alloc_zeroed_page, copy_page, copy_page_2m, copy_page_2m_unfenced,
-    copy_page_runs, copy_page_runs_nt_batch, nt_store_fence,
+    CopyRun, NO_MEMORY, NPT_ADDR_MASK, NPT_DIRTY, NPT_PRESENT, NPT_PS_HUGE, NPT_TABLE_FLAGS,
+    NPT_USER, NPT_WRITABLE, NptPage, alloc_zeroed_page, coalesce_page_runs, copy_page,
+    copy_page_2m, copy_page_runs, copy_run_nt_unfenced, nt_store_fence,
 };
 
 #[inline]
@@ -176,15 +176,13 @@ impl NptTable {
         })
     }
 
-    /// Copies pages before the first step of the guest, see [`cranos_runtime::page_copies::StartPages`].
-    /// Without enough memory the rest stays shared, and the container copies it at its first write.
-    pub fn copy_before_start(
+    pub fn prepare_copy_before_start(
         &mut self,
         known: &PageSet,
         mut alloc_frame: impl FnMut() -> Option<u64>,
-    ) {
+    ) -> Vec<CopyRun> {
         let mut new_pts: Vec<(u64, Box<NptPage>)> = Vec::new();
-        let mut copied_any = false;
+        let mut runs: Vec<CopyRun> = Vec::new();
         let mut failed = false;
         let mut page_hpas = [0u64; PAGES];
 
@@ -228,9 +226,11 @@ impl NptTable {
                     return;
                 }
                 self.copy_frames += 1;
-                unsafe {
-                    copy_page_2m_unfenced(to, src_hpa);
-                }
+                runs.push(CopyRun {
+                    src: src_hpa,
+                    dst: to,
+                    len: PAGE_2M as usize,
+                });
                 let mem_table = &self.mem_table;
                 if let Some(small) = self.small.as_mut() {
                     small.joined(piece, |page| mem_table.page_hpa(piece, page));
@@ -246,7 +246,6 @@ impl NptTable {
                     cbm.clear_chunk_mapped(piece);
                 }
                 self.cow_faults = self.cow_faults.saturating_add(1);
-                copied_any = true;
                 return;
             }
             let Some(src_base) = self.mem_table.chunk_hpa(piece) else {
@@ -279,7 +278,8 @@ impl NptTable {
                 failed = true;
                 return;
             }
-            // Coalesce contiguous `(src, dst)` runs into wide memcpys and update RW PTEs.
+            // Coalesce contiguous `(src, dst)` runs and update RW PTEs; caller copies the
+            // disjoint runs sequentially or across parallel cores before starting vCPUs.
             let mut copy_pairs = [(0u64, 0u64); PageCopies::MANY];
             let mut n_pairs = 0usize;
             for (wi, &word) in bits.iter().enumerate() {
@@ -295,9 +295,7 @@ impl NptTable {
                     n_pairs += 1;
                 }
             }
-            unsafe {
-                copy_page_runs_nt_batch(copy_pairs[..n_pairs].iter().copied());
-            }
+            coalesce_page_runs(copy_pairs[..n_pairs].iter().copied(), |run| runs.push(run));
             if !self.mem_table.split_chunk_with_pages(piece, &page_hpas) {
                 failed = true;
                 return;
@@ -308,11 +306,18 @@ impl NptTable {
             }
             new_pts.push((pt_pa, pt));
             self.cow_faults += 1;
-            copied_any = true;
         });
 
         self.pages.extend_and_sort(new_pts);
-        if copied_any {
+        runs
+    }
+
+    pub fn copy_before_start(&mut self, known: &PageSet, alloc_frame: impl FnMut() -> Option<u64>) {
+        let runs = self.prepare_copy_before_start(known, alloc_frame);
+        if !runs.is_empty() {
+            for run in runs {
+                unsafe { copy_run_nt_unfenced(run) };
+            }
             nt_store_fence();
             fence(Ordering::SeqCst);
         }

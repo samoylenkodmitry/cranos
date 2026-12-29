@@ -306,3 +306,53 @@ fn adaptive_halt_poll_grows_on_busy_wakeups_and_decays_to_zero_when_idle() {
     poll.record_miss();
     assert_eq!(poll.poll_cycles(), 0);
 }
+
+#[test]
+fn tpr_drop_unmask_prio_matches_select_deliverable_across_all_tpr_levels() {
+    let mut lapic = VirtualLapic::new(0, 3_000_000_000);
+    // Empty IRR -> 0.
+    assert_eq!(lapic.tpr_drop_unmask_prio(&[0; 4]), 0);
+
+    // Software-disabled LAPIC -> 0 even with pending vector 0x62.
+    let mut irr = [0u64; 4];
+    irr[1] = 1u64 << (0x62 - 64);
+    assert_eq!(lapic.tpr_drop_unmask_prio(&irr), 0);
+
+    // Software-enabled LAPIC with vector 0x62 (priority 6).
+    lapic.write32(0x0F0, 0x1FF, 0);
+    assert_eq!(lapic.tpr_drop_unmask_prio(&irr), 6);
+    for tpr_prio in 0..=15u32 {
+        lapic.write32(0x080, tpr_prio << 4, 0);
+        let deliverable = lapic.select_deliverable(&irr).is_some();
+        assert_eq!(
+            deliverable,
+            (tpr_prio as u8) < lapic.tpr_drop_unmask_prio(&irr),
+            "mismatch at tpr_prio={tpr_prio}"
+        );
+    }
+
+    // Higher ISR (0x81, priority 8) masks vector 0x62 regardless of TPR -> 0.
+    lapic.mark_in_service(0x81);
+    assert_eq!(lapic.tpr_drop_unmask_prio(&irr), 0);
+    for tpr_prio in 0..=15u32 {
+        lapic.write32(0x080, tpr_prio << 4, 0);
+        assert_eq!(lapic.select_deliverable(&irr), None);
+    }
+
+    // Pending vector 0xB3 (priority 11 > ISR 8) -> unmask prio 11.
+    irr[2] = 1u64 << (0xB3 - 128);
+    assert_eq!(lapic.tpr_drop_unmask_prio(&irr), 11);
+    for tpr_prio in 0..=15u32 {
+        lapic.write32(0x080, tpr_prio << 4, 0);
+        let deliverable = lapic.select_deliverable(&irr).is_some();
+        assert_eq!(
+            deliverable,
+            (tpr_prio as u8) < lapic.tpr_drop_unmask_prio(&irr),
+            "mismatch with ISR at tpr_prio={tpr_prio}"
+        );
+    }
+
+    // Sub-0x10 vectors are never deliverable -> 0.
+    lapic.eoi();
+    assert_eq!(lapic.tpr_drop_unmask_prio(&[1u64 << 0x0F, 0, 0, 0]), 0);
+}

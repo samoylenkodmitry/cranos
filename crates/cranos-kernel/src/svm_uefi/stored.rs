@@ -13,7 +13,7 @@
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_runtime::clock_rate::Moment;
 use cranos_runtime::frame_pool::SparseVmId;
@@ -431,6 +431,68 @@ impl StoredGuest {
         let mut table = NptTable::new_guest_ram_cow_snapshot(bytes, &self.ram)?.with_small_copies();
         let known = self.start_pages.lock().known();
         table.copy_before_start(&known, || mem::alloc_sparse_guest_frame(vm_id));
+        Ok(table)
+    }
+
+    // Prepares `start_pages` CoW copies on the BSP using bounded parallel waves with async
+    // checkpoints so desktop/audio responsiveness stays below ~2 ms while saturating DRAM
+    // bandwidth across unreserved AP cores before registering the guest vCPUs.
+    pub(super) async fn memory_parallel(&self, vm_id: SparseVmId) -> Result<NptTable, String> {
+        const WAVE_BYTES: usize = 32 << 20;
+        const PARALLEL_MIN_BYTES: usize = 2 << 20;
+        const MAX_COPY_WORKERS: usize = 8;
+
+        let bytes = (self.manifest.source.mem_mib as usize) << 20;
+        let mut table = NptTable::new_guest_ram_cow_snapshot(bytes, &self.ram)?.with_small_copies();
+        let known = self.start_pages.lock().known();
+        let runs = table.prepare_copy_before_start(&known, || mem::alloc_sparse_guest_frame(vm_id));
+        if runs.is_empty() {
+            return Ok(table);
+        }
+        let mut start = 0usize;
+        while start < runs.len() {
+            let mut end = start;
+            let mut wave_bytes = 0usize;
+            while end < runs.len() {
+                let next_bytes = wave_bytes.saturating_add(runs[end].len);
+                if end > start && next_bytes > WAVE_BYTES {
+                    break;
+                }
+                wave_bytes = next_bytes;
+                end += 1;
+            }
+            let wave = &runs[start..end];
+            let workers = crate::smp::parallel_worker_snapshot()
+                .unreserved_cores
+                .min(MAX_COPY_WORKERS);
+            if workers >= 2 && wave.len() >= 2 && wave_bytes >= PARALLEL_MIN_BYTES {
+                let cursor = AtomicUsize::new(0);
+                let batch = (wave.len() / (workers * 8)).clamp(1, 16);
+                crate::smp::parallel_run(workers, &|_, _| {
+                    loop {
+                        let first = cursor.fetch_add(batch, Ordering::Relaxed);
+                        if first >= wave.len() {
+                            break;
+                        }
+                        let stop = (first + batch).min(wave.len());
+                        for &run in &wave[first..stop] {
+                            unsafe { crate::npt::copy_run_nt_unfenced(run) };
+                        }
+                    }
+                    crate::npt::nt_store_fence();
+                });
+            } else {
+                for &run in wave {
+                    unsafe { crate::npt::copy_run_nt_unfenced(run) };
+                }
+                crate::npt::nt_store_fence();
+            }
+            start = end;
+            if start < runs.len() {
+                cranos_runtime::checkpoint().await;
+            }
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
         Ok(table)
     }
 

@@ -172,11 +172,25 @@ impl NptPageDir {
 }
 
 // Copies a sequence of `(src_pa, dst_pa)` 4 KiB page pairs, coalescing consecutive
-// contiguous runs into single wide copies via `emit`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyRun {
+    pub src: u64,
+    pub dst: u64,
+    pub len: usize,
+}
+
 #[inline]
-unsafe fn copy_page_runs_with(
+pub unsafe fn copy_run_nt_unfenced(run: CopyRun) {
+    unsafe {
+        copy_run_bytes_nt_unfenced(run.src, run.dst, run.len);
+    }
+}
+
+// Coalesces contiguous `(src, dst)` 4 KiB page pairs into wide `CopyRun`s.
+#[inline]
+pub(super) fn coalesce_page_runs(
     pairs: impl Iterator<Item = (u64, u64)>,
-    mut emit: impl FnMut(u64, u64, usize),
+    mut emit: impl FnMut(CopyRun),
 ) {
     let mut run_src = 0u64;
     let mut run_dst = 0u64;
@@ -189,7 +203,11 @@ unsafe fn copy_page_runs_with(
             run_len += PAGE_4K as usize;
         } else {
             if run_len != 0 {
-                emit(run_src, run_dst, run_len);
+                emit(CopyRun {
+                    src: run_src,
+                    dst: run_dst,
+                    len: run_len,
+                });
             }
             run_src = src;
             run_dst = dst;
@@ -197,26 +215,17 @@ unsafe fn copy_page_runs_with(
         }
     }
     if run_len != 0 {
-        emit(run_src, run_dst, run_len);
+        emit(CopyRun {
+            src: run_src,
+            dst: run_dst,
+            len: run_len,
+        });
     }
 }
 
 #[inline]
 pub(super) unsafe fn copy_page_runs(pairs: impl Iterator<Item = (u64, u64)>, nt_threshold: usize) {
-    unsafe {
-        copy_page_runs_with(pairs, |src, dst, len| {
-            copy_run_bytes(src, dst, len, nt_threshold);
-        });
-    }
-}
-
-// Pre-start batch copy: streams every >= 4 KiB run non-temporally without per-run `sfence`
-// (caller executes one trailing `nt_store_fence` after the full batch).
-#[inline]
-pub(super) unsafe fn copy_page_runs_nt_batch(pairs: impl Iterator<Item = (u64, u64)>) {
-    unsafe {
-        copy_page_runs_with(pairs, |src, dst, len| {
-            copy_run_bytes_nt_unfenced(src, dst, len);
-        });
-    }
+    coalesce_page_runs(pairs, |run| unsafe {
+        copy_run_bytes(run.src, run.dst, run.len, nt_threshold);
+    });
 }

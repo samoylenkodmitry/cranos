@@ -389,10 +389,21 @@ pub(super) async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String,
         cfg: &cfg,
     };
 
+    let prebuilt = if let Some(copy_ref) = &copy
+        && crate::core_tls::is_bsp()
+    {
+        let vm_id = crate::mem::next_sparse_vm_id();
+        let frames = SparseVmFramesGuard(vm_id);
+        let npt = copy_ref.memory_parallel(vm_id).await?;
+        Some(PrebuiltMemory { vm_id, npt, frames })
+    } else {
+        None
+    };
     let guest = PooledRun::new(
         Run {
             guest,
             copy,
+            prebuilt,
             now: None,
             starts: 0,
             result: None,

@@ -34,8 +34,8 @@ pub(super) use consts::{
 };
 pub(super) use cranos_runtime::guest_memory_wait::ROOM_FOR_DEVICES;
 pub(super) use runtime::{
-    Boot, Guest, RunningFlagGuard, Slice, SparseVmFramesGuard, SvmEferGuard, UefiExecBox,
-    waits_for_memory,
+    Boot, Guest, PrebuiltMemory, RunningFlagGuard, Slice, SparseVmFramesGuard, SvmEferGuard,
+    UefiExecBox, waits_for_memory,
 };
 pub(super) use status_json::cow_reject_view;
 pub(super) use status_state::{UEFI_STATUS, UefiStatus};

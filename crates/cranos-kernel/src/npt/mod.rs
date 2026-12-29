@@ -22,4 +22,5 @@ mod walk;
 
 pub use bitmap::DemandRamBitmap;
 pub use construct::{NptShootdown, NptTable};
+pub use pages::copy_run_nt_unfenced;
 pub(crate) use pages::{copy_page_2m, copy_page_2m_unfenced, nt_store_fence, zero_page_2m};

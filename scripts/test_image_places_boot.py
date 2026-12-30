@@ -391,8 +391,8 @@ def main():
         # The two files are as the test needs them.
         plain, packed = (inside(tmp, disk, name) for disk, name in zip(disks, ("plain", "packed")))
         whole, written = (int(re.search(rf"{kind} size:\s+(\d+)", plain)[1]) for kind in ("Data", "Initialized"))
-        assert (whole, written) == (SIZE, SIZE - END) and "COMPRESSED" not in plain, plain
-        assert "COMPRESSED" in packed, packed
+        assert (whole, written) == (SIZE, SIZE - END) and "Compressed size" not in plain, plain
+        assert "Compressed size" in packed, packed[:900]
         print("PASS the end of the image on NTFS has blocks without data, and the other image is packed", flush=True)
         if args.old_storage:
             shutil.copyfile(args.old_storage, tmp / "OLD.CPO")

@@ -22,8 +22,8 @@ def loaded_part(elf):
     end = max(HEADER, programs + PROGRAM * programs_count)
     for at in range(programs, programs + PROGRAM * programs_count, PROGRAM):
         offset, size = struct.unpack_from("<Q", elf, at + 8)[0], struct.unpack_from("<Q", elf, at + 32)[0]
-        if size:
-            end = max(end, offset + size)
+        # A part of empty memory has no bytes, but CranOS refuses a kernel that names a place behind its end.
+        end = max(end, offset + size)
     if end > len(elf):
         raise ValueError("the file ends inside a loaded part")
     for at in range(sections, sections + SECTION * sections_count, SECTION):

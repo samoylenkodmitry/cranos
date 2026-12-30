@@ -3,6 +3,7 @@ use alloc::rc::Rc;
 use core::cell::RefCell;
 
 use cranos_llm::Model;
+use cranos_runtime::boot_profile::PreferredBackend;
 use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::assign_str;
 use cranos_runtime::model_load::FOREGROUND_STEP_BUDGET_NS;
 
@@ -151,6 +152,27 @@ impl ActiveModelLoad {
             Some(Ok(parsed)) => {
                 drop(job);
                 if let Some(state) = parsed.state {
+                    self.enter_gpu_upload(
+                        idx,
+                        model_meta,
+                        parsed.model,
+                        state,
+                        parsed.parse_ms,
+                        load_ms,
+                        task,
+                        shared,
+                        session,
+                    );
+                } else if task.profile.backend != PreferredBackend::Cpu
+                    && (crate::model_has_gpu()
+                        || task.await_shared_service
+                        || crate::nvgpu_exec::is_shared_compute_ready()
+                        || crate::nvgpu_exec::is_shared_compute_lost()
+                        || (!crate::iommu::is_gpu_assigned()
+                            && !power::snapshot().is_hypervisor
+                            && crate::nvgpu::has_supported_gpu()))
+                {
+                    let state = Box::new(parsed.model.new_state_without_dense_kv());
                     self.enter_gpu_upload(
                         idx,
                         model_meta,

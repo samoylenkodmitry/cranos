@@ -1,7 +1,10 @@
 use alloc::format;
 use alloc::string::String;
 
-use cranos_runtime::vram_layout::{C5B5_MAX_COPY_CHUNK, push_c5b5_copy_cmd, push_c5b5_sem_release};
+use cranos_runtime::vram_layout::{
+    C5B5_MAX_COPY_CHUNK, VRAM_ZERO_BATCH_COPIES, VRAM_ZERO_SEED_BYTES, fill_vram_seed_copies,
+    push_c5b5_copy_cmd, push_c5b5_sem_release,
+};
 
 use crate::cpu;
 use crate::gpu_bridge;
@@ -9,18 +12,51 @@ use crate::gpu_bridge;
 use super::state::{STAGE_USABLE_BYTES, SharedCardState};
 
 impl SharedCardState {
+    pub fn replicate_vram_seed_sync(
+        &mut self,
+        dst_va: u64,
+        seed_va: u64,
+        seed_len: usize,
+        len: usize,
+    ) -> Result<(), String> {
+        if len == 0 || seed_len == 0 {
+            return Ok(());
+        }
+        let mut copies = [(0u64, 0u64, 0usize); VRAM_ZERO_BATCH_COPIES];
+        let mut off = 0usize;
+        while off < len {
+            let (count, advanced) = fill_vram_seed_copies(
+                dst_va + off as u64,
+                seed_va,
+                seed_len,
+                len - off,
+                &mut copies,
+            );
+            if count == 0 {
+                break;
+            }
+            let target = self.dma_copy_batch_async(&copies[..count])?;
+            self.wait_copy_sem(target, 4_000, "shared_vram_zero_seed")?;
+            off += advanced;
+        }
+        Ok(())
+    }
+
     pub fn zero_vram_range(&mut self, dst_va: u64, len: usize) -> Result<(), String> {
         if len == 0 {
             return Ok(());
         }
-        let clear_len = len.min(STAGE_USABLE_BYTES);
-        self.stage_buf.zero(0, clear_len)?;
-        self.stage_buf.flush(0, clear_len);
-        let mut off = 0usize;
-        while off < len {
-            let chunk = (len - off).min(clear_len);
-            self.dma_copy_sync(dst_va + off as u64, self.stage_buf.gpu_va(), chunk)?;
-            off += chunk;
+        let seed_len = len.min(VRAM_ZERO_SEED_BYTES).min(STAGE_USABLE_BYTES);
+        self.stage_buf.zero(0, seed_len)?;
+        self.stage_buf.flush(0, seed_len);
+        self.dma_copy_sync(dst_va, self.stage_buf.gpu_va(), seed_len)?;
+        if len > seed_len {
+            self.replicate_vram_seed_sync(
+                dst_va + seed_len as u64,
+                dst_va,
+                seed_len,
+                len - seed_len,
+            )?;
         }
         Ok(())
     }

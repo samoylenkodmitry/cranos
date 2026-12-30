@@ -261,6 +261,11 @@ impl KvCache {
         self.pos = 0;
     }
 
+    /// Returns `true` when both dense K and V backing slices are allocated.
+    pub fn is_allocated(&self) -> bool {
+        !self.k_cache.is_empty() && !self.v_cache.is_empty()
+    }
+
     #[inline]
     fn offset(&self, layer: usize, pos: usize) -> usize {
         (layer * self.max_seq_len + pos) * self.kv_dim
@@ -395,6 +400,42 @@ pub struct InferenceState {
 impl InferenceState {
     pub fn new(cfg: &ModelConfig) -> Self {
         Self::with_kv(cfg, KvCache::new(cfg))
+    }
+
+    /// Returns `true` when dense CPU KV storage is attached.
+    pub fn has_dense_kv(&self) -> bool {
+        self.kv.is_allocated()
+    }
+
+    /// Attaches dense CPU KV arena storage on demand (e.g. when a GPU-first dense load falls back
+    /// to CPU inference). No-op if storage is already attached or the model is non-dense.
+    pub fn attach_dense_kv(
+        &mut self,
+        model: &Model<'_>,
+        reserve: impl FnOnce(usize) -> Result<&'static mut [u16], &'static str>,
+    ) -> Result<(), &'static str> {
+        if self.kv.is_allocated() {
+            return Ok(());
+        }
+        let elements = model.dense_kv_elements()?;
+        if elements == 0 {
+            return Ok(());
+        }
+        let cfg = &model.config;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let storage = reserve(elements)?;
+        if storage.len() != elements {
+            return Err("incorrect KV cache reservation");
+        }
+        let (keys, values) = storage.split_at_mut(elements / 2);
+        self.kv = KvCache {
+            max_seq_len: cfg.max_seq_len,
+            kv_dim,
+            k_cache: KvBuffer::Arena(keys),
+            v_cache: KvBuffer::Arena(values),
+            pos: 0,
+        };
+        Ok(())
     }
 
     fn with_kv(cfg: &ModelConfig, kv: KvCache) -> Self {
@@ -819,6 +860,17 @@ impl<'a> Model<'a> {
 
     pub fn new_state(&self) -> InferenceState {
         InferenceState::new_for_model(self)
+    }
+
+    /// Creates an [`InferenceState`] without reserving dense CPU KV backing storage.
+    /// Call [`InferenceState::attach_dense_kv`] before running dense CPU forward passes.
+    pub fn new_state_without_dense_kv(&self) -> InferenceState {
+        match &self.backend {
+            ModelBackend::Dense(_) => {
+                InferenceState::with_kv(&self.config, KvCache::empty(self.config.max_seq_len))
+            }
+            _ => self.new_state(),
+        }
     }
 
     /// Request zeroed F16 storage for both dense attention caches in one

@@ -301,9 +301,12 @@ impl DenseUploadJob {
                                 blk_done: 0,
                             };
                         } else {
-                            let take = (self.kv_total_bytes - off).min(KV_ZERO_STEP_BYTES);
-                            st.zero_vram_range(self.kv_slab_va + off as u64, take)?;
-                            off += take;
+                            off = st.step_zero_vram_range(
+                                self.kv_slab_va,
+                                self.kv_total_bytes,
+                                off,
+                                KV_ZERO_STEP_BYTES,
+                            )?;
                             self.stage = if off >= self.kv_total_bytes {
                                 DenseStage::UploadBase {
                                     which: 0,

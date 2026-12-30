@@ -8,7 +8,9 @@ use super::super::graph::{CachedGraph, GraphBuildJob};
 use super::super::state::{ActAddrs, HcGpu, MixerGpu, NvGpuQwen4, PleGpu};
 use super::super::vram::{UploadStage, VramSlab};
 
-pub(super) const Q4_ZERO_STEP_BYTES: usize = 8 << 20;
+use cranos_runtime::vram_layout::{VRAM_ZERO_BATCH_COPIES, VRAM_ZERO_SEED_BYTES};
+
+pub(super) const Q4_ZERO_STEP_BYTES: usize = VRAM_ZERO_SEED_BYTES * VRAM_ZERO_BATCH_COPIES;
 pub(super) const Q4_LM_HEAD_ROW_STEP: usize = 512;
 
 pub(super) struct Q4LayerPartial {

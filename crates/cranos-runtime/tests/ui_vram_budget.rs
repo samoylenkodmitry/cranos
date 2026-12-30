@@ -6,7 +6,8 @@ use cranos_runtime::gpu_audio_session_hotpath::{
 use cranos_runtime::vram_layout::{
     ACTIVE_COMPOSITOR_DEADLINE_US, DEFAULT_PT_VRAM_BYTES, IDLE_COMPOSITOR_DEADLINE_US,
     KvBudgetError, KvCacheSizingRequest, ResumableBatchPhase, ResumableBatchState,
-    VramBudgetDetailView, VramLayout, VramLayoutRequest, append_vram_budget_detail_json_into,
+    VRAM_ZERO_BATCH_COPIES, VRAM_ZERO_SEED_BYTES, VramBudgetDetailView, VramLayout,
+    VramLayoutRequest, append_vram_budget_detail_json_into, fill_vram_seed_copies,
     plan_prefill_chunk_tokens, plan_remainder_kv_cache, responsive_ui_vram_budget,
     run_vram_budget_selftest, write_vram_budget_selftest_json_into,
 };
@@ -299,5 +300,59 @@ fn deadline_chunked_dispatch_and_selftest_hit_compositor_frame_deadlines_with_ze
         self_buf.capacity(),
         self_cap_before,
         "selftest JSON must perform 0 reallocations in steady state"
+    );
+}
+
+#[test]
+fn vram_seed_replication_covers_large_kv_slab_in_disjoint_batches() {
+    let seed_va = 0x10_0000_0000u64;
+    let total = 672 * (1 << 20);
+    let seed = VRAM_ZERO_SEED_BYTES;
+    let mut off = seed;
+    let mut batches = 0usize;
+    let mut copies = [(0u64, 0u64, 0usize); VRAM_ZERO_BATCH_COPIES];
+    while off < total {
+        let (count, advanced) = fill_vram_seed_copies(
+            seed_va + off as u64,
+            seed_va,
+            seed,
+            total - off,
+            &mut copies,
+        );
+        assert!(count > 0 && count <= VRAM_ZERO_BATCH_COPIES);
+        assert!(advanced > 0);
+        let mut cursor = seed_va + off as u64;
+        for &(dst, src, len) in &copies[..count] {
+            assert_eq!(src, seed_va);
+            assert_eq!(dst, cursor);
+            assert!(dst >= seed_va + seed as u64);
+            assert!(len > 0 && len <= seed);
+            cursor += len as u64;
+        }
+        assert_eq!(cursor, seed_va + (off + advanced) as u64);
+        off += advanced;
+        batches += 1;
+    }
+    assert_eq!(off, total);
+    assert_eq!(batches, 11);
+
+    let (tail_count, tail_bytes) = fill_vram_seed_copies(
+        seed_va + seed as u64,
+        seed_va,
+        seed,
+        seed + 4096,
+        &mut copies,
+    );
+    assert_eq!(tail_count, 2);
+    assert_eq!(tail_bytes, seed + 4096);
+    assert_eq!(copies[0], (seed_va + seed as u64, seed_va, seed));
+    assert_eq!(copies[1], (seed_va + (2 * seed) as u64, seed_va, 4096));
+    assert_eq!(
+        fill_vram_seed_copies(seed_va, seed_va, 0, 4096, &mut copies),
+        (0, 0)
+    );
+    assert_eq!(
+        fill_vram_seed_copies(seed_va, seed_va, seed, 0, &mut copies),
+        (0, 0)
     );
 }

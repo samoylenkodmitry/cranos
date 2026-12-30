@@ -1625,3 +1625,41 @@ fn paired_abab_release_sampler_and_forward_bench() {
         b_med / o_med
     );
 }
+
+#[test]
+fn dense_state_without_kv_attaches_on_demand_with_identical_logits() {
+    let bytes = build_dense_gguf("llama", GgmlType::Q8_0, 32);
+    let model = Model::load(&bytes, 32).expect("load dense");
+    let elements = model.dense_kv_elements().expect("dense kv elements");
+    assert!(elements > 0);
+
+    let mut eager = model.new_state();
+    assert!(eager.has_dense_kv());
+
+    let mut lazy = model.new_state_without_dense_kv();
+    assert!(!lazy.has_dense_kv());
+
+    let wrong = lazy.attach_dense_kv(&model, |_| {
+        Ok(Box::leak(vec![0u16; elements - 1].into_boxed_slice()))
+    });
+    assert!(wrong.is_err());
+    assert!(!lazy.has_dense_kv());
+
+    lazy.attach_dense_kv(&model, |n| {
+        assert_eq!(n, elements);
+        Ok(Box::leak(vec![0u16; n].into_boxed_slice()))
+    })
+    .expect("attach dense kv");
+    assert!(lazy.has_dense_kv());
+
+    let runner = SerialRunner;
+    for &tok in &[1u32, 7, 3] {
+        model
+            .forward_token(tok, &mut eager, &runner, true)
+            .expect("eager forward");
+        model
+            .forward_token(tok, &mut lazy, &runner, true)
+            .expect("lazy forward");
+        assert_eq!(eager.logits, lazy.logits);
+    }
+}

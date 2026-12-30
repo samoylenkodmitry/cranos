@@ -47,7 +47,7 @@ const DELETED: u8 = 0xE5;
 const LONG_NAME: u8 = 0x0F;
 /// Maximum byte length allowed for safe `.BAK`-backed small writes.
 pub const MAX_SAFE_WRITE_BYTES: usize = 512 * 1024;
-const SCAN: usize = 64 * 1024;
+const SCAN: usize = 512 * 1024;
 const VERIFY: usize = 256 * 1024;
 
 /// Decoded FAT32 BPB geometry and partition metadata.

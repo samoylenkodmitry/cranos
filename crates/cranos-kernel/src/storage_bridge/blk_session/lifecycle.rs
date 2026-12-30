@@ -109,6 +109,18 @@ impl Service {
                 self.plan_restart();
             }
         }
+        drop(leases);
+        if asked {
+            self.rpc.forget_hung();
+        }
+    }
+
+    /// Linux hangs in the request that the service took last, so the service ends.
+    pub(crate) fn request_hangs(&self) {
+        // A service for a stick starts only when the person opens a stick, and that can be another one.
+        if core::ptr::eq(self, main_service()) && self.rpc.hangs() {
+            crate::kprintln!("[storage-service] a request hangs, no later service gets it");
+        }
     }
 
     fn plan_restart(&self) {

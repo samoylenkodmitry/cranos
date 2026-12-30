@@ -33,6 +33,7 @@ from test_task_boot import probe
 
 BUILD = Path(__file__).resolve().parent / "storage_service/build_storage_initrd.sh"
 REQUESTS = 40
+STUCK = "stuck-file"
 
 
 def vfs(client, action, path, text=""):
@@ -111,6 +112,29 @@ def stop_in_a_request(client):
     second = next_start(client, first)
     assert second > first, (first, second)
     assert vfs(client, "read", "/vol0/kept")["text"] == "before the stop"
+
+
+def hang_in_a_request(client):
+    first = start(client)
+    assert vfs(client, "write", "/vol0/kept", "before the hang")["ok"]
+    asked = time.monotonic()
+    reply = vfs(client, "stat", f"/vol0/{STUCK}")
+    waited = time.monotonic() - asked
+    print(f"  the request that hangs failed after {waited:.2f} s: {reply}", flush=True)
+    assert not reply["ok"], reply
+    second = next_start(client, first)
+    print(f"  the next service runs {time.monotonic() - asked:.2f} s after the request", flush=True)
+    assert second > first, (first, second)
+    # CranOS refuses the same request now, so the service goes on.
+    asked = time.monotonic()
+    reply = vfs(client, "stat", f"/vol0/{STUCK}")
+    waited = time.monotonic() - asked
+    print(f"  the same request again failed after {waited:.2f} s: {reply}", flush=True)
+    assert not reply["ok"] and waited < 2, (waited, reply)
+    # This text waited for its disk when the service ended.
+    assert vfs(client, "read", "/vol0/kept")["text"] == "before the hang"
+    assert json.loads(client.get("/storage/service")[0])["generation"] == second, "the service ended again"
+    return "before the hang"
 
 
 def restart(client, saved=True):
@@ -472,7 +496,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("efi", "kernel", "capture"):
         parser.add_argument("--" + key, type=Path, required=True)
-    parser.add_argument("--case", choices=("pages", "stop", "power", "text", "no-journal", "flush", "slow", "eject_ui"), help="run one case")
+    parser.add_argument("--case", choices=("pages", "stop", "power", "text", "no-journal", "flush", "slow", "stuck", "eject_ui"), help="run one case")
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
 
@@ -528,6 +552,9 @@ def main():
         print("PASS a failed flush ends the writes of the storage guest, and the stop reports it")
     if boot("slow", stop_a_slow_disk, faults=True):
         print("PASS a slow disk gets all files after a stop without an answer in time")
+    if log := boot("stuck", hang_in_a_request, f'-DSTORAGE_TEST_STUCK_NAME="{STUCK}"'):
+        assert re.search(rf"storage-svc: request \d+ for \S*vol0/{STUCK} stands still", log), "the log does not name the request"
+        print("PASS a request that hangs for ever ends the storage guest, and the next one has all files")
     if boot("eject_ui", eject_beside_desktop, faults=True):
         print("PASS UI eject, dropped HTTP caller, restart-during-eject fault, and queued-write timeout keep desktop responsive")
 

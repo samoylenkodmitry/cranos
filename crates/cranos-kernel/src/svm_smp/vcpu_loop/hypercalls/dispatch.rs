@@ -1,6 +1,7 @@
 use core::sync::atomic::Ordering;
 
 use cranos_runtime::guest_user::CopyError;
+use cranos_runtime::vfs_bridge::END_REQUEST_HANGS;
 use cranos_runtime::vm_snapshot::{HC_SNAPSHOT_POLL, HC_SNAPSHOT_READY, SNAPSHOT_CARD_BUSY};
 
 use crate::storage_bridge::{HC_STORAGE_SVC_HELLO, HC_STORAGE_SVC_RECV, HC_STORAGE_SVC_SEND};
@@ -64,6 +65,11 @@ impl SliceCtx<'_, '_> {
             }
             let outcome = match hc {
                 HC_SHUTDOWN => {
+                    if rbx == END_REQUEST_HANGS
+                        && let Some(service) = shared.storage_service
+                    {
+                        service.request_hangs();
+                    }
                     shared.devices.lock().shutdown = Some(rbx);
                     wr_u64(v, SAVE_RIP, next_pc);
                     shared.stop.store(true, Ordering::Release);

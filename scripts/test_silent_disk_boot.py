@@ -237,7 +237,8 @@ def main():
             try:
                 cases[name](test, disk)
                 if name != "never":
-                    test.check(test.eject().get("ok"), "no eject")
+                    reply = test.eject()
+                    test.check(reply.get("ok"), f"no eject: {reply}")
             except AssertionError as fault:
                 test.check(False, f"{fault}"[:1500])
             finally:

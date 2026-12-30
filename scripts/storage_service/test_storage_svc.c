@@ -47,6 +47,9 @@ static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx);
 #define mount note_mount
 #define CACHE_REST_S 1
 #define CGROUPS "groups"
+#define TASKS "tasks"
+#define DISK_COUNTS "disk-counts"
+#define STUCK_LOOKS 2
 #include "storage_svc.c"
 #undef mount
 #undef syncfs
@@ -1256,6 +1259,85 @@ static void test_rest(void) {
     g_bell = -1;
 }
 
+/* What Linux tells about the thread of the requests and about the disks. */
+static void tell_counts(char state, unsigned runs, unsigned done, unsigned running) {
+    char text[300];
+    snprintf(text, sizeof(text), "Name:\tinit\nState:\t%c (x)\nvoluntary_ctxt_switches:\t%u\nnonvoluntary_ctxt_switches:\t3\n", state, runs);
+    put("tasks/7/status", text);
+    snprintf(text, sizeof(text), " 254 0 vda 5 0 40 1 0 0 0 0 0 1 1\n 254 16 vdb 9 0 72 2 %u 0 8 1 %u 3 3 0 0 0 0 0 0\n", done, running);
+    put("disk-counts", text);
+}
+
+static void *guard(void *looks) {
+    rest_until_work();
+    wait_for_stuck_work();
+    __atomic_store_n((int *)looks, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+static void test_stuck_request(void) {
+    assert(mkdir("tasks", 0755) == 0 && mkdir("tasks/7", 0755) == 0 && sem_init(&g_guard, 0, 0) == 0);
+    g_work.thread = 7;
+    tell_counts('D', 4, 6, 0);
+    struct look none = take_look();
+    assert(!is_stuck(&none, &none));
+
+    /* The name of a request is its path and never the data after it. */
+    size_t len = strlen("vol0/f");
+    wr_u16(buf + 4, OP_WRITE);
+    wr_u32(buf + 20, (uint32_t)len + 6);
+    wr_u32(buf + 24, (uint32_t)len);
+    memcpy(buf + VFS_HEADER_BYTES, "vol0/fsecret", len + 6);
+    begin_work(OP_WRITE, buf + VFS_HEADER_BYTES, path_length(buf));
+    assert(strcmp(g_work.name, "vol0/f") == 0 && g_work.op == OP_WRITE);
+    char wide[400];
+    memset(wide, 'w', sizeof(wide));
+    end_work();
+    begin_work(OP_READ, wide, sizeof(wide));
+    assert(strlen(g_work.name) == sizeof(g_work.name) - 1);
+
+    struct look first = take_look(), again = take_look();
+    assert(is_stuck(&first, &again));
+    /* The disk has a request, or it finished one. The thread works, or it worked. */
+    tell_counts('D', 4, 6, 1);
+    again = take_look();
+    assert(!is_stuck(&first, &again) && !is_stuck(&again, &again));
+    tell_counts('D', 4, 7, 0);
+    again = take_look();
+    assert(!is_stuck(&first, &again) && is_stuck(&again, &again));
+    tell_counts('R', 4, 6, 0);
+    again = take_look();
+    assert(!is_stuck(&first, &again) && !is_stuck(&again, &again));
+    tell_counts('D', 5, 6, 0);
+    again = take_look();
+    assert(!is_stuck(&first, &again));
+    /* Without the counts nobody knows it. */
+    tell_counts('D', 4, 6, 0);
+    assert(rename("disk-counts", "away") == 0);
+    again = take_look();
+    assert(!is_stuck(&again, &again) && rename("away", "disk-counts") == 0);
+    /* The next request looks the same, but it is another one. */
+    end_work();
+    begin_work(OP_READ, "vol0/f", len);
+    again = take_look();
+    assert(!is_stuck(&first, &again));
+    end_work();
+
+    /* The guard rests without work. It finds the work that never ends. */
+    pthread_t thread;
+    int found = 0;
+    __atomic_store_n(&g_guarded, 1, __ATOMIC_SEQ_CST);
+    assert(pthread_create(&thread, NULL, guard, &found) == 0);
+    while (__atomic_load_n(&g_guarded, __ATOMIC_SEQ_CST)) usleep(1000);
+    begin_work(OP_READ, "vol0/f", len);
+    end_work();
+    usleep(2500000);
+    assert(!__atomic_load_n(&g_guarded, __ATOMIC_SEQ_CST) && !__atomic_load_n(&found, __ATOMIC_SEQ_CST));
+    begin_work(OP_READ, "vol0/f", len);
+    assert(pthread_join(thread, NULL) == 0 && found);
+    end_work();
+}
+
 int main(void) {
     char top[] = "/tmp/storage-svc-XXXXXX";
     assert(mkdtemp(top) && chdir(top) == 0);
@@ -1266,6 +1348,7 @@ int main(void) {
 
     test_replace();
     test_replace_later();
+    test_stuck_request();
 
     /* Ordinary work in the folder. */
     assert(guest(OP_MKDIR, HOME "/a") == 0 && guest(OP_CREATE, HOME "/a/f") == 0);

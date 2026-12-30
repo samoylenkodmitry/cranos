@@ -3,10 +3,12 @@ extern crate alloc;
 use cranos_runtime::guest_user::{self, CopyError, PageFault};
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::storage_rpc::{
-    EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
+    EJECT_STILL_SAVES, HungRequests, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
 };
 use cranos_runtime::storage_service::{FsKind, PartitionDesc, PartitionOwner, StorageLeaseTable};
-use cranos_runtime::vfs_bridge::{OP_READ, OP_SYNC_UNMOUNT, OP_WRITE, STATUS_EIO, STATUS_OK};
+use cranos_runtime::vfs_bridge::{
+    OP_READ, OP_SYNC_UNMOUNT, OP_UNLINK, OP_WRITE, STATUS_EIO, STATUS_OK,
+};
 use std::convert::Infallible;
 #[allow(dead_code)]
 #[path = "../../cranos-kernel/src/storage_bridge/eject.rs"]
@@ -89,6 +91,95 @@ fn timeout_before_receive_needs_no_discard() {
     assert!(!mailbox.complete(Some((OP_READ, message(123)))));
     // The service published its reply while the caller checked the deadline.
     assert_eq!(mailbox.poll(1, true).unwrap().unwrap().payload, [122]);
+}
+
+/// A request for `path`. `data` follows the path.
+fn on(path: &str, data: &str) -> VfsMessage {
+    VfsMessage {
+        aux0: path.len() as u32,
+        payload: [path, data].concat().into_bytes(),
+        ..message(0)
+    }
+}
+
+fn hangs_in(mailbox: &RpcMailbox, op: u16, request: VfsMessage) -> bool {
+    mailbox.submit(1, op, request).unwrap();
+    assert!(receives(mailbox, |_, _| ()));
+    let names_a_file = mailbox.hangs();
+    mailbox.abort(1);
+    assert_eq!(mailbox.poll(1, false).unwrap().unwrap_err(), STATUS_EIO);
+    mailbox.start(1);
+    names_a_file
+}
+
+/// Returns true when the service gets the request.
+fn arrives(mailbox: &RpcMailbox, op: u16, request: VfsMessage) -> bool {
+    mailbox.submit(1, op, request).unwrap();
+    if !receives(mailbox, |_, _| ()) {
+        let refused = mailbox.poll(1, false).unwrap().unwrap();
+        assert_eq!((refused.status, refused.payload.len()), (STATUS_EIO, 0));
+        return false;
+    }
+    assert!(mailbox.complete(Some((op, message(1)))));
+    assert_eq!(mailbox.poll(1, false).unwrap().unwrap().payload, [1]);
+    true
+}
+
+#[test]
+fn the_next_service_never_gets_a_request_that_hung() {
+    let mailbox = RpcMailbox::new();
+    mailbox.start(1);
+    assert!(arrives(&mailbox, OP_READ, on("/vol0/a", "")));
+    assert!(hangs_in(&mailbox, OP_READ, on("/vol0/a", "")));
+    assert!(!arrives(&mailbox, OP_READ, on("/vol0/a", "")));
+    // Another part of the file hangs too. Other files and a delete of this one work.
+    assert!(!arrives(&mailbox, OP_READ, VfsMessage { arg0: 9, ..on("/vol0/a", "") }));
+    assert!(arrives(&mailbox, OP_READ, on("/vol0/ab", "")));
+    assert!(arrives(&mailbox, OP_UNLINK, on("/vol0/a", "")));
+
+    // Only the path of a write counts, and not its data.
+    assert!(hangs_in(&mailbox, OP_WRITE, on("/vol0/b", "old")));
+    assert!(!arrives(&mailbox, OP_WRITE, on("/vol0/b", "new text")));
+    assert!(arrives(&mailbox, OP_WRITE, on("/vol0/bo", "ld")));
+    assert!(!arrives(&mailbox, OP_READ, on("/vol0/a", "")));
+
+    // The volumes were closed in order, so each file gets another try.
+    mailbox.forget_hung();
+    assert!(arrives(&mailbox, OP_READ, on("/vol0/a", "")));
+    assert!(arrives(&mailbox, OP_WRITE, on("/vol0/b", "new")));
+
+    // Nobody refuses the end of a service.
+    assert!(!hangs_in(&mailbox, OP_SYNC_UNMOUNT, on("", "")));
+    assert!(arrives(&mailbox, OP_SYNC_UNMOUNT, on("", "")));
+}
+
+#[test]
+fn a_request_that_hangs_is_refused_also_after_its_time() {
+    let mailbox = RpcMailbox::new();
+    mailbox.start(1);
+    mailbox.submit(1, OP_READ, on("/vol0/a", "")).unwrap();
+    assert!(receives(&mailbox, |_, _| ()));
+    assert_eq!(mailbox.poll(1, true).unwrap().unwrap_err(), STATUS_EIO);
+    // This one waits behind it and did not hang.
+    mailbox.submit(1, OP_READ, on("/vol0/b", "")).unwrap();
+    assert!(mailbox.hangs());
+    mailbox.abort(1);
+    assert_eq!(mailbox.poll(1, false).unwrap().unwrap_err(), STATUS_EIO);
+    mailbox.start(1);
+    assert!(!arrives(&mailbox, OP_READ, on("/vol0/a", "")));
+    assert!(arrives(&mailbox, OP_READ, on("/vol0/b", "")));
+}
+
+#[test]
+fn the_oldest_request_that_hung_gets_another_try() {
+    let mailbox = RpcMailbox::new();
+    mailbox.start(1);
+    let file = |n: usize| on(&format!("/vol0/{n}"), "");
+    for n in 0..=HungRequests::MOST {
+        assert!(hangs_in(&mailbox, OP_READ, file(n)));
+    }
+    assert!(arrives(&mailbox, OP_READ, file(0)));
+    assert!((1..=HungRequests::MOST).all(|n| !arrives(&mailbox, OP_READ, file(n))));
 }
 
 #[test]

@@ -5,10 +5,10 @@ Most repairs ran only in an emulator. This script uses CranOS as a person does a
 works on this computer. It takes some minutes and never restarts the computer. `check_running.py` measures the times
 of a version, and this script asks only if a repair works.
 
-The script types only into its own windows. It makes one own entry in the launcher, without a home, for the program
-of --linux. It makes one own folder on the Linux volume. It removes both at the end. It changes the look of the desktop
-and the icons of the dock for some seconds and puts back the old choice. A window of CranOS that a person has open stays
-as it is, and the check that needs this window counts as "not run".
+The script types only into its own windows. It makes one own entry in the launcher for the program of --linux. This
+entry never has the home of a person. It makes one own folder on the Linux volume. It removes both at the end. It
+changes the look of the desktop and the icons of the dock for some seconds and puts back the old choice. A window of
+CranOS that a person has open stays as it is, and the check that needs this window counts as "not run".
 
 The program of --linux needs a home and the graphics card in its entry, because two entries of one program must differ.
 It must show typed digits and nothing that moves by itself, for example a calculator.
@@ -17,38 +17,48 @@ The folder of --folder gets the result and must be outside of the repository. Th
 another program. The token comes from the variable CRANOS_TOKEN.
 """
 import argparse
+import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import sys
 import threading
 import time
 import urllib.parse
+import zoneinfo
 
 from check_running import LONGEST_PAUSE, OWN_ENTRY, Live, LiveClient, changed
 from day_steps import NO_ANSWER, NotRun, wait_for
+from linux_guest import start_entry
 from test_file_ops_boot import Files, vfs
 from test_rust_app import Desktop
 
 TRASH = "/vol0/.Trash-0"
+OWN_FOLDER = "CranOS-check-"
 OLD_NAMES = ("Models & AI", "Models & GPU", "Code Editor", "Web Reader", "Compose Studio")
 DEVELOPER_WORDS = ("Ring-3", "GGUF |", "VM Idle", "HLT", "host_ro", "vol0:", "owner=")
 CLOCK_LIMIT = 200  # Parts per million. The fault was about 1,900 on the test computer and 16,000 in an emulator.
+FAST_NETWORK = 50  # MB/s. The fault gave 15 with a cable for 1 Gbit/s.
 ANSWER_LIMIT = 0.25  # A request to the desktop takes longer while the desktop waits for something.
 
 
 class PointsClient(LiveClient):
     """Changes files only inside of the own folder."""
     ALLOWED = (*LiveClient.ALLOWED, "/storage/vfs")
-    folder = f"/vol0/CranOS check {secrets.token_hex(4)}"
+    # A home of a program has no space in its path.
+    folder = f"/vol0/{OWN_FOLDER}{secrets.token_hex(4)}"
 
     def is_own(self, path):
         name = self.folder.rpartition("/")[2]
         own = (f"{self.folder}/", f"{TRASH}/files/{name}", f"{TRASH}/info/{name}")
         return path == self.folder or path.startswith(own) and ".." not in path
+
+    def is_own_home(self, folder):
+        return folder is None or folder.startswith(f"/vol0/{OWN_FOLDER}") and ".." not in folder
 
     def post_json(self, path, obj, timeout=30):
         if path == "/storage/vfs":
@@ -74,14 +84,23 @@ class Points(Live):
         super().__init__(args, folder)
         self.d = self.steps.desktop = PointsDesktop(PointsClient(args.host, args.port, args.token), self.d.capture)
         self.files, self.folder = Files(self.d), self.d.client.folder
-        self.own_key, self.undo = None, []
+        self.own_key, self.undo, self.other_copies = None, [], None
 
     # The own entry
 
     def memory(self, name):
         """Return also "this script" when the own entry has the memory of a closed program."""
+        if name == self.own_key and self.other_copies is not None:
+            return "this script" if self.home_copies() else None
         found = super().memory(name)
         return "this script" if found == "a person" and name == self.own_key else found
+
+    def home_copies(self):
+        """The names of the memory of the own entry while it has a home. CranOS adds a mark of the home to the name."""
+        state = self.d.get("/vm/snapshots")
+        names = {slot["app_key"] for slot in (state["store"] or {}).get("slots", [])}
+        names |= {s["name"].removeprefix("app:") for s in state["snapshots"] if s["name"].startswith("app:")}
+        return {name for name in names if name.startswith(f"{self.own_key}~")} - (self.other_copies or set())
 
     def is_kept(self):
         return self.memory(self.own_key) == "this script"
@@ -103,13 +122,40 @@ class Points(Live):
             self.d.post("/config/containers", keep | dict(action="upsert", label=OWN_ENTRY, render=None, **settings))
         return label
 
+    def entry_with_home(self):
+        """Give the own entry a home in the own folder. A step can use it as "Saved". Return its label and this home."""
+        self.make_folder()
+        home = f"{self.folder}/home {len(self.list(self.folder))}".replace(" ", "-")
+        self.files.change("new_folder", self.folder, name=home.rpartition("/")[2])
+        self.entry()
+        self.forget()
+        # A person can have the same program with another home.
+        self.other_copies = self.home_copies()
+        label = self.entry(home_dir=home)
+
+        def back():
+            self.finish_all()
+            self.forget()
+            self.remove_entry()
+            self.own_key = self.other_copies = None
+        self.undo.append(back)
+        return label, home
+
+    def make_folder(self):
+        if not volumes(self).get("vol0", {}).get("rw"):
+            raise NotRun("nobody can write on the first Linux volume now")
+        name = self.folder.rpartition("/")[2]
+        if name not in [entry["name"] for entry in self.list("/vol0")]:
+            self.files.change("new_folder", "/vol0", name=name)
+
     def index_of_entry(self):
         return next(i for i, e in enumerate(self.catalog()) if e["label"] == OWN_ENTRY)
 
     def forget(self):
         """Delete the memory of the own entry."""
         if self.own_key and self.memory(self.own_key):
-            self.d.client.delete_copy(self.own_key)
+            for name in self.home_copies() if self.other_copies is not None else [self.own_key]:
+                self.d.client.delete_copy(name)
 
     def close(self, surface):
         """Press the red button. Return the longest pause of the desktop in milliseconds."""
@@ -256,11 +302,10 @@ def volumes(m):
 
 
 def files(m, args):
-    f, top = m.files, m.folder
-    if not volumes(m).get("vol0", {}).get("rw"):
-        raise NotRun("nobody can write on the first Linux volume now")
-    f.change("new_folder", "/vol0", name=top.rpartition("/")[2])
-    mark = top.rpartition(" ")[2]
+    m.make_folder()
+    f, name = m.files, m.folder.rpartition("/")[2]
+    top, mark = f"{m.folder}/files", name.rpartition("-")[2]
+    f.change("new_folder", m.folder, name="files")
     f.change("new_folder", top, name="one")
     f.change("rename", f"{top}/one", name="Über uns")
     f.write(f"{top}/Über uns/a.txt", mark)
@@ -270,7 +315,7 @@ def files(m, args):
     assert f.names(top) == ["two", "Über uns"], "a copy or a move left other names"
     assert f.text(f"{top}/two/a.txt") == f.text(f"{top}/Über uns/a.txt") == mark, "a copy has another text"
     # The name in the Trash must be the own one.
-    own = f"{top.rpartition('/')[2]}.txt"
+    own = f"{name}.txt"
     f.write(f"{top}/{own}", mark)
     f.change("trash", f"{top}/{own}")
     assert own not in f.names(top)
@@ -406,6 +451,127 @@ def shared_volume(m, args):
     assert volume and volume["rw"] and volume["owner"] == "storage_service", "the storage service cannot write beside the store"
 
 
+def home_folder(m, args):
+    label, home = m.entry_with_home()
+    surface, host, _ = m.start(label, saved=True)
+    empty = m.content(host)
+    # A temporary start must not bring the open program to the front.
+    other, _, _ = m.start(label, fresh=True)
+    saved = {s["surface_id"]: s["saved"] for s in m.d.get("/vm/window")["sessions"]}
+    assert other != surface and saved.get(surface) is True and saved.get(other) is False, (
+        "a temporary start did not open a second program")
+    m.end(other, force=True)
+    assert surface in m.sessions(), "the end of the temporary program also ended the saved one"
+    m.shows_text(surface, host)
+    typed = m.content(host)
+    written = changed(empty, typed)
+    m.close(surface)
+    wait_for("memory of the closed program", m.is_kept, 30)
+    surface, host, _ = m.start(label, saved=True)
+    wait_for("typed text after the return", lambda: changed(typed, m.content(host)) * 3 < written, 10, 0.3)
+    m.close(surface)
+    wait_for("memory of the closed program", m.is_kept, 30)
+    # Somebody changes a file of the home now. The old memory does not know it.
+    m.files.write(f"{home}/a file of the check.txt", "new")
+    surface, host, _ = m.start(label, saved=True, fresh=True)
+    wait_for("program without its old memory", lambda: changed(empty, m.content(host)) * 3 < written, 10, 0.3)
+    m.end(surface, force=True)
+
+
+def last_save(m, args):
+    """CranOS must bring the files of a program to the disk when the program ends."""
+    label, home = m.entry_with_home()
+    surface, host, _ = m.start(label, saved=True)
+    m.shows_text(surface, host)
+    mark = m.steps.log_text()[-300:]
+    m.end(surface, force=True)
+    line = re.compile(rf"\[last-save\] '{re.escape(OWN_ENTRY)}': (.*)")
+    try:
+        said = wait_for("line about the last save", lambda: line.search(m.log_after(mark)), 20, 0.5)[1]
+    except AssertionError:
+        raise NotRun("this program did not write into its home") from None
+    found = re.search(r"has its files after (\d+) ms", said)
+    assert found, "CranOS has no proof that the files of the program are on the disk"
+    m.steps.value("files of an ended program on the disk after", int(found[1]), "ms")
+
+
+def close_during_start(m, args):
+    """A program that a person closes in the middle of its start must not come later."""
+    label = m.entry()
+    m.forget()
+    surface, _, _ = m.start(label)
+    m.close(surface)
+    wait_for("memory of the closed program", m.is_kept, 30)
+    for kind in ("from its memory", "new"):
+        if kind == "new":
+            m.forget()
+        windows = set(m.windows())
+        surface = start_entry(m.d, m.index_of_entry())
+        m.mine.add(surface)
+        m.d.post("/desktop", dict(action="close", app="guest", surface_id=surface))
+        wait_for(f"end of a program that started {kind}", lambda: surface not in m.sessions(), 15)
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            assert surface not in m.sessions() and not set(m.windows()) - windows, f"a program that started {kind} came later"
+            time.sleep(0.2)
+        m.mine.discard(surface)
+        m.steps.note(f"a close in the middle of the start ended a program that started {kind}")
+
+
+def local_clock(m, args):
+    """The menu bar must show the time of the zone. The clock of this computer tells what is right."""
+    state, choice = m.d.get("/time"), m.d.get("/config")["time"]
+    if abs(state["unix"] - time.time()) > 60:
+        raise NotRun("CranOS has another time than this computer. It gets the right one from the network")
+    if not (zone := choice["zone"] or choice["found"]):
+        raise NotRun("CranOS knows no time zone")
+
+    def is_right():
+        shown = re.search(r"(\d+):(\d\d)(?: ([AP])M)?", m.d.control(tag="bar:clock")["label"])
+        now = datetime.datetime.now(zoneinfo.ZoneInfo(zone))
+        hour = int(shown[1]) % 12 + 12 * (shown[3] == "P") if shown[3] else int(shown[1])
+        away = (hour * 60 + int(shown[2]) - now.hour * 60 - now.minute) % 1440
+        return min(away, 1440 - away) <= 1
+    wait_for("right time in the menu bar", is_right, 5)
+
+
+def search_for_models(m, args):
+    m.pause()
+    began = time.monotonic()
+    count = len(json.loads(m.d.client.get("/models?rescan=1", timeout=60)[0])["models"])
+    took, pause = time.monotonic() - began, m.pause()
+    m.steps.value("search for models", took, "s")
+    m.steps.value("longest pause at a search for models", pause, "ms")
+    if not count:
+        raise NotRun("this computer has no model")
+    assert pause < LONGEST_PAUSE, f"the desktop stood still for {pause:.0f} ms"
+
+
+def files_window(m, args):
+    m.open_app("files")
+
+    def names(kind):
+        return {c["tag"].removeprefix(f"files:{kind}:"): c["label"] for c in m.d.controls()
+                if c["tag"].startswith(f"files:{kind}:")}
+    items = wait_for("files in the window", lambda: names("item"), 20)
+    disk = names("path")["0"]
+    start = [label for place, label in names("place").items() if place.startswith("esp")]
+    assert disk not in start and not {"CRANCFG.DAT", "LINUX.CFG"} & set(items), (
+        "Files opens on the partition that starts the computer")
+
+
+def network_speed(m, args):
+    """The way between the computers can be slower than the card, so a small value proves nothing."""
+    def load(times):
+        return sum(len(m.d.client.get("/bench.bin?mb=8", timeout=60)[0]) for _ in range(times))
+    load(1)
+    began = time.monotonic()
+    speed = load(8) / 1e6 / (time.monotonic() - began)
+    m.steps.value("data over the network", speed, "MB/s")
+    if speed < FAST_NETWORK:
+        raise NotRun(f"{speed:.0f} MB/s is less than {FAST_NETWORK}. The network between the computers can be the reason")
+
+
 def follows(m, host):
     """The program must have the look of the desktop at its start and after each change."""
     old = m.d.get("/config")["desktop"]["appearance"]
@@ -479,6 +645,9 @@ CHECKS = (
     ("a close keeps a program, and Quit ends it", close_and_quit, (25, 26, 29, 30), ("linux",)),
     ("a program whose memory stays nowhere", keeps_nothing, (88,), ("linux",)),
     ("an icon in the dock", dock_icon, (7,), ("linux",)),
+    ("a close during the start", close_during_start, (81,), ("linux",)),
+    ("a program with a home folder", home_folder, (19, 22, 97), ("linux",)),
+    ("the files of an ended program", last_save, (125,), ("linux",)),
     ("files", files, (6,), ()),
     ("text fields", text_fields, (28, 56, 57), ()),
     ("plain words", plain_words, (75, 78), ()),
@@ -486,6 +655,10 @@ CHECKS = (
     ("the store beside the storage service", shared_volume, (22,), ()),
     ("a program follows the look", look, (119,), ("look",)),
     ("a Windows program follows the look", windows_look, (119,), ("windows",)),
+    ("the time in the menu bar", local_clock, (11,), ()),
+    ("the search for models", search_for_models, (90,), ()),
+    ("the first folder of Files", files_window, (72,), ()),
+    ("the speed of the network", network_speed, (95,), ()),
     ("the clock", clock_rate, (33,), ()),
 )
 

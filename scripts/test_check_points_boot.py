@@ -25,20 +25,29 @@ from test_pooled_vfs_boot import (
 NAME, HOME = "Folder", "/vol0/homes/one"
 CATALOG = f"pvfs calc_persist+render=venus+home=dir:{HOME} {NAME}\npvfs calc_shared1 Plain\n"
 POINTS = {point for _, _, points, wants in c.CHECKS if wants not in (("look",), ("windows",)) for point in points}
+c.FAST_NETWORK = 3  # The network of an emulator is slower than a cable.
 WINDOWS = ("--windows", "program.exe", "--disk", "disk")
 
 
 class Fault(c.PointsClient):
     """Changes a request or an answer, as a broken CranOS would."""
     name = begun = None
+    closes = 0
 
     def post_json(self, path, obj, timeout=30):
         op, code = obj.get("op"), obj.get("code")
+        if self.name == "late" and op is None and (obj.get("action"), obj.get("app")) == ("close", "guest"):
+            # The first close ends a program that is open. The next one comes during a start and gets lost.
+            self.closes += 1
+            if self.closes == 2:
+                return 200, "{}"
+        if self.name == "home" and obj.get("action") == "write":
+            return 200, '{"ok": true}'
         if self.name == "text" and op == "put_back":
             own = obj["paths"][0].rpartition("/")[2]
             done = super().post_json(path, obj, timeout)
             time.sleep(1)
-            super().post_json("/storage/vfs", dict(action="write", path=f"{self.folder}/{own}", text="other"))
+            super().post_json("/storage/vfs", dict(action="write", path=f"{self.folder}/files/{own}", text="other"))
             return done
         if self.name == "stop" and op == "copy":
             raise KeyboardInterrupt
@@ -52,7 +61,9 @@ class Fault(c.PointsClient):
         if self.name == "wait" and path == "/health":
             time.sleep(0.3)
         answer = super().get(path, timeout, headers)
-        change = getattr(self, f"{self.name}_{path.strip('/').replace('/', '_')}", None)
+        if self.name == "save" and path == "/logs":
+            return answer[0].replace(b"has its files after", b"still writes after"), *answer[1:]
+        change = getattr(self, f"{self.name}_{path.partition('?')[0].strip('/').replace('/', '_')}", None)
         if not change:
             return answer
         body = json.loads(answer[0])
@@ -71,6 +82,18 @@ class Fault(c.PointsClient):
     def word_desktop_controls(self, body):
         body["controls"].append(dict(body["controls"][0], tag="", label="Compose Studio | Ring-3"))
 
+    def folder_desktop_controls(self, body):
+        body["controls"].append(dict(body["controls"][0], tag="files:item:CRANCFG.DAT", label=""))
+
+    def zone_config(self, body):
+        body["time"]["zone"] = "Asia/Tokyo"
+
+    def models_models(self, body):
+        body["models"] = [{}]
+
+    def models_desktop_pause(self, body):
+        body["longest_us"] = 280_000
+
     def service_storage_service(self, body):
         for partition in body["partitions"]:
             partition["owner"] = "kernel"
@@ -83,7 +106,10 @@ class Fault(c.PointsClient):
 
 
 FAULTS = {"memory": {25, 26, 29, 30}, "switch": {88}, "icon": {7}, "text": {6}, "key": {28, 56, 57}, "word": {75, 78},
-          "wait": {16}, "service": {22}, "clock": {33}}
+          "wait": {16}, "service": {22}, "clock": {33}, "late": {81}, "home": {19, 22, 97}, "save": {125}, "zone": {11}, "folder": {72},
+          "models": {90}}
+# Point 22 has two steps. The other one also has these points, and this fault does not touch it.
+PASSES = {"service": {19: "pass", 97: "pass"}}
 
 
 def start_instead(m, _exe, _disk):
@@ -115,7 +141,7 @@ def is_same(d, old):
     assert not d.get("/desktop")["launcher"], "the launcher stays open"
     assert vfs(d, "read", "/vol0/notes.txt")["text"] == "of a person"
     names = [entry["name"] for entry in vfs(d, "readdir", "/vol0")["entries"]]
-    assert not [name for name in names if name.startswith("CranOS check")], names
+    assert not [name for name in names if name.startswith(c.OWN_FOLDER)], names
     # CranOS can prepare a program of a person after its use. The own entry draws without the card, so its name is short.
     left = [s["name"] for s in d.get("/vm/snapshots")["snapshots"] if s["name"] == "app:pvfs/calc_persist"]
     assert not left and not d.get("/vm/window").get("sessions"), left
@@ -151,10 +177,13 @@ def main():
             wait_storage_ready(d)
             c.wait_for("stored Linux", lambda: checkpoint(d), 90)
             assert vfs(d, "write", "/vol0/notes.txt", "of a person")["ok"]
+            d.post("/config", {"time_zone": "Asia/Kolkata"})
+            c.wait_for("zone in the menu bar", lambda: "UTC" not in d.get("/desktop")["clock"], 10)
             old = d.get("/config")
             more = ["--look", "Follows", *WINDOWS] if program else []
             code, states = run(port, args.capture / "good", "--linux", NAME, "--pictures", *more)
-            look = {119: "pass" if program else "not run"}
+            # The emulator has no model.
+            look = {119: "pass" if program else "not run", 90: "not run"}
             assert (code, states) == (0, dict.fromkeys(POINTS, "pass") | look), (code, states)
             is_same(d, old)
             print("PASS the check confirms its points and leaves nothing", flush=True)
@@ -164,7 +193,7 @@ def main():
                 Fault.name = fault
                 found = run(port, args.capture / fault, "--linux", NAME, "--only", ",".join(map(str, points)))
                 Fault.name = None
-                assert found == (1, dict.fromkeys(points, "fail")), (fault, found)
+                assert found == (1, dict.fromkeys(points, "fail") | PASSES.get(fault, {})), (fault, found)
                 is_same(d, old)
                 print(f"PASS the check finds the fault: {fault}", flush=True)
 

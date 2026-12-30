@@ -1,160 +1,23 @@
-//! Documents that programs in guests can change. Open gives a program this right for one file and
-//! one session. The rules for the names are in `cranos_runtime::document`.
-
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use cranos_runtime::document::{SECRET_FILE_NAME, grant_number};
 use cranos_runtime::kernel_client_tasks_tray_hotpath::{
-    StackBindingQueue, document_rpc_path_capacity, format_esp_secret_path_stack,
+    StackBindingQueue, document_rpc_path_capacity,
 };
 use cranos_runtime::kernel_session_docs_hotpath::{
-    format_document_old_bridge_toast_into, format_document_status_into, format_document_taken_into,
-    format_prefixed_text_into, format_service_rel_path_into, host_vfs_service_parts,
-    join_folder_child_bytes_into, scan_readdir_page_hidden, split_service_document_place,
+    format_document_old_bridge_toast_into, join_folder_child_bytes_into, scan_readdir_page_hidden,
 };
-use cranos_runtime::linux_app::Entry;
 use cranos_runtime::storage_rpc::RpcTicket;
 use cranos_runtime::surface::Binding;
-use cranos_runtime::vfs_bridge::{
-    FLAG_IS_SYMLINK, HostVfsTarget, OP_READDIR, OP_STAT, OP_UNLINK, STATUS_OK, parse_host_path,
-};
+use cranos_runtime::vfs_bridge::{FLAG_IS_SYMLINK, OP_READDIR, OP_STAT, OP_UNLINK, STATUS_OK};
 
+use super::access::OLD_BRIDGE;
 use crate::cpu::now_nanos;
 use crate::shell_ui::Shared;
 use crate::sync::SpinMutex;
 use crate::{live_window, storage_bridge, vfs_ro};
-
-const WRITE_MARKER: &str = "cran-document-write-v1";
-const OLD_BRIDGE: &str =
-    "The program still runs with older CranOS tools. Quit it and open the file again.";
-/// How a program gets a file.
-pub enum Access {
-    Change,
-    /// The text tells the person why the program cannot change the file. It can be empty.
-    Read(String),
-    /// The storage service starts first.
-    Wait,
-}
-
-fn bridge_can_save(entry: &Entry) -> bool {
-    let disk = entry.disk();
-    crate::ext4::container_image_has_root_file(&disk, WRITE_MARKER)
-        || !crate::svm::GUEST_TOOLS.is_empty() && crate::ext4::container_image_has_vfs_ro(&disk)
-}
-
-/// Decides if a program can change this file. `vfs_ro` looks again for another guest with the same
-/// file, because the answer can change until the program starts.
-pub fn access(
-    entry: &Entry,
-    target: &HostVfsTarget,
-    guest: Option<Binding>,
-    waited: bool,
-) -> Access {
-    let read = |why: &str| Access::Read(why.into());
-    let Some((vol, _)) = host_vfs_service_parts(target) else {
-        return read("This place is read-only for programs.");
-    };
-    if guest.is_some_and(vfs_ro::has_old_bridge) {
-        return read(OLD_BRIDGE);
-    }
-    if !bridge_can_save(entry) {
-        return read(
-            "The image of this program is older. Install the program again to change files.",
-        );
-    }
-    if !storage_bridge::is_service_ready() && !waited {
-        // An old home needs its volume for itself. The service would take the volume from it.
-        if live_window::catalog().iter().any(|e| e.home.is_some()) {
-            return read(
-                "A program here has a home of an older version. It needs the volume for itself.",
-            );
-        }
-        return Access::Wait;
-    }
-    match storage_bridge::active_service_vol(vol) {
-        Some((_, true)) if !storage_bridge::can_replace() => {
-            read("The file STORAGE.CPO is older than the desktop.")
-        }
-        Some((_, true)) => taken(target, guest).map_or(Access::Change, Access::Read),
-        _ => read("The volume is read-only."),
-    }
-}
-
-/// The number in the address of this file in a guest. See `grant_number`.
-pub fn number_of(host_path: &str) -> u64 {
-    let parsed = parse_host_path(host_path).ok();
-    let secret = secret();
-    match parsed.as_ref().and_then(host_vfs_service_parts) {
-        Some((vol, tail)) => {
-            let vol_id = storage_bridge::volume_id(vol);
-            if tail.len() < 256 {
-                let mut stack = [0u8; 256];
-                stack[0] = b'/';
-                stack[1..1 + tail.len()].copy_from_slice(tail.as_bytes());
-                if let Ok(rel) = core::str::from_utf8(&stack[..1 + tail.len()]) {
-                    return grant_number(&secret, &vol_id, rel);
-                }
-            }
-            let mut rel = String::new();
-            format_service_rel_path_into(tail, &mut rel);
-            grant_number(&secret, &vol_id, &rel)
-        }
-        None => grant_number(&secret, &[], host_path),
-    }
-}
-
-fn secret() -> [u8; 32] {
-    static SECRET: SpinMutex<Option<[u8; 32]>> = SpinMutex::new(None);
-    *SECRET.lock().get_or_insert_with(|| {
-        let mut stack = [0u8; 64];
-        let mut heap_path = String::new();
-        let path: &str = match format_esp_secret_path_stack(SECRET_FILE_NAME, &mut stack) {
-            Some(p) => p,
-            None => {
-                heap_path.reserve(16 + SECRET_FILE_NAME.len());
-                format_prefixed_text_into("/esp/EFI/cranos/", SECRET_FILE_NAME, &mut heap_path);
-                &heap_path
-            }
-        };
-        if let Some(stored) = crate::fat32::read_file(path, 33)
-            .ok()
-            .and_then(|file| file.try_into().ok())
-        {
-            return stored;
-        }
-        let mut secret = [0; 32];
-        if getrandom::fill(&mut secret).is_ok()
-            && let Err(reason) = crate::fat32::save(path, &secret)
-        {
-            crate::kprintln!(
-                "[documents] the secret for addresses is new after each start: {reason}"
-            );
-        }
-        secret
-    })
-}
-
-/// Tells the person what the program can do with the file.
-pub fn status(path: &str, program: &str, access: &Access) -> String {
-    let why = match access {
-        Access::Read(why) => Some(why.as_str()),
-        _ => None,
-    };
-    let mut out = String::with_capacity(path.len() + program.len() + why.map_or(0, str::len) + 48);
-    format_document_status_into(path, program, why, &mut out);
-    out
-}
-
-fn taken(target: &HostVfsTarget, guest: Option<Binding>) -> Option<String> {
-    let writer = vfs_ro::writer_of(target).filter(|writer| Some(*writer) != guest)?;
-    let label = live_window::trusted_label(writer, 0);
-    let mut out = String::with_capacity(label.len() + 48);
-    format_document_taken_into(&label, &mut out);
-    Some(out)
-}
 
 struct Clean {
     vol: String,
@@ -366,11 +229,4 @@ fn keep(job: Clean, ticket: Option<RpcTicket>) {
     queue.clean.push_front(job);
     CLEAN_LEN.store(queue.clean.len(), Ordering::Release);
     queue.ticket = ticket;
-}
-
-/// Splits a file on a volume into the volume, the folder in the service and the name.
-pub fn place(target: &HostVfsTarget) -> Option<(String, String, String)> {
-    let mut folder = String::with_capacity(64);
-    let (vol, name) = split_service_document_place(target, &mut folder)?;
-    Some((String::from(vol), folder, String::from(name)))
 }

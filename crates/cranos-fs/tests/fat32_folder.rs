@@ -1,6 +1,6 @@
 extern crate alloc;
 
-#[path = "../../cranos-kernel/src/fat32.rs"]
+#[path = "../../cranos-kernel/src/fat32/mod.rs"]
 #[allow(dead_code, unused_imports)] // The kernel uses the rest.
 mod fat32;
 

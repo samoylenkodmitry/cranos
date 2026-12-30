@@ -61,6 +61,36 @@ The exit code is 0 without a finding, 1 after a failed step and 2 when only a ti
 - The end of the model clears the chat. A text that waits in the input field of the chat goes away too.
 - It stops at 100 °C and waits up to a minute for 92 °C before each measurement.
 
+## Repaired points
+
+Many repairs of [issue 415](https://github.com/samoylenkodmitry/cranos/issues/415) ran only in an emulator. `scripts/check_points.py` uses CranOS as a person does and names each point whose repair works on this computer. It takes about two minutes.
+
+```sh
+python3 scripts/check_points.py --host ADDRESS --folder ~/cranos-checks \
+  --linux "Name in the launcher" --look "Another name"
+```
+
+| Step | Points |
+| --- | --- |
+| A close keeps the text and the windows of a program without a pause of the desktop. Quit forgets them. The menu bar names the program. | 25, 26, 29, 30 |
+| A program whose switch for kept memory is off keeps nothing. | 88 |
+| Keep in Dock adds an icon, and Remove from Dock takes it away. | 7 |
+| Files makes, renames, copies and moves files. A file comes back from the Trash. | 6 |
+| Home, End, Ctrl+A, undo, redo and the mouse work in a text field. | 28, 56, 57 |
+| The windows of CranOS show no old names and no words of developers. | 75, 78 |
+| The desktop goes on while a web server gives no answer. | 16 |
+| The storage service writes on the volume that holds the memory of programs. | 22 |
+| A program follows Dark and Light. | 119 |
+| The clock is less than 200 millionths wrong. | 33 |
+
+`--linux` names a program that shows typed digits and nothing that moves, for example a calculator. Its entry needs a home and the graphics card. The script opens the program by the own entry "CranOS check", see above. `--look` names a program that follows Dark and Light. Without these arguments their steps count as "not run". `--only` takes numbers of points. CranOS must reach a port of the computer that runs the script, or the step with the web server counts as "not run". `--own-address` names another address for it.
+
+The script writes only in its own folder on the Linux volume. It changes the look and the icons of the dock for some seconds. At the end it puts both back and removes the folder, the entry and its memory. A window of CranOS that is open stays as it is, and the step that needs it counts as "not run". The exit code is 1 after a failed step or when something stays.
+
+`points.json` in the folder of the run holds the state of each point.
+
 ## Tests
 
 `scripts/test_check_running.py` runs the script against a small imitation of CranOS with 27 faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.
+
+`scripts/test_check_points_boot.py` runs the check of the points in an emulator, also with a fault for each step and after a stop by a person. The step for Dark and Light needs a real program, so this test leaves it out.

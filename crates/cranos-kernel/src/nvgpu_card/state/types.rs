@@ -32,6 +32,14 @@ pub(in super::super) enum PendingGive {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(in super::super) struct PendingWindow {
+    pub(in super::super) window: ReadWindow,
+    pub(in super::super) deadline_ns: u64,
+    pub(in super::super) rpc_start_ns: u64,
+    pub(in super::super) iommu_us: u64,
+}
+
 pub struct SharedCardState {
     pub(in super::super) open: OpenCard,
     pub(in super::super) bar0: u64,
@@ -49,7 +57,7 @@ pub struct SharedCardState {
     pub(in super::super) vram_bytes_used: u64,
     pub(in super::super) sys_allocs: Vec<CardMemory>,
     pub(in super::super) weights_window: Option<(u32, ReadWindow, u64)>,
-    pub(in super::super) pending_window: Option<(ReadWindow, u64)>,
+    pub(in super::super) pending_window: Option<PendingWindow>,
     pub(in super::super) pending_vram_take: Option<u64>,
     pub(in super::super) pending_sys_take: Option<(u64, u64)>,
     pub(in super::super) pending_give: Option<PendingGive>,

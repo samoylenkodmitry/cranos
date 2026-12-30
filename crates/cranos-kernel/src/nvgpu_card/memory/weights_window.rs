@@ -8,7 +8,7 @@ use cranos_runtime::card_link::{
 use crate::cpu;
 use crate::gpu_bridge;
 
-use super::super::state::{PendingGive, SharedCardState, pump_wait_tick};
+use super::super::state::{PendingGive, PendingWindow, SharedCardState, pump_wait_tick};
 
 impl SharedCardState {
     /// Returns the already-mapped shared weights [`cranos_runtime::iommu_domain::ReadWindow`] GPU
@@ -27,8 +27,8 @@ impl SharedCardState {
         if let Some(va) = self.weights_window_va(phys, cap) {
             return Ok(Some(va));
         }
-        if let Some((win, _)) = self.pending_window {
-            if win.hpa() == phys && win.bytes() == cap {
+        if let Some(pending) = self.pending_window {
+            if pending.window.hpa() == phys && pending.window.bytes() == cap {
                 return Ok(None);
             }
             return Err(String::from(
@@ -49,7 +49,10 @@ impl SharedCardState {
                 expected.bytes()
             ));
         }
+        let iommu_t0 = cpu::now_nanos();
         crate::iommu::open_gpu_read_window(expected)?;
+        let rpc_start_ns = cpu::now_nanos();
+        let iommu_us = rpc_start_ns.saturating_sub(iommu_t0) / 1_000;
         if let Err(err) = gpu_bridge::card_take_start(MemoryKind::Window, expected.bytes()) {
             if !crate::iommu::close_gpu_read_window() {
                 crate::mem::quarantine_model_weights(expected);
@@ -60,20 +63,32 @@ impl SharedCardState {
             return Err(format!("shared weights window map start failed: {err:?}"));
         }
         let timeout_ms = window_timeout_ms(expected.bytes());
-        let deadline_ns = cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
-        self.pending_window = Some((expected, deadline_ns));
+        let deadline_ns = rpc_start_ns.saturating_add(timeout_ms * 1_000_000);
+        self.pending_window = Some(PendingWindow {
+            window: expected,
+            deadline_ns,
+            rpc_start_ns,
+            iommu_us,
+        });
         Ok(None)
     }
 
     /// Polls an in-flight [`Self::start_model_arena_ro`] without blocking Core 0.
     pub fn poll_model_arena_ro(&mut self) -> Option<Result<u64, String>> {
-        let (expected, deadline_ns) = self.pending_window?;
-        let ans = gpu_bridge::card_poll_answer(deadline_ns)?;
+        let pending = self.pending_window?;
+        let ans = gpu_bridge::card_poll_answer(pending.deadline_ns)?;
         self.pending_window = None;
+        let expected = pending.window;
         match ans {
             Ok(CardAnswer::Taken(mem)) => {
                 let va = mem.address;
                 self.weights_window = Some((mem.id, expected, va));
+                crate::kprintln!(
+                    "[nvgpu-card] weights window mapped ({} MiB, iommu={}us, rpc={}ms)",
+                    expected.bytes() >> 20,
+                    pending.iommu_us,
+                    cpu::now_nanos().saturating_sub(pending.rpc_start_ns) / 1_000_000,
+                );
                 Some(Ok(va))
             }
             Ok(_) => {

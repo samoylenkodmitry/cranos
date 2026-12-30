@@ -31,6 +31,10 @@ pub(super) struct OpenedQueues {
 
 pub(super) enum OpenCardPhase {
     Done(Option<Result<Box<SharedCardState>, String>>),
+    DrainCloses {
+        bar0: u64,
+        deadline_ns: u64,
+    },
     WaitOpen {
         bar0: u64,
         deadline_ns: u64,
@@ -67,7 +71,20 @@ pub(super) enum OpenCardPhase {
     },
 }
 
+const DRAIN_CLOSES_LIMIT_NS: u64 = 50_000_000;
+
 impl SharedCardOpenJob {
+    fn open_phase(bar0: u64) -> OpenCardPhase {
+        if let Err(err) = gpu_bridge::card_open_start() {
+            if err == CardError::Unsupported {
+                SHARED_CARD_UNSUPPORTED.store(true, Ordering::Release);
+            }
+            return OpenCardPhase::Done(Some(Err(format!("card_open failed: {err:?}"))));
+        }
+        let deadline_ns = cpu::now_nanos().saturating_add(CARD_OPEN_TIMEOUT_MS * 1_000_000);
+        OpenCardPhase::WaitOpen { bar0, deadline_ns }
+    }
+
     /// Starts non-blocking shared compute worker bring-up.
     pub fn start() -> Self {
         if !gpu_bridge::is_card_service_ready() {
@@ -85,17 +102,19 @@ impl SharedCardOpenJob {
                 )))),
             };
         };
-        if let Err(err) = gpu_bridge::card_open_start() {
-            if err == CardError::Unsupported {
-                SHARED_CARD_UNSUPPORTED.store(true, Ordering::Release);
-            }
+        // End parked prepared cards first and let their OP_CLIENT_CLOSE frames drain to the
+        // GPU service ahead of CARD_OPEN so close_client_slot cannot collide with MapArena.
+        crate::kept_cards::end_prepared();
+        if gpu_bridge::has_service_tx() {
             return Self {
-                phase: OpenCardPhase::Done(Some(Err(format!("card_open failed: {err:?}")))),
+                phase: OpenCardPhase::DrainCloses {
+                    bar0,
+                    deadline_ns: cpu::now_nanos().saturating_add(DRAIN_CLOSES_LIMIT_NS),
+                },
             };
         }
-        let deadline_ns = cpu::now_nanos().saturating_add(CARD_OPEN_TIMEOUT_MS * 1_000_000);
         Self {
-            phase: OpenCardPhase::WaitOpen { bar0, deadline_ns },
+            phase: Self::open_phase(bar0),
         }
     }
 
@@ -138,6 +157,14 @@ impl SharedCardOpenJob {
                     self.phase = OpenCardPhase::LeavingOnError { err, deadline_ns };
                     None
                 }
+            }
+            OpenCardPhase::DrainCloses { bar0, deadline_ns } => {
+                if !gpu_bridge::has_service_tx() || cpu::now_nanos() >= deadline_ns {
+                    self.phase = Self::open_phase(bar0);
+                } else {
+                    self.phase = OpenCardPhase::DrainCloses { bar0, deadline_ns };
+                }
+                None
             }
             OpenCardPhase::WaitOpen { bar0, deadline_ns } => {
                 self.poll_wait_open(bar0, deadline_ns);
@@ -184,7 +211,10 @@ impl SharedCardOpenJob {
     /// Detaches an in-progress open into an asynchronous [`SharedCardLeaveJob`] so cancelling
     /// never blocks Core 0 on synchronous `card_leave`.
     pub fn into_leave_job(mut self) -> Option<SharedCardLeaveJob> {
-        let needs_leave = !matches!(self.phase, OpenCardPhase::Done(_));
+        let needs_leave = !matches!(
+            self.phase,
+            OpenCardPhase::Done(_) | OpenCardPhase::DrainCloses { .. }
+        );
         self.phase = OpenCardPhase::Done(None);
         needs_leave.then(SharedCardLeaveJob::start_link_only)
     }
@@ -192,7 +222,10 @@ impl SharedCardOpenJob {
 
 impl Drop for SharedCardOpenJob {
     fn drop(&mut self) {
-        let needs_leave = !matches!(self.phase, OpenCardPhase::Done(_));
+        let needs_leave = !matches!(
+            self.phase,
+            OpenCardPhase::Done(_) | OpenCardPhase::DrainCloses { .. }
+        );
         // Drop all OpenCard/CardQueue/CardMemory SharedMemory references BEFORE closing CardLink.
         self.phase = OpenCardPhase::Done(None);
         if needs_leave {

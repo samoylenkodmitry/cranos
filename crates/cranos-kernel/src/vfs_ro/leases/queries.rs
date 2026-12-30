@@ -63,6 +63,15 @@ pub fn is_authorized(id: Binding) -> bool {
     GRANTS.lock().iter().any(|s| s.id == id)
 }
 
+/// Returns `true` when this guest keeps its home in a folder. A temporary session gets no file of an
+/// earlier one.
+pub fn keeps_home(id: Binding) -> bool {
+    GRANTS
+        .lock()
+        .iter()
+        .any(|s| s.id == id && s.dir_home.is_some())
+}
+
 /// A place on a volume that a running guest can use now.
 pub struct GuestPath {
     pub id: Binding,

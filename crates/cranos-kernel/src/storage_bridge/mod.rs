@@ -242,7 +242,7 @@ use volumes::*;
 pub use volumes::{
     Direct, active_service_vol, allow_writes_with_faulted_disk, can_replace, closed_by_linux,
     closed_state, comes_back, direct_read, disk_answers, guests_stay_in_folder, last_crash,
-    lost_changes, marks_homes, names_after, requests_stay_inside, service_volumes, sums_homes,
-    sync_volume, vol_file_map, volume_id, why_home_is_closed, why_read_only, why_silent,
-    writable_volumes,
+    lost_changes, marks_homes, names_after, requests_stay_inside, service_vol_with,
+    service_volumes, sums_homes, sync_volume, vol_file_map, volume_id, why_home_is_closed,
+    why_read_only, why_silent, writable_volumes,
 };

@@ -167,6 +167,10 @@ pub(in crate::svm_smp) fn poll_pooled_vfs(
             cur.pending_reply.not_sent();
             return progressed;
         }
+        if cur.pending_reply.asks_again(&res) {
+            shared.pooled_vfs.lock().put_back(cur.req);
+            return true;
+        }
         let reply = cur.pending_reply.finish(res);
         let ret = unsafe {
             write_vfs_ro_reply(

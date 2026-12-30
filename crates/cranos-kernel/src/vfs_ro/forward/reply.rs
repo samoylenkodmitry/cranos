@@ -1,6 +1,8 @@
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 
 use cranos_runtime::storage_rpc::VfsMessage;
+
+use super::super::remembered::Remembered;
 
 /// Decoded host reply fields for one `VFS1`/`VFS2` hypercall.
 pub struct VfsReply {
@@ -26,7 +28,7 @@ impl VfsReply {
         }
     }
 
-    pub(super) fn from_raw(op: u16, res: Result<VfsMessage, i16>) -> Self {
+    pub(in crate::vfs_ro) fn from_raw(op: u16, res: Result<VfsMessage, i16>) -> Self {
         match res {
             Ok(r) => Self {
                 op,
@@ -42,10 +44,14 @@ impl VfsReply {
     }
 }
 
-#[derive(Clone, Copy)]
 pub(in crate::vfs_ro) enum StorageReplyKind {
     Raw,
     Changed,
-    Stat { writable: bool, one_writer: bool },
+    Stat {
+        writable: bool,
+        one_writer: bool,
+    },
     Read,
+    /// A file of an earlier session.
+    Remembered(Box<Remembered>),
 }

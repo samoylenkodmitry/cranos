@@ -26,6 +26,7 @@ impl Lease {
         initial_grant: Option<PendingGrant>,
     ) -> Result<(Self, Option<String>), String> {
         let change = initial_grant.as_ref().is_some_and(|g| g.change);
+        let mut program = String::new();
         let mut grants = Vec::with_capacity(usize::from(initial_grant.is_some()));
         let mut initial_guest_path = None;
         if let Some(pending) = initial_grant {
@@ -38,6 +39,7 @@ impl Lease {
                 return Err(String::from("cannot grant virtual filesystem root"));
             }
             let display_name = sanitize_grant_display_name(&pending.host_path, pending.is_dir);
+            program = pending.program;
             let mut guest_path = String::with_capacity(30 + display_name.len());
             write_vfs_grant_path_into(pending.number, &display_name, &mut guest_path);
             initial_guest_path = Some(guest_path);
@@ -75,7 +77,7 @@ impl Lease {
             cached_snapshot: None,
         };
         if change && !other_writer(&guard, id, &session.grants[0].target) {
-            session.allow_changes(session.grants[0].id);
+            session.allow_changes(session.grants[0].id, &program);
         }
         guard.push(session);
         Ok((Self(id), initial_guest_path))

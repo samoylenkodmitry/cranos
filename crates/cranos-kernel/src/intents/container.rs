@@ -10,7 +10,7 @@ use cranos_runtime::kernel_driver_build_intents_hotpath::{
     format_intent_opened_grant, format_intent_opened_tmp,
 };
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::join3;
-use cranos_runtime::system_config::container_key_eq;
+use cranos_runtime::system_config::{container_key, container_key_eq};
 use cranos_runtime::user_message::file_open_status;
 use cranos_runtime::vfs_bridge::parse_host_path;
 
@@ -18,8 +18,8 @@ use crate::desktop::{self, AppId};
 use crate::documents::{self, Access};
 use crate::open_wait::{self, Image, Open};
 use crate::ui::{UiAction, UiShared};
-use crate::vfs_ro::PendingGrant;
-use crate::{live_window, system_config, tools};
+use crate::vfs_ro::{self, PendingGrant};
+use crate::{live_window, opened_files, system_config, tools};
 
 use super::resolve::check_not_running;
 
@@ -52,7 +52,14 @@ pub(super) fn dispatch_container(
     let image = open_wait::image(idx, entry, waited);
     let access = match host_target {
         Some(host) if media.is_editable() && image == Image::Readable => {
-            documents::access(entry, &host, live_window::grant_binding(idx), waited)
+            // Programs with one home run in one guest, so they change the file together.
+            let guest = live_window::grant_binding(idx).or_else(|| {
+                if system_config::default_temporary(entry) {
+                    return None;
+                }
+                crate::zygote_bridge::find_home_host(entry).map(|(guest, _)| guest)
+            });
+            documents::access(entry, &host, guest, waited)
         }
         _ => Access::Read(String::new()),
     };
@@ -73,13 +80,21 @@ pub(super) fn dispatch_container(
         is_dir,
         number: documents::number_of(p),
         change: matches!(access, Access::Change),
+        program: container_key(entry),
+    };
+    let number = grant.number;
+    let remember = |keeps_home: bool| {
+        if keeps_home && !is_dir {
+            opened_files::opened(&container_key(entry), p, number);
+        }
     };
     let status = documents::status(p, &entry.label, &access);
     // 1. Prefer live zero-copy VFS grant delivery to an already-running container
     //    (unlimited file size + full directory trees, zero bytes copied).
     if host_grantable
-        && let Ok((_binding, grant_path)) = live_window::deliver_open_grant_to_running(idx, &grant)
+        && let Ok((binding, grant_path)) = live_window::deliver_open_grant_to_running(idx, &grant)
     {
+        remember(vfs_ro::keeps_home(binding));
         live_window::raise_program(&entry.label);
         let mut s = shared.borrow_mut();
         s.files.status.clone_from(&status);
@@ -101,6 +116,7 @@ pub(super) fn dispatch_container(
         if let Some(err) = launch.strip_prefix("error: ") {
             return Err(String::from(err));
         }
+        remember(!temporary && entry.home_dir.is_some());
         let mut s = shared.borrow_mut();
         s.files.status.clone_from(&status);
         s.desktop.open_or_focus(AppId::Guest);

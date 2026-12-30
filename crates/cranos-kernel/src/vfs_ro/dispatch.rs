@@ -19,6 +19,7 @@ use super::forward::{
 };
 use super::host_read::read_on_host;
 use super::leases::{GRANTS, SessionSnapshot, is_only_writer};
+use super::remembered::prepare_remembered;
 
 /// Dispatch decision for one decoded `VFS2` guest hypercall.
 pub enum VfsRpcDispatch {
@@ -47,24 +48,51 @@ impl VfsRpcDispatch {
     pub fn run_local(self) -> DesktopDispatch {
         match self {
             Self::Immediate(reply) => DesktopDispatch::Reply(reply),
-            Self::Local(request) => DesktopDispatch::Reply(request.run()),
+            Self::Local(request) => request.run(),
             Self::StorageService(forward) => DesktopDispatch::StorageService(forward),
             Self::Later { op } => DesktopDispatch::Later { op },
         }
     }
 }
 
-/// A request for a disk that the storage service does not have.
-pub struct LocalRequest {
-    snap: Option<Arc<SessionSnapshot>>,
-    acc: ScopedAccess,
-    req: Vfs2Request,
-    max_pay: usize,
+/// Work for the desktop core.
+pub struct LocalRequest(Local);
+
+enum Local {
+    /// Reads a disk that the storage service does not have.
+    Read {
+        snap: Option<Arc<SessionSnapshot>>,
+        acc: ScopedAccess,
+        req: Vfs2Request,
+        max_pay: usize,
+    },
+    /// The guest does not have this file. The person could have opened it in an earlier session.
+    /// `status` is the answer when that is not so.
+    Remembered {
+        guest: Binding,
+        op: u16,
+        path: String,
+        status: i16,
+    },
 }
 
 impl LocalRequest {
-    fn run(self) -> VfsReply {
-        read_on_host(self.snap.as_deref(), &self.acc, self.req, self.max_pay)
+    fn run(self) -> DesktopDispatch {
+        match self.0 {
+            Local::Read {
+                snap,
+                acc,
+                req,
+                max_pay,
+            } => DesktopDispatch::Reply(read_on_host(snap.as_deref(), &acc, req, max_pay)),
+            Local::Remembered {
+                guest,
+                op,
+                path,
+                status,
+            } => prepare_remembered(guest, op, &path)
+                .unwrap_or_else(|| DesktopDispatch::Reply(VfsReply::error(op, status))),
+        }
     }
 }
 
@@ -179,6 +207,20 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
         req => {
             let sess = &guard[sess_idx];
             let req_path = one_path(&req);
+            // A program that comes back from its saved memory reads an open file without a new look.
+            let look_back = |status| match &req {
+                Vfs2Request::Stat { path, .. } | Vfs2Request::Read { path, .. }
+                    if sess.can_get_back(path) =>
+                {
+                    VfsRpcDispatch::Local(LocalRequest(Local::Remembered {
+                        guest: id,
+                        op,
+                        path: path.clone(),
+                        status,
+                    }))
+                }
+                _ => VfsRpcDispatch::Immediate(VfsReply::error(op, status)),
+            };
             let mut path_buf = String::with_capacity(vfs_path_buf_capacity(req_path.len(), 0));
             let meta = match resolve_scoped_access_into(
                 req_path,
@@ -190,7 +232,7 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
                 &mut path_buf,
             ) {
                 Ok(meta) => meta,
-                Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(op, st)),
+                Err(status) => return look_back(status),
             };
             if let Some(slice) = meta.service_slices(&path_buf) {
                 if let Some((_, vol_rw)) = active_service_vol(slice.vol) {
@@ -247,16 +289,15 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
             )
             .then(|| guard[sess_idx].snapshot_arc());
             drop(guard);
-            let request = LocalRequest {
-                snap,
-                acc,
-                req,
-                max_pay,
-            };
             if reads_disk {
-                VfsRpcDispatch::Local(request)
+                VfsRpcDispatch::Local(LocalRequest(Local::Read {
+                    snap,
+                    acc,
+                    req,
+                    max_pay,
+                }))
             } else {
-                VfsRpcDispatch::Immediate(request.run())
+                VfsRpcDispatch::Immediate(read_on_host(snap.as_deref(), &acc, req, max_pay))
             }
         }
     }

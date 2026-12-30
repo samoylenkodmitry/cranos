@@ -73,6 +73,10 @@ pub(super) fn build_system_view_props(
         } else {
             Rc::clone(&cache.empty_str)
         },
+        files_of: match &sh_b.files_of {
+            Some(program) if tab == SystemTab::Apps => Some(Rc::from(program.as_str())),
+            _ => None,
+        },
         installer: if needs_installer {
             Rc::new(crate::app_installer::snapshot())
         } else {

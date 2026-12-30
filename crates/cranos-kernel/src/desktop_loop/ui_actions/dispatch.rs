@@ -4,7 +4,8 @@ use crate::desktop_llm::apply_tool_completions;
 use crate::ui::{ContainerEditorDraft, UiAction};
 use crate::{
     app_installer, disk_look, ended_programs, files_ui, kept_cards, links, live_window,
-    lock_screen, memory_check, old_memory, session_end, system_ui, tools_look, triage_look, vfs_ro,
+    lock_screen, memory_check, old_memory, opened_files, session_end, system_ui, tools_look,
+    triage_look, vfs_ro,
 };
 
 use super::super::{DesktopLoop, PassState};
@@ -246,6 +247,10 @@ impl DesktopLoop {
                 UiAction::FilesOpen(path) => self.files_open(&path),
                 UiAction::StopFileChanges { guest, grant } => {
                     vfs_ro::stop_changes(guest, grant);
+                    self.shared.borrow_mut().notify();
+                }
+                UiAction::ForgetFile { program, number } => {
+                    opened_files::forget(&program, number);
                     self.shared.borrow_mut().notify();
                 }
                 UiAction::OpenLink { question, allow } => {

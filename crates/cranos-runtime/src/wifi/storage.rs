@@ -241,9 +241,9 @@ pub(crate) fn is_restricted_secret_segments(segs: &[&str]) -> bool {
 }
 
 // Secrets in the folder `EFI/cranos` of a boot volume: the HTTP token, the password of the lock screen,
-// its wrong attempts, the keys of the saved memory and the secret for the addresses of opened files. Each one
-// can have a backup.
-const BOOT_VOLUME_SECRETS: [&str; 10] = [
+// its wrong attempts, the keys of the saved memory, the secret for the addresses of opened files and the list
+// of these files. Each one can have a backup.
+const BOOT_VOLUME_SECRETS: [&str; 12] = [
     "token",
     "token.bak",
     "LOCK.KEY",
@@ -254,6 +254,8 @@ const BOOT_VOLUME_SECRETS: [&str; 10] = [
     "STORE.BAK",
     crate::document::SECRET_FILE_NAME,
     "OPENED.BAK",
+    crate::opened_files::STORE_FILE_NAME,
+    "OPENLIST.BAK",
 ];
 
 fn boot_secret_matches(parts: &[&str]) -> bool {

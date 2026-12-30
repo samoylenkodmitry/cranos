@@ -41,6 +41,7 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
     if let Some(index) = index {
         let (old, new) = (container_key(&catalog[index]), container_key(&next[index]));
         if old != new {
+            crate::opened_files::renamed(&old, &new);
             update_and_save_in_place(|cfg| cfg.rename_container(&old, &new))
                 .map_err(|e| format_saved_app_dock_err(&e))?;
         }
@@ -123,6 +124,9 @@ pub fn remove_container_entry(index: usize) -> Result<(), String> {
     crate::compiled_shaders::retain(|name| {
         gone.iter().all(|gone| gone != name) && !(is_last && clean_program(name) == Some(&key))
     });
+    if is_last {
+        crate::opened_files::removed(&key);
+    }
     let app = BootApp::Container(key);
     // The dock shows no icon for a program without a catalog entry, also when this fails.
     if dock().contains(&app)

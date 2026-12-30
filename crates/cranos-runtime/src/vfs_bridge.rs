@@ -66,6 +66,9 @@ pub const REPLACE_KEEP_OLD: u32 = 1;
 /// `OP_REPLACE`: the answer can come before a flush of the disk. After a loss of power the document has its old or its
 /// new content.
 pub const REPLACE_LATER: u32 = 2;
+/// `OP_STAT` also gives the mark of a normal file: its number in the file system and the time of its
+/// birth. An older service gives none.
+pub const STAT_MARK: u32 = 1;
 /// Only the desktop sends this request. All changes of the volume from before the first request with the
 /// number in `arg0` come to the disk. The answer is [`STATUS_EAGAIN`] until the disk has them.
 pub const OP_SYNC_VOLUME: u16 = 21;

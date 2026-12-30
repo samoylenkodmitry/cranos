@@ -19,11 +19,12 @@ mod document;
 mod forward;
 mod host_read;
 mod leases;
+mod remembered;
 pub mod unified;
 
 pub use dispatch::{DesktopDispatch, VfsRpcDispatch, handle_rpc_v2, prepare_rpc_v2};
 pub use forward::{PendingStorageReply, VfsReply};
 pub use leases::{
-    Lease, PendingGrant, add_live_grant, guest_paths, has_old_bridge, is_authorized, open_files,
-    stop_changes, uses_hidden, writer_of,
+    Lease, PendingGrant, add_live_grant, guest_paths, has_old_bridge, is_authorized, keeps_home,
+    open_files, stop_changes, take_back, uses_hidden, writer_of,
 };

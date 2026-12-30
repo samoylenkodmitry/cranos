@@ -382,9 +382,10 @@ def cache(args, tmp, service):
     measured, memory, _ = times(args, tmp, service, "cache")
     print(f"  the service had {memory} MiB", flush=True)
     if not args.no_check:
-        most = memory.index(max(memory))
-        assert memory[most] > BIG_MIB, "the service kept no files, so the test shows nothing"
-        assert min(memory[most:]) < memory[most] - BIG_MIB * 3 // 4, "the service gave no memory back"
+        assert max(memory) > BIG_MIB, "the service kept no files, so the test shows nothing"
+        # The program reads the files again at the end, so the last value can be the highest one.
+        fall = max(now - min(memory[at:]) for at, now in enumerate(memory))
+        assert fall > BIG_MIB * 3 // 4, "the service gave no memory back"
         assert min(memory) < AT_REST_MIB, "the service holds blocks that it never used"
         assert measured["work"] < 500_000, measured
 

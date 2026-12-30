@@ -9,11 +9,12 @@ use cranos_runtime::kernel_policy_endpoints_hotpath::{
 };
 pub use cranos_x86::acpi::MadtInfo;
 use cranos_x86::acpi::{
-    ACPI_MODE, FACS_MIN_LEN, FACS_OSPM_FLAG_64BIT_WAKE, FACS_OSPM_FLAGS_OFFSET,
+    ACPI_MODE, BOOT_TIMES_LEN, FACS_MIN_LEN, FACS_OSPM_FLAG_64BIT_WAKE, FACS_OSPM_FLAGS_OFFSET,
     FACS_WAKING_VECTOR_OFFSET, FACS_X_WAKING_VECTOR_OFFSET, FacsError, FacsHeader, FadtResetReg,
-    IDENTITY_MAP_MAX, MAX_ACPI_TABLE_LEN, MAX_AUDIT_TABLE_LEN, PowerPorts, RSDP_V2_LEN,
+    FirmwareBootTimes, IDENTITY_MAP_MAX, MAX_ACPI_TABLE_LEN, MAX_AUDIT_TABLE_LEN, PowerPorts, RSDP_V2_LEN,
     SDT_HEADER_LEN, SdtHeaderInfo, SleepType, WAKE_STATUS, facs_address as parse_facs_address,
-    find_s3, find_s5, parse_facs, parse_fadt_dsdt_addr, parse_fadt_reset_reg, parse_madt_bytes,
+    find_s3, find_s5, parse_boot_times, parse_facs, parse_fadt_dsdt_addr, parse_fadt_reset_reg,
+    parse_fpdt, parse_madt_bytes,
     parse_mcfg_segment0, parse_rsdp, parse_rsdt_entries, parse_sdt_header, parse_xsdt_entries,
     power_ports as parse_power_ports, sleep_writes, validate_waking_vector, verify_acpi_checksum,
 };
@@ -354,6 +355,16 @@ pub fn find_mcfg_ecam_base() -> Option<(u64, u8, u8)> {
     }
     let alloc = parse_mcfg_segment0(unsafe { phys_slice(mcfg, len) })?;
     Some((alloc.ecam_base, alloc.start_bus, alloc.end_bus))
+}
+
+/// When the firmware loaded the boot file and when it started it.
+pub fn firmware_boot_times() -> Option<FirmwareBootTimes> {
+    let address = parse_fpdt(&find_table_bytes(b"FPDT")?)?;
+    if address >= IDENTITY_MAP_MAX - BOOT_TIMES_LEN as u64 {
+        return None;
+    }
+    // The firmware reserves this memory, so nothing overwrites it.
+    parse_boot_times(unsafe { phys_slice(address, BOOT_TIMES_LEN) })
 }
 
 /// Audits all ACPI firmware tables (XSDT/RSDT) directly from physical RAM, verifying

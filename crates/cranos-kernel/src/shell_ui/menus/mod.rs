@@ -1,6 +1,7 @@
 //! Popover dispatcher and system, application, window, container, desktop, and host-app menus.
 
 mod container;
+mod edit;
 mod host;
 mod popovers;
 mod system;

@@ -403,6 +403,20 @@ impl InputTarget {
         })
     }
 
+    /// The window has text fields, see [`InputTarget::app`].
+    pub const fn has_fields(app: AppId) -> bool {
+        matches!(
+            app,
+            AppId::Chat
+                | AppId::Kiwix
+                | AppId::Files
+                | AppId::Editor
+                | AppId::Web
+                | AppId::Terminal
+                | AppId::Triage
+        )
+    }
+
     /// Stable snake_case identifier used by desktop status JSON and tests.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -462,6 +476,10 @@ pub enum BarMenu {
     System,
     /// Active application menu.
     App,
+    /// Commands for the documents of a built-in window.
+    File,
+    /// Commands for the text field with the keyboard, or for the selected files.
+    Edit,
     /// Window management menu.
     Window,
     /// Active guest container menu.

@@ -290,6 +290,22 @@ fn undo_takes_back_one_word() {
 }
 
 #[test]
+fn the_menu_knows_whether_undo_and_redo_have_a_step() {
+    let mut field = Undo::new("one", LINE);
+    let steps = |field: &Undo| field.history.has_steps(&field.field.text);
+    assert_eq!(steps(&field), (false, false));
+    field.text(" two");
+    assert_eq!(steps(&field), (true, false));
+    field.undo();
+    assert!(steps(&field).1);
+    field.redo();
+    assert_eq!(steps(&field), (true, false));
+    // Another part of CranOS wrote a new text, so the old steps do not fit.
+    field.field.text = "other".into();
+    assert_eq!(steps(&field), (false, false));
+}
+
+#[test]
 fn undo_brings_the_selection_and_the_deleted_text_back() {
     let mut field = Undo::new("one two", LINE);
     field.keys(&[Home]);

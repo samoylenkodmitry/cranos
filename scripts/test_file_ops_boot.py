@@ -268,7 +268,7 @@ class Files:
 
     def open(self, path, row):
         self.d.post("/desktop", dict(action="files_cd", path=path))
-        self.wait(lambda: row in self.rows(), f"{path} does not open")
+        self.wait(lambda: row in self.rows() if row else self.rows() == [], f"{path} does not open")
 
 
 def wait_for_states(f):
@@ -352,6 +352,37 @@ def use_window(f):
     name("my summary.txt", "summary")
     f.wait(lambda: "summary.txt" in f.rows(), "the file does not get its old name")
     print("PASS The keys make a folder and give new names", flush=True)
+
+    # The menu bar has the same commands.
+    def bar(menu, command):
+        f.d.press(tag=f"bar:{menu}")
+        f.d.press(tag=f"files:menu:{command}")
+        f.wait(lambda: f"files:menu:{command}" not in f.shown(), f"the menu {menu} stays open")
+
+    f.click("summary.txt")
+    f.wait(lambda: f.selected() == ["summary.txt"], "a click does not select one row")
+    bar("edit", "copy")
+    bar("file", "new")
+    f.wait(lambda: "files:name" in f.shown(), "New Folder of the menu bar does not ask for its name")
+    f.type("copies")
+    # The menu Edit belongs to the name now and not to the items.
+    f.d.press(tag="bar:edit")
+    f.wait(lambda: f.d.controls(tag="edit:undo"), "the menu Edit does not belong to the text")
+    f.key("Escape")
+    f.key("Enter")
+    f.wait(lambda: "copies" in f.rows() and "files:name" not in f.shown(), "the new folder has no name")
+    f.open("vol0:/docs/copies", None)
+    bar("edit", "paste")
+    f.wait(lambda: f.rows() == ["summary.txt"], "Paste of the menu bar brings no copy")
+    assert f.text("/vol0/docs/copies/summary.txt") == f.text("/vol0/docs/summary.txt") == "the report"
+    f.d.screen("files-bar-paste")
+    f.open("vol0:/docs", "copies")
+    f.click("copies")
+    f.wait(lambda: f.selected() == ["copies"], "a click does not select one row")
+    bar("file", "trash")
+    f.wait(lambda: "copies" not in f.rows(), "Move to Trash of the menu bar moves nothing")
+    f.change("empty_trash", "/vol0", confirm=True)
+    print("PASS The menus File and Edit change files", flush=True)
 
     f.click("notes 1.txt")
     f.click("notes 2.txt", shift=True)

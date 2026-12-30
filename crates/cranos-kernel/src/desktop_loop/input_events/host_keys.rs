@@ -127,6 +127,16 @@ impl DesktopLoop {
                         .push(UiAction::StopGeneration);
                 }
             }
+            KeyCode::Char('s' | 'S')
+                if ctrl
+                    && self
+                        .shared
+                        .borrow()
+                        .desktop
+                        .is_focused(desktop::AppId::Editor) =>
+            {
+                self.shared.borrow_mut().actions.push(UiAction::EditorSave);
+            }
             KeyCode::Char('f' | 'F')
                 if ctrl
                     && self

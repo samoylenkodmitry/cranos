@@ -16,6 +16,7 @@ use super::super::control_center::ControlCenter;
 use super::super::notifications::{Notifications, SnapPreview};
 use super::super::panels::{ClipboardPanel, EndDialog};
 use super::container::container_menu;
+use super::edit::{edit_menu, file_menu};
 use super::host::{HostMenu, host_entries, host_menu};
 use super::system::{app_menu, desktop_menu, system_menu};
 use super::window::window_menu;
@@ -42,6 +43,8 @@ pub fn Popovers(rev: u64, handle: UiHandle) {
             let (name, items) = match kind {
                 ShellBarSlotKind::System => ("__system_menu", system_menu(&shared, d)),
                 ShellBarSlotKind::App => ("__app_menu", app_menu(&shared, &front)),
+                ShellBarSlotKind::File => ("__file_menu", file_menu(&shared, &s, &front)),
+                ShellBarSlotKind::Edit => ("__edit_menu", edit_menu(&shared, &s)),
                 ShellBarSlotKind::Window => ("__window_menu", window_menu(&shared, d, &front)),
                 ShellBarSlotKind::Container => {
                     ("__container_menu", container_menu(&shared, &front))

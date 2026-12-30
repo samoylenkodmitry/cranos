@@ -111,7 +111,7 @@ impl SharedCardState {
     /// teardown so Core 0 never blocks waiting for worker reap after a lost worker.
     pub fn into_leave_job(mut self) -> SharedCardLeaveJob {
         let active_window = self.weights_window.take().map(|(_, w, _)| w);
-        let pending_window = self.pending_window.take().map(|(w, _)| w);
+        let pending_window = self.pending_window.take().map(|p| p.window);
         self.pending_vram_take = None;
         self.pending_sys_take = None;
         self.pending_give = None;

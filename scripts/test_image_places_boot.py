@@ -9,7 +9,8 @@ that nobody wrote. All free blocks of the disk hold other bytes, so a read of a 
 Two programs share the image. The test ends the storage service under them, and they must go on without it. It tries to
 change the image while a program reads it and after the last program ended. The next power-on starts the first program
 with the list of its reads. The test also starts the program with a service that knows no such places: --old-storage is
-a STORAGE.CPO of an older CranOS. The test runs on Linux with KVM, nested SVM and debugfs. It needs no GPU.
+a STORAGE.CPO of an older CranOS. An update can also leave an older CranOS with the new service: --old-efi. The test
+runs on Linux with KVM, nested SVM and debugfs. It needs no GPU.
 """
 import argparse
 from collections import Counter
@@ -146,10 +147,10 @@ def make_disk(tmp, args):
 class Computer:
     """One power-on."""
 
-    def __init__(self, tmp, args, name, storage="STORAGE.CPO"):
+    def __init__(self, tmp, args, name, storage="STORAGE.CPO", efi=None):
         esp = tmp / f"esp-{name}.img"
         shutil.copyfile(tmp / storage, tmp / "esp-storage")
-        build_image(str(args.efi), str(esp), None, net_cfg=NET_CFG, extra_esp_files=[
+        build_image(str(efi or args.efi), str(esp), None, net_cfg=NET_CFG, extra_esp_files=[
             ("LINUX.CFG", str(tmp / "LINUX.CFG")), ("CRANOSBL.CPO", str(tmp / "CRANOSBL.CPO")),
             ("STORAGE.CPO", str(tmp / "esp-storage"))])
         self.saved = args.capture / f"{name}.log"
@@ -266,6 +267,7 @@ def main():
     for option in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
     parser.add_argument("--old-storage", type=Path)
+    parser.add_argument("--old-efi", type=Path)
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-image-places-") as directory:
@@ -292,6 +294,13 @@ def main():
                 assert run.count(SERVICE) == 1 and not run.count(ITSELF)
                 run.end(surface)
             print("PASS an older storage service reads the image for the program", flush=True)
+        if args.old_efi:
+            with Computer(tmp, args, "4-old-efi", efi=args.old_efi) as run:
+                surface = start_entry(run.d, 0)
+                run.goes_on("First")
+                assert not run.count("[start] CranOS reads")
+                run.end(surface)
+            print("PASS an older CranOS starts the program with the new storage service", flush=True)
 
 
 if __name__ == "__main__":

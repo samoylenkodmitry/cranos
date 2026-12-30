@@ -257,9 +257,7 @@ impl GuestDiskFile {
 
     /// Opens an image while the desktop goes on. See [`Self::open`].
     pub async fn open_later(path: &str) -> Result<Self, String> {
-        let mut file = read_later(|| Self::open(path)).await?;
-        file.find_places().await;
-        Ok(file)
+        read_later(|| Self::open(path)).await
     }
 
     /// Opens a guest container image path while preserving ext4 I/O errors, `storage-service`

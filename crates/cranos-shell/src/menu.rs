@@ -329,7 +329,13 @@ pub fn Menu(items: Vec<MenuItem>) {
         move || {
             for index in 0..items.len() {
                 match &items[index] {
-                    MenuItem::Command(_) => MenuRow(Rc::clone(&items), index, gutter),
+                    // A menu can open in the place of another one. Its rows must not take over the pointer mark.
+                    MenuItem::Command(command) => {
+                        let rows = Rc::clone(&items);
+                        cranpose::key((index, command.tag.as_str()), move || {
+                            MenuRow(Rc::clone(&rows), index, gutter);
+                        });
+                    }
                     MenuItem::Title(_) => MenuTitle(Rc::clone(&items), index),
                     MenuItem::Note(_) => MenuNote(Rc::clone(&items), index, width),
                     MenuItem::Separator => MenuSeparator(),

@@ -329,12 +329,32 @@ def files(m, args):
     assert f.names(top) == sorted([own, "two", "Über uns"]), "the Trash left other names"
 
 
+def programs_in_menu(m):
+    return {c["label"]: c["tag"] for c in m.d.controls(clickable=True) if c["tag"].startswith("files:with:")}
+
+
 def open_with(m, name):
     """Return the programs in the menu Open With of a file. The folder is open in Files."""
     m.d.press(tag=f"files:item:{name}")
     m.d.press(tag="files:open-with")
-    return wait_for("menu Open With", lambda: {c["label"]: c["tag"] for c in m.d.controls(clickable=True)
-                                               if c["tag"].startswith("files:with:")}, 10)
+    return wait_for("menu Open With", lambda: programs_in_menu(m), 10)
+
+
+def other_programs(m, args):
+    """An editor stands in the first menu of a text and in the second menu of a picture."""
+    label, _ = m.entry_with_home(args.editor)
+    folder = f"{m.folder}/kinds"
+    m.files.change("new_folder", m.folder, name="kinds")
+    m.files.write(f"{folder}/one.txt", "a letter")
+    m.files.write(f"{folder}/two.png", "no picture")
+    m.open_app("files")
+    m.d.post("/desktop", dict(action="files_cd", path=folder))
+    assert label in open_with(m, "one.txt"), "the menu Open With has no editor for a text"
+    m.presses("Escape")
+    assert label not in open_with(m, "two.png"), "the menu Open With has the editor for a picture"
+    m.d.press(tag="files:others")
+    wait_for("editor in the menu Other Programs", lambda: label in programs_in_menu(m), 10)
+    m.presses("Escape")
 
 
 def documents(m, args):
@@ -720,6 +740,7 @@ CHECKS = (
     ("the files of an ended program", last_save, (125,), ("linux",)),
     ("files", files, (6,), ()),
     ("files in an editor", documents, (1, 2, 18, 27), ("editor",)),
+    ("the menu Open With", other_programs, (39,), ("editor",)),
     ("text fields", text_fields, (28, 56, 57), ()),
     ("plain words", plain_words, (75, 78), ()),
     ("a slow web page", slow_web_page, (16,), ()),

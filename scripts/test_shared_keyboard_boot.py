@@ -172,6 +172,7 @@ def exercise(s, capture):
     s.join("beta", surface)
     time.sleep(2)
     s.type("u")
+    time.sleep(1)
     first, second = s.letters("alpha.keys"), s.letters("beta.keys")
     assert first.endswith("no") and second.endswith("u"), (first, second)
     s.close(surface)

@@ -178,7 +178,8 @@ class Test:
 
     def address(self, name):
         """The address of the document in a program that starts for it."""
-        reports = lambda: re.findall(rf"REPORT {name} path=(\S+)", self.log.read_text(errors="replace"))
+        # CranOS can still write the line. The path is complete when the next word follows.
+        reports = lambda: re.findall(rf"REPORT {name} path=(\S+) ?\w+ ended with", self.log.read_text(errors="replace"))
         before = len(reports())
         self.open(name)
         path = self.wait(f"the address of {name}", lambda: reports()[before:])[0]

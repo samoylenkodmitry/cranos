@@ -31,7 +31,7 @@ def without_flag(source):
 
 def ignores_close(source):
     """The X11 bridge of an older image does not know the event of a close."""
-    flag, event = "#define SURFACE_META_ASKS 8ULL", "            case 9:\n                if (!a)\n"
+    flag, event = "#define SURFACE_META_ASKS 8ULL", "            case 9:\n                if (!a)"
     assert source.count(flag) == source.count(event) == 1
     return source.replace(flag, "#define SURFACE_META_ASKS 0ULL").replace(event, event.replace("9", "99"))
 

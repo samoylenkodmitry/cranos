@@ -233,6 +233,14 @@ impl Trace {
             line.push_str("[firmware-exit] ");
             let _ = exit.write(&mut line, hz);
             kprintln!("{line}");
+            // Only a power-on has a record of the loader. The times after a warm start belong to the start before it.
+            if let Some(times) = crate::acpi::firmware_boot_times() {
+                kprintln!(
+                    "[firmware-load] before_us={} load_us={}",
+                    times.load / 1000,
+                    (times.start - times.load) / 1000
+                );
+            }
         }
         self.len = 0;
     }

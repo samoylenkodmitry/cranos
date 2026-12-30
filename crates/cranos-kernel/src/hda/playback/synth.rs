@@ -1,7 +1,6 @@
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use cranos_runtime::hda_xhci_hotpath::{convert_f32_stereo_to_s16le, scale_s16le_exact};
 use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::{
     HdaSynthStep, HdaSynthVoice, hda_note_name_to_hz, hda_render_events_fast_into,
 };
@@ -16,15 +15,11 @@ use crate::ps2;
 use crate::sync::SpinMutex;
 use crate::xhci;
 
-use super::lifecycle::{is_ready, is_usable, poll, stop};
-use super::regs::{
-    ASYNC_STOP_NS, DEVICE, NEXT_OUTPUT, OWNER, PCM_BUF_BYTES, SAMPLE_RATE, STACK_PCM_BYTES,
-    WaveKind,
-};
-use super::stream;
+use super::super::lifecycle::{is_ready, stop};
+use super::super::regs::{PCM_BUF_BYTES, SAMPLE_RATE, WaveKind};
+use super::super::stream;
+use super::pcm::{audible, clip};
 
-static HEADSET_SCALE_SCRATCH: SpinMutex<Vec<u8>> = SpinMutex::new(Vec::new());
-static F32_PCM_SCRATCH: SpinMutex<Vec<u8>> = SpinMutex::new(Vec::new());
 static SYNTH_PCM_SCRATCH: SpinMutex<Vec<u8>> = SpinMutex::new(Vec::new());
 
 // Render synthesized events directly into `pcm`, returning duration in milliseconds.
@@ -55,156 +50,6 @@ fn parse_step_event(pitch_spec: &str, ms: u32, wave: WaveKind) -> HdaSynthStep {
         }
     }
     ev
-}
-
-pub enum OutputError {
-    Busy,
-    Unavailable,
-    Invalid,
-    Timeout,
-}
-
-pub struct Output(u64);
-
-impl Output {
-    pub fn new() -> Self {
-        Self(NEXT_OUTPUT.fetch_add(1, Ordering::Relaxed))
-    }
-
-    pub fn stream(&self, pcm: &[u8]) -> Result<(), OutputError> {
-        stream::submit(self.0, pcm)
-    }
-
-    pub fn release(&self) -> Result<(), OutputError> {
-        stream::release(self.0);
-        if self.0 != 0 && OWNER.load(Ordering::Acquire) == self.0 {
-            stop();
-            if OWNER.load(Ordering::Acquire) == self.0 {
-                return Err(OutputError::Timeout);
-            }
-        }
-        Ok(())
-    }
-
-    /// Interleaved signed 16-bit stereo at 48 kHz. Keep at least as much
-    /// silence as sound to cover a delayed timer poll.
-    pub fn play(&self, pcm: &[u8]) -> Result<(), OutputError> {
-        const FRAME_BYTES: usize = 4;
-        if !is_ready() || self.0 == 0 {
-            return Err(OutputError::Unavailable);
-        }
-        if pcm.is_empty() || !pcm.len().is_multiple_of(FRAME_BYTES) || pcm.len() > PCM_BUF_BYTES / 2
-        {
-            return Err(OutputError::Invalid);
-        }
-        poll();
-        if stream::RUNNING.load(Ordering::Acquire)
-            || (ASYNC_STOP_NS.load(Ordering::Acquire) != 0
-                && OWNER.load(Ordering::Acquire) != self.0)
-        {
-            return Err(OutputError::Busy);
-        }
-        clip(pcm, self.0)
-    }
-}
-
-impl Drop for Output {
-    fn drop(&mut self) {
-        let _ = self.release();
-    }
-}
-
-fn scale_s16le(src: &[u8], dst: &mut [u8], vol_pct: u8) {
-    scale_s16le_exact(src, dst, vol_pct);
-}
-
-fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
-    let cfg = crate::audio::config();
-    let (to_speakers, to_headset) = cfg.sink_route(crate::vr_runtime::is_connected(), is_usable());
-    let now = cpu::now_nanos();
-    if to_speakers {
-        let spk_vol = cfg.effective_speakers_volume_pct();
-        let mut device = DEVICE.lock();
-        let c = device
-            .as_mut()
-            .filter(|c| c.dma_verified)
-            .ok_or(OutputError::Unavailable)?;
-        if !c.stop_dma_only(false) {
-            return Err(OutputError::Timeout);
-        }
-        // The device sees only its own DMA allocation. A zero tail keeps the
-        // clip from looping immediately if the desktop misses its deadline.
-        unsafe {
-            let dst = core::slice::from_raw_parts_mut(c.pcm_phys as *mut u8, PCM_BUF_BYTES);
-            let (sound, tail) = dst
-                .split_at_mut_checked(pcm.len())
-                .ok_or(OutputError::Invalid)?;
-            scale_s16le(pcm, sound, spk_vol);
-            tail.fill(0);
-        }
-        if !c.reset_and_start_stream(PCM_BUF_BYTES) {
-            c.lose("the clip did not start");
-            return Err(OutputError::Timeout);
-        }
-        let duration = (pcm.len() / 4) as u64 * 1_000_000_000 / SAMPLE_RATE as u64;
-        OWNER.store(owner, Ordering::Release);
-        ASYNC_STOP_NS.store(now + duration + 8_000_000, Ordering::Release);
-    }
-    if to_headset {
-        let vr_vol = cfg.effective_headset_volume_pct();
-        if vr_vol >= 100 {
-            crate::vr_runtime::push_host_pcm_s16le(pcm, now);
-        } else if vr_vol > 0 {
-            if pcm.len() <= STACK_PCM_BYTES {
-                let mut scaled = [0u8; STACK_PCM_BYTES];
-                let dst = &mut scaled[..pcm.len()];
-                scale_s16le(pcm, dst, vr_vol);
-                crate::vr_runtime::push_host_pcm_s16le(dst, now);
-            } else {
-                let mut scaled = HEADSET_SCALE_SCRATCH.lock();
-                if scaled.len() < pcm.len() {
-                    scaled.resize(pcm.len(), 0);
-                }
-                let dst = &mut scaled[..pcm.len()];
-                scale_s16le(pcm, dst, vr_vol);
-                crate::vr_runtime::push_host_pcm_s16le(dst, now);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn audible() -> bool {
-    crate::audio::effective_sinks() != (false, false)
-}
-
-/// Plays interleaved 48 kHz stereo `f32` PCM samples (`[-1.0, 1.0]`).
-/// Used by `cranpose-audio`'s bare-metal output backend (`demo_host`).
-#[allow(dead_code)]
-pub fn play_pcm_f32_stereo(samples: &[f32]) -> bool {
-    if samples.len() < 2 || !audible() {
-        return false;
-    }
-    let count = samples.len().min(PCM_BUF_BYTES / 2) & !1usize;
-    let byte_len = count * 2;
-    let submit = |pcm: &[u8]| -> bool {
-        if stream::RUNNING.load(Ordering::Acquire) {
-            let max_len = cranos_runtime::audio::mixer::CAPACITY & !3usize;
-            return stream::submit_chime(&pcm[..pcm.len().min(max_len)]);
-        }
-        clip(pcm, 0).is_ok()
-    };
-    if byte_len <= STACK_PCM_BYTES {
-        let mut stack_pcm = [0u8; STACK_PCM_BYTES];
-        let written = convert_f32_stereo_to_s16le(&samples[..count], &mut stack_pcm[..byte_len]);
-        return submit(&stack_pcm[..written]);
-    }
-    let mut pcm = F32_PCM_SCRATCH.lock();
-    if pcm.len() < byte_len {
-        pcm.resize(byte_len, 0);
-    }
-    let written = convert_f32_stereo_to_s16le(&samples[..count], &mut pcm[..byte_len]);
-    submit(&pcm[..written])
 }
 
 /// Fires a non-blocking hardware DMA sound effect (single tone).

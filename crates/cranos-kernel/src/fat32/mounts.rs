@@ -9,12 +9,14 @@ use cranos_runtime::storage_fs_hotpath::write_fat32_summary_line_into;
 
 use crate::kprintln;
 use crate::nvme;
+use crate::sync::SpinMutex;
 
-use super::io::{Io, NvmeDisk, Result, now};
+use super::io::{Io, NvmeDisk, Result, now, writes};
 use super::paths::{preferred_data_vol, resolve_esp_borrowed};
 
 static mut ESP_VOLUMES: Vec<Fat32Volume> = Vec::new();
 static mut DATA_VOLUMES: Vec<Fat32Volume> = Vec::new();
+static SIZES_CACHE: SpinMutex<Option<((u64, usize, usize), Sizes)>> = SpinMutex::new(None);
 
 #[inline]
 pub(super) fn esp_volumes() -> &'static [Fat32Volume] {
@@ -40,6 +42,7 @@ pub(crate) fn holds(disk: usize, range: core::ops::Range<u64>) -> bool {
 /// Discovers and mounts all FAT32 EFI System Partitions and writable FAT32 data partitions across NVMe disks.
 /// Mounts the volumes of the NVMe disks from `first` on.
 pub fn init(first: usize) {
+    SIZES_CACHE.lock().take();
     let esp_ptr = &raw mut ESP_VOLUMES;
     let data_ptr = &raw mut DATA_VOLUMES;
     let (mounted, data_mounted) = unsafe { (&mut *esp_ptr, &mut *data_ptr) };
@@ -124,26 +127,52 @@ async fn volume_free_later(volume: &Fat32Volume) -> Result<u64> {
 
 /// Counts the free space. The desktop goes on.
 pub async fn sizes_later() -> Sizes {
+    let key = (writes(), esp_count(), data_count());
+    if key.0.is_multiple_of(2)
+        && let Some((cached_key, cached)) = SIZES_CACHE.lock().as_ref()
+        && *cached_key == key
+    {
+        return cached.clone();
+    }
     let vols = data_volumes();
     let mut data = Vec::with_capacity(vols.len());
+    let mut complete = true;
     for (i, v) in vols.iter().enumerate() {
         let mut mount = String::with_capacity(12);
         write_fat32_data_mount_into(i, &mut mount);
+        let free_bytes = match volume_free_later(v).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                complete = false;
+                0
+            }
+        };
         data.push(WritableVolumeInfo {
             mount,
             label: v.label.clone(),
             disk_idx: v.disk_idx,
             part_num: v.part_num,
-            free_bytes: volume_free_later(v).await.unwrap_or(0),
+            free_bytes,
             total_bytes: v.total_bytes(),
             is_esp: false,
         });
     }
     let esp_free = match esp_volumes().first() {
-        Some(esp) => volume_free_later(esp).await.ok(),
+        Some(esp) => match volume_free_later(esp).await {
+            Ok(bytes) => Some(bytes),
+            Err(_) => {
+                complete = false;
+                None
+            }
+        },
         None => None,
     };
-    Sizes { data, esp_free }
+    let sizes = Sizes { data, esp_free };
+    let after = (writes(), esp_count(), data_count());
+    if complete && key == after && key.0.is_multiple_of(2) {
+        *SIZES_CACHE.lock() = Some((key, sizes.clone()));
+    }
+    sizes
 }
 
 pub fn esp_total_bytes() -> Option<u64> {

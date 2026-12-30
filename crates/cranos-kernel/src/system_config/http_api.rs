@@ -20,7 +20,7 @@ use crate::{ext4, fat32, live_window};
 use super::changes::update_and_save_in_place;
 use super::containers::{remove_container_entry, upsert_container_entry};
 use super::state::snapshot;
-use super::storage::storage_snapshot;
+use super::storage::storage_snapshot_for_http;
 
 /// The answer to `GET /config` and to each change of the settings.
 pub async fn status_reply() -> Result<String, String> {
@@ -36,7 +36,7 @@ async fn status_json() -> String {
     let mut scan_fut = pin!(look_later(|| {
         (
             ext4::discover_container_images(),
-            storage_snapshot(Vec::new(), fat32::Sizes::default()),
+            storage_snapshot_for_http(),
         )
     }));
     let mut sizes = None;

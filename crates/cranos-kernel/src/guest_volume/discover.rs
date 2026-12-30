@@ -3,8 +3,9 @@ use alloc::vec::Vec;
 
 use crate::ext4;
 use crate::nvme;
+use crate::sync::SpinMutex;
 use cranos_runtime::block_volume::{
-    ExtentMap, HEADER, Id, VolumeBacking, discover_all_volumes, parse_header,
+    DiscoveredVolume, ExtentMap, HEADER, Id, VolumeBacking, discover_all_volumes, parse_header,
 };
 use cranos_runtime::kernel_session_docs_hotpath::{
     HomeLocationView, format_home_dir_into, format_home_display_location_into,
@@ -160,20 +161,32 @@ pub(super) fn scan_file_backed_homes() -> (Vec<FileHome>, Option<&'static str>) 
     (found, failed)
 }
 
+static RAW_VOLUMES_CACHE: SpinMutex<Option<(usize, Vec<DiscoveredVolume>)>> = SpinMutex::new(None);
+
 /// Lists all verified `CRANVOL1` home volumes (raw NVMe, GPT partitions, and non-sparse
 /// extent-mapped files under `volN:/cranos/homes/*.img`), marking duplicate UUIDs across all sources.
 pub fn discover_all_homes() -> Vec<DiscoveredHome> {
     let count = nvme::disk_count();
-    let mut raw_specs = Vec::with_capacity(count);
-    for idx in 0..count {
-        if let Some(info) = nvme::disk_info(idx) {
-            raw_specs.push((info.sector_size, info.total_sectors));
-        } else {
-            raw_specs.push((0, 0));
+    let raw_vols = if let Some((cached_count, cached)) = RAW_VOLUMES_CACHE.lock().as_ref()
+        && *cached_count == count
+    {
+        cached.clone()
+    } else {
+        let mut raw_specs = Vec::with_capacity(count);
+        for idx in 0..count {
+            if let Some(info) = nvme::disk_info(idx) {
+                raw_specs.push((info.sector_size, info.total_sectors));
+            } else {
+                raw_specs.push((0, 0));
+            }
         }
-    }
-
-    let raw_vols = discover_all_volumes(&raw_specs, nvme::read_bytes);
+        let failures = crate::read_later::failures();
+        let scanned = discover_all_volumes(&raw_specs, nvme::read_bytes);
+        if failures.is_none() || failures == crate::read_later::failures() {
+            *RAW_VOLUMES_CACHE.lock() = Some((count, scanned.clone()));
+        }
+        scanned
+    };
     let file_homes = scan_file_backed_homes().0;
     let mut out = Vec::with_capacity(raw_vols.len() + file_homes.len());
     for v in raw_vols {

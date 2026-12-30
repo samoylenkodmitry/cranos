@@ -1,6 +1,5 @@
 //! Runs a reader of files while the desktop goes on. `cranos_runtime::read_later` has the idea.
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::future::{Future, poll_fn};
 use core::pin::{Pin, pin};
@@ -10,7 +9,7 @@ use core::task::Poll;
 use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
     clamp_disk_read_range, read_later_should_settle,
 };
-use cranos_runtime::read_later::{Answers, Parts, Question, Request};
+use cranos_runtime::read_later::{Answers, Parts, Question, Range, Request};
 use cranos_runtime::storage_rpc::VfsMessage;
 
 use crate::nvme::{self, OpenDisk};
@@ -103,6 +102,43 @@ async fn unless_silent<T>(
     .await
 }
 
+async fn read_disk_range(
+    range: Range,
+    skips_silent: bool,
+) -> (Range, bool, Result<Vec<u8>, &'static str>) {
+    let (total_sectors, sector_size) = nvme::disk_info(range.disk)
+        .map_or((0, 0), |disk| (disk.total_sectors, disk.sector_size as u64));
+    let clamped = clamp_disk_read_range(range.at, range.len, total_sectors, sector_size);
+    let holds = crate::fat32::holds(range.disk, range.at..clamped.end);
+    let mut data = Vec::with_capacity(clamped.len);
+    let done = match OpenDisk::new(range.disk) {
+        Ok(mut disk) if skips_silent => {
+            unless_silent(
+                range.disk,
+                disk.append_later(range.at, clamped.len, &mut data),
+            )
+            .await
+        }
+        Ok(mut disk) => disk.append_later(range.at, clamped.len, &mut data).await,
+        Err(why) => Err(why),
+    };
+    (range, holds, done.map(|()| data))
+}
+
+async fn run_service_request(request: &Request) -> Result<VfsMessage, i16> {
+    crate::storage_bridge::execute_vfs2_rpc_async(
+        &request.vol,
+        false,
+        request.op,
+        request.arg0,
+        request.arg1,
+        request.aux0,
+        request.aux1,
+        request.payload.clone(),
+    )
+    .await
+}
+
 async fn run<T>(mut reader: impl FnMut() -> T, skips_silent: bool) -> T {
     let mut restarts = 0;
     let mut writes = crate::fat32::writes();
@@ -126,40 +162,40 @@ async fn run<T>(mut reader: impl FnMut() -> T, skips_silent: bool) -> T {
             return result;
         }
         drop(result);
-        for question in open {
-            match question {
+        if open.len() == 1 {
+            match open.into_iter().next().unwrap() {
                 Question::Disk(range) => {
-                    let (total_sectors, sector_size) = nvme::disk_info(range.disk)
-                        .map_or((0, 0), |disk| (disk.total_sectors, disk.sector_size as u64));
-                    let clamped =
-                        clamp_disk_read_range(range.at, range.len, total_sectors, sector_size);
-                    can_change |= crate::fat32::holds(range.disk, range.at..clamped.end);
-                    let mut data = vec![0; clamped.len];
-                    let done = match OpenDisk::new(range.disk) {
-                        Ok(mut disk) if skips_silent => {
-                            unless_silent(range.disk, disk.read_later(range.at, &mut data)).await
-                        }
-                        Ok(mut disk) => disk.read_later(range.at, &mut data).await,
-                        Err(why) => Err(why),
-                    };
-                    answers.put_disk(range, done.map(|()| data));
+                    let (range, holds, data) = read_disk_range(range, skips_silent).await;
+                    can_change |= holds;
+                    answers.put_disk(range, data);
                 }
                 Question::Service(request) => {
-                    let Request {
-                        vol,
-                        op,
-                        arg0,
-                        arg1,
-                        aux0,
-                        aux1,
-                        payload,
-                    } = request.clone();
-                    let reply = crate::storage_bridge::execute_vfs2_rpc_async(
-                        &vol, false, op, arg0, arg1, aux0, aux1, payload,
-                    )
-                    .await;
+                    let reply = run_service_request(&request).await;
                     answers.put_service(request, reply);
                 }
+            }
+        } else {
+            let mut disks = Vec::new();
+            let mut services = Vec::new();
+            for question in open {
+                match question {
+                    Question::Disk(range) => disks.push(range),
+                    Question::Service(request) => services.push(request),
+                }
+            }
+            if !disks.is_empty() {
+                for (range, holds, data) in all(disks
+                    .into_iter()
+                    .map(|range| read_disk_range(range, skips_silent)))
+                .await
+                {
+                    can_change |= holds;
+                    answers.put_disk(range, data);
+                }
+            }
+            for request in services {
+                let reply = run_service_request(&request).await;
+                answers.put_service(request, reply);
             }
         }
         if can_change && writes != crate::fat32::writes() {

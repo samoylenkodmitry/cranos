@@ -1,5 +1,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::future::{Future, poll_fn};
+use core::pin::pin;
+use core::task::Poll;
 
 use cranos_runtime::app_config_bridge_hotpath::{
     ConfigDiskRow, ConfigImageRow, ConfigStatusView, ConfigVolumeRow, write_system_config_json,
@@ -27,10 +30,37 @@ pub async fn status_reply() -> Result<String, String> {
 }
 
 async fn status_json() -> String {
-    // A silent disk gives no homes and no images. The desktop goes on during the looks.
-    let sizes = fat32::sizes_later().await;
-    let images = look_later(ext4::discover_container_images).await;
-    let mut storage = look_later(|| storage_snapshot(Vec::new(), fat32::Sizes::default())).await;
+    // Overlap FAT32 free-space scan with one batched ext4/home/image look so GET /config
+    // completes in a single parallel NVMe pass while the desktop keeps running.
+    let mut sizes_fut = pin!(fat32::sizes_later());
+    let mut scan_fut = pin!(look_later(|| {
+        (
+            ext4::discover_container_images(),
+            storage_snapshot(Vec::new(), fat32::Sizes::default()),
+        )
+    }));
+    let mut sizes = None;
+    let mut scanned = None;
+    poll_fn(|cx| {
+        if sizes.is_none()
+            && let Poll::Ready(v) = sizes_fut.as_mut().poll(cx)
+        {
+            sizes = Some(v);
+        }
+        if scanned.is_none()
+            && let Poll::Ready(v) = scan_fut.as_mut().poll(cx)
+        {
+            scanned = Some(v);
+        }
+        if sizes.is_some() && scanned.is_some() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    let sizes = sizes.unwrap_or_default();
+    let (images, mut storage) = scanned.unwrap_or_default();
     storage.esp_free_mib = sizes.esp_free.map(|b| b >> 20);
     storage.captures_root = crate::vr_captures::storage_root(&sizes);
     storage.writable_volumes = sizes.data;

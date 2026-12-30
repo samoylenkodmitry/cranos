@@ -57,7 +57,7 @@ const FORBIDDEN_PROGRAM_NAMES: &[&str] = &[
 // any allowlisted file whose hits drop to zero also fails so the allowlist only shrinks.
 const ALLOWED_UI_TEXT_FILES: &[(&str, &str)] = &[
     (
-        "crates/cranos-kernel/src/app_installer/state.rs",
+        "crates/cranos-kernel/src/app_installer/state/featured.rs",
         "curated Arch/AUR package search page featured examples",
     ),
     (

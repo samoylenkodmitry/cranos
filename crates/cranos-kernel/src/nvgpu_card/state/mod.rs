@@ -12,5 +12,5 @@ pub use flags::{
 pub use types::SharedCardState;
 pub(super) use types::{
     CARD_LEAVE_TIMEOUT_MS, CARD_OPEN_TIMEOUT_MS, CARD_RPC_TIMEOUT_MS, CODE_BYTES, LMEM_BYTES,
-    PendingGive, SCRATCH_QMD_OFF, STAGE_TOTAL_BYTES, STAGE_USABLE_BYTES,
+    PendingGive, PendingWindow, SCRATCH_QMD_OFF, STAGE_TOTAL_BYTES, STAGE_USABLE_BYTES,
 };

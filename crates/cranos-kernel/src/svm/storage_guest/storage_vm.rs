@@ -42,11 +42,14 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
         ));
     }
     let (bzimage, k_cached) = read_guest_kernel(guest_kernel::OWN).await?;
-    let (initrd, i_cached) =
-        match read_vm_boot_asset(STORAGE_GUEST_INITRD_PATH, MAX_INITRD_BYTES).await {
-            Ok(b) => b,
-            Err(_) => read_vm_boot_asset(STORAGE_GUEST_INITRD_ESP_PATH, MAX_INITRD_BYTES).await?,
-        };
+    let own = read_vm_boot_asset(STORAGE_GUEST_INITRD_PATH, MAX_INITRD_BYTES).await;
+    let (path, (initrd, i_cached)) = match own {
+        Ok(found) => (STORAGE_GUEST_INITRD_PATH, found),
+        Err(_) => (
+            STORAGE_GUEST_INITRD_ESP_PATH,
+            read_vm_boot_asset(STORAGE_GUEST_INITRD_ESP_PATH, MAX_INITRD_BYTES).await?,
+        ),
+    };
     let parsed = ParsedBzImage::parse(
         &bzimage,
         "invalid storage-service bzImage",
@@ -79,6 +82,9 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
     let Some(slot_idx) = crate::svm_smp::try_acquire_smp_app_slot() else {
         return Err(String::from("all SMP pool slots are busy"));
     };
+    let digest = cranos_boot_info::digest::sha256(&initrd);
+    let [a, b, c, d, ..] = digest;
+    crate::kprintln!("[storage-service] uses {path} with the sum {a:02x}{b:02x}{c:02x}{d:02x}");
     let vcpu_count = 2usize;
     let reservation = crate::svm_smp::SmpVcpuReservation::new_pooled(slot_idx, vcpu_count);
     let leaf1 = ring0::cpuid_read(1, 0);

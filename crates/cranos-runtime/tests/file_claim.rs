@@ -30,6 +30,7 @@ const IMAGE: &str = "/vol0/cranos/homes/one.img";
 const TAKE: (u32, &str) = (1, IMAGE);
 const RELEASE: (u32, &str) = (0, IMAGE);
 
+const OTHER_SYSTEM: &str = "CranOS cannot read this file system itself.";
 const READ_ONLY: &str = "This disk is read-only now, so CranOS cannot write to the file on it.";
 
 struct World {
@@ -761,8 +762,9 @@ fn an_image_without_a_claim_stays_with_the_service() {
     for (status, payload, expected) in [
         (-16, vec![], LATER),
         (-22, vec![], UNSUITABLE),
+        (-95, vec![], OTHER_SYSTEM),
         // The answer of an older service.
-        (0, vec![], UNSUITABLE),
+        (0, vec![], TOO_OLD),
         (0, parts(START + 4096), UNSUITABLE),
     ] {
         let mut look = look();

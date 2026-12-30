@@ -24,8 +24,10 @@ static ssize_t read_text(const char *path, const char *name, void *value, size_t
 #include <stdint.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/stat.h>
 #include <unistd.h>
 static int tell_blocks(int fd, unsigned long request, void *map);
+static int tell_attributes(int fd, const char *name, int flags, unsigned mask, struct statx *out);
 static long tell_pages(int fd, ...);
 static int note_mount(const char *from, const char *to, const char *fs, unsigned long flags, const void *data);
 /* The test decides when a disk has its data. */
@@ -40,6 +42,7 @@ static int write_content(int fd, off_t from, off_t bytes, unsigned flags);
 static uint64_t ask_desktop(uint64_t nr, uint64_t rbx, uint64_t rcx);
 #define vmcall2 ask_desktop
 #define ioctl tell_blocks
+#define statx(...) tell_attributes(__VA_ARGS__)
 #define syscall(nr, ...) ((nr) == SYS_cachestat ? tell_pages(__VA_ARGS__) : syscall(nr, __VA_ARGS__))
 #define mount note_mount
 #define CACHE_REST_S 1
@@ -719,8 +722,23 @@ static void test_sums(const char *fs) {
     printf("PASS a home on %s has a sum\n", fs);
 }
 
-static struct { struct fiemap_extent list[100]; uint32_t count; uint64_t pages, changed, leaving; int flags, remounts; } told;
+static struct {
+    struct fiemap_extent list[100];
+    uint32_t count;
+    uint64_t pages, changed, leaving, known, hidden;
+    int flags, no_flags, remounts;
+} told;
+static int tell_attributes(int fd, const char *name, int flags, unsigned mask, struct statx *out) {
+    assert(fd >= 0 && *name == '\0' && flags == AT_EMPTY_PATH && mask == STATX_TYPE);
+    out->stx_attributes_mask = told.known;
+    out->stx_attributes = told.hidden;
+    return 0;
+}
 static int tell_blocks(int fd, unsigned long request, void *map) {
+    if (request == FS_IOC_GETFLAGS && told.no_flags) {
+        errno = told.no_flags;
+        return -1;
+    }
     if (request == FS_IOC_GETFLAGS) {
         *(int *)map = told.flags;
         return 0;
@@ -834,6 +852,28 @@ static void test_claims_for_reading(void) {
     told.flags = FS_JOURNAL_DATA_FL;
     assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EINVAL);
     told.flags = FS_EXTENT_FL;
+
+    /* NTFS has no such flags. Its driver tells of a file whose blocks do not hold the bytes. */
+    const uint64_t packed = STATX_ATTR_COMPRESSED | STATX_ATTR_ENCRYPTED;
+    strcpy(g_parts[0].fs, "ntfs3");
+    told.no_flags = ENOTTY;
+    told.known = packed;
+    assert(claims(CLAIM_TAKE, IMAGE, KIB4, NULL, 0) == -EROFS);
+    assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == 0 && claims(CLAIM_LEAVE_READ, IMAGE, 0, NULL, 0) == 0);
+    told.hidden = STATX_ATTR_COMPRESSED;
+    assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EINVAL);
+    told.hidden = STATX_ATTR_ENCRYPTED;
+    assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EINVAL);
+    told.hidden = 0;
+    told.known = STATX_ATTR_COMPRESSED;
+    assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EINVAL);
+    told.known = packed;
+    told.no_flags = EIO;
+    assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EINVAL);
+    told.no_flags = 0;
+    strcpy(g_parts[0].fs, "xfs");
+    assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EOPNOTSUPP);
+    strcpy(g_parts[0].fs, "ext4");
 
     /* These parts have another place or no place of their own. */
     const uint32_t flags[] = {FIEMAP_EXTENT_SHARED, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_NOT_ALIGNED,

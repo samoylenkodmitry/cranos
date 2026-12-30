@@ -22,8 +22,10 @@ pub const LEAST_ROOM: usize = 64 << 20;
 /// More room is of no use, because no list is longer.
 pub const MOST_ROOM: usize = MOST_BYTES as usize;
 const MOST_PROGRAMS: usize = 8;
-/// So many pieces are on their way at one time. The disk then has work between two steps of the desktop.
+/// So many pieces are on their way at one time by default.
 const MOST_ASKED: usize = 4;
+/// Upper bound on concurrent prefetch pieces for multi-queue NVMe drives.
+pub const MAX_ASKED: usize = 16;
 
 const AFTER_PICTURE_NS: u64 = 1_000_000_000;
 const LONGEST_START_NS: u64 = 30_000_000_000;
@@ -304,6 +306,8 @@ pub struct Ahead {
     held_bytes: usize,
     /// The limit of `held_bytes`.
     room: usize,
+    /// Maximum concurrent pieces in flight (`0` defaults to `MOST_ASKED`).
+    most_asked: usize,
     given: (u32, u64),
 }
 
@@ -319,6 +323,7 @@ impl Ahead {
         Self {
             left,
             room: LEAST_ROOM,
+            most_asked: MOST_ASKED,
             ..Self::default()
         }
     }
@@ -331,10 +336,23 @@ impl Ahead {
         }
     }
 
+    /// Sets how many pieces may be in flight concurrently, clamped to `1..=MAX_ASKED`.
+    pub fn with_most_asked(self, count: usize) -> Self {
+        Self {
+            most_asked: count.clamp(1, MAX_ASKED),
+            ..self
+        }
+    }
+
     /// The next piece for the disk: its place and its length. The caller calls [`Self::came`] with the answer.
     #[expect(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<(u64, usize)> {
-        if self.asked.len() >= MOST_ASKED {
+        let limit = if self.most_asked == 0 {
+            MOST_ASKED
+        } else {
+            self.most_asked
+        };
+        if self.asked.len() >= limit {
             return None;
         }
         let len = size(self.left.front()?) as usize;
@@ -392,7 +410,11 @@ impl Ahead {
         let mut is_here = true;
         let mut next = at;
         while next < end {
-            if let Some(index) = self.held.iter().position(|held| (held.at..held.end()).contains(&next)) {
+            if let Some(index) = self
+                .held
+                .iter()
+                .position(|held| (held.at..held.end()).contains(&next))
+            {
                 let held = &self.held[index];
                 let until = held.end().min(end);
                 found.push((index, (next - held.at) as usize..(until - held.at) as usize));

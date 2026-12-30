@@ -66,6 +66,9 @@ impl DesktopLoop {
                     repaint_full_cranpose(cover.host(), &mut self.hw_fb, self.cursor_moved);
                 }
             }
+            if let Some(startup) = self.deferred.as_mut() {
+                startup.step_xhci_early(self.boot_info);
+            }
             input_triggered_render |= self.boot_autostart.poll(&self.shared, &mut self.ui);
             if self.boot_autostart.is_done() {
                 prepare::poll(self.idle.rests_ns(polled_ns));

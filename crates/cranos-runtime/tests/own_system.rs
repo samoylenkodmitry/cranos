@@ -30,7 +30,7 @@ const LEFT: [(&str, &str); 3] = [
     // CranOS searches `/cranos/firmware` and `/esp/EFI/cranos/firmware` first; this last-resort
     // fallback stays until deployed dual-boot machines mirror `iwlwifi-cc-a0-*.ucode[.zst]` into
     // CranOS storage (step D hardware transition).
-    ("cranos-kernel/src/wifi/firmware.rs", "/lib/firmware"),
+    ("cranos-kernel/src/wifi/firmware/locate.rs", "/lib/firmware"),
 ];
 
 fn sources(folder: &Path, found: &mut Vec<PathBuf>) {

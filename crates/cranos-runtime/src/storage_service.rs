@@ -352,10 +352,16 @@ const MAX_PARTS: usize = 4096;
 // CranOS and the storage service exchange the place and the length of each part.
 const PART_BYTES: usize = 16;
 
-// A file that CranOS writes past its file system.
+// The place of a part without data. It reads as zeros.
+const HOLE: u64 = u64::MAX;
+
+// A file that CranOS reads or writes past its file system.
 #[derive(Clone, Debug)]
 struct FileClaim {
     id: u64,
+    // CranOS never writes this file. It can have holes.
+    only_reads: bool,
+    bytes: u64,
     disk_idx: usize,
     // The path in the storage service, like `/vol0/cranos/snapshots.img`.
     path: String,
@@ -517,6 +523,73 @@ pub fn parts_from_bytes(
 ) -> Option<Vec<PhysicalExtent>> {
     let mut extents = Vec::new();
     parts_from_bytes_into(partition, bytes, reply, &mut extents).then_some(extents)
+}
+
+/// Reads the parts of the first `bytes` of a file that CranOS only reads. A hole is a gap between two parts.
+pub fn parts_with_holes(
+    partition: &PartitionDesc,
+    bytes: u64,
+    reply: &[u8],
+) -> Option<Vec<PhysicalExtent>> {
+    let (parts, rest) = reply.as_chunks::<PART_BYTES>();
+    if !rest.is_empty() || parts.len() > MAX_PARTS {
+        return None;
+    }
+    let (mut extents, mut done) = (Vec::with_capacity(parts.len()), 0u64);
+    for part in parts {
+        let [at, len] = [0, 8].map(|i| {
+            let mut number = [0; 8];
+            number.copy_from_slice(&part[i..i + 8]);
+            u64::from_le_bytes(number)
+        });
+        if len == 0 || !len.is_multiple_of(4096) {
+            return None;
+        }
+        if at != HOLE {
+            if !at.is_multiple_of(4096) || at.checked_add(len)? > partition.byte_len {
+                return None;
+            }
+            extents.push(PhysicalExtent {
+                log_start: done,
+                phys_start: partition.byte_start + at,
+                len,
+            });
+        }
+        done = done.checked_add(len)?;
+    }
+    (done == bytes && done != 0).then_some(extents)
+}
+
+fn parts_with_holes_to_bytes(
+    partition: &PartitionDesc,
+    bytes: u64,
+    extents: &[PhysicalExtent],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity((extents.len() * 2 + 1) * PART_BYTES);
+    let mut done = 0;
+    let mut put = |at: u64, len: u64| {
+        if len != 0 {
+            out.extend_from_slice(&at.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+        }
+    };
+    for extent in extents {
+        put(HOLE, extent.log_start - done);
+        put(extent.phys_start - partition.byte_start, extent.len);
+        done = extent.log_start + extent.len;
+    }
+    put(HOLE, bytes - done);
+    out
+}
+
+/// A file that CranOS only reads. The storage service must protect it again after a start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadFile {
+    pub id: u64,
+    pub path: String,
+    pub bytes: u64,
+    /// The only good answer of the service.
+    pub parts: Vec<u8>,
 }
 
 /// An ext4 volume with the name `vol<number>`.
@@ -1073,7 +1146,7 @@ impl StorageLeaseTable {
         let claimed = self
             .files
             .iter()
-            .any(|file| self.entries[at].desc.holds(file));
+            .any(|file| !file.only_reads && self.entries[at].desc.holds(file));
         let entry = &mut self.entries[at];
         let PartitionOwner::StorageService {
             generation: owner,
@@ -1297,6 +1370,30 @@ impl StorageLeaseTable {
         path: &str,
         extents: Vec<PhysicalExtent>,
     ) -> Result<u64, &'static str> {
+        let bytes = extents.iter().map(|e| e.len).sum();
+        self.add_claim(disk_idx, path, bytes, false, extents)
+    }
+
+    /// Notes that CranOS reads the blocks of the first `bytes` of a file past its file system. The storage service
+    /// lets others read the file, and it refuses each change.
+    pub fn claim_for_reading(
+        &mut self,
+        disk_idx: usize,
+        path: &str,
+        bytes: u64,
+        extents: Vec<PhysicalExtent>,
+    ) -> Result<u64, &'static str> {
+        self.add_claim(disk_idx, path, bytes, true, extents)
+    }
+
+    fn add_claim(
+        &mut self,
+        disk_idx: usize,
+        path: &str,
+        bytes: u64,
+        only_reads: bool,
+        extents: Vec<PhysicalExtent>,
+    ) -> Result<u64, &'static str> {
         if extents.is_empty() {
             return Err("the file has no clear place on the disk");
         }
@@ -1338,6 +1435,8 @@ impl StorageLeaseTable {
         let max_end = spans[spans.len() - 1].1;
         self.files.push(FileClaim {
             id,
+            only_reads,
+            bytes,
             disk_idx,
             path: String::from(path),
             extents,
@@ -1358,6 +1457,11 @@ impl StorageLeaseTable {
         self.files.iter().any(|file| file.path == path)
     }
 
+    /// Returns false when the places of this claim are not safe any more.
+    pub fn holds_claim(&self, id: u64) -> bool {
+        self.files.iter().any(|file| file.id == id)
+    }
+
     /// Populates `out` with claimed files belonging to `generation`, reusing existing element
     /// `String` and `Vec<u8>` capacities for zero steady-state allocations.
     pub fn files_of_service_into(&self, generation: u64, out: &mut Vec<(String, u64, Vec<u8>)>) {
@@ -1367,8 +1471,12 @@ impl StorageLeaseTable {
             .iter()
             .filter(|e| e.owner.generation() == Some(generation))
         {
-            for file in self.files.iter().filter(|file| entry.desc.holds(file)) {
-                let bytes = file.extents.iter().map(|e| e.len).sum();
+            for file in self
+                .files
+                .iter()
+                .filter(|file| !file.only_reads && entry.desc.holds(file))
+            {
+                let bytes = file.bytes;
                 if let Some((dst_path, dst_bytes, dst_parts)) = out.get_mut(written) {
                     dst_path.clear();
                     dst_path.push_str(&file.path);
@@ -1392,6 +1500,27 @@ impl StorageLeaseTable {
     pub fn files_of_service(&self, generation: u64) -> Vec<(String, u64, Vec<u8>)> {
         let mut found = Vec::new();
         self.files_of_service_into(generation, &mut found);
+        found
+    }
+
+    /// Returns each file on the volumes of this start of the service that CranOS only reads.
+    pub fn read_files_of_service(&self, generation: u64) -> Vec<ReadFile> {
+        let mut found = Vec::new();
+        for entry in &self.entries {
+            if entry.owner.generation() != Some(generation) {
+                continue;
+            }
+            for file in &self.files {
+                if file.only_reads && entry.desc.holds(file) {
+                    found.push(ReadFile {
+                        id: file.id,
+                        path: file.path.clone(),
+                        bytes: file.bytes,
+                        parts: parts_with_holes_to_bytes(&entry.desc, file.bytes, &file.extents),
+                    });
+                }
+            }
+        }
         found
     }
 
@@ -1549,7 +1678,10 @@ impl StorageLeaseTable {
                 && !faulted_disk
                 && !by_windows;
             let slot = slots.len();
-            let claimed = self.files.iter().any(|file| entry.desc.holds(file));
+            let claimed = self
+                .files
+                .iter()
+                .any(|file| !file.only_reads && entry.desc.holds(file));
             let serial = entry.desc.virtio_serial(slot, rw, claimed);
             entry.owner = PartitionOwner::StorageService {
                 generation,

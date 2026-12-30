@@ -17,7 +17,6 @@ use crate::iommu;
 use crate::kprintln;
 use crate::llm_session::LlmSession;
 use crate::nvgpu::{self, GspInitJob};
-use crate::nvgpu_card::SharedCardOpenJob;
 use crate::power;
 use crate::read_later::Look;
 use crate::ui::UiShared;
@@ -197,12 +196,7 @@ impl ActiveModelLoad {
                 self.task = Some(task);
                 return;
             }
-            task.stage = LoadStage::OpeningSharedCard {
-                idx,
-                model,
-                job: SharedCardOpenJob::start(),
-            };
-            self.task = Some(task);
+            self.enter_disk_stream_with_card_open(idx, model, task, shared, session, true);
             return;
         }
         let ready = crate::nvgpu_exec::is_shared_compute_ready();

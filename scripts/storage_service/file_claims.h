@@ -5,6 +5,9 @@
  * tells the blocks of such a file. Until the desktop releases the file, the service refuses each
  * request that reads, changes or moves it, so its blocks stay in their place. The service keeps no
  * open file, so a claim never stops an unmount.
+ *
+ * The desktop only reads the image of a program. A claim for reading lets others read the file too. The file can
+ * have holes.
  */
 #ifndef CRANOS_FILE_CLAIMS_H
 #define CRANOS_FILE_CLAIMS_H
@@ -33,8 +36,12 @@
 struct claim {
     dev_t dev;
     ino_t ino;
+    int only_reads;
     char path[640];
 };
+
+/* The place of a part without data. It reads as zeros. */
+#define CLAIM_HOLE UINT64_MAX
 
 /* The place on the partition and the length, as the desktop reads them. */
 struct claim_part {
@@ -60,15 +67,35 @@ static int leave_cache(int fd) {
     return pages[0] == 0 ? 0 : -EBUSY;
 }
 
+/* The file system finds the place of new data when it writes them to the disk. A reader does not wait for this. */
+static int is_on_disk(int fd) {
+    uint64_t whole_file[2] = {0, 0}, pages[5];
+    if (syscall(SYS_cachestat, fd, whole_file, pages, 0) != 0) return -errno;
+    /* The changed pages and the ones on their way to the disk. */
+    return pages[1] == 0 && pages[2] == 0 ? 0 : -EBUSY;
+}
+
 /* The journal can keep the bytes of such a file and write them again later. */
 static int has_journaled_data(int fd) {
     int flags = 0;
     return ioctl(fd, FS_IOC_GETFLAGS, &flags) != 0 || (flags & FS_JOURNAL_DATA_FL);
 }
 
+/* Adds a part to `g_claim_parts`. Returns the new number of parts or an error. */
+static int add_part(int count, uint64_t at, uint64_t len) {
+    struct claim_part *last = count ? &g_claim_parts[count - 1] : NULL;
+    if (last && (last->at == CLAIM_HOLE ? at == CLAIM_HOLE : last->at + last->len == at)) {
+        last->len += len;
+        return count;
+    }
+    if (count == MAX_CLAIM_PARTS) return -EINVAL;
+    g_claim_parts[count] = (struct claim_part){.at = at, .len = len};
+    return count + 1;
+}
+
 /* Finds the blocks of the first `bytes`. Returns the number of parts in `g_claim_parts`. A hole and a
- * block without written data are errors, because the file system would still have to change them. */
-static int find_parts(int fd, uint64_t bytes) {
+ * block without written data are errors for a writer, because the file system would still have to change them. */
+static int find_parts(int fd, uint64_t bytes, int only_reads) {
     union {
         struct fiemap head;
         uint8_t room[sizeof(struct fiemap) + PARTS_PER_CALL * sizeof(struct fiemap_extent)];
@@ -82,22 +109,27 @@ static int find_parts(int fd, uint64_t bytes) {
         map.head.fm_flags = FIEMAP_FLAG_SYNC;
         map.head.fm_extent_count = PARTS_PER_CALL;
         if (ioctl(fd, FS_IOC_FIEMAP, &map) != 0) return -errno;
-        if (map.head.fm_mapped_extents == 0) return -EINVAL;
+        if (map.head.fm_mapped_extents == 0) {
+            if (!only_reads) return -EINVAL;
+            return add_part(count, CLAIM_HOLE, bytes - done);
+        }
         for (uint32_t i = 0; i < map.head.fm_mapped_extents && done < bytes; i++) {
             const struct fiemap_extent *extent = &map.head.fm_extents[i];
+            if (extent->fe_logical > done) {
+                if (!only_reads) return -EINVAL;
+                uint64_t end = extent->fe_logical < bytes ? extent->fe_logical : bytes;
+                if ((count = add_part(count, CLAIM_HOLE, end - done)) < 0) return count;
+                done = end;
+                if (done == bytes) break;
+            }
             uint64_t skip = done - extent->fe_logical;
-            if (extent->fe_logical > done || extent->fe_length <= skip
-                || (extent->fe_flags & ~(uint32_t)(FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_MERGED)))
-                return -EINVAL;
+            uint32_t known = FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_MERGED | (only_reads ? FIEMAP_EXTENT_UNWRITTEN : 0);
+            if (extent->fe_length <= skip || (extent->fe_flags & ~known)) return -EINVAL;
             uint64_t at = extent->fe_physical + skip, len = extent->fe_length - skip;
             if (len > bytes - done) len = bytes - done;
-            struct claim_part *last = count ? &g_claim_parts[count - 1] : NULL;
-            if (last && last->at + last->len == at) {
-                last->len += len;
-            } else {
-                if (count == MAX_CLAIM_PARTS) return -EINVAL;
-                g_claim_parts[count++] = (struct claim_part){.at = at, .len = len};
-            }
+            /* The disk has old bytes at a block without written data. */
+            if (extent->fe_flags & FIEMAP_EXTENT_UNWRITTEN) at = CLAIM_HOLE;
+            if ((count = add_part(count, at, len)) < 0) return count;
             done += len;
         }
     }
@@ -105,29 +137,33 @@ static int find_parts(int fd, uint64_t bytes) {
 }
 
 /* Claims the file at `path`, a path without links. Returns the number of parts or an error. */
-static int take_claim(const char *path, uint64_t bytes) {
+static int take_claim(const char *path, uint64_t bytes, int only_reads) {
     struct stat st;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -errno;
     int count = fstat(fd, &st) == 0 ? 0 : -errno;
     if (count == 0 && (!S_ISREG(st.st_mode) || bytes == 0 || (uint64_t)st.st_size < bytes || has_journaled_data(fd)))
         count = -EINVAL;
-    if (count == 0) count = leave_cache(fd);
-    if (count == 0) count = find_parts(fd, bytes);
+    if (count == 0) count = only_reads ? is_on_disk(fd) : leave_cache(fd);
+    if (count == 0) count = find_parts(fd, bytes, only_reads);
     close(fd);
+    if (count < 0) return count;
     /* The desktop repeats a request without an answer. */
-    if (count < 0 || find_claim(&st)) return count;
+    const struct claim *known = find_claim(&st);
+    if (known) return known->only_reads == only_reads ? count : -EBUSY;
     if (g_claim_count == MAX_CLAIMS || strlen(path) >= sizeof(g_claims[0].path)) return -ENOSPC;
     struct claim *claim = &g_claims[g_claim_count++];
     claim->dev = st.st_dev;
     claim->ino = st.st_ino;
+    claim->only_reads = only_reads;
     strcpy(claim->path, path);
     return count;
 }
 
-static void leave_claim(const char *path) {
+static void leave_claim(const char *path, int only_reads) {
     for (int i = g_claim_count - 1; i >= 0; i--)
-        if (strcmp(g_claims[i].path, path) == 0) g_claims[i] = g_claims[--g_claim_count];
+        if (g_claims[i].only_reads == only_reads && strcmp(g_claims[i].path, path) == 0)
+            g_claims[i] = g_claims[--g_claim_count];
 }
 
 #endif

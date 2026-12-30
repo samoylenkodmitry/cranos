@@ -14,6 +14,7 @@ use crate::llm_session::{LlmSession, PerfMetrics, SessionPhase};
 use crate::mem;
 use crate::model_stream::DiskModelStreamer;
 use crate::net::{self, HttpClient};
+use crate::nvgpu_card::SharedCardOpenJob;
 use crate::power;
 use crate::ui::{ModelLoadProgress, UiShared};
 use crate::vram_arbiter;
@@ -106,9 +107,21 @@ impl ActiveModelLoad {
         &mut self,
         idx: usize,
         model: DiscoveredModel,
+        task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        self.enter_disk_stream_with_card_open(idx, model, task, shared, session, false);
+    }
+
+    pub(in crate::model_loader) fn enter_disk_stream_with_card_open(
+        &mut self,
+        idx: usize,
+        model: DiscoveredModel,
         mut task: LoadTask,
         shared: &Rc<RefCell<UiShared>>,
         session: &mut Option<LlmSession>,
+        open_shared_card: bool,
     ) {
         // Drop previous session and reclaim the 2 MiB-aligned physical Model Arena first.
         if let Some(mut prev) = session.take() {
@@ -170,11 +183,13 @@ impl ActiveModelLoad {
         );
         power::tick(true);
         let streamer = Box::new(unsafe { DiskModelStreamer::start(model.clone(), arena_phys) });
+        let card_open = open_shared_card.then(|| Box::new(SharedCardOpenJob::start()));
         task.stage = LoadStage::StreamingDisk {
             idx,
             model,
             arena_phys,
             streamer,
+            card_open,
             early_upload: EarlyGpuUpload::NotProbed {
                 last_probe_ready: 0,
             },

@@ -87,14 +87,17 @@ impl ActiveModelLoad {
         match self.task.as_ref().map(|t| &t.stage) {
             Some(LoadStage::StreamingDisk { .. } | LoadStage::ZeroingKv { .. }) => true,
             Some(LoadStage::ParsingModel {
-                early_upload: EarlyGpuUpload::Active(job),
+                card_open,
+                early_upload,
                 ..
-            }) => !job.is_waiting_card_rpc(),
+            }) => {
+                card_open
+                    .as_ref()
+                    .is_some_and(|job| job.wants_immediate_poll())
+                    || matches!(early_upload, EarlyGpuUpload::Active(job) if !job.is_waiting_card_rpc())
+            }
             Some(LoadStage::UploadingGpu { job, .. }) => !job.is_waiting_card_rpc(),
-            Some(
-                LoadStage::OpeningSharedCard { job, .. }
-                | LoadStage::ReopeningSharedCard { job, .. },
-            ) => job.wants_immediate_poll(),
+            Some(LoadStage::ReopeningSharedCard { job, .. }) => job.wants_immediate_poll(),
             _ => false,
         }
     }

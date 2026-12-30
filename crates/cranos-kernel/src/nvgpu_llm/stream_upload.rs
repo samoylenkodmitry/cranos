@@ -1,5 +1,4 @@
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use cranos_llm::GgmlType;
@@ -87,31 +86,37 @@ impl DenseUploadJob {
     ) -> Result<(), String> {
         let half = self.config.head_dim / 2;
         let rope_elems = self.max_seq_len * half;
-        if which == 1 {
-            let mut cos = vec![0.0f32; rope_elems];
-            self.norm_scratch.clear();
-            self.norm_scratch.resize(rope_elems, 0.0);
-            build_rope_tables_recurrence(
-                &mut cos,
-                &mut self.norm_scratch,
-                self.max_seq_len,
-                self.config.head_dim,
-                self.config.rope_freq_base,
-            );
-            let bytes =
-                unsafe { core::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4) };
-            st.upload_bytes_to_vram(self.rope_cos_va, bytes)?;
-            self.stage = DenseStage::UploadBaseF32 { which: 2 };
-        } else {
-            let bytes = unsafe {
-                core::slice::from_raw_parts(
-                    self.norm_scratch.as_ptr() as *const u8,
-                    self.norm_scratch.len() * 4,
-                )
-            };
-            st.upload_bytes_to_vram(self.rope_sin_va, bytes)?;
-            self.norm_scratch = Vec::new();
-            self.stage = DenseStage::ZeroKv { off: 0 };
+        match which {
+            1 => {
+                self.norm_scratch.clear();
+                self.norm_scratch.resize(rope_elems * 2, 0.0);
+                let (cos, sin) = self.norm_scratch.split_at_mut(rope_elems);
+                build_rope_tables_recurrence(
+                    cos,
+                    sin,
+                    self.max_seq_len,
+                    self.config.head_dim,
+                    self.config.rope_freq_base,
+                );
+                self.stage = DenseStage::UploadBaseF32 { which: 2 };
+            }
+            2 => {
+                let cos = &self.norm_scratch[..rope_elems];
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(cos.as_ptr() as *const u8, cos.len() * 4)
+                };
+                st.upload_bytes_to_vram(self.rope_cos_va, bytes)?;
+                self.stage = DenseStage::UploadBaseF32 { which: 3 };
+            }
+            _ => {
+                let sin = &self.norm_scratch[rope_elems..rope_elems * 2];
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(sin.as_ptr() as *const u8, sin.len() * 4)
+                };
+                st.upload_bytes_to_vram(self.rope_sin_va, bytes)?;
+                self.norm_scratch = Vec::new();
+                self.stage = DenseStage::ZeroKv { off: 0 };
+            }
         }
         Ok(())
     }

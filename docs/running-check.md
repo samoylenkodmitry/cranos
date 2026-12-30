@@ -67,7 +67,8 @@ Many repairs of [issue 415](https://github.com/samoylenkodmitry/cranos/issues/41
 
 ```sh
 python3 scripts/check_points.py --host ADDRESS --folder ~/cranos-checks \
-  --linux "Name in the launcher" --look "Another name"
+  --linux "Name in the launcher" --look "Another name" \
+  --windows 'C:\Windows\notepad.exe' --disk vol0:/cranos/windows.img
 ```
 
 | Step | Points |
@@ -80,10 +81,10 @@ python3 scripts/check_points.py --host ADDRESS --folder ~/cranos-checks \
 | The windows of CranOS show no old names and no words of developers. | 75, 78 |
 | The desktop goes on while a web server gives no answer. | 16 |
 | The storage service writes on the volume that holds the memory of programs. | 22 |
-| A program follows Dark and Light. | 119 |
+| A Linux program and a Windows program have the look of the desktop at their start and follow Dark and Light. | 119 |
 | The clock is less than 200 millionths wrong. | 33 |
 
-`--linux` names a program that shows typed digits and nothing that moves, for example a calculator. Its entry needs a home and the graphics card. The script opens the program by the own entry "CranOS check", see above. `--look` names a program that follows Dark and Light. Without these arguments their steps count as "not run". `--only` takes numbers of points. CranOS must reach a port of the computer that runs the script, or the step with the web server counts as "not run". `--own-address` names another address for it.
+`--linux` names a program that shows typed digits and nothing that moves, for example a calculator. Its entry needs a home and the graphics card. The script opens the program by the own entry "CranOS check", see above. `--look` names a program that follows Dark and Light. `--windows` and `--disk` name such a program inside of Windows and the disk of Windows. The script reads only how bright its window is. Without these arguments their steps count as "not run". `--only` takes numbers of points. CranOS must reach a port of the computer that runs the script, or the step with the web server counts as "not run". `--own-address` names another address for it.
 
 The script writes only in its own folder on the Linux volume. It changes the look and the icons of the dock for some seconds. At the end it puts both back and removes the folder, the entry and its memory. A window of CranOS that is open stays as it is, and the step that needs it counts as "not run". The exit code is 1 after a failed step or when something stays.
 

@@ -5,7 +5,8 @@ The disk has one program with a home. A person used CranOS before: a file lies b
 the dock has other icons. All of this must be the same at the end. For the faults the client of the script changes the
 state behind the back of a check, as a broken CranOS would. Then exactly the points of this check must fail.
 The test runs on Linux with KVM and nested SVM. It needs no GPU. With --look-image the disk also has an image with a
-program of GTK 3 that follows Dark and Light. The program has the name of the image.
+program of GTK 3 that follows Dark and Light. The program has the name of the image. The emulator has no stored Windows,
+so this program also takes the place of a Windows program. The start and the end of the real one need the hardware.
 """
 import argparse
 import json
@@ -23,7 +24,8 @@ from test_pooled_vfs_boot import (
 
 NAME, HOME = "Folder", "/vol0/homes/one"
 CATALOG = f"pvfs calc_persist+render=venus+home=dir:{HOME} {NAME}\npvfs calc_shared1 Plain\n"
-POINTS = {point for _, _, points, wants in c.CHECKS if wants != ("look",) for point in points}
+POINTS = {point for _, _, points, wants in c.CHECKS if wants not in (("look",), ("windows",)) for point in points}
+WINDOWS = ("--windows", "program.exe", "--disk", "disk")
 
 
 class Fault(c.PointsClient):
@@ -84,6 +86,19 @@ FAULTS = {"memory": {25, 26, 29, 30}, "switch": {88}, "icon": {7}, "text": {6}, 
           "wait": {16}, "service": {22}, "clock": {33}}
 
 
+def start_instead(m, _exe, _disk):
+    m.instead, m.instead_host, _ = m.start("Follows")
+
+
+def stop_instead(m):
+    if surface := m.__dict__.pop("instead", None):
+        m.end(surface, force=True)
+
+
+c.Points.stored_windows, c.Points.windows_host = lambda m, disk: None, lambda m: m.instead_host
+c.Points.start_windows, c.Points.stop_windows = start_instead, stop_instead
+
+
 def run(port, folder, *more):
     """Return the exit code and the state of each point."""
     try:
@@ -137,7 +152,7 @@ def main():
             c.wait_for("stored Linux", lambda: checkpoint(d), 90)
             assert vfs(d, "write", "/vol0/notes.txt", "of a person")["ok"]
             old = d.get("/config")
-            more = ["--look", "Follows"] if program else []
+            more = ["--look", "Follows", *WINDOWS] if program else []
             code, states = run(port, args.capture / "good", "--linux", NAME, "--pictures", *more)
             look = {119: "pass" if program else "not run"}
             assert (code, states) == (0, dict.fromkeys(POINTS, "pass") | look), (code, states)
@@ -154,10 +169,16 @@ def main():
                 print(f"PASS the check finds the fault: {fault}", flush=True)
 
             # This program never follows the look.
-            found = run(port, args.capture / "look", "--look", "Plain", "--only", "119")
+            found = run(port, args.capture / "look", "--look", "Plain", "--only", "119", *(WINDOWS if program else ()))
             assert found == (1, {119: "fail"}), found
             is_same(d, old)
             print("PASS the check finds a program that does not follow the look", flush=True)
+
+            if program:
+                found = run(port, args.capture / "half", "--look", "Follows", "--only", "119")
+                assert found == (0, {119: "not run"}), found
+                is_same(d, old)
+                print("PASS the check needs both kinds of programs for the look", flush=True)
 
             Fault.name = "stop"
             try:

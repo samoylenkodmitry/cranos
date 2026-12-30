@@ -955,7 +955,7 @@ fn each_copy_has_the_written_page_and_no_private_one() {
 }
 
 #[test]
-fn a_container_copies_the_pages_of_the_last_two_containers() {
+fn a_container_copies_the_pages_of_at_least_two_of_the_last_three_containers() {
     use cranos_runtime::page_copies::{PAGES, PageSet, StartPages};
 
     let set = |pages: &[(usize, usize)]| {
@@ -970,8 +970,14 @@ fn a_container_copies_the_pages_of_the_last_two_containers() {
     // One container alone counts, so the second start is fast.
     start.learn(set(&[(0, 1), (0, 511), (7, 64)]));
     assert_eq!(*start.known(), set(&[(0, 1), (0, 511), (7, 64)]));
+    // Two containers keep only their intersection.
     start.learn(set(&[(0, 511), (7, 63), (7, 64), (9, 0)]));
     assert_eq!(*start.known(), set(&[(0, 511), (7, 64)]));
+    // A single container missing `(0, 511)` and `(7, 64)` does not evict them yet (2-of-3),
+    // while `(7, 63)` and `(9, 0)` join once seen in two of the last three containers.
+    start.learn(set(&[(7, 63), (9, 0)]));
+    assert_eq!(*start.known(), set(&[(0, 511), (7, 63), (7, 64), (9, 0)]));
+    // A second consecutive container without `(0, 511)` and `(7, 64)` retires them cleanly.
     start.learn(set(&[(7, 63), (9, 0)]));
     assert_eq!(*start.known(), set(&[(7, 63), (9, 0)]));
 
@@ -983,6 +989,9 @@ fn a_container_copies_the_pages_of_the_last_two_containers() {
     assert_eq!(start.known().count(), StartPages::MOST);
     start.learn(set(&[(3, 3)]));
     assert_eq!(*start.known(), set(&[(3, 3)]));
+    start.learn(set(&[(3, 3)]));
+    assert_eq!(*start.known(), set(&[(3, 3)]));
+    // A single one-off large program after steady starts never pollutes `known`.
     start.learn(large);
     assert_eq!(*start.known(), set(&[(3, 3)]));
 }
@@ -1013,13 +1022,19 @@ fn the_pages_of_the_containers_come_back_from_the_disk() {
     damaged[48..52].fill(0xFF);
     assert_eq!(PageSet::from_bytes(&damaged, &guest), None);
 
-    // A few other pages change nothing on the disk.
+    // One fast container missing a few proven pages does not evict them or rewrite the disk.
     let mut start = StartPages::from_disk(pages(1000));
     assert_eq!(*start.known(), pages(1000));
+    start.learn(pages(950));
+    assert_eq!((start.known().count(), start.take_for_disk()), (1000, None));
+    // A second container also missing those 50 pages retires them, still under the 1/8 rewrite threshold.
     start.learn(pages(950));
     assert_eq!((start.known().count(), start.take_for_disk()), (950, None));
     start.save_again();
     assert_eq!(*start.take_for_disk().unwrap(), pages(950));
+    // Two consecutive containers using only 500 pages shrink `known` past 1/8 and rewrite the disk.
+    start.learn(pages(500));
+    assert_eq!((start.known().count(), start.take_for_disk()), (950, None));
     start.learn(pages(500));
     assert_eq!(*start.take_for_disk().unwrap(), pages(500));
 

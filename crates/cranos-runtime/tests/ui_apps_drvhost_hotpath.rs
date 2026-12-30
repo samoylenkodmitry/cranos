@@ -8,6 +8,7 @@ use cranos_runtime::driver_sdk::{
     DRIVER_ABI_VERSION, DeviceMatch, DriverReceipt, SimFaultMode, UsbEndpointDesc,
     driver_elf_filename, hex_encode_into,
 };
+use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::ModelSourcePrefix;
 use cranos_runtime::openai_sse::push_json_escape_loose;
 use cranos_runtime::ui_apps_drvhost_hotpath::{
     BootRestoredDriverJsonView, CameraDriverJsonView, CompletedTrialSummaryView, DriverJobDoneView,
@@ -31,9 +32,9 @@ use cranos_runtime::ui_apps_drvhost_hotpath::{
     write_installing_status_into, write_joined_slice_into, write_joined2_into,
     write_kiwix_subtitle_into, write_launching_in_profile_into, write_library_hit_place_into,
     write_minimal_steam_launch_env_into, write_model_detail_into, write_model_loading_speed_into,
-    write_ntfs_subpath_into, write_percent_label_into, write_prefixed_str_into,
-    write_prefixed_u64_into, write_steam_game_dir_into, write_suffixed_str_into,
-    write_wrapped_str_into,
+    write_model_place_into, write_ntfs_subpath_into, write_percent_label_into,
+    write_prefixed_str_into, write_prefixed_u64_into, write_steam_game_dir_into,
+    write_suffixed_str_into, write_wrapped_str_into,
 };
 use cranos_runtime::usb_uvc::{
     UVC_DEFAULT_LEASE_SLOTS, UVC_MAX_FRAME_BYTES, UVC_MAX_LEASE_SLOTS, UvcDeviceDescriptor,
@@ -722,14 +723,48 @@ fn parity_ui_app_views_registry_and_installer() {
     assert_eq!(out, "67 %");
     write_coming_back_label_into(&mut out, 85);
     assert_eq!(out, "Coming Back: 85 %");
-    write_model_detail_into(&mut out, 24_200_000_000, "qwen35moe", "/vol0/qwen.gguf");
+    let mut place = String::new();
+    write_model_place_into(
+        ModelSourcePrefix::Ext4,
+        0,
+        1,
+        "/cranos/model.gguf",
+        &mut place,
+    );
+    assert_eq!(place, "Linux Disk: /cranos/model.gguf");
+    assert!(!place.contains("vol0:"));
+    write_model_place_into(
+        ModelSourcePrefix::Ext4,
+        0,
+        2,
+        "/cranos/model.gguf",
+        &mut place,
+    );
+    assert_eq!(place, "Linux Disk 1: /cranos/model.gguf");
+    write_model_place_into(ModelSourcePrefix::Ext4, 1, 2, "/models/b.gguf", &mut place);
+    assert_eq!(place, "Linux Disk 2: /models/b.gguf");
+    write_model_place_into(ModelSourcePrefix::Exfat, 0, 1, "/a.gguf", &mut place);
+    assert_eq!(place, "exFAT Disk: /a.gguf");
+    write_model_place_into(ModelSourcePrefix::Iso, 0, 1, "/a.gguf", &mut place);
+    assert_eq!(place, "ISO Image: /a.gguf");
+    write_model_place_into(ModelSourcePrefix::Ext4, 0, 1, "", &mut place);
+    assert_eq!(place, "Linux Disk");
+    write_model_place_into(
+        ModelSourcePrefix::Ext4,
+        0,
+        2,
+        "/cranos/model.gguf",
+        &mut place,
+    );
+    write_model_detail_into(&mut out, 24_200_000_000, "qwen35moe", &place);
     assert_eq!(
         out,
         format!(
-            "{}, qwen35moe, /vol0/qwen.gguf",
+            "{}, qwen35moe, Linux Disk 1: /cranos/model.gguf",
             legacy_bytes_text(24_200_000_000)
         )
     );
+    assert!(!out.contains("vol0:"));
     write_guest_session_detail_into(&mut out, true, 7);
     assert_eq!(out, "Saved, session 7");
     write_guest_session_detail_into(&mut out, false, 9);

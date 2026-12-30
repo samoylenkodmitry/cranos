@@ -12,5 +12,6 @@ pub use chat::{ChatState, ChatView};
 pub use containers::{Container, ContainersState, ContainersView, Session};
 pub use dev_tools::{EditorView, TerminalView};
 pub use kiwix::KiwixView;
+pub(crate) use models::model_place;
 pub use models::{ModelsState, ModelsView};
 pub use web::WebView;

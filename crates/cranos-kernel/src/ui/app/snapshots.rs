@@ -168,6 +168,11 @@ pub(super) fn models_state_snapshot(
             loading: s.loading_progress.clone(),
             error: s.load_error.clone(),
             scanned: s.models_scanned,
+            volume_counts: [
+                s.ext4_count,
+                crate::exfat::volume_count(),
+                crate::iso9660::volume_count(),
+            ],
         }
     })
 }

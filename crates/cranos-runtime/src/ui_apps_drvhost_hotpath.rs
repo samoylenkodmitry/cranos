@@ -5,9 +5,11 @@
 
 use alloc::string::String;
 
+use crate::compose_shell_files_hotpath::{volume_display_name, write_volume_numbered_name_into};
 use crate::driver_sdk::{
     DeviceMatch, DriverReceipt, SimFaultMode, UsbEndpointDesc, driver_elf_filename_buf,
 };
+use crate::kernel_io_fs_xhci_ax200_hotpath::ModelSourcePrefix;
 use crate::openai_sse::push_json_escape_loose;
 use crate::usb_uvc::{
     UVC_DEFAULT_LEASE_SLOTS, UVC_MAX_FRAME_BYTES, UVC_MAX_LEASE_SLOTS, UvcDeviceDescriptor,
@@ -281,6 +283,28 @@ pub fn write_coming_back_label_into(out: &mut String, percent: u64) {
     out.push_str("Coming Back: ");
     push_u64_dec(out, percent);
     out.push_str(" %");
+}
+
+/// Writes a plain-language disk and path label for a discovered model into `out`, reusing the
+/// disk labels of Files (for example `"Linux Disk: /cranos/model.gguf"`,
+/// `"Linux Disk 2: /models/a.gguf"`, `"exFAT Disk: /a.gguf"`, or `"ISO Image: /a.gguf"`).
+pub fn write_model_place_into(
+    kind: ModelSourcePrefix,
+    vol_idx: usize,
+    same_kind_count: usize,
+    path: &str,
+    out: &mut String,
+) {
+    let base = match kind {
+        ModelSourcePrefix::Ext4 => volume_display_name("vol"),
+        ModelSourcePrefix::Exfat => volume_display_name("exfat"),
+        ModelSourcePrefix::Iso => volume_display_name("iso"),
+    };
+    write_volume_numbered_name_into(base, same_kind_count, vol_idx, out);
+    if !path.is_empty() {
+        out.push_str(": ");
+        out.push_str(path);
+    }
 }
 
 /// Writes `"{size_text}, {kind}, {display_path}"` into `out` with zero heap allocations once `out`

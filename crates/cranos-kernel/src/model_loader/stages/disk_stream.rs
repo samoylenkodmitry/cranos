@@ -69,9 +69,17 @@ impl ActiveModelLoad {
             s.queued_prompt.cancel();
             net::set_queued_prompt_pending(false);
             s.load_error = None;
+            let place = crate::app_views::model_place(
+                &model,
+                [
+                    s.ext4_count,
+                    crate::exfat::volume_count(),
+                    crate::iso9660::volume_count(),
+                ],
+            );
             s.loading_progress = Some(ModelLoadProgress {
                 title,
-                path: model.display_path(),
+                path: place,
                 done_bytes: 0,
                 total_bytes: model.size_bytes,
                 mb_per_sec: 0,

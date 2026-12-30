@@ -67,7 +67,7 @@ Many repairs of [issue 415](https://github.com/samoylenkodmitry/cranos/issues/41
 
 ```sh
 python3 scripts/check_points.py --host ADDRESS --folder ~/cranos-checks \
-  --linux "Name in the launcher" --look "Another name" \
+  --linux "Name in the launcher" --look "Another name" --editor "Name of an editor" \
   --windows 'C:\Windows\notepad.exe' --disk vol0:/cranos/windows.img
 ```
 
@@ -79,6 +79,7 @@ python3 scripts/check_points.py --host ADDRESS --folder ~/cranos-checks \
 | A program that a person closes in the middle of its start does not come later. | 81 |
 | A program starts with a home folder on the Linux volume. A Temporary start opens a second program beside the saved one. After a change of a file in the home the program starts without its old memory. | 19, 22, 97 |
 | The files of a program are on the disk after its end. | 125 |
+| A program opens a text file from the menu Open With and saves it. A second file opens in the program that already runs. A closed program comes back from its memory with the file. The desktop shows no words of developers. | 1, 2, 18, 27 |
 | Files makes, renames, copies and moves files. A file comes back from the Trash. | 6 |
 | Home, End, Ctrl+A, undo, redo and the mouse work in a text field. | 28, 56, 57 |
 | The windows of CranOS show no old names and no words of developers. | 75, 78 |
@@ -91,7 +92,7 @@ python3 scripts/check_points.py --host ADDRESS --folder ~/cranos-checks \
 | CranOS sends data with more than 50 MB/s. | 95 |
 | The clock is less than 200 millionths wrong. | 33 |
 
-`--linux` names a program that shows typed digits and nothing that moves, for example a calculator. Its entry needs a home and the graphics card. The script opens the program by the own entry "CranOS check", see above. `--look` names a program that follows Dark and Light. `--windows` and `--disk` name such a program inside of Windows and the disk of Windows. The script reads only how bright its window is. Without these arguments their steps count as "not run". `--only` takes numbers of points. CranOS must reach a port of the computer that runs the script, or the step with the web server counts as "not run". `--own-address` names another address for it. The step for the network needs a cable for 1 Gbit/s on the whole way. A slower result counts as "not run", because the script cannot tell the reason. The time in the menu bar needs a time zone in the settings.
+`--linux` names a program that shows typed digits and nothing that moves, for example a calculator. Its entry needs a home and the graphics card. The script opens the program by the own entry "CranOS check", see above. `--editor` names a program that opens text files and saves them with Ctrl+S. Its entry needs a home and the graphics card too. `--look` names a program that follows Dark and Light. `--windows` and `--disk` name such a program inside of Windows and the disk of Windows. The script reads only how bright its window is. Without these arguments their steps count as "not run". `--only` takes numbers of points. CranOS must reach a port of the computer that runs the script, or the step with the web server counts as "not run". `--own-address` names another address for it. The step for the network needs a cable for 1 Gbit/s on the whole way. A slower result counts as "not run", because the script cannot tell the reason. The time in the menu bar needs a time zone in the settings.
 
 The script writes only in its own folder on the Linux volume. This folder also holds the home of the own entry. The script changes the look and the icons of the dock for some seconds. At the end it puts both back and removes the folder, the entry and its memory. A window of CranOS that is open stays as it is, and the step that needs it counts as "not run". The exit code is 1 after a failed step or when something stays.
 
@@ -101,4 +102,4 @@ The script writes only in its own folder on the Linux volume. This folder also h
 
 `scripts/test_check_running.py` runs the script against a small imitation of CranOS with 27 faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.
 
-`scripts/test_check_points_boot.py` runs the check of the points in an emulator, also with a fault for each step and after a stop by a person. The steps for Dark and Light need a real program, so the test runs them only with `--look-image`. The emulator has no model.
+`scripts/test_check_points_boot.py` runs the check of the points in an emulator, also with a fault for each step and after a stop by a person. The steps for Dark and Light and for files in an editor need a real program, so the test runs them only with `--look-image`. The emulator has no model.

@@ -7,25 +7,30 @@ state behind the back of a check, as a broken CranOS would. Then exactly the poi
 The test runs on Linux with KVM and nested SVM. It needs no GPU. With --look-image the disk also has an image with a
 program of GTK 3 that follows Dark and Light. The program has the name of the image. The emulator has no stored Windows,
 so this program also takes the place of a Windows program. The start and the end of the real one need the hardware.
+The program must also open text files and save them with Ctrl+S.
 """
 import argparse
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import time
 
 import check_points as c
+from day_steps import folder_support
 from test_linux_base_boot import checkpoint
 from test_pooled_vfs_boot import (
     NET_CFG, CranosClient, Desktop, build_data_disk, build_image, build_initrd, build_storage_initrd, build_test_image,
     start_qemu, vfs, wait_storage_ready,
 )
 
+EDITOR = "editor {}+render=venus+home=dir:/vol0/homes/two Editor\n"
 NAME, HOME = "Folder", "/vol0/homes/one"
 CATALOG = f"pvfs calc_persist+render=venus+home=dir:{HOME} {NAME}\npvfs calc_shared1 Plain\n"
-POINTS = {point for _, _, points, wants in c.CHECKS if wants not in (("look",), ("windows",)) for point in points}
+POINTS = {point for _, _, points, wants in c.CHECKS if not {"look", "windows", "editor"} & set(wants) for point in points}
 c.FAST_NETWORK = 3  # The network of an emulator is slower than a cable.
+EDITS = (1, 2, 18, 27)
 WINDOWS = ("--windows", "program.exe", "--disk", "disk")
 
 
@@ -49,6 +54,8 @@ class Fault(c.PointsClient):
             time.sleep(1)
             super().post_json("/storage/vfs", dict(action="write", path=f"{self.folder}/files/{own}", text="other"))
             return done
+        if self.name == "letter" and obj.get("action") == "read" and obj["path"].endswith("/two.txt"):
+            obj = dict(obj, path=f"{obj['path'][:-7]}one.txt")
         if self.name == "stop" and op == "copy":
             raise KeyboardInterrupt
         if self.name == "key" and code == "Home":
@@ -106,8 +113,8 @@ class Fault(c.PointsClient):
 
 
 FAULTS = {"memory": {25, 26, 29, 30}, "switch": {88}, "icon": {7}, "text": {6}, "key": {28, 56, 57}, "word": {75, 78},
-          "wait": {16}, "service": {22}, "clock": {33}, "late": {81}, "home": {19, 22, 97}, "save": {125}, "zone": {11}, "folder": {72},
-          "models": {90}}
+          "wait": {16}, "service": {22}, "clock": {33}, "late": {81}, "home": {19, 22, 97}, "save": {125}, "zone": {11},
+          "folder": {72}, "models": {90}}
 # Point 22 has two steps. The other one also has these points, and this fault does not touch it.
 PASSES = {"service": {19: "pass", 97: "pass"}}
 
@@ -160,10 +167,16 @@ def main():
         build_storage_initrd(tmp / "STORAGE.CPO")
         build_test_image(tmp / "pvfs.img")
         program = args.look_image.stem if args.look_image else None
-        (tmp / "LINUX.CFG").write_text(CATALOG + (f"{program} {program} Follows\n" if program else ""))
+        (tmp / "LINUX.CFG").write_text(CATALOG + (f"{program} {program} Follows\n{EDITOR.format(program)}" if program else ""))
         (tmp / "extra/cranos").mkdir(parents=True)
         if program:
             shutil.copyfile(args.look_image, tmp / f"extra/cranos/{program}.img")
+            # Two entries of one image must differ, and the check makes a third one.
+            shutil.copyfile(args.look_image, tmp / "extra/cranos/editor.img")
+            # Not each builder adds the program that shows a file of CranOS to the guest.
+            (tmp / "steps").write_text("\n".join(folder_support(tmp)) + "\n")
+            subprocess.run(["debugfs", "-w", "-f", "steps", "extra/cranos/editor.img"], cwd=tmp, check=True,
+                           capture_output=True)
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
         store = tmp / "store"
@@ -180,10 +193,10 @@ def main():
             d.post("/config", {"time_zone": "Asia/Kolkata"})
             c.wait_for("zone in the menu bar", lambda: "UTC" not in d.get("/desktop")["clock"], 10)
             old = d.get("/config")
-            more = ["--look", "Follows", *WINDOWS] if program else []
+            more = ["--look", "Follows", "--editor", "Editor", *WINDOWS] if program else []
             code, states = run(port, args.capture / "good", "--linux", NAME, "--pictures", *more)
             # The emulator has no model.
-            look = {119: "pass" if program else "not run", 90: "not run"}
+            look = dict.fromkeys((119, *EDITS), "pass" if program else "not run") | {90: "not run"}
             assert (code, states) == (0, dict.fromkeys(POINTS, "pass") | look), (code, states)
             is_same(d, old)
             print("PASS the check confirms its points and leaves nothing", flush=True)
@@ -204,6 +217,13 @@ def main():
             print("PASS the check finds a program that does not follow the look", flush=True)
 
             if program:
+                Fault.name = "letter"
+                found = run(port, args.capture / "letter", "--editor", "Editor", "--only", ",".join(map(str, EDITS)))
+                Fault.name = None
+                assert found == (1, dict.fromkeys(EDITS, "fail")), found
+                is_same(d, old)
+                print("PASS the check finds a program that does not save a file", flush=True)
+
                 found = run(port, args.capture / "half", "--look", "Follows", "--only", "119")
                 assert found == (0, {119: "not run"}), found
                 is_same(d, old)

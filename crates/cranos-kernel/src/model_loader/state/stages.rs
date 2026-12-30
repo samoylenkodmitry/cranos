@@ -18,6 +18,8 @@ use super::profile::LoadProfile;
 
 pub(in crate::model_loader) const STOP_IDLE_GPU_TIMEOUT_NS: u64 = 2_500_000_000;
 pub(in crate::model_loader) const UI_PROGRESS_INTERVAL_NS: u64 = 50_000_000;
+pub(in crate::model_loader) const CARD_OPEN_STREAM_BUDGET_NS: u64 = 500_000;
+pub(in crate::model_loader) const EARLY_UPLOAD_STREAM_BUDGET_NS: u64 = 1_000_000;
 pub(in crate::model_loader) const KV_ZERO_CHUNK_ELEMS: usize = 2_097_152; // 4 MiB of f16 (u16) per sub-step
 pub(in crate::model_loader) const KV_ZERO_STEP_BUDGET_NS: u64 = 3_000_000;
 
@@ -77,16 +79,12 @@ pub(in crate::model_loader) enum LoadStage {
         leave_job: SharedCardLeaveJob,
         after: PostCloseAction,
     },
-    OpeningSharedCard {
-        idx: usize,
-        model: DiscoveredModel,
-        job: SharedCardOpenJob,
-    },
     StreamingDisk {
         idx: usize,
         model: DiscoveredModel,
         arena_phys: u64,
         streamer: Box<DiskModelStreamer>,
+        card_open: Option<Box<SharedCardOpenJob>>,
         early_upload: EarlyGpuUpload,
         t_start: u64,
         last_ui_ns: u64,
@@ -96,6 +94,7 @@ pub(in crate::model_loader) enum LoadStage {
         model: DiscoveredModel,
         arena_phys: u64,
         job: ParseApJob,
+        card_open: Option<Box<SharedCardOpenJob>>,
         early_upload: EarlyGpuUpload,
         load_ms: u64,
     },
@@ -165,7 +164,6 @@ impl LoadStage {
             Self::StoppingIdleGpuService { .. } => "stop_idle_gpu",
             Self::InitializingGsp { .. } => "init_gsp",
             Self::ClosingLostCard { .. } => "close_lost_card",
-            Self::OpeningSharedCard { .. } => "open_card",
             Self::StreamingDisk { .. } => "stream_disk",
             Self::ParsingModel { .. } => "parse",
             Self::ZeroingKv { .. } => "zero_kv",

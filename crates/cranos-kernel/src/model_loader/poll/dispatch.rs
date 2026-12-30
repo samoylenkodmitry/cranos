@@ -75,14 +75,12 @@ impl ActiveModelLoad {
             LoadStage::ClosingLostCard { leave_job, after } => {
                 self.poll_closing_lost_card(leave_job, after, task, shared, session)
             }
-            LoadStage::OpeningSharedCard { idx, model, job } => {
-                self.poll_opening_shared_card(idx, model, job, task, shared, session)
-            }
             LoadStage::StreamingDisk {
                 idx,
                 model,
                 arena_phys,
                 streamer,
+                card_open,
                 early_upload,
                 t_start,
                 last_ui_ns,
@@ -92,6 +90,7 @@ impl ActiveModelLoad {
                     model,
                     arena_phys,
                     streamer,
+                    card_open,
                     early_upload,
                     t_start,
                     last_ui_ns,
@@ -104,6 +103,7 @@ impl ActiveModelLoad {
                 model,
                 arena_phys,
                 job,
+                card_open,
                 early_upload,
                 load_ms,
             } => self.poll_parsing_model(
@@ -112,6 +112,7 @@ impl ActiveModelLoad {
                     model_meta: model,
                     arena_phys,
                     job,
+                    card_open,
                     early_upload,
                     load_ms,
                 },

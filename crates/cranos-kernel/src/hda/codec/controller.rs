@@ -1,0 +1,36 @@
+use cranos_runtime::audio::retry::Retry;
+use cranos_runtime::kernel_hw_nv3d_netcli_hda_hotpath::InlineCopyVec;
+use cranos_runtime::kernel_pass3_svm_uefi_hw_hotpath::HdaSetupVerbBuf;
+
+pub(in super::super) struct HdaController {
+    pub(in super::super) pci_loc: (u8, u8, u8),
+    pub(in super::super) vendor: u16,
+    pub(in super::super) device: u16,
+    pub(in super::super) bar0: u64,
+    pub(in super::super) sd_out_base: u64,
+    pub(in super::super) sd_in_base: Option<u64>,
+    pub(in super::super) codec_addr: u8,
+    pub(in super::super) codec_vendor: u32,
+    pub(in super::super) dac_nids: InlineCopyVec<u8, 16>,
+    pub(in super::super) dac_amps: InlineCopyVec<(u8, u32), 16>,
+    pub(in super::super) pin_nids: InlineCopyVec<u8, 16>,
+    pub(in super::super) adc_nids: InlineCopyVec<u8, 16>,
+    pub(in super::super) mic_pin_nids: InlineCopyVec<u8, 16>,
+    pub(in super::super) mic_channels: u8,
+    pub(in super::super) mic_fmt: u16,
+    pub(in super::super) setup: HdaSetupVerbBuf,
+    pub(in super::super) corb_phys: u64,
+    pub(in super::super) rirb_phys: u64,
+    pub(in super::super) corb_entries: usize,
+    pub(in super::super) rirb_entries: usize,
+    pub(in super::super) corb_wp: usize,
+    pub(in super::super) rirb_rp: usize,
+    pub(in super::super) use_immediate: bool,
+    pub(in super::super) bdl_phys: u64,
+    pub(in super::super) pcm_phys: u64,
+    pub(in super::super) mic_bdl_phys: u64,
+    pub(in super::super) mic_pcm_phys: u64,
+    pub(in super::super) mic_read_pos: usize,
+    pub(in super::super) dma_verified: bool,
+    pub(in super::super) retry: Retry,
+}

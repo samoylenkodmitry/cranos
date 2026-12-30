@@ -20,9 +20,10 @@ use crate::ui::UiShared;
 
 use super::super::parse_ap::ParseApJob;
 use super::super::state::{
-    ActiveModelLoad, CARD_OPEN_STREAM_BUDGET_NS, EARLY_UPLOAD_STREAM_BUDGET_NS, EarlyGpuUpload,
-    EarlyGpuUploadError, KV_ZERO_CHUNK_ELEMS, KV_ZERO_STEP_BUDGET_NS, LoadStage, LoadTask,
-    UI_PROGRESS_INTERVAL_NS, detach_card_open, detach_early_upload,
+    ActiveModelLoad, CARD_OPEN_STREAM_BUDGET_NS, EARLY_UPLOAD_PARSE_BUDGET_NS,
+    EARLY_UPLOAD_STREAM_BUDGET_NS, EarlyGpuUpload, EarlyGpuUploadError, KV_ZERO_CHUNK_ELEMS,
+    KV_ZERO_STEP_BUDGET_NS, LoadStage, LoadTask, UI_PROGRESS_INTERVAL_NS, detach_card_open,
+    detach_early_upload,
 };
 use super::gpu_setup::poll_overlapped_card_open;
 
@@ -311,7 +312,7 @@ impl ActiveModelLoad {
                         model_meta.size_bytes,
                         task.max_seq_len,
                         task.profile.backend,
-                        FOREGROUND_STEP_BUDGET_NS,
+                        EARLY_UPLOAD_PARSE_BUDGET_NS,
                     );
                 }
                 task.stage = LoadStage::ParsingModel {

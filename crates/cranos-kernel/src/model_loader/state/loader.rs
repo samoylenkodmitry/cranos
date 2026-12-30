@@ -1,9 +1,10 @@
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use cranos_runtime::boot_profile::BootProfile;
+use cranos_runtime::boot_profile::{BootProfile, PreferredBackend};
 use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::assign_option_str;
 use cranos_runtime::tools_script_mload_hotpath::{
     write_dev_error_json_into, write_model_not_found_json_into,
@@ -17,13 +18,18 @@ use crate::kprintln;
 use crate::llm_session::LlmSession;
 use crate::mem;
 use crate::net::{self, HttpClient};
+use crate::nvgpu;
+use crate::nvgpu_card::SharedCardOpenJob;
 use crate::nvme;
+use crate::power;
 use crate::read_later::Look;
 use crate::tools;
 use crate::ui::{ModelLoadProgress, UiShared};
 
 use super::profile::LoadProfile;
-use super::reclaim::{detach_stage_for_async_reclaim, resolve_model_selector};
+use super::reclaim::{
+    can_open_shared_card, detach_stage_for_async_reclaim, resolve_model_selector,
+};
 use super::stages::{EarlyGpuUpload, LoadStage, LoadTask};
 
 pub(in crate::model_loader) static MODELS_SCANNING: core::sync::atomic::AtomicBool =
@@ -85,6 +91,9 @@ impl ActiveModelLoad {
     /// True when the active stage can make immediate progress on Core 0 without sleeping for an AP.
     pub fn wants_immediate_poll(&self) -> bool {
         match self.task.as_ref().map(|t| &t.stage) {
+            Some(LoadStage::Discovering { card_open, .. }) => card_open
+                .as_ref()
+                .is_some_and(|job| job.wants_immediate_poll()),
             Some(LoadStage::StreamingDisk { .. } | LoadStage::ZeroingKv { .. }) => true,
             Some(LoadStage::ParsingModel {
                 card_open,
@@ -185,6 +194,17 @@ impl ActiveModelLoad {
             MODELS_SCANNING.store(true, core::sync::atomic::Ordering::Release);
             let mut look = Look::new();
             look.start(ext4::discover_models_later());
+            // Pre-attach the shared compute worker (and evict speculative parked GPU workers)
+            // concurrently with the ~150 ms model discovery scan so GPU DMA upload starts at
+            // byte 0 of the NVMe model stream without teardown contention.
+            let card_open = (profile.backend != PreferredBackend::Cpu
+                && session.is_none()
+                && !mem::is_model_arena_release_pending()
+                && !crate::model_has_gpu()
+                && !power::snapshot().is_hypervisor
+                && nvgpu::has_supported_gpu()
+                && can_open_shared_card())
+            .then(|| Box::new(SharedCardOpenJob::start()));
             self.task = Some(LoadTask {
                 max_seq_len,
                 profile,
@@ -193,7 +213,11 @@ impl ActiveModelLoad {
                 shared_card_retried: false,
                 await_shared_service: false,
                 load_prof: LoadProfile::new(cpu::now_nanos()),
-                stage: LoadStage::Discovering { look, selector },
+                stage: LoadStage::Discovering {
+                    look,
+                    selector,
+                    card_open,
+                },
             });
             return;
         }

@@ -17,7 +17,8 @@ use crate::nvgpu_card::{SharedCardLeaveJob, SharedCardOpenJob};
 use crate::ui::UiShared;
 
 use super::super::state::{
-    ActiveModelLoad, LoadStage, LoadTask, PostCloseAction, update_shared_card_status,
+    ActiveModelLoad, LoadStage, LoadTask, PostCloseAction, can_open_shared_card,
+    update_shared_card_status,
 };
 
 pub(super) fn apply_gsp_init_result(shared: &Rc<RefCell<UiShared>>, res: Result<String, String>) {
@@ -44,13 +45,6 @@ pub(super) fn apply_gsp_init_result(shared: &Rc<RefCell<UiShared>>, res: Result<
             s.notify();
         }
     }
-}
-
-fn can_open_shared_card() -> bool {
-    !crate::nvgpu_exec::is_compute_ready()
-        && crate::gpu_bridge::is_card_service_ready()
-        && !crate::nvgpu_card::is_shared_card_unsupported()
-        && crate::gpu_bridge::is_card_link_closed()
 }
 
 impl ActiveModelLoad {

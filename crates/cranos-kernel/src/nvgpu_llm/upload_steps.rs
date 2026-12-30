@@ -146,6 +146,8 @@ impl DenseUploadJob {
                             self.note_substep(sub_label, cpu::now_nanos().saturating_sub(sub_t0));
                             return Ok(None);
                         }
+                        self.map_done_ms =
+                            (cpu::now_nanos().saturating_sub(self.t0) / 1_000_000) as u32;
                     }
                     DenseStage::AllocSlab { idx, mut waiting } => {
                         let c = &self.config;
@@ -254,6 +256,8 @@ impl DenseUploadJob {
                                 };
                                 self.graph_sys = Some(buf);
                                 st.flush_tlb();
+                                self.alloc_done_ms =
+                                    (cpu::now_nanos().saturating_sub(self.t0) / 1_000_000) as u32;
                                 let mut w_slab = self
                                     .w_slab
                                     .take()
@@ -338,6 +342,8 @@ impl DenseUploadJob {
                             }
                         };
                         if off >= self.kv_total_bytes {
+                            self.kv_done_ms =
+                                (cpu::now_nanos().saturating_sub(self.t0) / 1_000_000) as u32;
                             self.stage = next_after_kv;
                         } else {
                             let zero_step = if self.streaming_mode {
@@ -352,6 +358,8 @@ impl DenseUploadJob {
                                 zero_step,
                             )?;
                             self.stage = if off >= self.kv_total_bytes {
+                                self.kv_done_ms =
+                                    (cpu::now_nanos().saturating_sub(self.t0) / 1_000_000) as u32;
                                 next_after_kv
                             } else {
                                 DenseStage::ZeroKv { off }
@@ -512,10 +520,13 @@ impl DenseUploadJob {
                         let vram_used_mib = st.vram_used_mib();
                         llm.vram_used_mib = vram_used_mib;
                         kprintln!(
-                            "[nvgpu-llm] READY on RTX 2070 in {} ms ({} MiB VRAM used, {} MiB free, max_substep={}us:{})",
+                            "[nvgpu-llm] READY on RTX 2070 in {} ms ({} MiB VRAM used, {} MiB free, map={}ms alloc={}ms kv={}ms max_substep={}us:{})",
                             llm.upload_ms,
                             vram_used_mib,
                             st.vram_free_mib(),
+                            self.map_done_ms,
+                            self.alloc_done_ms,
+                            self.kv_done_ms,
                             self.max_substep_us,
                             self.max_substep,
                         );

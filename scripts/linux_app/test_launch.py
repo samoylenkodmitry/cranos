@@ -1440,7 +1440,7 @@ class LaunchNvencDiscoveryTests(unittest.TestCase):
 
 class TestPackageBuilder(unittest.TestCase):
     def test_the_kernel_and_the_builder_agree_on_the_markers(self):
-        kernel = (HERE.parents[1] / "crates/cranos-kernel/src/app_installer/state.rs").read_text(encoding="utf-8")
+        kernel = (HERE.parents[1] / "crates/cranos-kernel/src/app_installer/state/runtime.rs").read_text(encoding="utf-8")
         markers = re.findall(r'const BUILDER_\w+_MARKER: &str = "([^"]+)"', kernel)
         self.assertEqual(len(markers), 3)
         for marker in markers:

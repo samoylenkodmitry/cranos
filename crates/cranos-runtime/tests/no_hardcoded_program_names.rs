@@ -61,7 +61,7 @@ const ALLOWED_UI_TEXT_FILES: &[(&str, &str)] = &[
         "curated Arch/AUR package search page featured examples",
     ),
     (
-        "crates/cranos-kernel/src/app_registry/catalog.rs",
+        "crates/cranos-kernel/src/app_registry/catalog/build.rs",
         "Windows 11 VM built-in guest tools (notepad.exe / charmap.exe)",
     ),
     (

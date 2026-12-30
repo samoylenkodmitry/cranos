@@ -14,7 +14,7 @@ use cranpose::prelude::*;
 
 use super::super::chrome::{Front, Shared};
 use super::status::BarStatus;
-use crate::desktop::{AppId, DesktopState, TOP_BAR_H};
+use crate::desktop::{AppId, DesktopState, InputTarget, TOP_BAR_H};
 use crate::ui::{UiHandle, UiShared};
 
 pub(in super::super) fn bar_slots(s: &UiShared, front: &Front<'_>) -> ShellBarSlotBuf {
@@ -59,6 +59,16 @@ pub(in super::super) fn bar_slots(s: &UiShared, front: &Front<'_>) -> ShellBarSl
                 });
                 x += w;
             }
+        }
+    }
+    if let Front::Builtin(id) = front {
+        if matches!(id, AppId::Files | AppId::Editor) {
+            slots.push_static(ShellBarSlotKind::File, "File", x);
+            x += parts::bar_text_width("File", false);
+        }
+        if InputTarget::has_fields(*id) {
+            slots.push_static(ShellBarSlotKind::Edit, "Edit", x);
+            x += parts::bar_text_width("Edit", false);
         }
     }
     if guest && crate::live_window::container_info(front.guest_window()).is_some() {

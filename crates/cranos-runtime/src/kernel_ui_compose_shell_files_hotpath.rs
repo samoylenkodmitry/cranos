@@ -146,6 +146,10 @@ pub enum ShellBarSlotKind {
     System,
     /// Active front application menu.
     App,
+    /// Commands for the documents of a built-in window.
+    File,
+    /// Commands for the text field with the keyboard, or for the selected files.
+    Edit,
     /// Active container menu (visible for Linux/Windows guests).
     Container,
     /// Window management menu.
@@ -183,7 +187,8 @@ struct SlotMeta {
     x: f32,
 }
 
-const INLINE_BAR_SLOTS: usize = 4;
+// System, program, File, Edit and Window.
+const INLINE_BAR_SLOTS: usize = 5;
 
 const EMPTY_SLOT_META: SlotMeta = SlotMeta {
     kind: ShellBarSlotKind::System,
@@ -191,7 +196,7 @@ const EMPTY_SLOT_META: SlotMeta = SlotMeta {
     x: 0.0,
 };
 
-/// Inline-first menu-bar slot buffer keeping up to 4 slots in pure-`Copy` zero-`Drop` stack
+/// Inline-first menu-bar slot buffer keeping up to 5 slots in pure-`Copy` zero-`Drop` stack
 /// metadata, separating cold heap-owned labels into an empty-by-default side vector so typical
 /// 60 Hz desktop frames perform zero heap allocations and zero per-slot drop checks.
 pub struct ShellBarSlotBuf {
@@ -252,7 +257,7 @@ impl ShellBarSlotBuf {
         self.spill.push(meta);
     }
 
-    /// Appends a static-label menu-bar slot with zero heap allocation while count `<= 4`.
+    /// Appends a static-label menu-bar slot with zero heap allocation while count `<= 5`.
     #[inline]
     pub fn push_static(&mut self, kind: ShellBarSlotKind, label: &'static str, x: f32) {
         self.push_meta(SlotMeta {
@@ -262,7 +267,7 @@ impl ShellBarSlotBuf {
         });
     }
 
-    /// Appends a menu-bar slot without heap allocation while count `<= 4` and label is borrowed.
+    /// Appends a menu-bar slot without heap allocation while count `<= 5` and label is borrowed.
     #[inline]
     pub fn push(&mut self, entry: ShellBarSlotEntry) {
         let label = match entry.label {
@@ -504,20 +509,24 @@ pub const fn shell_bar_slot_static_tag(kind: ShellBarSlotKind) -> Option<&'stati
     match kind {
         ShellBarSlotKind::System => Some("bar:system"),
         ShellBarSlotKind::App => Some("bar:app"),
+        ShellBarSlotKind::File => Some("bar:file"),
+        ShellBarSlotKind::Edit => Some("bar:edit"),
         ShellBarSlotKind::Container => Some("bar:container"),
         ShellBarSlotKind::Window => Some("bar:window"),
         ShellBarSlotKind::Host { .. } => None,
     }
 }
 
-/// Writes the exact test tag (`"bar:system"`, `"bar:app"`, `"bar:container"`, `"bar:window"`,
-/// or `"bar:menu:{index}"`) directly into `out`.
+/// Writes the exact test tag (`"bar:system"`, `"bar:app"`, `"bar:file"`, `"bar:edit"`,
+/// `"bar:container"`, `"bar:window"`, or `"bar:menu:{index}"`) directly into `out`.
 #[inline]
 pub fn write_shell_bar_slot_tag_into(out: &mut String, kind: ShellBarSlotKind) {
     out.clear();
     match kind {
         ShellBarSlotKind::System => out.push_str("bar:system"),
         ShellBarSlotKind::App => out.push_str("bar:app"),
+        ShellBarSlotKind::File => out.push_str("bar:file"),
+        ShellBarSlotKind::Edit => out.push_str("bar:edit"),
         ShellBarSlotKind::Container => out.push_str("bar:container"),
         ShellBarSlotKind::Window => out.push_str("bar:window"),
         ShellBarSlotKind::Host { index, .. } => {

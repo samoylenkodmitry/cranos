@@ -113,6 +113,8 @@ pub const fn bar_menu_for_slot_kind(kind: ShellBarSlotKind) -> Option<BarMenu> {
     match kind {
         ShellBarSlotKind::System => Some(BarMenu::System),
         ShellBarSlotKind::App => Some(BarMenu::App),
+        ShellBarSlotKind::File => Some(BarMenu::File),
+        ShellBarSlotKind::Edit => Some(BarMenu::Edit),
         ShellBarSlotKind::Container => Some(BarMenu::Container),
         ShellBarSlotKind::Window => Some(BarMenu::Window),
         ShellBarSlotKind::Host { .. } => None,

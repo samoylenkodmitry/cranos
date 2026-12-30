@@ -501,6 +501,15 @@ impl History {
         })
     }
 
+    /// Whether Undo and Redo have a step in this text.
+    pub fn has_steps(&self, text: &str) -> (bool, bool) {
+        let known = self.text == text;
+        (
+            known && !self.past.is_empty(),
+            known && !self.next.is_empty(),
+        )
+    }
+
     fn follow(&mut self, text: &str) {
         if self.text != text {
             self.text.clear();

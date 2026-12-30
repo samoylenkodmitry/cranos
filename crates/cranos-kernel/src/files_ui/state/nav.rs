@@ -184,6 +184,11 @@ impl FilesUiState {
         self.rename.as_mut().map(|(_, text)| text)
     }
 
+    /// The same text for reading.
+    pub fn typed_name(&self) -> Option<&str> {
+        self.rename.as_ref().map(|(_, text)| text.as_str())
+    }
+
     pub(in super::super) fn finish_name(&mut self) {
         let Some((name, new)) = self.rename.take() else {
             return;

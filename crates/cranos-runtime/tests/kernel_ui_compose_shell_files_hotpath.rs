@@ -158,16 +158,17 @@ fn compose_rt_diagnostic_and_window_parity() {
 
 #[test]
 fn shell_ui_bar_slots_and_layout_parity() {
-    // Up to 4 slots stay strictly inline on the stack with zero heap allocations.
+    // Up to 5 slots stay strictly inline on the stack with zero heap allocations.
     let (sum_x, allocs, bytes) = measure_allocs(|| {
         let mut buf = ShellBarSlotBuf::new();
         assert!(buf.is_empty());
         assert!(buf.is_inline());
-        for i in 0..4usize {
+        for i in 0..5usize {
             let kind = match i {
                 0 => ShellBarSlotKind::System,
                 1 => ShellBarSlotKind::App,
-                2 => ShellBarSlotKind::Container,
+                2 => ShellBarSlotKind::File,
+                3 => ShellBarSlotKind::Edit,
                 _ => ShellBarSlotKind::Window,
             };
             buf.push(ShellBarSlotEntry {
@@ -176,12 +177,12 @@ fn shell_ui_bar_slots_and_layout_parity() {
                 x: 6.0 + (i as f32) * 40.0,
             });
         }
-        assert_eq!(buf.len(), 4);
+        assert_eq!(buf.len(), 5);
         assert!(buf.is_inline());
-        assert_eq!(buf.iter().len(), 4);
+        assert_eq!(buf.iter().len(), 5);
         assert_eq!(buf.get(1), Some((ShellBarSlotKind::App, "Item", 46.0)));
         let mut iter = buf.into_iter();
-        assert_eq!(iter.len(), 4);
+        assert_eq!(iter.len(), 5);
         let mut acc = 0.0f32;
         for (idx, entry) in iter.by_ref().enumerate() {
             assert_eq!(entry.x, 6.0 + (idx as f32) * 40.0);
@@ -192,7 +193,7 @@ fn shell_ui_bar_slots_and_layout_parity() {
     assert_eq!((allocs, bytes), (0, 0));
     assert!(sum_x > 0.0);
 
-    // 5th slot spills transparently to Vec while preserving exact layout order and reusability.
+    // 6th slot spills transparently to Vec while preserving exact layout order and reusability.
     let mut spilled = ShellBarSlotBuf::new();
     for i in 0..10u32 {
         spilled.push(ShellBarSlotEntry {
@@ -249,6 +250,8 @@ fn shell_ui_bar_slots_and_layout_parity() {
     for (kind, expect_static, expect_str) in [
         (ShellBarSlotKind::System, Some("bar:system"), "bar:system"),
         (ShellBarSlotKind::App, Some("bar:app"), "bar:app"),
+        (ShellBarSlotKind::File, Some("bar:file"), "bar:file"),
+        (ShellBarSlotKind::Edit, Some("bar:edit"), "bar:edit"),
         (
             ShellBarSlotKind::Container,
             Some("bar:container"),
@@ -507,7 +510,7 @@ fn adversarial_ui_hotpath_probes_768() {
             });
         }
         assert_eq!(buf.len(), n_slots);
-        assert_eq!(buf.is_inline(), n_slots <= 4);
+        assert_eq!(buf.is_inline(), n_slots <= 5);
         assert_eq!(buf.into_iter().count(), n_slots);
 
         let ip = [
@@ -900,6 +903,8 @@ fn paired_abab_release_benchmarks() {
                 let tag = match kind {
                     ShellBarSlotKind::System => String::from("bar:system"),
                     ShellBarSlotKind::App => String::from("bar:app"),
+                    ShellBarSlotKind::File => String::from("bar:file"),
+                    ShellBarSlotKind::Edit => String::from("bar:edit"),
                     ShellBarSlotKind::Container => String::from("bar:container"),
                     ShellBarSlotKind::Window => String::from("bar:window"),
                     ShellBarSlotKind::Host { index, .. } => format!("bar:menu:{index}"),

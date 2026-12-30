@@ -528,6 +528,24 @@ fn mock_hal_compositor_pacer_and_shell_placement() {
         bar_menu_for_slot_kind(ShellBarSlotKind::Window),
         Some(BarMenu::Window)
     );
+    for (kind, menu) in [
+        (ShellBarSlotKind::File, BarMenu::File),
+        (ShellBarSlotKind::Edit, BarMenu::Edit),
+    ] {
+        assert_eq!(bar_menu_for_slot_kind(kind), Some(menu));
+    }
+    for field in [
+        InputTarget::ChatDraft,
+        InputTarget::KiwixQuery,
+        InputTarget::FilesName,
+        InputTarget::EditorBody,
+        InputTarget::WebQuery,
+        InputTarget::TerminalCmd,
+        InputTarget::InstallerQuery,
+    ] {
+        assert!(field.app().is_some_and(InputTarget::has_fields), "{field:?}");
+    }
+    assert!(!InputTarget::has_fields(AppId::Models));
     assert_eq!(
         bar_menu_for_slot_kind(ShellBarSlotKind::Host { owner: 1, index: 0 }),
         None

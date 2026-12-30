@@ -38,7 +38,7 @@ mod queue;
 #[allow(dead_code)] // The kernel uses the rest.
 mod sync;
 use blk_channel::{ApBlkChannel, Request};
-use bulk::{PLACES, Piece, Stream, Ticket};
+use bulk::{PLACES, PLACES_LATER, Piece, Stream, Ticket};
 use controller::NvmeController;
 use disk::{OpenDisk, read_bytes, read_bytes_phys};
 use guest_volume::Volume;
@@ -48,7 +48,7 @@ use svm_mmio::GuestDiskFile;
 
 const LOCATION: (u8, u8, u8) = (1, 0, 0);
 const BOUNCE: usize = 128 * 1024;
-const SECTORS: usize = 2048;
+const SECTORS: usize = 4096;
 const MS: u64 = 1_000_000;
 
 mod cpu {
@@ -2551,8 +2551,8 @@ fn a_prefetch_leaves_the_drive_to_a_guest_but_never_stops() {
     pass(10);
     let mut prefetch = stream();
     let few = send(&mut prefetch, false);
-    assert_eq!(few.len(), 4);
-    assert_eq!(send(&mut stream(), true).len(), PLACES - 4);
+    assert_eq!(few.len(), PLACES_LATER);
+    assert_eq!(send(&mut stream(), true).len(), PLACES - PLACES_LATER);
     drop(few);
     while !device().waiting.is_empty() {
         device().answer(0, 0);
@@ -2604,10 +2604,10 @@ fn place(i: usize) -> usize {
 }
 
 fn try_write(stream: &mut Stream, i: usize, fill: u8) -> Result<Option<Ticket>, &'static str> {
-    let piece = stream
-        .blank()?
-        .expect("no memory is free")
-        .fill(&[fill; BOUNCE]);
+    let Some(blank) = stream.blank()? else {
+        return Ok(None);
+    };
+    let piece = blank.fill(&[fill; BOUNCE]);
     let ticket = stream.write(place(i) as u64, &piece, false);
     if device().present {
         device().tick();
@@ -2654,9 +2654,10 @@ fn some_writes_run_at_one_time_and_a_flush_brings_them_to_the_disk() {
     pass(10);
     let mut stream = stream();
     let mut tickets = send_writes(&mut stream, 0xA5);
+    let write_limit = PLACES_LATER.min(PLACES / 2);
     assert_eq!(
         (tickets.len(), device().waiting.len(), stream.most()),
-        (4, 4, 4)
+        (write_limit, write_limit, write_limit)
     );
     assert!(tickets.iter_mut().all(|ticket| ticket.poll().is_none()));
     answer_all();
@@ -2667,7 +2668,9 @@ fn some_writes_run_at_one_time_and_a_flush_brings_them_to_the_disk() {
     );
     assert!(!is_on_the_disk(0, 0xA5), "the test has no write cache");
     assert_eq!(flush(&mut stream), Ok(()));
-    assert!((0..4).all(|i| is_on_the_disk(i, 0xA5)) && !is_on_the_disk(4, 0xA5));
+    assert!(
+        (0..write_limit).all(|i| is_on_the_disk(i, 0xA5)) && !is_on_the_disk(write_limit, 0xA5)
+    );
     drop(tickets);
     device().collect = false;
     let mut short = stream.blank().unwrap().unwrap().fill(&[7; 1024]);

@@ -23,7 +23,7 @@ use crate::sync::SpinMutex;
 pub const CHUNK: usize = PAGE_2M as usize;
 const WORK_BATCH: usize = 4 * BLOCK;
 const UNPACK_BATCH_BLOCKS: usize = 4;
-const WAITING: usize = 32;
+const WAITING: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -82,6 +82,16 @@ impl Memory {
         let bytes = answer.bytes();
         let to = &self.chunks[chunk];
         assert!(at + bytes.len() <= to.len && to.len <= CHUNK);
+        if to.len < CHUNK && bytes.len() == to.len {
+            let packed = bytes.to_vec();
+            let missing = to.missing.fetch_sub(bytes.len(), Ordering::AcqRel) - bytes.len();
+            // The driver gets its buffer back here.
+            drop(answer);
+            debug_assert_eq!(missing, 0);
+            return Some(Work::new(move || {
+                self.check(chunk, packed, 0, ChunkCheck::new())
+            }));
+        }
         if to.len < CHUNK {
             let mut packed = to.packed.lock();
             if packed.is_empty() {

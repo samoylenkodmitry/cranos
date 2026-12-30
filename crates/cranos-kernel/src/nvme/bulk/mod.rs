@@ -14,8 +14,8 @@ mod state;
 mod stream;
 
 pub use controller_ops::has_lost_write;
-#[allow(unused_imports)] // Used by the host `nvme_driver` integration test.
-pub use state::PLACES;
 pub use state::Piece;
 pub(super) use state::{Bulk, QUEUE};
+#[allow(unused_imports)] // Used by the host `nvme_driver` integration test.
+pub use state::{PLACES, PLACES_LATER};
 pub use stream::{Stream, Ticket};

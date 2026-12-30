@@ -8,7 +8,7 @@ from pathlib import Path
 import boot_kernel
 
 
-def elf(sections, programs=((0x1000, 0x20), (0x1100, 0))):
+def elf(sections, programs=((0x1000, 0x20), (0x1080, 0))):
     """A small ELF file. `sections` holds (kind, flags, offset, size). `programs` holds (offset, size in the file)."""
     data = bytearray(b"\x90" * 0x1200)
     table = len(data)
@@ -21,15 +21,16 @@ def elf(sections, programs=((0x1000, 0x20), (0x1100, 0))):
     return bytes(data)
 
 
-CODE, ZEROS, SYMBOLS = (1, 6, 0x1000, 0x20), (8, 3, 0x1100, 0x4000), (2, 0, 0x1020, 0x100)
+CODE, ZEROS, SYMBOLS = (1, 6, 0x1000, 0x20), (8, 3, 0x1080, 0x4000), (2, 0, 0x1080, 0x100)
 
 
 class BootKernel(unittest.TestCase):
     def test_keeps_the_loaded_bytes_only(self):
         full = elf([CODE, ZEROS, SYMBOLS])
         small = boot_kernel.loaded_part(full)
-        self.assertEqual(len(small), 0x1020)
-        self.assertEqual((small[:40], small[48:60], small[64:]), (full[:40], full[48:60], full[64:0x1020]))
+        # The second part has no bytes. Its place in the file must still exist.
+        self.assertEqual(len(small), 0x1080)
+        self.assertEqual((small[:40], small[48:60], small[64:]), (full[:40], full[48:60], full[64:0x1080]))
         self.assertEqual((small[40:48], small[60:64]), (bytes(8), bytes(4)))
         self.assertEqual(boot_kernel.loaded_part(small), small)
 

@@ -732,7 +732,8 @@ static struct {
     int flags, no_flags, remounts;
 } told;
 static int tell_attributes(int fd, const char *name, int flags, unsigned mask, struct statx *out) {
-    assert(fd >= 0 && *name == '\0' && flags == AT_EMPTY_PATH && mask == STATX_TYPE);
+    if (*name != '\0') return (statx)(fd, name, flags, mask, out);
+    assert(fd >= 0 && flags == AT_EMPTY_PATH && mask == STATX_TYPE);
     out->stx_attributes_mask = told.known;
     out->stx_attributes = told.hidden;
     return 0;
@@ -1360,7 +1361,23 @@ int main(void) {
     assert(guest(OP_READDIR, HOME) == 0 && rd_u32(buf + 20) == 13 && buf[VFS_HEADER_BYTES] == 1);
     assert(guest(OP_READDIR, HOME "/a") == 0 && rd_u64(buf + VFS_HEADER_BYTES + 4) == 5);
     assert(send(OP_CHMOD, BASE, HOME "/a/f", NULL, 0, 0600) == 0 && guest(OP_UTIMENS, HOME "/a/f") == 0);
-    assert(guest(OP_STAT, HOME "/a/f") == 0 && (rd_u32(buf + 24) & 0777) == 0600);
+    assert(guest(OP_STAT, HOME "/a/f") == 0 && (rd_u32(buf + 24) & 0777) == 0600 && rd_u32(buf + 20) == 0);
+
+    /* A file keeps its mark after a change and a rename. A new file with the old name has another one. */
+    uint8_t mark[FILE_MARK_BYTES];
+    assert(send(OP_STAT, BASE, HOME "/a/f", NULL, 0, STAT_MARK) == 0 && (rd_u32(buf + 24) & 0777) == 0600);
+    if (rd_u32(buf + 20) == FILE_MARK_BYTES) {
+        memcpy(mark, buf + VFS_HEADER_BYTES, FILE_MARK_BYTES);
+        assert(guest_with(OP_WRITE, HOME "/a/f", "other") == 0 && renames(HOME "/a/f", BASE, HOME "/a/g", BASE) == 0);
+        assert(send(OP_STAT, BASE, HOME "/a/g", NULL, 0, STAT_MARK) == 0);
+        assert(rd_u32(buf + 20) == FILE_MARK_BYTES && !memcmp(buf + VFS_HEADER_BYTES, mark, FILE_MARK_BYTES));
+        assert(guest(OP_UNLINK, HOME "/a/g") == 0 && guest(OP_CREATE, HOME "/a/f") == 0);
+        assert(send(OP_STAT, BASE, HOME "/a/f", NULL, 0, STAT_MARK) == 0);
+        assert(rd_u32(buf + 20) == FILE_MARK_BYTES && memcmp(buf + VFS_HEADER_BYTES, mark, FILE_MARK_BYTES));
+    } else {
+        puts("SKIP this file system has no time of birth");
+    }
+    assert(send(OP_STAT, BASE, HOME "/a", NULL, 0, STAT_MARK) == 0 && rd_u32(buf + 20) == 0);
     assert(guest_with(OP_FALLOCATE, HOME "/a/f", "\1\1\1\1\1\1\1\1") != 0);
     assert(send(OP_FALLOCATE, BASE, HOME "/a/f", "\10\0\0\0\0\0\0\0", 8, 0) == 0);
     assert(renames(HOME "/a/f", BASE, HOME "/g", BASE) == 0 && guest(OP_TRUNCATE, HOME "/g") == 0);
@@ -1381,6 +1398,7 @@ int main(void) {
     /* Links work through the kernel of the guest: it reads the link and sends the real path. */
     assert(guest_with(OP_SYMLINK, HOME "/in", "a") == 0 && guest(OP_READLINK, HOME "/in") == 0);
     assert(reply_is("a") && guest(OP_STAT, HOME "/in") == 0 && rd_u32(buf + 16) == FLAG_IS_SYMLINK);
+    assert(send(OP_STAT, BASE, HOME "/in", NULL, 0, STAT_MARK) == 0 && rd_u32(buf + 20) == 0);
     assert(renames(HOME "/in", BASE, HOME "/in2", BASE) == 0 && guest(OP_UNLINK, HOME "/in2") == 0);
 
     /* A link that leaves the folder, once as a folder in the middle and once at the end. */

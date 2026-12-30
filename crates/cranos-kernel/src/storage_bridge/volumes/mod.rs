@@ -8,7 +8,8 @@ pub use capabilities::{
 };
 pub use query::{
     Direct, active_service_vol, allow_writes_with_faulted_disk, closed_by_linux, closed_state,
-    comes_back, direct_read, disk_answers, last_crash, lost_changes, names_after, service_volumes,
-    vol_file_map, volume_id, why_home_is_closed, why_read_only, why_silent, writable_volumes,
+    comes_back, direct_read, disk_answers, last_crash, lost_changes, names_after, service_vol_with,
+    service_volumes, vol_file_map, volume_id, why_home_is_closed, why_read_only, why_silent,
+    writable_volumes,
 };
 pub(crate) use rpc_io::note_page_fault;

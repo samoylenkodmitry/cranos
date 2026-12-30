@@ -37,7 +37,7 @@ impl AfterStep {
         if change == Change::None {
             return;
         }
-        // The lock ends with this function, before the end of `self`.
+        let mut saved = None;
         let mut guard = GRANTS.lock();
         let session = guard.iter_mut().find(|s| s.id == self.guest);
         if let Some(open) =
@@ -47,12 +47,20 @@ impl AfterStep {
                 Ok(answer) if answer.status == STATUS_OK => {
                     open.rules
                         .done(change, op == OP_REPLACE && answer.arg0 == 1);
+                    if op == OP_REPLACE {
+                        saved = Some((open.programs.clone(), open.path()));
+                    }
                 }
                 Ok(answer) if answer.status != STATUS_EEXIST => open.rules.refused(&change),
                 // Nobody knows if the volume made the file. The rules keep its name for the cleaning.
                 _ => {}
             }
             open.clean();
+        }
+        // The end of `self` takes this lock too.
+        drop(guard);
+        if let Some((programs, path)) = saved {
+            crate::opened_files::saved(programs, &path, self.grant);
         }
     }
 }
@@ -89,6 +97,12 @@ impl PendingStorageReply {
         }
     }
 
+    /// Returns `true` when the same request of the guest must run once more: the guest got the file with
+    /// this answer.
+    pub fn asks_again(&self, res: &Result<VfsMessage, i16>) -> bool {
+        matches!(&self.kind, StorageReplyKind::Remembered(file) if file.asks_again(self.guest, res))
+    }
+
     /// Finalizes a completed `storage-service` RPC result into a guest [`VfsReply`].
     pub fn finish(&mut self, res: Result<VfsMessage, i16>) -> VfsReply {
         if let Some(after) = self.after.take() {
@@ -105,7 +119,8 @@ impl PendingStorageReply {
         {
             crate::unsaved_files::saved(self.guest, &self.vol, &path, self.sent);
         }
-        match self.kind {
+        match core::mem::replace(&mut self.kind, StorageReplyKind::Raw) {
+            StorageReplyKind::Remembered(file) => file.reply(self.guest, res),
             StorageReplyKind::Raw => VfsReply::from_raw(self.op, res),
             // This answer has the time of the file in the usual place.
             StorageReplyKind::Changed if self.op == OP_CREATE => VfsReply {

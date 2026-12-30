@@ -11,6 +11,11 @@ pub enum UiAction {
         guest: cranos_runtime::surface::Binding,
         grant: u64,
     },
+    /// Takes a file of an earlier session away from a program.
+    ForgetFile {
+        program: String,
+        number: u64,
+    },
     SendPrompt(String),
     StopGeneration,
     ToggleThinking,

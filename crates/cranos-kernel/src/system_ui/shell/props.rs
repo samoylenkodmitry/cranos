@@ -20,6 +20,8 @@ pub struct SystemViewProps {
     pub storage: Rc<StorageSnapshot>,
     pub container_editor: Option<Rc<ContainerEditorDraft>>,
     pub installer_query: Rc<str>,
+    /// The program whose files of earlier sessions the page lists.
+    pub files_of: Option<Rc<str>>,
     pub installer: Rc<crate::app_installer::InstallerSnapshot>,
     pub report: Rc<str>,
     pub memory: cranos_runtime::memory_check::Report,

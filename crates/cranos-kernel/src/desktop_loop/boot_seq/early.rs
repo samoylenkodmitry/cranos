@@ -9,7 +9,7 @@ use cranos_runtime::kernel_lib_npt_pass2_hotpath::{StackPanicBuf, format_panic_b
 use crate::{
     acpi, boot_trace, cpu, crash_log, dev_loop, driver_host, fat32, fb, forensics, hda,
     hw_watchdog, i2c_hid, interactive, kprintln, live_window, local_time, lock_screen, mem, native,
-    nvme, pci, persist, power, ps2, ring0, s3_sleep, sandbox, shader_pack_store, smp,
+    nvme, opened_files, pci, persist, power, ps2, ring0, s3_sleep, sandbox, shader_pack_store, smp,
     system_config, tasks, toolchain_bootstrap, xhci,
 };
 
@@ -223,6 +223,7 @@ pub(super) fn init_platform(
         toolchain_bootstrap::restore();
         shader_pack_store::restore();
         live_window::restore_catalog();
+        opened_files::restore();
     }
     trace.mark("catalog");
     if !early_xhci_none {

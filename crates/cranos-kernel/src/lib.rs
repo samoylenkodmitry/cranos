@@ -166,6 +166,7 @@ mod nvme_health_policy;
 mod old_memory;
 mod open_wait;
 mod openai;
+mod opened_files;
 mod own_core;
 mod package_update_policy;
 mod pal;

@@ -1,9 +1,9 @@
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 
 use cranos_runtime::stbridge_vfs_iommu_hotpath::write_vfs_grant_path_into;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{
-    DynamicGrant, HostVfsTarget, MAX_DYNAMIC_GRANTS, parse_host_path, sanitize_grant_display_name,
+    DynamicGrant, HostVfsTarget, parse_host_path, sanitize_grant_display_name,
 };
 
 use super::queries::other_writer;
@@ -18,6 +18,8 @@ pub struct PendingGrant {
     pub number: u64,
     /// The program can change this file. See `documents::access`.
     pub change: bool,
+    /// The key of the program in which the person opens the file.
+    pub program: String,
 }
 
 impl PendingGrant {
@@ -38,6 +40,24 @@ pub fn stop_changes(guest: Binding, grant: u64) {
     }
 }
 
+/// The person takes a file from the guests that `is_in` names. A guest that can change the file keeps it
+/// until its end, so no save fails.
+pub fn take_back(number: u64, is_in: impl Fn(Binding) -> bool) {
+    let taken = |g: &DynamicGrant| g.id == number && !g.writable;
+    let guests: Vec<Binding> = GRANTS
+        .lock()
+        .iter()
+        .filter(|s| s.grants.iter().any(taken))
+        .map(|s| s.id)
+        .collect();
+    for guest in guests.into_iter().filter(|guest| is_in(*guest)) {
+        if let Some(session) = GRANTS.lock().iter_mut().find(|s| s.id == guest) {
+            session.grants.retain(|g| !taken(g));
+            session.cached_snapshot = None;
+        }
+    }
+}
+
 /// Mints a new live file or directory grant for a running container, returning its
 /// zero-copy guest path (`/grants/<id>/<name>`).
 pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, String> {
@@ -46,6 +66,7 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
         is_dir,
         change,
         number,
+        program,
     } = grant;
     let (host_path, is_dir) = (host_path.as_str(), *is_dir);
     let target = parse_host_path(host_path)
@@ -72,7 +93,7 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
         let mut path = String::with_capacity(30 + existing.display_name.len());
         write_vfs_grant_path_into(existing.id, &existing.display_name, &mut path);
         if change {
-            sess.allow_changes(grant);
+            sess.allow_changes(grant, program);
         }
         return Ok(path);
     }
@@ -81,24 +102,17 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
     while sess.grants.iter().any(|g| g.id == gid) {
         gid += 1;
     }
-    if sess.grants.len() >= MAX_DYNAMIC_GRANTS {
-        // The oldest file that the program cannot change goes first.
-        let at = sess.grants.iter().position(|g| !g.writable).unwrap_or(0);
-        sess.stop_changes(sess.grants[at].id);
-        sess.grants.remove(at);
-    }
     let mut out = String::with_capacity(30 + display_name.len());
     write_vfs_grant_path_into(gid, &display_name, &mut out);
-    sess.grants.push(DynamicGrant {
+    sess.add(DynamicGrant {
         id: gid,
         display_name,
         target,
         is_dir,
         writable: false,
     });
-    sess.cached_snapshot = None;
     if change {
-        sess.allow_changes(gid);
+        sess.allow_changes(gid, program);
     }
     Ok(out)
 }

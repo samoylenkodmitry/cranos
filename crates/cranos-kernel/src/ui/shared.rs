@@ -92,6 +92,8 @@ pub struct UiShared {
     pub storage_snapshot: crate::system_config::StorageSnapshot,
     pub container_editor: Option<ContainerEditorDraft>,
     pub installer_query: String,
+    /// The program whose files of earlier sessions the settings list.
+    pub files_of: Option<String>,
     pub hotkey_recording_id: Option<String>,
     pub display_outputs: Option<Rc<cranos_runtime::gpu_protocol::displays::DisplayInventory>>,
     pub virtual_displays: Rc<Vec<crate::vr_host::VirtualDisplaySummary>>,
@@ -170,6 +172,7 @@ impl UiShared {
             storage_snapshot: crate::system_config::StorageSnapshot::default(),
             container_editor: None,
             installer_query: String::new(),
+            files_of: None,
             hotkey_recording_id: None,
             display_outputs: None,
             virtual_displays: Rc::new(Vec::new()),

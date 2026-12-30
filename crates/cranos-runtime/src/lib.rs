@@ -250,6 +250,7 @@ pub mod nvme_health_policy;
 pub mod nvme_recovery;
 pub mod old_memory;
 pub mod openai_sse;
+pub mod opened_files;
 pub mod package_update_policy;
 pub mod packed_chunk;
 pub mod page_change;

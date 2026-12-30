@@ -609,6 +609,8 @@ pub fn file_not_saved_into(path: &str, raw_reason: &str, out: &mut String) {
         out.push_str("The Wi-Fi networks");
     } else if file.eq_ignore_ascii_case(crate::document::SECRET_FILE_NAME) {
         out.push_str("The addresses of opened files");
+    } else if file.eq_ignore_ascii_case(crate::opened_files::STORE_FILE_NAME) {
+        out.push_str("The list of opened files");
     } else {
         out.push_str("The file ");
         push_sanitize_short_into(file, MAX_FILE_CHARS, "of a program", out);

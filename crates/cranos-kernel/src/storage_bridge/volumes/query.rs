@@ -104,6 +104,20 @@ pub fn volume_id(vol_name: &str) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+/// The volume with this number, when the storage service holds it.
+pub fn service_vol_with(volume_id: &[u8]) -> Option<String> {
+    let parts = LEASES.lock().snapshot();
+    let mut found = parts
+        .into_iter()
+        .map(|(part, _)| part)
+        .filter(|part| part.volume_id == volume_id);
+    let vol = found.next()?.vol_name;
+    // Two copies of one disk have the same number, so nobody knows which one is meant.
+    let is_there =
+        found.next().is_none() && (active_service_vol(&vol).is_some() || comes_back(&vol));
+    is_there.then_some(vol)
+}
+
 /// Why nobody may write to a disk: a Linux sleeps there, or nobody can know.
 pub fn closed_by_linux() -> Option<&'static str> {
     LEASES.lock().closed.why()

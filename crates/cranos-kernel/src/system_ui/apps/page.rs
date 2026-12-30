@@ -14,6 +14,7 @@ use crate::ui::UiAction;
 use crate::ui_kit::{PopUp, Shared, act, choice};
 
 use super::super::shell::{Rows, SystemTab, SystemViewProps, button, title};
+use super::earlier_files::earlier_files_section;
 use super::lists::{linux_apps_section, windows_apps_section};
 
 pub(in crate::system_ui) fn apps_page(props: &Rc<SystemViewProps>, shared: &Shared) {
@@ -40,6 +41,7 @@ pub(in crate::system_ui) fn apps_page(props: &Rc<SystemViewProps>, shared: &Shar
 
     default_programs_section(shared);
     open_files_section(shared);
+    earlier_files_section(shared, props.files_of.clone());
     linux_apps_section(props, shared, &profiles, &linux);
     windows_apps_section(shared, profiles, &windows, windows_ready);
 }

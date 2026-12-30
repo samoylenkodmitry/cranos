@@ -16,6 +16,7 @@ impl DesktopLoop {
             force_render,
         );
 
+        opened_files::poll();
         *force_render |= old_memory::poll(&self.shared)
             | links::poll(&self.shared)
             | documents::poll(&self.shared)

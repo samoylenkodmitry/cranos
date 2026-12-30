@@ -17,7 +17,10 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use crate::surface::Binding;
-use crate::vfs_bridge::{STATUS_EIO, STATUS_OK};
+use crate::vfs_bridge::{
+    OP_CLAIM_FILE, OP_FALLOCATE, OP_GIVE_CACHE, OP_OPEN_VOLUME, OP_RENAME, OP_REPLACE, OP_SYMLINK,
+    OP_SYNC_UNMOUNT, OP_SYNC_VOLUME, OP_WRITE, STATUS_EIO, STATUS_OK,
+};
 
 /// Maximum queued storage RPC tickets waiting behind the active in-flight mailbox operation.
 pub const MAX_QUEUED_RPCS: usize = 32;
@@ -52,6 +55,76 @@ pub struct VfsMessage {
     pub aux0: u32,
     pub aux1: u32,
     pub payload: Vec<u8>,
+}
+
+impl VfsMessage {
+    /// The path of a request `op`. A request for a whole volume has none.
+    pub fn path(&self, op: u16) -> Option<&[u8]> {
+        match op {
+            OP_SYNC_VOLUME | OP_OPEN_VOLUME | OP_GIVE_CACHE | OP_SYNC_UNMOUNT => None,
+            // More data follows the path.
+            OP_WRITE | OP_SYMLINK | OP_FALLOCATE | OP_RENAME | OP_REPLACE | OP_CLAIM_FILE => {
+                self.payload.get(..self.aux0 as usize)
+            }
+            _ => Some(&self.payload),
+        }
+    }
+}
+
+/// The requests that hung in the storage service. A later service would hang in them too.
+#[derive(Debug, Default)]
+pub struct HungRequests {
+    running: Option<u16>,
+    path: Vec<u8>,
+    refused: VecDeque<(u16, Vec<u8>)>,
+}
+
+impl HungRequests {
+    /// A disk with more of them has other problems. The oldest one gets another try.
+    pub const MOST: usize = 16;
+
+    pub const fn new() -> Self {
+        Self {
+            running: None,
+            path: Vec::new(),
+            refused: VecDeque::new(),
+        }
+    }
+
+    /// The service took this request.
+    pub fn runs(&mut self, op: u16, request: &VfsMessage) {
+        self.path.clear();
+        self.running = request.path(op).map(|path| {
+            self.path.extend_from_slice(path);
+            op
+        });
+    }
+
+    /// The request that runs hangs. Returns false when it names no file.
+    pub fn hangs(&mut self) -> bool {
+        let Some(op) = self.running.take() else {
+            return false;
+        };
+        if self.refused.len() == Self::MOST {
+            self.refused.pop_front();
+        }
+        self.refused.push_back((op, core::mem::take(&mut self.path)));
+        true
+    }
+
+    /// Only the same work on the same file is refused. So a person can still delete the file.
+    pub fn refuses(&self, op: u16, request: &VfsMessage) -> bool {
+        !self.refused.is_empty()
+            && request.path(op).is_some_and(|path| {
+                self.refused
+                    .iter()
+                    .any(|(hung, file)| *hung == op && file == path)
+            })
+    }
+
+    pub fn forget(&mut self) {
+        self.refused.clear();
+    }
 }
 
 /// What an eject did. Each text is for the person.

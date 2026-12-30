@@ -14,6 +14,7 @@ use kprintln;
 
 #[path = "../../cranos-kernel/src/file_claim.rs"]
 mod file_claim;
+#[allow(dead_code)]
 #[path = "../../cranos-kernel/src/storage_bridge/rpc.rs"]
 mod rpc;
 #[path = "../../cranos-kernel/src/sync.rs"]

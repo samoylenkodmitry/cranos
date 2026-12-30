@@ -9,7 +9,7 @@ use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
     RPC_STATE_REQUEST_READY, rpc_abort_preserves_reply, rpc_can_submit, rpc_next_state_after_poll,
     rpc_poll_should_wait,
 };
-use cranos_runtime::storage_rpc::{StorageMailboxOps, VfsMessage};
+use cranos_runtime::storage_rpc::{HungRequests, StorageMailboxOps, VfsMessage};
 use cranos_runtime::vfs_bridge::STATUS_EIO;
 
 struct Frame {
@@ -20,6 +20,8 @@ struct Frame {
     // SEND for its last RECV. No later RECV may overtake that reply.
     discard_reply: bool,
     ended: bool,
+    // They stay for the next services.
+    hung: HungRequests,
 }
 
 impl Frame {
@@ -30,6 +32,7 @@ impl Frame {
             data: None,
             discard_reply: false,
             ended: false,
+            hung: HungRequests::new(),
         }
     }
 }
@@ -49,8 +52,22 @@ impl RpcMailbox {
 
     pub(super) fn start(&self, generation: u64) {
         let mut frame = self.frame.lock();
-        *frame = Frame::empty(generation);
+        let hung = core::mem::take(&mut frame.hung);
+        *frame = Frame {
+            hung,
+            ..Frame::empty(generation)
+        };
         self.state.store(RPC_STATE_IDLE, Ordering::Release);
+    }
+
+    /// The request that the service took last hangs. No later service gets it. Returns false when it
+    /// names no file.
+    pub(super) fn hangs(&self) -> bool {
+        self.frame.lock().hung.hangs()
+    }
+
+    pub(super) fn forget_hung(&self) {
+        self.frame.lock().hung.forget();
     }
 
     pub(super) fn abort(&self, generation: u64) {
@@ -78,6 +95,20 @@ impl RpcMailbox {
             return Err(STATUS_EIO);
         }
         frame.op = op;
+        if frame.hung.refuses(op, &data) {
+            let mut payload = data.payload;
+            payload.clear();
+            frame.data = Some(VfsMessage {
+                status: STATUS_EIO,
+                arg0: 0,
+                arg1: 0,
+                aux0: 0,
+                aux1: 0,
+                payload,
+            });
+            self.state.store(RPC_STATE_REPLY_READY, Ordering::Release);
+            return Ok(());
+        }
         frame.data = Some(data);
         // The sender checks SERVICE_POLLING next. The sleeping vCPU clears
         // that flag before its final pending() check. Order both pairs so
@@ -97,10 +128,12 @@ impl RpcMailbox {
         if !self.pending() || frame.discard_reply {
             return Ok(None);
         }
+        let frame = &mut *frame;
         let Some(data) = &frame.data else {
             return Ok(None);
         };
         let delivered = deliver(frame.op, data)?;
+        frame.hung.runs(frame.op, data);
         frame.data = None;
         self.state.store(RPC_STATE_IN_FLIGHT, Ordering::Release);
         Ok(Some(delivered))

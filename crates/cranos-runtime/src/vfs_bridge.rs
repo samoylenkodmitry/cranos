@@ -87,6 +87,9 @@ pub const STAT_CAN_SAVE: u64 = 1;
 /// Service-internal opcode instructing `storage-service` to `sync()` and cleanly `umount` all volumes.
 pub const OP_SYNC_UNMOUNT: u16 = 250;
 
+/// The storage service ends with this number when its request hangs for ever. After a crash it ends with 1.
+pub const END_REQUEST_HANGS: u64 = 2;
+
 pub const STATUS_OK: i16 = 0;
 pub const STATUS_EPERM: i16 = -1;
 pub const STATUS_ENOENT: i16 = -2;

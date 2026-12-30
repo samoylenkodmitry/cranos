@@ -31,6 +31,7 @@
 static struct {
     unsigned number;
     pid_t thread;
+    /* 0 is work without a request. */
     unsigned op;
     char name[200];
 } g_work;

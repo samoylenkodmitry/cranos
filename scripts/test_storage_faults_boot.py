@@ -125,8 +125,15 @@ def hang_in_a_request(client):
     second = next_start(client, first)
     print(f"  the next service runs {time.monotonic() - asked:.2f} s after the request", flush=True)
     assert second > first, (first, second)
+    # CranOS refuses the same request now, so the service goes on.
+    asked = time.monotonic()
+    reply = vfs(client, "stat", f"/vol0/{STUCK}")
+    waited = time.monotonic() - asked
+    print(f"  the same request again failed after {waited:.2f} s: {reply}", flush=True)
+    assert not reply["ok"] and waited < 2, (waited, reply)
     # This text waited for its disk when the service ended.
     assert vfs(client, "read", "/vol0/kept")["text"] == "before the hang"
+    assert json.loads(client.get("/storage/service")[0])["generation"] == second, "the service ended again"
     return "before the hang"
 
 

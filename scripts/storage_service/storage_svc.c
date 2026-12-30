@@ -1546,7 +1546,8 @@ static void *guard_requests(void *arg) {
         unsigned number = __atomic_load_n(&g_work.number, __ATOMIC_SEQ_CST);
         note_stuck_request();
         save_volumes();
-        if (__atomic_load_n(&g_work.number, __ATOMIC_SEQ_CST) == number) vmcall2(HC_SHUTDOWN, 1, 0);
+        /* With a 2 CranOS never gives this request to a service again. */
+        if (__atomic_load_n(&g_work.number, __ATOMIC_SEQ_CST) == number) vmcall2(HC_SHUTDOWN, g_work.op ? 2 : 1, 0);
         fprintf(stderr, "[storage-svc] the request ended after all\n");
     }
     return NULL;
@@ -1611,7 +1612,7 @@ static void crash_now(int sig) {
 /* The sums read files of a person, so they can hang as a request can. */
 static int look_at_sums(void) {
     static const char name[] = "the sum of a home";
-    begin_work(OP_HOME_MARK, name, sizeof(name) - 1);
+    begin_work(0, name, sizeof(name) - 1);
     int more = work_on_sums();
     end_work();
     return more;
@@ -1716,7 +1717,7 @@ int main(void) {
 
     char failed[256];
     static const char all[] = "all volumes";
-    begin_work(OP_SYNC_UNMOUNT, all, sizeof(all) - 1);
+    begin_work(0, all, sizeof(all) - 1);
     (void)sync_and_unmount_all(failed, sizeof(failed));
     vmcall2(HC_SHUTDOWN, 0, 0);
     return 0;

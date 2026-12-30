@@ -393,7 +393,9 @@ def exercise(d: Desktop, *, max_stall_ms: float) -> None:
         ms, rtt, tick_us = wait_present(d, sid, max_rtt_ms=max_stall_ms)
         worst_tick_us = max(worst_tick_us, tick_us)
         if i == 1:
-            # Keep snapshot for launch 2 so snapshot capture + restore under 4 CPUs is verified.
+            # Keep snapshot for launch 2 so snapshot capture + restore under 4 CPUs is verified. CranOS keeps no memory
+            # of a program without a window, and it learns of the window a moment after the first picture.
+            time.sleep(0.5)
             d.post("/desktop", {"action": "close", "app": "guest", "surface_id": sid})
             wait_app_released(d, baseline, drop_snapshots=False)
             snaps = [s["name"] for s in d.get("/vm/snapshots").get("snapshots", [])]

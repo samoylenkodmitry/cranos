@@ -401,12 +401,12 @@ def case_paced_with_program_and_diagnostics(tmp: Path, esp: Path, app_img: Path,
         surface0, _ = run.start_app(0)
         run.close_app(surface0)
 
-        wait_for(
-            "store creation started",
-            lambda: run.snapshots()["store"].get("state") == "creating",
-            90,
-            0.02,
-        )
+        def creates():
+            store = run.snapshots()["store"]
+            assert store.get("state") in ("idle", "creating"), (store, run.text()[-3000:])
+            return store["state"] == "creating"
+
+        wait_for("store creation started", creates, 90, 0.02)
         run.d.post("/desktop", {"action": "system_tab", "tab": "triage"})
         if args.capture:
             args.capture.mkdir(parents=True, exist_ok=True)

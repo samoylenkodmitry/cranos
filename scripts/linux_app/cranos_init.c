@@ -1184,6 +1184,7 @@ struct session_supervisor {
     int seen_first_present;
     /* Since this time no window is there. */
     int64_t no_window_since_ms;
+    unsigned long long window_gone; /* The same moment as in /proc. */
     /* Since this time also no program runs. */
     int64_t no_program_since_ms;
 };
@@ -1331,32 +1332,67 @@ static unsigned long long read_uptime(const char *proc_dir) {
     return seconds * 100ULL + hundredths;
 }
 
-/* launch.sh has started its services before this moment. The first program starts later. */
+/* The services of the container have started before this moment. The first program starts later. The clock of a process
+ * has steps of 10 ms, so a service can have the same time. Its number then tells the order. */
 static unsigned long long session_began;
+static int last_service;
+
+static int read_last_process(const char *proc_dir) {
+    char path[640];
+    int number = 0;
+    snprintf(path, sizeof(path), "%s/loadavg", proc_dir);
+    FILE *file = fopen(path, "re");
+    if (!file) return 0;
+    if (fscanf(file, "%*s %*s %*s %*s %d", &number) != 1) number = 0;
+    fclose(file);
+    return number;
+}
+
+/* The end of the last window. */
+struct last_window {
+    int quit;                /* The person ended the programs. No later window is wanted. */
+    unsigned long long gone; /* The time of this end. */
+};
 
 #define BUS_WINDOW_TICKS 3000ULL /* A process from the message bus gets this time for its first window. */
+#define BUS_ASKED_TICKS 1000ULL  /* A program asks the bus for its next window at most this time before its own end. */
+#define BUS_LOADS_TICKS 200ULL   /* A process has loaded its libraries after this time. */
 #define BUS_REST_TICKS 1000ULL   /* It has ended its work after this time without a change. */
+#define BUS_FIRST_TICKS 100ULL   /* The first look at a process tells nothing about its work. */
+#define QUIT_FIRST_TICKS 30ULL   /* The same after a Quit, for a process with an open file. */
 
 static unsigned long long add_text(unsigned long long sum, const char *text) {
     while (*text) sum = (sum ^ (unsigned char)*text++) * 1099511628211ULL;
     return sum;
 }
 
-/* A sum of the files that a process has open for writing and of its places in them. Returns 0 when Linux
- * tells nothing about this process. */
-static int sum_written_files(const char *proc_dir, const char *number, unsigned long long *sum) {
+/* The output of the programs goes into one file. A new line of any program moves its place for all of them. */
+static int is_log(const struct cranos_init_cfg *cfg, const struct stat *file) {
+    struct stat log;
+    for (int i = 0; i < 3; i++) {
+        if ((i < 2 ? fstat(i + 1, &log) : stat(cfg->output_path, &log)) == 0 && log.st_dev == file->st_dev &&
+            log.st_ino == file->st_ino) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Counts the files that a process has open for writing, and makes a sum of them and of its places in them. Returns -1
+ * when Linux tells nothing about this process. */
+static int sum_written_files(const struct cranos_init_cfg *cfg, const char *number, unsigned long long *sum) {
     char path[640], line[80], place[80];
-    int told = 0;
+    int told = 0, count = 0;
     *sum = 14695981039346656037ULL;
-    snprintf(path, sizeof(path), "%s/%s/fd", proc_dir, number);
+    snprintf(path, sizeof(path), "%s/%s/fd", cfg->proc_dir, number);
     DIR *fds = opendir(path);
     struct dirent *entry;
     while (fds && (entry = readdir(fds))) {
         struct stat st;
         if (!isdigit((unsigned char)entry->d_name[0])) continue;
         told = 1;
-        if (fstatat(dirfd(fds), entry->d_name, &st, 0) != 0 || !S_ISREG(st.st_mode)) continue;
-        snprintf(path, sizeof(path), "%s/%s/fdinfo/%s", proc_dir, number, entry->d_name);
+        if (fstatat(dirfd(fds), entry->d_name, &st, 0) != 0 || !S_ISREG(st.st_mode) || is_log(cfg, &st)) continue;
+        snprintf(path, sizeof(path), "%s/%s/fdinfo/%s", cfg->proc_dir, number, entry->d_name);
         FILE *info = fopen(path, "re");
         unsigned long long one = add_text(*sum, entry->d_name);
         unsigned flags = 0;
@@ -1367,41 +1403,67 @@ static int sum_written_files(const char *proc_dir, const char *number, unsigned 
             (void)sscanf(line, "flags: %o", &flags);
         }
         if (info) fclose(info);
-        if (flags & 3) *sum = one;
+        if (flags & 3) {
+            *sum = one;
+            count++;
+        }
     }
     if (fds) closedir(fds);
-    return told;
+    return told ? count : -1;
 }
 
-/* See bus_process_works() in session.sh. */
-static int bus_process_works(const char *proc_dir, const char *number, const struct guest_process *p,
-                             unsigned long long now) {
+/* A process without a library for a display cannot show a window. */
+static int can_show_window(const char *proc_dir, const char *number) {
+    static const char *const libraries[] = {"/libX11.so", "/libxcb.so", "/libwayland-client.so"};
+    char path[640], *line = NULL;
+    size_t size = 0;
+    int found = 0;
+    snprintf(path, sizeof(path), "%s/%s/maps", proc_dir, number);
+    FILE *file = fopen(path, "re");
+    if (!file) return 1;
+    while (!found && getline(&line, &size, file) >= 0) {
+        for (int i = 0; i < 3; i++) found |= strstr(line, libraries[i]) != NULL;
+    }
+    free(line);
+    fclose(file);
+    return found;
+}
+
+/* See bus_process_counts() in session.sh. */
+static int bus_process_counts(const struct cranos_init_cfg *cfg, const char *number, const struct guest_process *p,
+                              unsigned long long now, const struct last_window *last) {
     static struct {
-        int process;
-        unsigned long long files, changed;
+        int process, shows;
+        unsigned long long files, works_until;
     } known[32];
     static unsigned next;
     unsigned long long files;
-    if (!sum_written_files(proc_dir, number, &files)) return 1;
+    int count = sum_written_files(cfg, number, &files);
+    if (count < 0) return 1;
     int process = atoi(number);
     unsigned at = 0;
     while (at < 32 && known[at].process != process) at++;
-    int is_new = at == 32;
-    if (is_new) at = next++ % 32;
-    if (is_new || known[at].files != files || p->state == 'D') {
+    if (at == 32) {
+        at = next++ % 32;
         known[at].process = process;
-        known[at].files = files;
-        known[at].changed = now;
+        known[at].shows = -1;
+        known[at].works_until = now + (!last->quit ? BUS_FIRST_TICKS : count ? QUIT_FIRST_TICKS : 0);
+    } else if (known[at].files != files || p->state == 'D') {
+        known[at].works_until = now + BUS_REST_TICKS;
     }
-    return p->start + BUS_WINDOW_TICKS > now || known[at].changed + BUS_REST_TICKS > now;
+    known[at].files = files;
+    if (known[at].works_until > now) return 1;
+    if (last->quit || p->start + BUS_ASKED_TICKS < last->gone || p->start + BUS_WINDOW_TICKS <= now) return 0;
+    if (p->start + BUS_LOADS_TICKS > now) return 1;
+    if (known[at].shows < 0) known[at].shows = can_show_window(cfg->proc_dir, number);
+    return known[at].shows;
 }
 
 /* See any_program_runs() in session.sh. With `names` the list goes on after the first program and collects all. */
-static int find_programs(const struct cranos_init_cfg *cfg, char *names, size_t size) {
+static int find_programs(const struct cranos_init_cfg *cfg, const struct last_window *last, char *names, size_t size) {
     static const char *const services[] = {
-        "cranos", "dbus-", "dconf-", "at-spi", "gvfs", "xdg-", "gnome-keyring", "gpg-agent",
-        "ssh-agent", "pipewire", "wireplumber", "pulseaudio", "kded", "kiod", "kioworker",
-        "kglobalaccel", "kwalletd", "ksecretd", "xfconfd", "ibus-", "tumblerd",
+        "cranos", "dbus-", "xdg-dbus-proxy", "gpg-agent", "ssh-agent", "pipewire", "wireplumber", "pulseaudio",
+        "kioworker", "ibus-",
     };
     /* The message bus puts these names into the environment of a process. It does not stay its parent. */
     static const char *const from_bus[] = {"DBUS_STARTER_ADDRESS=", "DBUS_STARTER_BUS_TYPE=", NULL};
@@ -1414,12 +1476,13 @@ static int find_programs(const struct cranos_init_cfg *cfg, char *names, size_t 
         struct guest_process process;
         const char *number = entry->d_name;
         if (!isdigit((unsigned char)number[0]) || !read_process(cfg->proc_dir, number, &process)) continue;
-        found = process.user == geteuid() && process.state != 'Z' && process.group != (int)getpgrp() && process.start >= session_began;
+        found = process.user == geteuid() && process.state != 'Z' && process.group != (int)getpgrp() &&
+                (process.start > session_began || (process.start == session_began && atoi(number) > last_service));
         for (size_t i = 0; found && i < sizeof(services) / sizeof(services[0]); i++) {
             found = strncmp(process.name, services[i], strlen(services[i])) != 0;
         }
         if (found && has_entry(cfg->proc_dir, number, from_bus)) {
-            found = bus_process_works(cfg->proc_dir, number, &process, now);
+            found = bus_process_counts(cfg, number, &process, now, last);
         }
         any |= found;
         size_t used = found && names ? strlen(names) : size;
@@ -1429,8 +1492,14 @@ static int find_programs(const struct cranos_init_cfg *cfg, char *names, size_t 
     return any;
 }
 
-static int any_program_runs(const struct cranos_init_cfg *cfg) {
-    return find_programs(cfg, NULL, 0);
+/* The display process writes "quit" into its file when the person ended the programs. */
+static struct last_window read_last_window(const struct cranos_init_cfg *cfg, unsigned long long gone) {
+    struct last_window last = {.gone = gone};
+    char text[4] = "";
+    int file = open(cfg->no_window_path, O_RDONLY | O_CLOEXEC);
+    last.quit = file >= 0 && read(file, text, sizeof(text)) == sizeof(text) && memcmp(text, "quit", 4) == 0;
+    if (file >= 0) close(file);
+    return last;
 }
 
 
@@ -1446,8 +1515,12 @@ static int is_empty_session(const struct cranos_init_cfg *cfg, struct session_su
         return 0;
     }
     int64_t now = init_mono_ms();
-    if (sess->no_window_since_ms == 0) sess->no_window_since_ms = now;
-    if (any_program_runs(cfg)) {
+    if (sess->no_window_since_ms == 0) {
+        sess->no_window_since_ms = now;
+        sess->window_gone = read_uptime(cfg->proc_dir);
+    }
+    const struct last_window last = read_last_window(cfg, sess->window_gone);
+    if (find_programs(cfg, &last, NULL, 0)) {
         sess->no_program_since_ms = 0;
         return sess->failed_status != 0 && now - sess->no_window_since_ms >= FAILED_SESSION_MS;
     }
@@ -1559,7 +1632,10 @@ static int run_session_supervisor(
     if (sess->ctl_fd >= 0) close(sess->ctl_fd);
     free_ctl_apps(sess->ctl_apps, sess->n_ctl_apps);
     char left[200] = "";
-    if (sess->seen_first_present && access(cfg->no_window_path, F_OK) == 0) (void)find_programs(cfg, left, sizeof(left));
+    if (sess->seen_first_present && access(cfg->no_window_path, F_OK) == 0) {
+        const struct last_window last = read_last_window(cfg, sess->window_gone);
+        (void)find_programs(cfg, &last, left, sizeof(left));
+    }
     kill_all_session_procs(cfg, sess->primary_pid, sess->bridge_pid, sess->xwl_pid,
                            sess->all_clients, sess->all_clients_cnt);
     dump_output_tail(cfg->output_path);
@@ -1589,6 +1665,7 @@ static int run_session_supervisor(
 
 static int prepare_session_process(const struct cranos_init_cfg *cfg) {
     session_began = read_uptime(cfg->proc_dir);
+    last_service = read_last_process(cfg->proc_dir);
     if (drop_to_unprivileged(cfg) != 0) return -1;
     if (!env_nonempty("XDG_DATA_DIRS")) {
         setenv("XDG_DATA_DIRS", "/usr/share:/usr/local/share", 1);

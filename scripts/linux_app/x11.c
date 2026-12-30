@@ -1612,9 +1612,10 @@ static int run_x11(const char *ctl_fifo, const char *first_frame) {
                 front_show(&front, b, a);
                 break;
             case 9:
-                if (!a)
+                if (!a) {
+                    person_quits();
                     close_windows(d, root, &front);
-                else if (a == 2) {
+                } else if (a == 2) {
                     ping_programs(d, root);
 #ifndef CRANOS_X11_TEST
                     pinged = 1;

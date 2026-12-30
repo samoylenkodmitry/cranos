@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 // The desktop asks if the programs still answer, because it must not keep the memory of a program that
@@ -23,20 +24,49 @@ static int ask_session_to_end(void) {
     return session > 1 && session == getppid() && kill(session, SIGTERM) == 0;
 }
 
+#ifndef CRANOS_NO_WINDOW_PATH // A test sets its own path.
+#define CRANOS_NO_WINDOW_PATH "/tmp/cranos-no-window"
+#endif
+// CranOS forgets a Quit after this time (QUIT_NS in session_end.rs). A program can ask the person, and the person
+// can go on with it.
+#define QUIT_SECONDS 60
+
+static struct {
+    int told_none;
+    time_t quit_until;
+} session_windows;
+
+static inline time_t session_seconds(void) {
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) == 0 ? now.tv_sec : 0;
+}
+
+static inline void tell_no_window(void) {
+    int file = open(CRANOS_NO_WINDOW_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (file < 0)
+        return;
+    if (session_seconds() < session_windows.quit_until)
+        (void)!write(file, "quit\n", 5);
+    close(file);
+}
+
 // Tells the session script if a window is there. The display process calls this after its first frame.
 // The session ends when also no program runs. A test without the loop of the display does not call it.
 static inline void tell_windows(int windows) {
-    static int told_none;
-    if (told_none == !windows)
+    if (session_windows.told_none == !windows)
         return;
-    told_none = !windows;
-    if (windows) {
-        (void)unlink("/tmp/cranos-no-window");
-        return;
-    }
-    int file = open("/tmp/cranos-no-window", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-    if (file >= 0)
-        close(file);
+    session_windows.told_none = !windows;
+    if (windows)
+        (void)unlink(CRANOS_NO_WINDOW_PATH);
+    else
+        tell_no_window();
+}
+
+// The person ends the programs. No later window is wanted then, so the session does not wait for one.
+static inline void person_quits(void) {
+    session_windows.quit_until = session_seconds() + QUIT_SECONDS;
+    if (session_windows.told_none)
+        tell_no_window();
 }
 
 #endif

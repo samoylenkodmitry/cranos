@@ -4,6 +4,10 @@ extern crate alloc;
 #[allow(dead_code, unused_imports)] // The kernel uses the rest.
 mod fat32;
 
+#[path = "../../cranos-kernel/src/sync.rs"]
+#[allow(dead_code)] // The kernel uses the rest.
+mod sync;
+
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 

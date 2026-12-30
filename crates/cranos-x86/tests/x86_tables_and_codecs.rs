@@ -3,8 +3,9 @@
 //! x86-64 GDT/TSS/IDT encoders, and CPUID/CR0/CR4 register decoders.
 
 use cranos_x86::acpi::{
-    FADT_RESET_REG_SUP, FadtResetReg, McfgAllocation, RSDP_SIGNATURE, SDT_HEADER_LEN, WdatTable,
-    parse_dmar, parse_fadt_dsdt_addr, parse_fadt_reset_reg, parse_ivrs_first_ivhd,
+    FADT_RESET_REG_SUP, FadtResetReg, FirmwareBootTimes, McfgAllocation, RSDP_SIGNATURE,
+    SDT_HEADER_LEN, WdatTable, parse_boot_times, parse_dmar, parse_fadt_dsdt_addr,
+    parse_fadt_reset_reg, parse_fpdt, parse_ivrs_first_ivhd,
     parse_madt_bytes, parse_mcfg_segment0, parse_rsdp, parse_rsdt_entries, parse_sdt_header,
     parse_xsdt_entries, verify_acpi_checksum,
 };
@@ -165,6 +166,47 @@ fn acpi_rsdp_xsdt_rsdt_fadt_mcfg_and_madt_parsing_and_fail_closed() {
     let parsed_madt = parse_madt_bytes(&madt).expect("valid MADT");
     assert_eq!(parsed_madt.lapic_addr, 0xFED0_1000);
     assert_eq!(parsed_madt.apic_ids, vec![0, 2, 256]);
+}
+
+#[test]
+fn firmware_boot_times_come_from_the_basic_record_only() {
+    let record = |kind: u16, body: &[u8]| {
+        let mut out = kind.to_le_bytes().to_vec();
+        out.extend([body.len() as u8 + 4, 1]);
+        out.extend(body);
+        out
+    };
+    // Another record comes first. The table of the resume from sleep has the kind 1.
+    let pointer = |address: u64| [&[0; 4][..], &address.to_le_bytes()].concat();
+    let table = |address| {
+        let records = [record(1, &pointer(7)), record(0, &pointer(address))].concat();
+        build_acpi_table(b"FPDT", 1, &records)
+    };
+    assert_eq!(parse_fpdt(&table(0x7a00_1000)), Some(0x7a00_1000));
+    assert_eq!(parse_fpdt(&table(0)), None);
+    assert_eq!(parse_fpdt(&build_acpi_table(b"FPDT", 1, &record(1, &pointer(7)))), None);
+    assert_eq!(parse_fpdt(&build_acpi_table(b"FPDT", 1, &[0, 0, 0, 0])), None);
+
+    let times = |values: [u64; 5]| {
+        let mut body = vec![0; 4];
+        values.iter().for_each(|v| body.extend(v.to_le_bytes()));
+        let records = [record(0x1010, &[0; 9]), record(2, &body)].concat();
+        let mut out = b"FBPT".to_vec();
+        out.extend((records.len() as u32 + 8).to_le_bytes());
+        out.extend(records);
+        out
+    };
+    let good = times([1, 17_133_437_970, 17_485_676_770, 3, 4]);
+    let expected = FirmwareBootTimes { load: 17_133_437_970, start: 17_485_676_770 };
+    assert_eq!(parse_boot_times(&good), Some(expected));
+    // The kernel reads more bytes than the table has.
+    assert_eq!(parse_boot_times(&[&good[..], &[0xff; 99]].concat()), Some(expected));
+    for end in 0..good.len() {
+        assert_eq!(parse_boot_times(&good[..end]), None, "cut after {end} bytes");
+    }
+    assert_eq!(parse_boot_times(&times([1, 0, 0, 0, 0])), None);
+    assert_eq!(parse_boot_times(&times([1, 9, 8, 0, 0])), None);
+    assert_eq!(parse_boot_times(&[0xff; 256]), None);
 }
 
 #[test]

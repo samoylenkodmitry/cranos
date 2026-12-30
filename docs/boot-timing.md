@@ -98,6 +98,20 @@ a boot partition on an NVMe disk waits for all of them. The log has a line for e
 [nvme] 00:03.0 stopped after 12 us, ready after 60 us, gave its data after 300 us
 ```
 
+## The load of the boot file
+
+`BOOT_US loader` starts with the first instruction of CranOS. The firmware reads the whole EFI file before it. A
+firmware with the ACPI table `FPDT` records this time, and CranOS writes it into its log:
+
+```
+[firmware-load] before_us=17133437 load_us=352238
+```
+
+`before_us` is the time from the reset to the start of this load. `load_us` ends at the first instruction of the boot
+file. The example is from Linux on the test laptop with a boot file of 32 MB. So each MB of the EFI needs about 11 ms
+there. A boot menu can stand between the firmware and CranOS. The times then belong to the menu. The firmware of QEMU
+has no such table, and the line is missing.
+
 ## The end of the firmware
 
 `ExitBootServices` runs code of the firmware. On the test laptop the loader needs 25 ms before this call. The memory map

@@ -186,7 +186,7 @@ The storage service reads one part at a time for all programs. It holds the volu
 
 #### How CranOS shares Windows
 
-The [Windows base](../crates/cranos-kernel/src/svm_uefi/windows_base.rs) waits for sign-in and a ready agent. The [disk store](../crates/cranos-kernel/src/svm_uefi/stored/disk.rs) saves a quiet copy. CranOS checks the backing disk and virtual hardware before reuse after power-on. Each clone gets private writes. Windows runs one or two virtual processors in the shared pool. The number belongs to the stored Windows and to all its containers. The [Windows guide](windows.md#the-stored-windows) covers early copies and invalidation.
+The [Windows base](../crates/cranos-kernel/src/svm_uefi/windows_base/mod.rs) waits for sign-in and a ready agent. The [disk store](../crates/cranos-kernel/src/svm_uefi/stored/disk.rs) saves a quiet copy. CranOS checks the backing disk and virtual hardware before reuse after power-on. Each clone gets private writes. Windows runs one or two virtual processors in the shared pool. The number belongs to the stored Windows and to all its containers. The [Windows guide](windows.md#the-stored-windows) covers early copies and invalidation.
 
 The [hardware tests for point 102](https://github.com/samoylenkodmitry/cranos/issues/415) measured a median of 1.50 s to the first picture across 12 starts from a copy aged five to seven hours. Four starts during GPU generation took 1.64 to 2.05 s across the [comparison build](https://github.com/samoylenkodmitry/cranos/issues/415#issuecomment-8088323884) and the [merged build](https://github.com/samoylenkodmitry/cranos/issues/415#issuecomment-8088752745). These results cover the first picture. Windows GPU rendering and overnight restore time require separate tests.
 

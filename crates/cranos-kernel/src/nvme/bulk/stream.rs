@@ -6,6 +6,7 @@ use cranos_runtime::kernel_prep_bulk_worker_tls_hotpath::{
 };
 
 use super::super::background::WAIT;
+use super::super::controller::NvmeController;
 use super::super::cpu;
 use super::super::disk::{OpenDisk, locate};
 use super::super::job::Job;
@@ -82,10 +83,24 @@ impl Stream {
             return Ok(Some(Blank(Data::Own(Vec::new()))));
         }
         let piece = controller.piece();
-        Ok(controller
-            .bulk
-            .free_write_buffer(piece, PLACES / 2)
-            .map(|buffer| Blank(Data::Place(buffer, piece))))
+        if let Some(buffer) = controller.bulk.free_write_buffer(piece, PLACES / 2) {
+            return Ok(Some(Blank(Data::Place(buffer, piece))));
+        }
+        if !controller.has_lost_write()? {
+            let _ = self.check_controller(controller)?;
+        }
+        Ok(None)
+    }
+
+    fn check_controller(&mut self, controller: &NvmeController) -> Result<bool> {
+        if let Err(error) = controller.accepts() {
+            let now = cpu::now_nanos();
+            let waits = controller.is_recovering() && now < *self.limit.get_or_insert(now + WAIT);
+            return if waits { Ok(false) } else { Err(error) };
+        }
+        self.limit = None;
+        self.disk.check_at(controller.epoch())?;
+        Ok(true)
     }
 
     /// Brings all writes with an answer from the cache of the drive to the disk.
@@ -126,13 +141,9 @@ impl Stream {
                 self.turn.clone(),
             ))));
         }
-        if let Err(error) = controller.accepts() {
-            let now = cpu::now_nanos();
-            let waits = controller.is_recovering() && now < *self.limit.get_or_insert(now + WAIT);
-            return if waits { Ok(None) } else { Err(error) };
+        if !self.check_controller(controller)? {
+            return Ok(None);
         }
-        self.limit = None;
-        self.disk.check_at(controller.epoch())?;
         if !nvme_bulk_has_queue_room(controller.bulk.commands.len(), controller.share(urgent)) {
             return Ok(None);
         }

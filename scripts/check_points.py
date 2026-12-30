@@ -41,6 +41,7 @@ TRASH = "/vol0/.Trash-0"
 OWN_FOLDER = "CranOS-check-"
 OLD_NAMES = ("Models & AI", "Models & GPU", "Code Editor", "Web Reader", "Compose Studio")
 DEVELOPER_WORDS = ("Ring-3", "GGUF |", "VM Idle", "HLT", "host_ro", "vol0:", "owner=")
+LAUNCH_WORDS = ("session=", "launch=", "live grant", "/mnt/", "surface")
 CLOCK_LIMIT = 200  # Parts per million. The fault was about 1,900 on the test computer and 16,000 in an emulator.
 FAST_NETWORK = 50  # MB/s. The fault gave 15 with a cable for 1 Gbit/s.
 ANSWER_LIMIT = 0.25  # A request to the desktop takes longer while the desktop waits for something.
@@ -105,11 +106,11 @@ class Points(Live):
     def is_kept(self):
         return self.memory(self.own_key) == "this script"
 
-    def entry(self, **settings):
-        """Make the own entry. Return its label."""
-        label = self.add_entry(self.args.linux)
+    def entry(self, program=None, **settings):
+        """Make the own entry for the program of --linux or for another one. Return its label."""
+        label = self.add_entry(program or self.args.linux)
         if label != OWN_ENTRY:
-            raise NotRun("the program of --linux has an entry without a home. This check would use the memory of a person")
+            raise NotRun("the program has an entry without a home. This check would use the memory of a person")
         own = next(e for e in self.catalog() if e["label"] == OWN_ENTRY)
         if self.own_key is None:
             if self.memory(own["key"]) == "a person":
@@ -122,16 +123,20 @@ class Points(Live):
             self.d.post("/config/containers", keep | dict(action="upsert", label=OWN_ENTRY, render=None, **settings))
         return label
 
-    def entry_with_home(self):
+    def entry_with_home(self, program=None):
         """Give the own entry a home in the own folder. A step can use it as "Saved". Return its label and this home."""
+        if program:
+            self.forget()
+            self.remove_entry()
+            self.own_key = None
         self.make_folder()
         home = f"{self.folder}/home {len(self.list(self.folder))}".replace(" ", "-")
         self.files.change("new_folder", self.folder, name=home.rpartition("/")[2])
-        self.entry()
+        self.entry(program)
         self.forget()
         # A person can have the same program with another home.
         self.other_copies = self.home_copies()
-        label = self.entry(home_dir=home)
+        label = self.entry(program, home_dir=home)
 
         def back():
             self.finish_all()
@@ -322,6 +327,71 @@ def files(m, args):
     f.change("put_back", f"{TRASH}/files/{own}")
     assert f.text(f"{top}/{own}") == mark, "the file came back with another text"
     assert f.names(top) == sorted([own, "two", "Über uns"]), "the Trash left other names"
+
+
+def open_with(m, name):
+    """Return the programs in the menu Open With of a file. The folder is open in Files."""
+    m.d.press(tag=f"files:item:{name}")
+    m.d.press(tag="files:open-with")
+    return wait_for("menu Open With", lambda: {c["label"]: c["tag"] for c in m.d.controls(clickable=True)
+                                               if c["tag"].startswith("files:with:")}, 10)
+
+
+def documents(m, args):
+    """Open files in an editor, change them there and save them."""
+    f, folder, old = m.files, f"{m.folder}/letters", "a letter of the check"
+    label, _ = m.entry_with_home(args.editor)
+    f.change("new_folder", m.folder, name="letters")
+    for name in ("one.txt", "two.txt"):
+        f.write(f"{folder}/{name}", old)
+    m.open_app("files")
+    known = set(m.sessions())
+
+    def show():
+        m.d.post("/desktop", dict(action="open", app="files"))
+        m.d.post("/desktop", dict(action="files_cd", path=folder))
+
+    def choose(name):
+        show()
+        rows = open_with(m, name)
+        assert label in rows, "the menu Open With has no editor for a text"
+        m.d.press(tag=rows[label])
+
+    def session():
+        found = set(m.sessions()) - known
+        assert len(found) < 2, "the second file opened a second program"
+        m.mine.update(found)
+        return next(iter(found), None)
+
+    def change(name, text):
+        """The program must show the file, because the typed text goes into the file that it shows."""
+        surface = wait_for("program with the file", session, 30)
+        began = time.monotonic()
+        while f.text(f"{folder}/{name}") == before[name]:
+            assert time.monotonic() - began < 30, f"the program did not save the text {text}"
+            m.d.post("/desktop", dict(action="focus", app="guest", surface_id=surface))
+            time.sleep(2)
+            m.text(text)
+            m.presses("s", ctrl=True)
+            time.sleep(1)
+        now = f.text(f"{folder}/{name}")
+        assert text in now and old in now.replace(text, ""), "the saved file has another text"
+        before[name] = now
+        return surface
+    before = {name: f.text(f"{folder}/{name}") for name in ("one.txt", "two.txt")}
+    choose("one.txt")
+    change("one.txt", "11")
+    words = [c for c in m.d.controls() if any(word in c["label"] for word in LAUNCH_WORDS)]
+    assert not words, f"{len(words)} labels have words of developers"
+    choose("two.txt")
+    surface = change("two.txt", "22")
+    m.close(surface)
+    wait_for("memory of the closed program", m.is_kept, 30)
+    known, mark = set(m.sessions()), m.steps.log_text()[-300:]
+    choose("one.txt")
+    surface = change("one.txt", "33")
+    assert f"forked 'app:{m.own_key}~" in m.log_after(mark), "the program did not come back from its memory"
+    m.end(surface, force=True)
 
 
 def text_fields(m, args):
@@ -649,6 +719,7 @@ CHECKS = (
     ("a program with a home folder", home_folder, (19, 22, 97), ("linux",)),
     ("the files of an ended program", last_save, (125,), ("linux",)),
     ("files", files, (6,), ()),
+    ("files in an editor", documents, (1, 2, 18, 27), ("editor",)),
     ("text fields", text_fields, (28, 56, 57), ()),
     ("plain words", plain_words, (75, 78), ()),
     ("a slow web page", slow_web_page, (16,), ()),
@@ -669,6 +740,8 @@ def main(words=None):
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--folder", type=Path, required=True, help="folder for the results")
     parser.add_argument("--linux", metavar="NAME", help="Linux program with a home and the graphics card")
+    parser.add_argument("--editor", metavar="NAME", help="Linux program with a home and the graphics card that opens text "
+                        "files and saves them with Ctrl+S")
     parser.add_argument("--look", metavar="NAME", help="Linux program that follows Dark and Light")
     parser.add_argument("--windows", metavar="EXE", help="path of a program inside of Windows that follows Dark and Light")
     parser.add_argument("--disk", default="", help="image or disk of Windows, for example vol0:/cranos/windows.img")

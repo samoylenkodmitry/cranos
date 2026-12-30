@@ -8,8 +8,8 @@ use std::pin::{Pin, pin};
 use std::sync::{Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
-#[path = "../../cranos-kernel/src/nvme/background.rs"]
-#[allow(dead_code)] // The kernel uses the rest.
+#[path = "../../cranos-kernel/src/nvme/background/mod.rs"]
+#[allow(dead_code, unused_imports)] // The kernel uses the rest.
 mod background;
 #[path = "../../cranos-kernel/src/blk_channel.rs"]
 #[allow(dead_code)] // The kernel uses the rest.

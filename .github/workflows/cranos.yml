@@ -624,6 +624,8 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/test_home_requests.c -pthread -lX11 -o "$RUNNER_TEMP/home-requests"
           cc -O2 -Wall -Wextra -Werror scripts/test_home_cache.c -pthread -lX11 -o "$RUNNER_TEMP/home-cache"
           python3 -m py_compile scripts/test_home_requests_boot.py scripts/test_program_end_boot.py scripts/test_home_cache_boot.py
+          cc -O2 -Wall -Wextra -Werror scripts/test_image_places.c -lX11 -o "$RUNNER_TEMP/image-places"
+          python3 -m py_compile scripts/test_image_places_boot.py
           python3 -m py_compile scripts/test_x11_window_boot.py
           python3 -m py_compile scripts/test_usb_stick_boot.py scripts/test_usb_files_boot.py
           cc -O2 -Wall -Wextra -Werror scripts/storage_service/test_home_marks.c -o "$RUNNER_TEMP/test-home-marks"

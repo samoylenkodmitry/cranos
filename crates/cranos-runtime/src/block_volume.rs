@@ -174,6 +174,34 @@ pub struct PhysicalExtent {
     pub len: u64,
 }
 
+/// Returns the places of `[offset, offset + len)` on the disk and their lengths. `None` is a part without data. The
+/// extents have the order of the file, and the places end at the end of the file at `bytes`.
+pub fn places(
+    extents: &[PhysicalExtent],
+    bytes: u64,
+    offset: u64,
+    len: usize,
+) -> Vec<(Option<u64>, usize)> {
+    let end = offset.saturating_add(len as u64).min(bytes);
+    let (mut at, mut found) = (offset, Vec::with_capacity(4));
+    let mut next = extents.partition_point(|extent| extent.log_start + extent.len <= offset);
+    while at < end {
+        let (place, stop) = match extents.get(next) {
+            Some(extent) if extent.log_start <= at => {
+                next += 1;
+                let place = extent.phys_start + (at - extent.log_start);
+                (Some(place), extent.log_start + extent.len)
+            }
+            Some(extent) => (None, extent.log_start),
+            None => (None, end),
+        };
+        let take = stop.min(end) - at;
+        found.push((place, take as usize));
+        at += take;
+    }
+    found
+}
+
 /// Verified non-sparse, non-overlapping extent map backing a file-stored `CRANVOL1` volume
 /// (e.g. `vol0:/cranos/homes/chrome.img`) directly via raw NVMe block I/O without mutating
 /// host ext4 filesystem metadata.

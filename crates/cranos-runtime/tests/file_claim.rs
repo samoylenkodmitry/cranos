@@ -4,7 +4,7 @@ use cranos_runtime::block_volume::PhysicalExtent;
 use cranos_runtime::storage_rpc::{RpcTicket, StorageRpcBroker, VfsMessage};
 use cranos_runtime::storage_service::{FsKind, PartitionDesc, parts_to_bytes};
 use cranos_runtime::vfs_bridge::OP_CLAIM_FILE;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 macro_rules! kprintln {
@@ -20,7 +20,8 @@ mod rpc;
 #[allow(dead_code)] // The kernel uses the rest.
 mod sync;
 use file_claim::{
-    FileClaim, LATER, NEEDS_SERVICE, Opening, TOO_OLD, UNSUITABLE, service_protects_files,
+    FileClaim, LATER, NEEDS_SERVICE, Opening, ReadClaim, TOO_OLD, UNSUITABLE,
+    service_protects_files,
 };
 use storage_bridge::{LEASES, RPC, RPC_BROKER, VFS2_RPC_TIMEOUT_NS};
 
@@ -659,4 +660,178 @@ fn take_from_service_claims_without_ext4_locate_and_checks_guards() {
     drop(claim);
     assert!(is(&[(0, "/vol0/cranos/snapshots.img")]));
     unmount(rw_gen);
+}
+
+const PROGRAM: &str = "/vol0/cranos/images/one.img";
+const READ: (u32, &str) = (2, PROGRAM);
+const LEAVE: (u32, &str) = (3, PROGRAM);
+const HOLE: u64 = u64::MAX;
+
+type Look = std::pin::Pin<Box<dyn Future<Output = Result<Arc<ReadClaim>, &'static str>>>>;
+
+fn look() -> Look {
+    Box::pin(ReadClaim::take("vol0", PROGRAM, 16384))
+}
+
+fn step(look: &mut Look) -> Poll<Result<Arc<ReadClaim>, &'static str>> {
+    look.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+}
+
+fn found(look: &mut Look) -> Result<Arc<ReadClaim>, &'static str> {
+    for _ in 0..4 {
+        if let Poll::Ready(result) = step(look) {
+            return result;
+        }
+    }
+    panic!("the claim waits")
+}
+
+// An image with a hole of 8 KiB at the start.
+fn holes() -> Vec<u8> {
+    [HOLE, 8192, 65536, 8192]
+        .iter()
+        .flat_map(|n: &u64| n.to_le_bytes())
+        .collect()
+}
+
+fn image() -> Arc<ReadClaim> {
+    let mut look = look();
+    assert!(step(&mut look).is_pending() && serve(0, &holes()));
+    found(&mut look).unwrap()
+}
+
+// The next start of the service gives this answer for the image.
+fn mount_again(protects_files: bool, status: i16, payload: &[u8]) -> u64 {
+    let (generation, mut opening) = start(protects_files, true);
+    while !opening.poll(&mut RPC_BROKER.lock()) {
+        assert_eq!(volume(), None, "the volume opened too early");
+        assert!(serve(status, payload));
+    }
+    opening.finish();
+    generation
+}
+
+#[test]
+fn two_programs_share_the_places_of_their_image() {
+    let _lock = boot();
+    mount(true, true);
+    let (mut first, mut second) = (look(), look());
+    assert!(step(&mut first).is_pending() && step(&mut second).is_pending());
+    // The home of a program does not wait for its image.
+    let home = ask_home_beside_image();
+    assert!(serve(0, &holes()));
+    let first = found(&mut first).unwrap();
+    let second = found(&mut second).unwrap();
+    assert!(Arc::ptr_eq(&first, &second) && first.is_safe());
+    let place = PhysicalExtent {
+        log_start: 8192,
+        phys_start: START + 65536,
+        len: 8192,
+    };
+    assert_eq!((first.disk, first.bytes), (0, 16384));
+    assert_eq!(first.extents, [place]);
+    drop(home);
+    assert!(is(&[READ, TAKE, RELEASE]));
+    drop(first);
+    assert!(is(&[]) && second.is_safe());
+    drop(second);
+    assert!(is(&[LEAVE]));
+    drop(image());
+    assert!(is(&[READ, LEAVE]));
+}
+
+fn ask_home_beside_image() -> Take {
+    let mut home = take();
+    assert!(poll(&mut home).is_pending());
+    home
+}
+
+#[test]
+fn an_image_without_a_claim_stays_with_the_service() {
+    let _lock = boot();
+    // CranOS reads such a volume with its own ext4.
+    assert_eq!(found(&mut look()).err(), Some(LATER));
+    let generation = mount(false, true);
+    assert_eq!(found(&mut look()).err(), Some(TOO_OLD));
+    unmount(generation);
+    let generation = mount(true, false);
+    assert_eq!(found(&mut look()).err(), Some(LATER));
+    unmount(generation);
+    let generation = mount(true, true);
+    for (status, payload, expected) in [
+        (-16, vec![], LATER),
+        (-22, vec![], UNSUITABLE),
+        // The answer of an older service.
+        (0, vec![], UNSUITABLE),
+        (0, parts(START + 4096), UNSUITABLE),
+    ] {
+        let mut look = look();
+        assert!(step(&mut look).is_pending() && serve(status, &payload));
+        assert_eq!(found(&mut look).err(), Some(expected));
+        assert!(is(&[READ, LEAVE]), "{status}");
+    }
+    // The first program ends at once. The second one asks after it.
+    let (mut left, mut next) = (look(), look());
+    assert!(step(&mut left).is_pending() && step(&mut next).is_pending());
+    drop(left);
+    assert!(step(&mut next).is_pending());
+    assert!(serve(0, &holes()) && serve(0, &[]) && serve(0, &holes()));
+    assert!(is(&[READ, LEAVE, READ]), "a release after the next question");
+    assert!(found(&mut next).unwrap().is_safe());
+    assert!(is(&[LEAVE]));
+    // The service starts again during the question.
+    let mut late = look();
+    assert!(step(&mut late).is_pending() && serve(0, &holes()));
+    unmount(generation);
+    mount(true, true);
+    assert_eq!(found(&mut late).err(), Some(LATER));
+    assert!(!LEASES.lock().has_file(PROGRAM));
+}
+
+#[test]
+fn a_restart_of_the_service_keeps_the_places_or_ends_them() {
+    let _lock = boot();
+    let mut generation = mount(true, true);
+    let kept = image();
+    requests();
+    unmount(generation);
+    // Nobody changes the volume between two starts of the service.
+    assert!(kept.is_safe());
+    generation = mount_again(true, 0, &holes());
+    assert!(kept.is_safe() && is(&[READ]) && volume() == Some(true));
+    unmount(generation);
+    // A volume for reading needs no protection.
+    generation = mount(true, false);
+    assert!(kept.is_safe() && is(&[]));
+    unmount(generation);
+    drop(kept);
+
+    for (protects, status, payload) in [
+        (true, -22, vec![]),
+        (true, 0, vec![]),
+        (true, 0, [HOLE, 16384].iter().flat_map(|n: &u64| n.to_le_bytes()).collect()),
+        (false, 0, vec![]),
+    ] {
+        generation = mount(true, true);
+        let old = image();
+        requests();
+        unmount(generation);
+        generation = mount_again(protects, status, &payload);
+        // The programs of the disk can still save their files.
+        assert_eq!(volume(), Some(true), "{status}");
+        assert!(!old.is_safe());
+        if protects {
+            assert!(is(&[READ, LEAVE]));
+            // The next program asks again, and the end of the old one changes nothing for it.
+            let new = image();
+            drop(old);
+            assert!(new.is_safe() && is(&[READ]));
+            drop(new);
+            assert!(is(&[LEAVE]));
+        } else {
+            drop(old);
+            assert!(is(&[]));
+        }
+        unmount(generation);
+    }
 }

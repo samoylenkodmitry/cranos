@@ -87,8 +87,12 @@
 #define MARK_KEEP   2U
 #define MARK_FORGET 3U
 
-/* The step of OP_CLAIM_FILE. 0 releases the file. */
-#define CLAIM_TAKE 1U
+/* The steps of OP_CLAIM_FILE. The last two are for a file that the desktop only reads. An older service answers
+ * them without a place, so the desktop reads the file with OP_READ. */
+#define CLAIM_LEAVE      0U
+#define CLAIM_TAKE       1U
+#define CLAIM_READ       2U
+#define CLAIM_LEAVE_READ 3U
 /* On the top folder of a volume. Only the administrator sees it. */
 #define MARKS_ATTRIBUTE "trusted.cranos.homes"
 
@@ -1005,7 +1009,9 @@ static int check_claims(const struct place *p, uint16_t op) {
         return 0;
     }
     int link_itself = p->guest || op == OP_UNLINK || op == OP_RENAME || op == OP_UTIMENS;
-    if (fstatat(p->dir, p->name, &st, link_itself ? AT_SYMLINK_NOFOLLOW : 0) == 0 && find_claim(&st)) return -EBUSY;
+    const struct claim *claim =
+        fstatat(p->dir, p->name, &st, link_itself ? AT_SYMLINK_NOFOLLOW : 0) == 0 ? find_claim(&st) : NULL;
+    if (claim && !(claim->only_reads && op == OP_READ)) return -EBUSY;
     if (op != OP_RENAME) return 0;
     /* After a restart of the service the desktop finds the file by its path. */
     if (real_place(p, path, sizeof(path)) != 0) return errno == ENOENT ? 0 : -errno;
@@ -1020,13 +1026,14 @@ static int check_claims(const struct place *p, uint16_t op) {
 static int handle_claim(const struct place *p, uint32_t step, uint64_t bytes, const uint8_t *used, size_t used_len) {
     char path[PATH_MAX];
     int count = realpath(p->name, path) ? 0 : -errno;
-    if (step != CLAIM_TAKE) {
-        if (count == 0) leave_claim(path);
+    int only_reads = step == CLAIM_READ || step == CLAIM_LEAVE_READ;
+    if (step != CLAIM_TAKE && step != CLAIM_READ) {
+        if (count == 0) leave_claim(path, only_reads);
         return count;
     }
     int part = count == 0 ? part_of(path) : -1;
     if (count == 0 && (part < 0 || !g_parts[part].rw || strcmp(g_parts[part].fs, "ext4") != 0)) count = -EROFS;
-    if (count == 0) count = take_claim(path, bytes);
+    if (count == 0) count = take_claim(path, bytes, only_reads);
     size_t len = count > 0 ? (size_t)count * sizeof(g_claim_parts[0]) : 0;
     if (used_len == 0 || (len == used_len && memcmp(g_claim_parts, used, len) == 0)) return count;
     fprintf(stderr, "[storage-svc] fault: %s is not where the desktop writes it (%d). Its volume is read-only now.\n",

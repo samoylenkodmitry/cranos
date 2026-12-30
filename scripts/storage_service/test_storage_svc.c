@@ -719,7 +719,7 @@ static void test_sums(const char *fs) {
     printf("PASS a home on %s has a sum\n", fs);
 }
 
-static struct { struct fiemap_extent list[100]; uint32_t count; uint64_t pages; int flags, remounts; } told;
+static struct { struct fiemap_extent list[100]; uint32_t count; uint64_t pages, changed, leaving; int flags, remounts; } told;
 static int tell_blocks(int fd, unsigned long request, void *map) {
     if (request == FS_IOC_GETFLAGS) {
         *(int *)map = told.flags;
@@ -741,6 +741,8 @@ static long tell_pages(int fd, ...) {
     va_end(args);
     assert(fd >= 0 && range[0] == 0 && range[1] == 0);
     pages[0] = told.pages;
+    pages[1] = told.changed;
+    pages[2] = told.leaving;
     return 0;
 }
 static struct { int calls, error; char from[300], to[96]; unsigned long flags; } late;
@@ -783,6 +785,81 @@ static void refuses(const char *path, uint32_t base) {
     for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) assert(send(ops[i], base, path, NULL, 0, 0600) == -EBUSY);
     assert(send(OP_WRITE, base, path, "x", 1, 0) == -EBUSY);
     assert(send(OP_FALLOCATE, base, path, "\10\0\0\0\0\0\0\0", 8, 0) == -EBUSY);
+}
+
+/* The image of a program. It has a hole at the start, blocks without data in the middle and a hole at the end. */
+static void test_claims_for_reading(void) {
+    const uint64_t blocks[] = {CLAIM_HOLE, KIB4, 8 * KIB4, KIB4, CLAIM_HOLE, 2 * KIB4, 20 * KIB4, KIB4, CLAIM_HOLE, 2 * KIB4};
+    const uint64_t bytes = 7 * KIB4;
+    g_claim_count = 0;
+    g_part_count = g_parts[0].rw = 1;
+    assert(truncate("parts" IMAGE, (off_t)bytes) == 0);
+    told.list[0] = (struct fiemap_extent){.fe_logical = KIB4, .fe_physical = 8 * KIB4, .fe_length = KIB4};
+    told.list[1] = (struct fiemap_extent){.fe_logical = 2 * KIB4, .fe_physical = 9 * KIB4, .fe_length = KIB4,
+                                          .fe_flags = FIEMAP_EXTENT_UNWRITTEN};
+    told.list[2] = (struct fiemap_extent){.fe_logical = 4 * KIB4, .fe_physical = 20 * KIB4, .fe_length = KIB4,
+                                          .fe_flags = FIEMAP_EXTENT_LAST | FIEMAP_EXTENT_MERGED};
+    told.count = 3;
+    /* Other programs of the service can have the file in memory. */
+    told.pages = 5;
+    assert(claims(CLAIM_TAKE, IMAGE, bytes, NULL, 0) == -EBUSY);
+    assert(claims(CLAIM_READ, IMAGE, bytes, NULL, 0) == 0 && rd_u32(buf + 20) == sizeof(blocks) && g_claim_count == 1);
+    assert(memcmp(buf + VFS_HEADER_BYTES, blocks, sizeof(blocks)) == 0);
+    assert(claims(CLAIM_READ, IMAGE, bytes, NULL, 0) == 0 && g_claim_count == 1);
+
+    /* Everybody can read the file, and nobody can change it. */
+    assert(host(OP_READ, IMAGE) == 0 && host(OP_STAT, IMAGE) == 0);
+    assert(writes(IMAGE, 0, 0) == -EBUSY && host(OP_CREATE, IMAGE) == -EBUSY && host(OP_TRUNCATE, IMAGE) == -EBUSY);
+    assert(host(OP_UNLINK, IMAGE) == -EBUSY && host(OP_CHMOD, IMAGE) == -EBUSY && host(OP_UTIMENS, IMAGE) == -EBUSY);
+    assert(renames(IMAGE, 0, "/vol0/new.img", 0) == -EBUSY && renames("/vol0/cranos", 0, "/vol0/old", 0) == -EBUSY);
+    assert(renames("/vol0/cranos/homes/one", 0, IMAGE, 0) == -EBUSY);
+
+    /* A writer and a reader never share a file. Each release belongs to one kind of claim. */
+    told.pages = 0;
+    assert(claims(CLAIM_LEAVE, IMAGE, 0, NULL, 0) == 0 && g_claim_count == 1);
+    assert(claims(CLAIM_LEAVE_READ, IMAGE, 0, NULL, 0) == 0 && g_claim_count == 0 && host(OP_CHMOD, IMAGE) == 0);
+    assert(claims(CLAIM_TAKE, IMAGE, bytes, NULL, 0) == -EINVAL);
+    told.list[0].fe_logical = 0;
+    assert(claims(CLAIM_TAKE, IMAGE, KIB4, NULL, 0) == 0 && claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EBUSY);
+    assert(claims(CLAIM_LEAVE_READ, IMAGE, 0, NULL, 0) == 0 && g_claim_count == 1 && host(OP_READ, IMAGE) == -EBUSY);
+    assert(claims(CLAIM_LEAVE, IMAGE, 0, NULL, 0) == 0 && g_claim_count == 0);
+
+    /* The file system still writes the file. */
+    told.changed = 1;
+    assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EBUSY);
+    told.changed = 0;
+    told.leaving = 1;
+    assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EBUSY);
+    told.leaving = 0;
+    told.flags = FS_JOURNAL_DATA_FL;
+    assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EINVAL);
+    told.flags = FS_EXTENT_FL;
+
+    /* These parts have another place or no place of their own. */
+    const uint32_t flags[] = {FIEMAP_EXTENT_SHARED, FIEMAP_EXTENT_DELALLOC, FIEMAP_EXTENT_NOT_ALIGNED,
+                              FIEMAP_EXTENT_ENCODED, FIEMAP_EXTENT_UNKNOWN, FIEMAP_EXTENT_DATA_INLINE};
+    for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+        told.list[0].fe_flags = flags[i];
+        assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EINVAL);
+    }
+    told.list[0].fe_flags = 0;
+    g_parts[0].rw = 0;
+    assert(claims(CLAIM_READ, IMAGE, KIB4, NULL, 0) == -EROFS);
+    g_parts[0].rw = 1;
+    assert(claims(CLAIM_READ, "/vol0/none", KIB4, NULL, 0) == -ENOENT);
+    assert(claims(CLAIM_READ, IMAGE, 8 * KIB4, NULL, 0) == -EINVAL && g_claim_count == 0);
+
+    /* A file without data, and a full table. */
+    told.count = 0;
+    assert(claims(CLAIM_READ, IMAGE, bytes, NULL, 0) == 0 && rd_u32(buf + 20) == 16);
+    assert(claims(CLAIM_LEAVE_READ, IMAGE, 0, NULL, 0) == 0);
+    memset(g_claims, 0, sizeof(g_claims));
+    g_claim_count = MAX_CLAIMS;
+    assert(claims(CLAIM_READ, IMAGE, bytes, NULL, 0) == -ENOSPC);
+    g_claim_count = 0;
+    assert(claims(CLAIM_READ, IMAGE, bytes, NULL, 0) == 0 && g_claim_count == 1);
+    g_part_count = 0;
+    printf("PASS the image of a program keeps its blocks and stays readable\n");
 }
 
 static void test_claims(void) {
@@ -1232,6 +1309,7 @@ int main(void) {
     test_sums("ext4");
     test_sums("ntfs3");
     test_claims();
+    test_claims_for_reading();
     test_give_cache();
     test_limit_cache();
     test_late_volume();

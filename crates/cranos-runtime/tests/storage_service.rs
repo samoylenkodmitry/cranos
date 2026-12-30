@@ -1,8 +1,9 @@
-use cranos_runtime::block_volume::PhysicalExtent;
+use cranos_runtime::block_volume::{PhysicalExtent, places};
 use cranos_runtime::storage_service::{
     CLAIMED_WRITE, DirectRead, FileMap, FsKind, FsProbe, LeasedPartitionSlot, PartitionDesc,
     PartitionOwner, Restarts, STORAGE_PART_MMIO_BASE, STORAGE_PART_MMIO_STRIDE, StorageLeaseTable,
     VIRTIO_BLK_ID_BYTES, detect_fs_from_probe, ext4_is_settled, parts_from_bytes, parts_to_bytes,
+    parts_with_holes,
 };
 use cranos_runtime::unsaved_files::Unsaved;
 
@@ -524,6 +525,99 @@ fn the_reply_of_the_service_must_fit_the_partition() {
     ] {
         assert_eq!(parts_from_bytes(&part, size, &reply), None, "{size}");
     }
+}
+
+#[test]
+fn a_file_that_cranos_only_reads_can_have_holes() {
+    const HOLE: u64 = u64::MAX;
+    let bytes = |parts: &[u64]| {
+        parts
+            .iter()
+            .flat_map(|n| n.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    let (mut table, _) = shared_partition();
+    let part = make_part("vol0", 0, GIB, 10 * GIB, FsKind::Ext4, false);
+    let good = bytes(&[
+        HOLE, 4096, 8192, 4096, 65536, 8192, HOLE, 8192, 4096, 4096, HOLE, 4096,
+    ]);
+    let size = 7 * 4096 + 4096;
+    let found = parts_with_holes(&part, size, &good).unwrap();
+    let place = |log_start, at, len| PhysicalExtent {
+        log_start,
+        phys_start: part.byte_start + at,
+        len,
+    };
+    assert_eq!(
+        found,
+        [
+            place(4096, 8192, 4096),
+            place(8192, 65536, 8192),
+            place(24576, 4096, 4096)
+        ]
+    );
+    let at = |offset, len| places(&found, size, offset, len);
+    let disk = |at| Some(part.byte_start + at);
+    assert_eq!(
+        at(0, 1 << 20),
+        [
+            (None, 4096),
+            (disk(8192), 4096),
+            (disk(65536), 8192),
+            (None, 8192),
+            (disk(4096), 4096),
+            (None, 4096)
+        ]
+    );
+    assert_eq!(at(4608, 512), [(disk(8704), 512)]);
+    assert_eq!(at(8191, 2), [(disk(12287), 1), (disk(65536), 1)]);
+    assert_eq!(at(16383, 2), [(disk(73727), 1), (None, 1)]);
+    // The data ends at the end of the file.
+    assert_eq!(at(size - 1, 512), [(None, 1)]);
+    assert!(at(size, 512).is_empty() && at(u64::MAX, 512).is_empty());
+    assert!(at(4096, 0).is_empty());
+    for (size, reply) in [
+        (size - 4096, good.clone()),
+        (size, good[..good.len() - 1].to_vec()),
+        // An older service answers without a place.
+        (0, Vec::new()),
+        (4096, Vec::new()),
+        (4096, bytes(&[part.byte_len, 4096])),
+        (4096, bytes(&[512, 4096])),
+        (512, bytes(&[4096, 512])),
+        (4096, bytes(&[HOLE, 4096, HOLE, 0])),
+        (4096, bytes(&[HOLE - 4095, 4096])),
+    ] {
+        assert_eq!(parts_with_holes(&part, size, &reply), None, "{size}");
+    }
+
+    let (first, _) = table.claim_partitions_for_service(|_| true);
+    let path = "/vol0/cranos/images/one.img";
+    let id = table.claim_for_reading(0, path, size, found).unwrap();
+    assert!(table.has_file(path) && table.holds_claim(id));
+    // The service gets the same question after its next start.
+    let writes = table.files_of_service(first);
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, "/vol0/cranos/snapshots.img");
+    let files = table.read_files_of_service(first);
+    assert_eq!(files.len(), 1);
+    assert_eq!((files[0].id, files[0].bytes), (id, size));
+    assert_eq!((files[0].path.as_str(), &files[0].parts), (path, &good));
+    assert!(table.read_files_of_service(first + 1).is_empty());
+    // A second claim, and a write of the service into the file.
+    assert!(
+        table
+            .claim_file(0, "/vol0/two.img", vec![place(0, 65536, 4096)])
+            .is_err()
+    );
+    assert!(table.confirm_mounted(first, "vol0", true));
+    assert!(table.bounds_check_io(first, 0, 65536, 4096, false).is_ok());
+    assert_eq!(
+        table.bounds_check_io(first, 0, 65536, 4096, true),
+        Err(CLAIMED_WRITE)
+    );
+    assert_eq!(table.release_file(id).as_deref(), Some(path));
+    assert!(!table.holds_claim(id));
 }
 
 #[test]

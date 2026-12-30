@@ -34,7 +34,7 @@ class Fake:
         self.next, self.model, self.windows = 2, None, None
         self.open, self.frames, self.dead = {"files"}, 0, False
         home = "home" in faults
-        self.rows = [dict(label=LINUX, image="tools", program="calc", kind="linux", has_home=home, web=False,
+        self.rows = [dict(label=LINUX, image="tools", program="calc", kind="linux", has_home=home, home_dir=None, web=False,
                           audio=True, render="venus" if home and "software" not in faults else None, memory_mib=0, vcpus=0,
                           key="tools/calc+venus" if home else "tools/calc")]
         # CranOS prepares a program that somebody opened. `quiet` is the time of the last request.
@@ -175,7 +175,7 @@ class Fake:
                 del self.rows[body["index"]]
             else:
                 assert body["render"] != self.rows[0]["render"], "duplicate Linux entry"
-                self.rows.append(dict(kind="linux", has_home=False, key="tools/calc") | body)
+                self.rows.append(dict(kind="linux", has_home=False, home_dir=None, key="tools/calc") | body)
             return dict(ok=True)
         if path == "/vr/desktop/grant" or path == "/vr/desktop/revoke":
             return dict(ok=True)

@@ -81,9 +81,13 @@ class LiveClient(SafeClient):
 
     def post_json(self, path, obj, timeout=30):
         own = path != "/config/containers" or obj.get("action") == "remove" or (
-            obj.get("label") == OWN_ENTRY and "index" not in obj and "home_dir" not in obj)
+            obj.get("label") == OWN_ENTRY and "index" not in obj and self.is_own_home(obj.get("home_dir")))
         assert own, "this script must not change an entry of a person"
         return super().post_json(path, obj, timeout)
+
+    def is_own_home(self, folder):
+        """The own entry has no home, so it cannot change the home of a person."""
+        return folder is None
 
     def delete_copy(self, key):
         """Delete the memory of the own entry."""
@@ -225,7 +229,8 @@ class Live(Machine):
     def remove_entry(self):
         """Remove the own entry and its memory. An earlier run can have left the entry."""
         def removed():
-            found = [(i, e) for i, e in enumerate(self.catalog()) if e["label"] == OWN_ENTRY and not e["has_home"]]
+            found = [(i, e) for i, e in enumerate(self.catalog()) if e["label"] == OWN_ENTRY and self.d.client.is_own_home(e["home_dir"]) and not (
+                         e["has_home"] and e["home_dir"] is None)]
             for index, entry in found[:1]:
                 self.own_copy = entry["key"]
                 # CranOS keeps the entry of a program that still ends.
@@ -239,14 +244,16 @@ class Live(Machine):
                 self.d.client.delete_copy(self.own_copy)
             self.own_copy = None
 
-    def start(self, label):
-        """Start a program in a temporary session. Return its surface, its window and the seconds to its picture."""
+    def start(self, label, saved=False, fresh=False):
+        """Start a program in a temporary session. Return its surface, its window and the seconds to its picture.
+
+        `saved` uses the home of the own entry. `fresh` means that CranOS must not use the old memory."""
         catalog = self.catalog()
         found = [i for i, e in enumerate(catalog) if e["label"] == label and e.get("kind") != "windows"]
         assert len(found) == 1, f"{len(found)} programs have the name {label}"
         entry = catalog[found[0]]
         # A temporary session has no home, so a program without a home has the same name for its memory.
-        copy = self.memory(entry["key"])
+        copy = None if fresh else self.memory(entry["key"])
         if copy == "a person":
             raise NotRun("CranOS keeps the memory of this program for a person. This check would delete it")
         if self.d.get("/vr/desktop/status")["granted"]:
@@ -255,12 +262,12 @@ class Live(Machine):
         mark, known, began = self.steps.log_text()[-300:], set(self.windows()), time.monotonic()
         before = len(self.d.client.requests)
         try:
-            surface = start_entry(self.d, found[0])
+            surface = start_entry(self.d, found[0], saved=saved)
         except AssertionError:
             # A slow start can still open its session. The programs of a person are seldom temporary.
             late = wait_for("session of the program", lambda: [
                 s["surface_id"] for s in self.d.get("/vm/window")["sessions"]
-                if s["surface_id"] not in sessions and not s["saved"]], 60)
+                if s["surface_id"] not in sessions and s["saved"] == saved], 60)
             self.mine.update(late)
             raise AssertionError("the program had no session after 10 s") from None
         self.mine.add(surface)

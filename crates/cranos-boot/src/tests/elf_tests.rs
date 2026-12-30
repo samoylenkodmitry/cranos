@@ -78,3 +78,56 @@ fn rejects_invalid_ranges_before_allocation() {
         assert!(Image::parse(&fixture()[..n]).is_err());
     }
 }
+
+/// A file whose parts lie in the memory as on the disk. The last part has empty memory after the end of the file.
+fn flat() -> Vec<u8> {
+    let mut elf = vec![0u8; 0x2204];
+    elf[..256].copy_from_slice(&fixture());
+    for (i, (offset, filesz, memsz)) in [(0x1000u64, 0x20u64, 0x20u64), (0x2200, 4, 4), (0x2210, 0, 0x2000)]
+        .into_iter()
+        .enumerate()
+    {
+        let start = 64 + 56 * i;
+        for (at, value) in [(8, offset), (16, offset + 0x1000), (32, filesz), (40, memsz)] {
+            elf[start + at..start + at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    elf[0x1000..0x1020].fill(0x11);
+    elf[0x2200..].copy_from_slice(b"last");
+    elf[24..32].copy_from_slice(&0x2003u64.to_le_bytes());
+    elf
+}
+
+#[test]
+fn a_packed_kernel_gets_the_same_memory_as_a_plain_one() {
+    let elf = flat();
+    let image = Image::parse_head(&elf[..0x1000], elf.len()).unwrap();
+    let (mut plain, mut packed) = (vec![0xa5; image.size], vec![0xa5; image.size]);
+    unsafe { Image::parse(&elf).unwrap().populate(plain.as_mut_ptr()) };
+    let done = image.fill(&mut packed, 0x1000, elf.len(), |out| {
+        out.copy_from_slice(&elf[0x1000..]);
+        Some(())
+    });
+    assert_eq!((done, packed), (Ok(()), plain));
+}
+
+#[test]
+fn a_packed_kernel_needs_the_layout_of_the_memory() {
+    let try_fill = |elf: &[u8], head: usize, ram: usize| {
+        let image = Image::parse_head(&elf[..0x1000], elf.len()).unwrap();
+        image.fill(&mut vec![0; ram.min(image.size)], head, elf.len(), |_| Some(()))
+    };
+    let good = flat();
+    assert!(try_fill(&good, 0x1000, usize::MAX).is_ok());
+    // Another start, too little memory, a moved part and empty memory in the middle of the file.
+    assert!(try_fill(&good, 0x800, usize::MAX).is_err());
+    assert!(try_fill(&good, 0x1000, 0x1200).is_err());
+    for (place, value) in [(120 + 16, 0x3300u64), (64 + 40, 0x40)] {
+        let mut elf = flat();
+        elf[place..place + 8].copy_from_slice(&value.to_le_bytes());
+        assert!(try_fill(&elf, 0x1000, usize::MAX).is_err(), "at byte {place}");
+    }
+    let image = Image::parse_head(&good[..0x1000], good.len()).unwrap();
+    let damaged = image.fill(&mut vec![0; image.size], 0x1000, good.len(), |_| None);
+    assert_eq!(damaged, Err("the packed kernel is damaged"));
+}

@@ -61,7 +61,7 @@ else
     exit 1
   fi
   CRANOS_FEATURES="$FEATURES" CARGO_NET_OFFLINE=true bash "$ROOT/scripts/build.sh"
-  KERNEL_ELF="$ROOT/target/x86_64-cranos/release/cranos-kernel"
+  KERNEL_ELF="$ROOT/target/x86_64-cranos/release/cranos-kernel.elf"
 fi
 
 if [[ ! -f "$KERNEL_ELF" ]]; then

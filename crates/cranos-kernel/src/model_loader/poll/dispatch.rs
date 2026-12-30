@@ -83,6 +83,7 @@ impl ActiveModelLoad {
                 model,
                 arena_phys,
                 streamer,
+                early_upload,
                 t_start,
                 last_ui_ns,
             } => self.poll_streaming_disk(
@@ -91,6 +92,7 @@ impl ActiveModelLoad {
                     model,
                     arena_phys,
                     streamer,
+                    early_upload,
                     t_start,
                     last_ui_ns,
                 },
@@ -100,13 +102,17 @@ impl ActiveModelLoad {
             LoadStage::ParsingModel {
                 idx,
                 model,
+                arena_phys,
                 job,
+                early_upload,
                 load_ms,
             } => self.poll_parsing_model(
                 ParseModelArgs {
                     idx,
                     model_meta: model,
+                    arena_phys,
                     job,
+                    early_upload,
                     load_ms,
                 },
                 task,

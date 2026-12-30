@@ -2,8 +2,6 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_llm::Model;
-
 use super::forward;
 use super::repack::{wr_f32_le, wr32_le, wr64_le};
 use super::upload::DenseUploadJob;
@@ -102,12 +100,8 @@ impl SqrtApprox for f32 {
 
 impl DenseUploadJob {
     #[inline(never)]
-    pub(super) fn finish_graph(
-        &mut self,
-        st: &mut ComputeState,
-        model: &Model<'_>,
-    ) -> Result<Box<NvGpuLlm>, String> {
-        let c = &model.config;
+    pub(super) fn finish_graph(&mut self, st: &mut ComputeState) -> Result<Box<NvGpuLlm>, String> {
+        let c = &self.config;
         let dim = c.embed_dim;
         let ffn = c.ffn_dim;
         let nh = c.n_heads;

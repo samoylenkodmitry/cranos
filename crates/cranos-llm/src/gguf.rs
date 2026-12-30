@@ -680,16 +680,39 @@ impl<'a> Cursor<'a> {
 
 impl<'a> GgufFile<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, &'static str> {
-        Self::parse_inner(data, true)
+        Self::parse_inner(data, data.len(), true)
     }
 
     /// Parses a GGUF file while skipping large tokenizer vocab/merge arrays (`> 512` items),
     /// eliminating millions of bytes of temporary array allocations for weight-only / drafter loaders.
     pub fn parse_without_tokenizer(data: &'a [u8]) -> Result<Self, &'static str> {
-        Self::parse_inner(data, false)
+        Self::parse_inner(data, data.len(), false)
     }
 
-    fn parse_inner(data: &'a [u8], keep_tokenizer_arrays: bool) -> Result<Self, &'static str> {
+    /// Parses a GGUF header and tensor directory from a materialized prefix `[0..prefix.len())`
+    /// while validating tensor payload bounds against `total_file_len`.
+    ///
+    /// Returns `Ok(None)` when `prefix` does not yet contain the complete GGUF header/directory
+    /// (`prefix.len() < total_file_len`), reading strictly within `prefix`.
+    pub fn parse_prefix_without_tokenizer(
+        prefix: &'a [u8],
+        total_file_len: usize,
+    ) -> Result<Option<Self>, &'static str> {
+        if prefix.len() > total_file_len {
+            return Err("gguf prefix exceeds file length");
+        }
+        match Self::parse_inner(prefix, total_file_len, false) {
+            Ok(file) => Ok(Some(file)),
+            Err("unexpected EOF in GGUF") if prefix.len() < total_file_len => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn parse_inner(
+        data: &'a [u8],
+        total_file_len: usize,
+        keep_tokenizer_arrays: bool,
+    ) -> Result<Self, &'static str> {
         let mut c = Cursor::new(data);
         if c.take(4)? != GGUF_MAGIC {
             return Err("invalid GGUF magic");
@@ -791,6 +814,9 @@ impl<'a> GgufFile<'a> {
             .checked_add(alignment - 1)
             .ok_or("gguf data_base overflow")?
             & !(alignment - 1);
+        if data_base > data.len() {
+            return Err("unexpected EOF in GGUF");
+        }
         for (_, info) in &mut tensors.entries {
             let abs_off = data_base
                 .checked_add(info.data_offset)
@@ -798,7 +824,7 @@ impl<'a> GgufFile<'a> {
             let end = abs_off
                 .checked_add(info.byte_len)
                 .ok_or("tensor end overflow")?;
-            if end > data.len() {
+            if end > total_file_len {
                 return Err("tensor extends past end of GGUF");
             }
             info.data_offset = abs_off;
@@ -832,6 +858,27 @@ impl<'a> GgufFile<'a> {
     }
 
     #[inline]
+    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensors.get_bytes(name.as_bytes())
+    }
+
+    /// Looks up tensor metadata for `"blk.{layer}.{suffix}"` using a stack buffer with zero heap allocations.
+    #[inline]
+    pub fn tensor_info_layer(&self, layer: usize, suffix: &str) -> Option<&TensorInfo> {
+        let suf = suffix.as_bytes();
+        let mut buf = [0u8; 96];
+        buf[..4].copy_from_slice(b"blk.");
+        let p = write_usize_ascii(&mut buf, 4, layer)?;
+        if p + 1 + suf.len() > buf.len() {
+            return None;
+        }
+        buf[p] = b'.';
+        let end = p + 1 + suf.len();
+        buf[p + 1..end].copy_from_slice(suf);
+        self.tensors.get_bytes(&buf[..end])
+    }
+
+    #[inline]
     pub fn tensor_bytes(&self, name: &str) -> Option<(&TensorInfo, &'a [u8])> {
         self.tensor_bytes_raw(name.as_bytes())
     }
@@ -851,17 +898,10 @@ impl<'a> GgufFile<'a> {
         layer: usize,
         suffix: &str,
     ) -> Option<(&TensorInfo, &'a [u8])> {
-        let suf = suffix.as_bytes();
-        let mut buf = [0u8; 96];
-        buf[..4].copy_from_slice(b"blk.");
-        let p = write_usize_ascii(&mut buf, 4, layer)?;
-        if p + 1 + suf.len() > buf.len() {
-            return None;
-        }
-        buf[p] = b'.';
-        let end = p + 1 + suf.len();
-        buf[p + 1..end].copy_from_slice(suf);
-        self.tensor_bytes_raw(&buf[..end])
+        let info = self.tensor_info_layer(layer, suffix)?;
+        let end = info.data_offset.checked_add(info.byte_len)?;
+        let slice = self.data.get(info.data_offset..end)?;
+        Some((info, slice))
     }
 
     #[inline]

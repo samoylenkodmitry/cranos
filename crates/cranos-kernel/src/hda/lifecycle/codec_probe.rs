@@ -32,12 +32,12 @@ pub(super) fn probe_codec(mut ctrl: HdaController) -> Option<HdaController> {
     ctrl.codec_vendor = vendor_id;
 
     // Discover Audio Function Group (AFG, type 0x01)
-    let root_nodes = ctrl.get_param(0, 0x04);
+    let root_nodes = ctrl.param(0, 0x04);
     let start_fg = ((root_nodes >> 16) & 0xFF) as u8;
     let count_fg = (root_nodes & 0xFF) as u8;
     let mut afg_nid = None;
     for fg in start_fg..start_fg.saturating_add(count_fg) {
-        let fg_type = ctrl.get_param(fg, 0x05) & 0xFF;
+        let fg_type = ctrl.param(fg, 0x05) & 0xFF;
         if fg_type == 0x01 {
             afg_nid = Some(fg);
             break;
@@ -58,17 +58,17 @@ pub(super) fn probe_codec(mut ctrl: HdaController) -> Option<HdaController> {
     cpu::busy_wait_us(1_000);
 
     // Scan AFG widgets for connected output pins (Speaker=1, LineOut=0, HPOut=2)
-    let sub = ctrl.get_param(afg, 0x04);
+    let sub = ctrl.param(afg, 0x04);
     let w_start = ((sub >> 16) & 0xFF) as u8;
     let w_count = (sub & 0xFF) as u8;
     let mut candidate_pins = HdaPinCandidates::new();
     for nid in w_start..w_start.saturating_add(w_count) {
-        let wcaps = ctrl.get_param(nid, 0x09);
+        let wcaps = ctrl.param(nid, 0x09);
         let wtype = (wcaps >> 20) & 0xF;
         if wtype != 0x4 {
             continue;
         }
-        let pincap = ctrl.get_param(nid, 0x0C);
+        let pincap = ctrl.param(nid, 0x0C);
         if (pincap & (1 << 4)) == 0 {
             continue; // Not output capable
         }

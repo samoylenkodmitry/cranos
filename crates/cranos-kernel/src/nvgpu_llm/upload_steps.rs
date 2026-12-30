@@ -19,9 +19,35 @@ use crate::nvgpu_qwen4::VramSlab;
 
 impl DenseUploadJob {
     pub fn step(&mut self, model: &Model<'_>, budget_ns: u64) -> Result<UploadStep, String> {
-        let view = model
-            .dense_q8_view()
-            .ok_or_else(|| String::from("dense Q8_0 view missing during upload"))?;
+        if self.streaming_mode {
+            self.step_inner(None, u64::MAX, budget_ns)
+        } else {
+            self.step_inner(Some(model), u64::MAX, budget_ns)
+        }
+    }
+
+    /// Advances an overlapped streaming upload up to `ready_bytes` within `budget_ns`.
+    pub fn step_streaming(
+        &mut self,
+        ready_bytes: u64,
+        budget_ns: u64,
+    ) -> Result<UploadStep, String> {
+        self.step_inner(None, ready_bytes, budget_ns)
+    }
+
+    fn step_inner(
+        &mut self,
+        model: Option<&Model<'_>>,
+        ready_bytes: u64,
+        budget_ns: u64,
+    ) -> Result<UploadStep, String> {
+        let view = match model {
+            Some(m) => Some(
+                m.dense_q8_view()
+                    .ok_or_else(|| String::from("dense Q8_0 view missing during upload"))?,
+            ),
+            None => None,
+        };
         self.waiting_card_rpc = false;
         let deadline = cpu::now_nanos().saturating_add(budget_ns.max(500_000));
         let res: Result<Option<Box<NvGpuLlm>>, String> = nvgpu_exec::with_compute(|st| {
@@ -39,7 +65,7 @@ impl DenseUploadJob {
                             self.note_substep(sub_label, cpu::now_nanos().saturating_sub(sub_t0));
                             return Ok(None);
                         }
-                        let c = &model.config;
+                        let c = &self.config;
                         let kv_dim = c.n_kv_heads * c.head_dim;
                         let ui_budget = crate::vram_arbiter::current_ui_vram_budget();
                         let kv_plan = plan_remainder_kv_cache(KvCacheSizingRequest {
@@ -51,9 +77,9 @@ impl DenseUploadJob {
                             kv_bytes_per_token: (self.n_layers as u64) * 2 * (kv_dim as u64) * 2,
                             pool_bytes_per_group: 0,
                             layer_align_overhead_bytes: (self.n_layers as u64) * 2 * 256,
-                            requested_max_seq: c.max_seq_len,
-                            min_seq: c.max_seq_len.clamp(1, 256),
-                            align_tokens: if c.max_seq_len >= 64 { 64 } else { 1 },
+                            requested_max_seq: c.requested_max_seq,
+                            min_seq: c.requested_max_seq.clamp(1, 256),
+                            align_tokens: if c.requested_max_seq >= 64 { 64 } else { 1 },
                         });
                         let kv_plan = match kv_plan {
                             Ok(plan) => plan,
@@ -92,7 +118,7 @@ impl DenseUploadJob {
                         self.chunk_blocks =
                             (st.stage_bytes.min(REPACK_CHUNK_MAX_BYTES) / 34).max(1);
                         kprintln!(
-                            "[nvgpu-llm] uploading '{}' ({}L dim={} ffn={} heads={}/{} vocab={} ctx={} weights={}MiB kv={}MiB ui_reserve={}MiB kv_budget={}MiB) to RTX 2070 GDDR6...",
+                            "[nvgpu-llm] uploading '{}' ({}L dim={} ffn={} heads={}/{} vocab={} ctx={} weights={}MiB kv={}MiB ui_reserve={}MiB kv_budget={}MiB{}) to RTX 2070 GDDR6...",
                             c.name,
                             self.n_layers,
                             c.embed_dim,
@@ -104,38 +130,23 @@ impl DenseUploadJob {
                             self.w_bytes >> 20,
                             self.kv_total_bytes >> 20,
                             ui_budget.ui_reserve_mib(),
-                            kv_plan.remainder_bytes >> 20
-                        );
-                        self.stage = DenseStage::MapArena;
-                    }
-                    DenseStage::MapArena => {
-                        self.arena_gpu_va = if self.arena_pa != 0 && self.arena_cap > 0 {
-                            if let Some(va) = st.weights_window_va(self.arena_pa, self.arena_cap) {
-                                va
-                            } else if st.is_native() {
-                                match st.ensure_model_arena_ro(self.arena_pa, self.arena_cap) {
-                                    Ok(va) => va,
-                                    Err(e) => {
-                                        kprintln!(
-                                            "[nvgpu-llm] host arena map skipped ({}); using staged DMA",
-                                            e
-                                        );
-                                        0
-                                    }
-                                }
+                            kv_plan.remainder_bytes >> 20,
+                            if self.streaming_mode {
+                                " overlapped"
                             } else {
-                                0
+                                ""
                             }
-                        } else {
-                            0
-                        };
-                        self.stage = DenseStage::AllocSlab {
-                            idx: 0,
-                            waiting: false,
-                        };
+                        );
+                        self.stage = DenseStage::MapArena { waiting: false };
+                    }
+                    DenseStage::MapArena { waiting } => {
+                        if !self.step_map_arena(st, waiting) {
+                            self.note_substep(sub_label, cpu::now_nanos().saturating_sub(sub_t0));
+                            return Ok(None);
+                        }
                     }
                     DenseStage::AllocSlab { idx, mut waiting } => {
-                        let c = &model.config;
+                        let c = &self.config;
                         let dim = c.embed_dim;
                         let ffn = c.ffn_dim;
                         let nh = c.n_heads;
@@ -245,61 +256,87 @@ impl DenseUploadJob {
                                     .w_slab
                                     .take()
                                     .ok_or_else(|| String::from("dense upload missing w_slab"))?;
-                                self.tok_embd = alloc_q8_in_slab(&mut w_slab, view.token_embd)?;
-                                self.out_norm_va =
-                                    w_slab.alloc((view.output_norm.len() * 4) as u64, 256)?;
-                                self.lm_head = alloc_q8_in_slab(&mut w_slab, view.output)?;
-                                self.rope_cos_va =
-                                    w_slab.alloc((view.rope_cos.len() * 4) as u64, 256)?;
-                                self.rope_sin_va =
-                                    w_slab.alloc((view.rope_sin.len() * 4) as u64, 256)?;
-                                let mut layers_gpu = Vec::with_capacity(self.n_layers);
-                                for (li, l) in view.layers.iter().enumerate() {
-                                    let kv_base =
-                                        self.kv_slab_va + (li as u64) * 2 * self.kv_layer_bytes;
-                                    layers_gpu.push(LayerGpu {
-                                        attn_norm: w_slab
-                                            .alloc((l.attn_norm.len() * 4) as u64, 256)?,
-                                        q: alloc_q8_in_slab(&mut w_slab, l.attn_q)?,
-                                        k: alloc_q8_in_slab(&mut w_slab, l.attn_k)?,
-                                        v: alloc_q8_in_slab(&mut w_slab, l.attn_v)?,
-                                        o: alloc_q8_in_slab(&mut w_slab, l.attn_output)?,
-                                        ffn_norm: w_slab
-                                            .alloc((l.ffn_norm.len() * 4) as u64, 256)?,
-                                        gate: alloc_q8_in_slab(&mut w_slab, l.ffn_gate)?,
-                                        up: alloc_q8_in_slab(&mut w_slab, l.ffn_up)?,
-                                        down: alloc_q8_in_slab(&mut w_slab, l.ffn_down)?,
-                                        kc: kv_base,
-                                        vc: kv_base + self.kv_layer_bytes,
-                                    });
+                                if let Some(plan) = self.stream_plan.take() {
+                                    self.layout_stream_slab(w_slab, plan)?;
+                                    self.stage = DenseStage::UploadBaseF32 { which: 1 };
+                                } else {
+                                    let view = view.as_ref().ok_or_else(|| {
+                                        String::from("dense Q8_0 view missing during slab layout")
+                                    })?;
+                                    self.tok_embd = alloc_q8_in_slab(&mut w_slab, view.token_embd)?;
+                                    self.out_norm_va =
+                                        w_slab.alloc((view.output_norm.len() * 4) as u64, 256)?;
+                                    self.lm_head = alloc_q8_in_slab(&mut w_slab, view.output)?;
+                                    self.rope_cos_va =
+                                        w_slab.alloc((view.rope_cos.len() * 4) as u64, 256)?;
+                                    self.rope_sin_va =
+                                        w_slab.alloc((view.rope_sin.len() * 4) as u64, 256)?;
+                                    let mut layers_gpu = Vec::with_capacity(self.n_layers);
+                                    for (li, l) in view.layers.iter().enumerate() {
+                                        let kv_base =
+                                            self.kv_slab_va + (li as u64) * 2 * self.kv_layer_bytes;
+                                        layers_gpu.push(LayerGpu {
+                                            attn_norm: w_slab
+                                                .alloc((l.attn_norm.len() * 4) as u64, 256)?,
+                                            q: alloc_q8_in_slab(&mut w_slab, l.attn_q)?,
+                                            k: alloc_q8_in_slab(&mut w_slab, l.attn_k)?,
+                                            v: alloc_q8_in_slab(&mut w_slab, l.attn_v)?,
+                                            o: alloc_q8_in_slab(&mut w_slab, l.attn_output)?,
+                                            ffn_norm: w_slab
+                                                .alloc((l.ffn_norm.len() * 4) as u64, 256)?,
+                                            gate: alloc_q8_in_slab(&mut w_slab, l.ffn_gate)?,
+                                            up: alloc_q8_in_slab(&mut w_slab, l.ffn_up)?,
+                                            down: alloc_q8_in_slab(&mut w_slab, l.ffn_down)?,
+                                            kc: kv_base,
+                                            vc: kv_base + self.kv_layer_bytes,
+                                        });
+                                    }
+                                    self.layers_gpu = layers_gpu;
+                                    self.stage = DenseStage::UploadBaseF32 { which: 0 };
                                 }
-                                self.layers_gpu = layers_gpu;
-                                self.stage = DenseStage::UploadBaseF32 { which: 0 };
                             }
                         }
                     }
                     DenseStage::UploadBaseF32 { which } => {
-                        let (dst_va, data): (u64, &[f32]) = match which {
-                            0 => (self.out_norm_va, view.output_norm),
-                            1 => (self.rope_cos_va, view.rope_cos),
-                            _ => (self.rope_sin_va, view.rope_sin),
-                        };
-                        let bytes = unsafe {
-                            core::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4)
-                        };
-                        st.upload_bytes_to_vram(dst_va, bytes)?;
-                        self.stage = if which < 2 {
-                            DenseStage::UploadBaseF32 { which: which + 1 }
+                        if self.streaming_mode {
+                            self.step_upload_stream_rope(st, which)?;
                         } else {
-                            DenseStage::ZeroKv { off: 0 }
-                        };
+                            let view = view.as_ref().ok_or_else(|| {
+                                String::from("dense Q8_0 view missing during base f32 upload")
+                            })?;
+                            let (dst_va, data): (u64, &[f32]) = match which {
+                                0 => (self.out_norm_va, view.output_norm),
+                                1 => (self.rope_cos_va, view.rope_cos),
+                                _ => (self.rope_sin_va, view.rope_sin),
+                            };
+                            let bytes = unsafe {
+                                core::slice::from_raw_parts(
+                                    data.as_ptr() as *const u8,
+                                    data.len() * 4,
+                                )
+                            };
+                            st.upload_bytes_to_vram(dst_va, bytes)?;
+                            self.stage = if which < 2 {
+                                DenseStage::UploadBaseF32 { which: which + 1 }
+                            } else {
+                                DenseStage::ZeroKv { off: 0 }
+                            };
+                        }
                     }
                     DenseStage::ZeroKv { mut off } => {
-                        if off >= self.kv_total_bytes {
-                            self.stage = DenseStage::UploadBase {
+                        let next_after_kv = if self.streaming_mode {
+                            DenseStage::UploadStreamItems {
+                                idx: 0,
+                                blk_done: 0,
+                            }
+                        } else {
+                            DenseStage::UploadBase {
                                 which: 0,
                                 blk_done: 0,
-                            };
+                            }
+                        };
+                        if off >= self.kv_total_bytes {
+                            self.stage = next_after_kv;
                         } else {
                             off = st.step_zero_vram_range(
                                 self.kv_slab_va,
@@ -308,19 +345,28 @@ impl DenseUploadJob {
                                 KV_ZERO_STEP_BYTES,
                             )?;
                             self.stage = if off >= self.kv_total_bytes {
-                                DenseStage::UploadBase {
-                                    which: 0,
-                                    blk_done: 0,
-                                }
+                                next_after_kv
                             } else {
                                 DenseStage::ZeroKv { off }
                             };
+                        }
+                    }
+                    DenseStage::UploadStreamItems { idx, blk_done } => {
+                        if idx >= self.stream_items.len() {
+                            self.norm_scratch = Vec::new();
+                            self.stage = DenseStage::BuildGraph;
+                        } else if !self.step_stream_item(st, idx, blk_done, ready_bytes)? {
+                            self.note_substep(sub_label, cpu::now_nanos().saturating_sub(sub_t0));
+                            return Ok(None);
                         }
                     }
                     DenseStage::UploadBase {
                         which,
                         mut blk_done,
                     } => {
+                        let view = view.as_ref().ok_or_else(|| {
+                            String::from("dense Q8_0 view missing during base upload")
+                        })?;
                         let (raw, mat) = match which {
                             0 => (view.token_embd, self.tok_embd),
                             _ => (view.output, self.lm_head),
@@ -366,6 +412,9 @@ impl DenseUploadJob {
                         if li >= self.n_layers {
                             self.stage = DenseStage::BuildGraph;
                         } else {
+                            let view = view.as_ref().ok_or_else(|| {
+                                String::from("dense Q8_0 view missing during layer upload")
+                            })?;
                             let l = &view.layers[li];
                             let lg = self.layers_gpu[li];
                             if which == 0 && blk_done == 0 {
@@ -435,7 +484,7 @@ impl DenseUploadJob {
                         }
                     }
                     DenseStage::BuildGraph => {
-                        let llm = self.finish_graph(st, model)?;
+                        let llm = self.finish_graph(st)?;
                         self.built_llm = Some(llm);
                         self.stage = DenseStage::CloseWindow;
                     }

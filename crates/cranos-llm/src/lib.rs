@@ -12,6 +12,7 @@ pub mod moe_dispatch;
 pub mod quant;
 pub mod qwen4exp;
 pub mod routecrack;
+pub mod stream_plan;
 pub mod tokenizer;
 
 pub use dflash2::{DFlash2Config, DFlash2Layer, DFlash2Mat, DFlash2Model};

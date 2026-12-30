@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::RefCell;
@@ -17,7 +18,7 @@ use crate::power;
 use crate::ui::{ModelLoadProgress, UiShared};
 use crate::vram_arbiter;
 
-use super::super::state::{ActiveModelLoad, LoadProfile, LoadStage, LoadTask};
+use super::super::state::{ActiveModelLoad, EarlyGpuUpload, LoadProfile, LoadStage, LoadTask};
 
 impl ActiveModelLoad {
     #[allow(clippy::too_many_arguments)]
@@ -168,12 +169,15 @@ impl ActiveModelLoad {
             arena_phys
         );
         power::tick(true);
-        let streamer = unsafe { DiskModelStreamer::start(model.clone(), arena_phys) };
+        let streamer = Box::new(unsafe { DiskModelStreamer::start(model.clone(), arena_phys) });
         task.stage = LoadStage::StreamingDisk {
             idx,
             model,
             arena_phys,
             streamer,
+            early_upload: EarlyGpuUpload::NotProbed {
+                last_probe_ready: 0,
+            },
             t_start,
             last_ui_ns: t_start,
         };

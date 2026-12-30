@@ -169,7 +169,7 @@ fn only_one_module_reads_the_hardware_clock() {
         for line in uses_of_the_hardware_clock(&text) {
             if !matches!(
                 name.as_str(),
-                "cranos-kernel/src/local_time.rs"
+                "cranos-kernel/src/local_time/clock.rs"
                     | "cranos-kernel/src/local_time/hardware_clock.rs"
             ) {
                 readers.push(format!("{name}: {}", line.trim()));

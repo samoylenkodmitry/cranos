@@ -24,7 +24,7 @@ use crate::ui::{ModelLoadProgress, UiShared};
 
 use super::profile::LoadProfile;
 use super::reclaim::{detach_stage_for_async_reclaim, resolve_model_selector};
-use super::stages::{LoadStage, LoadTask};
+use super::stages::{EarlyGpuUpload, LoadStage, LoadTask};
 
 pub(in crate::model_loader) static MODELS_SCANNING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -86,6 +86,10 @@ impl ActiveModelLoad {
     pub fn wants_immediate_poll(&self) -> bool {
         match self.task.as_ref().map(|t| &t.stage) {
             Some(LoadStage::StreamingDisk { .. } | LoadStage::ZeroingKv { .. }) => true,
+            Some(LoadStage::ParsingModel {
+                early_upload: EarlyGpuUpload::Active(job),
+                ..
+            }) => !job.is_waiting_card_rpc(),
             Some(LoadStage::UploadingGpu { job, .. }) => !job.is_waiting_card_rpc(),
             Some(
                 LoadStage::OpeningSharedCard { job, .. }

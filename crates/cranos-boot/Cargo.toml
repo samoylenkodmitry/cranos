@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 cranos-boot-info = { path = "../cranos-boot-info" }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["checked-decode"] }
 
 [lints]
 workspace = true

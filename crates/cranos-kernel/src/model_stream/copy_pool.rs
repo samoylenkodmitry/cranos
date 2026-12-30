@@ -1,9 +1,12 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use cranos_runtime::model_load::ContiguousWatermark;
+
 use crate::cpu;
 use crate::nvme::Piece;
 use crate::spare_work::{self, Work};
+use crate::sync::SpinMutex;
 
 pub(super) const MAX_INFLIGHT_COPIES: usize = 32;
 pub(super) const FALLBACK_PIECE_BYTES: usize = 256 * 1024;
@@ -12,6 +15,8 @@ pub(super) const SPARE_HELP_NS: u64 = 1_500_000;
 pub(super) struct CopyShared {
     pub(super) dst_phys: u64,
     pub(super) copied_bytes: AtomicU64,
+    pub(super) contiguous_bytes: AtomicU64,
+    pub(super) watermark: SpinMutex<ContiguousWatermark>,
     pub(super) inflight: AtomicUsize,
     pub(super) cancelled: AtomicBool,
 }
@@ -51,6 +56,12 @@ pub(super) fn make_copy_work(
                 .0
                 .copied_bytes
                 .fetch_add(copy_len as u64, Ordering::Release);
+            let ready = _guard
+                .0
+                .watermark
+                .lock()
+                .mark_ready(file_off, copy_len as u64);
+            _guard.0.contiguous_bytes.store(ready, Ordering::Release);
         }
         drop(answer);
         None
@@ -71,6 +82,8 @@ pub(super) fn make_zero_work(shared: Arc<CopyShared>, file_off: u64, len: usize)
                 .0
                 .copied_bytes
                 .fetch_add(len as u64, Ordering::Release);
+            let ready = _guard.0.watermark.lock().mark_ready(file_off, len as u64);
+            _guard.0.contiguous_bytes.store(ready, Ordering::Release);
         }
         None
     })

@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #include "file_claims.h"
+#include "stuck_request.h"
 #include "home_marks.h"
 #include "home_sum.h"
 #include "../linux_app/host_clock.h"
@@ -1496,6 +1497,71 @@ static void *give_cache_back(void *arg) {
     return NULL;
 }
 
+/* The threads that save the volumes before the end of a stuck service. */
+static sem_t g_saved;
+static void *save_volume(void *mount) {
+    int fd = open(mount, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)syncfs(fd);
+        close(fd);
+    }
+    sem_post(&g_saved);
+    return NULL;
+}
+
+/* A write that waits for a disk is lost at the end of the service. The stuck volume can hold its thread too. */
+static void save_volumes(void) {
+    struct timespec end;
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += STUCK_SAVE_S;
+    int threads = 0;
+    for (int i = 0; i < g_part_count; i++) {
+        pthread_t thread;
+        if (!g_parts[i].rw || pthread_create(&thread, NULL, save_volume, g_parts[i].mp) != 0) continue;
+        pthread_detach(thread);
+        threads++;
+    }
+    while (threads > 0) {
+        if (sem_clockwait(&g_saved, CLOCK_MONOTONIC, &end) == 0) threads--;
+        else if (errno != EINTR) return;
+    }
+}
+
+/* CranOS keeps the console of a service that ended. Only the messages of the kernel reach it at once. */
+static void note_stuck_request(void) {
+    char text[320];
+    int len = snprintf(text, sizeof(text), "<2>storage-svc: request %u for %s stands still, and no disk works\n", g_work.op,
+                       g_work.name);
+    int log = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (log < 0) return;
+    if (write(log, text, (size_t)len) != len) fprintf(stderr, "[storage-svc] %s", text + 3);
+    close(log);
+}
+
+static void *guard_requests(void *arg) {
+    (void)arg;
+    rest_until_work();
+    for (;;) {
+        wait_for_stuck_work();
+        unsigned number = __atomic_load_n(&g_work.number, __ATOMIC_SEQ_CST);
+        note_stuck_request();
+        save_volumes();
+        if (__atomic_load_n(&g_work.number, __ATOMIC_SEQ_CST) == number) vmcall2(HC_SHUTDOWN, 1, 0);
+        fprintf(stderr, "[storage-svc] the request ended after all\n");
+    }
+    return NULL;
+}
+
+/* The path in the payload of a request. Some requests have more data after it. */
+static size_t path_length(const uint8_t *buf) {
+    uint32_t pay_len = rd_u32(buf + 20), aux0 = rd_u32(buf + 24);
+    switch (rd_u16(buf + 4)) {
+    case OP_WRITE: case OP_SYMLINK: case OP_FALLOCATE: case OP_RENAME: case OP_REPLACE: case OP_CLAIM_FILE:
+        return aux0 < pay_len ? aux0 : pay_len;
+    }
+    return pay_len;
+}
+
 /* The desktop writes a byte to this console when a sleeping service gets a request. */
 static int g_bell = -1;
 
@@ -1541,6 +1607,15 @@ static void crash_now(int sig) {
     vmcall2(HC_SHUTDOWN, 1, 0);
 }
 #endif
+
+/* The sums read files of a person, so they can hang as a request can. */
+static int look_at_sums(void) {
+    static const char name[] = "the sum of a home";
+    begin_work(OP_HOME_MARK, name, sizeof(name) - 1);
+    int more = work_on_sums();
+    end_work();
+    return more;
+}
 
 int main(void) {
     mkdir("/proc", 0755);
@@ -1589,6 +1664,11 @@ int main(void) {
     if (sem_init(&g_look, 0, 0) != 0 || sem_init(&g_hurry, 0, 0) != 0 ||
         pthread_create(&cache, NULL, give_cache_back, NULL) != 0)
         fprintf(stderr, "[storage-svc] the file cache keeps its memory\n");
+    pthread_t guard;
+    g_work.thread = gettid();
+    if (sem_init(&g_guard, 0, 0) != 0 || sem_init(&g_saved, 0, 0) != 0 ||
+        pthread_create(&guard, NULL, guard_requests, NULL) != 0)
+        fprintf(stderr, "[storage-svc] nobody looks after the requests\n");
 #ifdef STORAGE_TEST_CRASH_ASLEEP
     signal(SIGALRM, crash_now);
     alarm(STORAGE_TEST_CRASH_ASLEEP);
@@ -1597,7 +1677,7 @@ int main(void) {
     for (;;) {
         uint64_t got = buffer_call(HC_STORAGE_SVC_RECV, buf, VFS_BUF_BYTES);
         if (got == 0) {
-            if (work_on_sums()) continue;
+            if (look_at_sums()) continue;
             if (empty < 512) empty++;
             wait_for_request(empty);
             continue;
@@ -1607,6 +1687,7 @@ int main(void) {
         }
         empty = 0;
         plan_look();
+        begin_work(rd_u16(buf + 4), buf + VFS_HEADER_BYTES, path_length(buf));
 #ifdef STORAGE_TEST_EXIT_AFTER
         static unsigned requests;
         if (++requests > STORAGE_TEST_EXIT_AFTER) break;
@@ -1616,19 +1697,26 @@ int main(void) {
         if (memmem(buf + VFS_HEADER_BYTES, rd_u32(buf + 20), STORAGE_TEST_CRASH_NAME,
                    sizeof(STORAGE_TEST_CRASH_NAME) - 1)) vmcall2(HC_SHUTDOWN, 1, 0);
 #endif
+#ifdef STORAGE_TEST_STUCK_NAME
+        while (memmem(buf + VFS_HEADER_BYTES, rd_u32(buf + 20), STORAGE_TEST_STUCK_NAME,
+                      sizeof(STORAGE_TEST_STUCK_NAME) - 1)) pause();
+#endif
         /* The dates of new files come from the clock of this service. */
         if (!only_reads(rd_u16(buf + 4))) follow_host_clock();
         int should_exit = handle_rpc(buf);
+        end_work();
         uint32_t out_pay = rd_u32(buf + 20);
         buffer_call(HC_STORAGE_SVC_SEND, buf, VFS_HEADER_BYTES + out_pay);
         if (should_exit) {
             break;
         }
         /* Other programs can keep the service busy. The program that waits still gets its sum. */
-        if (g_sum_wanted != 0) (void)work_on_sums();
+        if (g_sum_wanted != 0) (void)look_at_sums();
     }
 
     char failed[256];
+    static const char all[] = "all volumes";
+    begin_work(OP_SYNC_UNMOUNT, all, sizeof(all) - 1);
     (void)sync_and_unmount_all(failed, sizeof(failed));
     vmcall2(HC_SHUTDOWN, 0, 0);
     return 0;

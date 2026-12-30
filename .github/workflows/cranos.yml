@@ -250,13 +250,14 @@ jobs:
           python3 -B scripts/guest_kernel/build.py --out dist/guest-kernel --jobs "$(nproc)"
       - name: Start it in a virtual machine
         run: |
-          bash .github/scripts/install-ubuntu.sh qemu-system-x86 e2fsprogs cpio libc6-dev
+          bash .github/scripts/install-ubuntu.sh qemu-system-x86 e2fsprogs cpio libc6-dev ntfs-3g
           test -w /dev/kvm || sudo chown "$(id -un)" /dev/kvm
           python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage --runs 3
           python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage --invalid
           python3 -B scripts/guest_kernel/test_late_disks.py --kernel dist/guest-kernel/bzImage
           python3 -B scripts/guest_kernel/test_old_page.py --kernel dist/guest-kernel/bzImage
           python3 -B scripts/guest_kernel/test_mapped_code.py --kernel dist/guest-kernel/bzImage
+          python3 -B scripts/guest_kernel/test_packed_files.py --kernel dist/guest-kernel/bzImage
       # Linux has the license GPL-2.0. It asks for the source at the place of the binary.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

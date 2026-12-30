@@ -67,6 +67,7 @@ The builder applies each `*.patch` of its folder. A patch that does not fit stop
 | --- | --- |
 | [`ext4_orphan_file.patch`](../scripts/guest_kernel/ext4_orphan_file.patch) | A mount read each block of the orphan file and waited for it. An image of 700 MiB has 43 such blocks, one of 3 GiB has 192. The kernel now asks for all of them at once. |
 | [`fuse_old_page.patch`](../scripts/guest_kernel/fuse_old_page.patch) | A second open during a write could leave a reader with zeros at the end of a file. A shared mapping could then overwrite the first change on disk. |
+| [`ntfs_packed_files.patch`](../scripts/guest_kernel/ntfs_packed_files.patch) | A read of a packed file on NTFS never ended. The reader had locked the next pages for its read-ahead, and the driver waited for these locks. The storage service has one thread, so one such file stopped all disks. The driver now takes a temporary page in place of a locked one. |
 | [`program_read_around.patch`](../scripts/guest_kernel/program_read_around.patch) | One touch of a page in a mapped library read 8 MiB around it. A program start touches a large library at about twenty places, so all of it came into memory. The limit is now 512 KiB. |
 
 FUSE can replace a cached page while a write waits for a reply from the file server.
@@ -106,6 +107,7 @@ python3 -B scripts/guest_kernel/test_boot.py --kernel "$out/bzImage" --invalid
 python3 -B scripts/guest_kernel/test_late_disks.py --kernel "$out/bzImage"
 python3 -B scripts/guest_kernel/test_old_page.py --kernel "$out/bzImage"
 python3 -B scripts/guest_kernel/test_mapped_code.py --kernel "$out/bzImage"
+python3 -B scripts/guest_kernel/test_packed_files.py --kernel "$out/bzImage"
 ```
 
 The probe checks block read-only status and writes through a temporary overlay.
@@ -127,6 +129,11 @@ as well as one that stops exactly there.
 The fifth test touches one page of a file with 32 MiB and counts the pages in memory. A mapping of code
 and the tables beside it bring at most 512 KiB. A mapping of plain data brings 8 MiB. A plain read
 has several MiB ahead.
+
+The sixth test writes a file of 24 MiB to an NTFS disk that packs each new file. It compares all bytes
+after a read, through a mapping, through a pipe and after a request to read ahead. Two processes also
+read different pages of the same 64 KiB at the same time. The disk is mounted again before each part,
+so no page is in memory. The test needs `mkntfs` of ntfs-3g.
 
 The optional Chrome comparison requires the x86-64 Arch packages from the
 [application image build](linux-window.md), including Chrome and Xvfb.

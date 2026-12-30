@@ -21,7 +21,7 @@ macro_rules! kprintln {
 }
 pub(crate) use kprintln;
 
-#[path = "../../cranos-kernel/src/chunk_reader.rs"]
+#[path = "../../cranos-kernel/src/chunk_reader/mod.rs"]
 mod chunk_reader;
 #[path = "../../cranos-kernel/src/chunk_writer.rs"]
 mod chunk_writer;

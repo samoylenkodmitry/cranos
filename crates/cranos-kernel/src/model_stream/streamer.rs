@@ -73,6 +73,18 @@ impl DiskModelStreamer {
         }
     }
 
+    /// Highest monotonic byte prefix `[0, N)` completely written to `dst_phys` with release
+    /// ordering, safe for concurrent read-only consumers (header probing and GPU DMA).
+    pub fn contiguous_ready_bytes(&self) -> u64 {
+        match &self.phase {
+            StreamPhase::ResolvingExtents(_) => 0,
+            StreamPhase::Nvme(pipe) => pipe.contiguous_ready_bytes(),
+            StreamPhase::BlockChunk { done_bytes, .. } => *done_bytes,
+            StreamPhase::IsoChunk { offset, .. } => *offset,
+            StreamPhase::Finished => self.total_bytes,
+        }
+    }
+
     /// Advances disk streaming within `budget_ns` on Core 0.
     /// Returns `None` while still streaming, or `Some(Ok(()))` / `Some(Err(msg))` when done.
     pub fn poll(&mut self, budget_ns: u64) -> Option<Result<(), &'static str>> {

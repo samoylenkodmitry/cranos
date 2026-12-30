@@ -10,23 +10,25 @@ use cranos_runtime::model_load::FOREGROUND_STEP_BUDGET_NS;
 use crate::cpu;
 use crate::ext4::DiscoveredModel;
 use crate::kprintln;
-use crate::llm_session::LlmSession;
+use crate::llm_session::{self, LlmSession};
 use crate::mem;
 use crate::model_stream::DiskModelStreamer;
+use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
 use crate::power;
 use crate::ui::UiShared;
 
 use super::super::parse_ap::ParseApJob;
 use super::super::state::{
-    ActiveModelLoad, KV_ZERO_CHUNK_ELEMS, KV_ZERO_STEP_BUDGET_NS, LoadStage, LoadTask,
-    UI_PROGRESS_INTERVAL_NS,
+    ActiveModelLoad, EarlyGpuUpload, EarlyGpuUploadError, KV_ZERO_CHUNK_ELEMS,
+    KV_ZERO_STEP_BUDGET_NS, LoadStage, LoadTask, UI_PROGRESS_INTERVAL_NS, detach_early_upload,
 };
 
 pub(super) struct StreamDiskArgs {
     pub(super) idx: usize,
     pub(super) model: DiscoveredModel,
     pub(super) arena_phys: u64,
-    pub(super) streamer: DiskModelStreamer,
+    pub(super) streamer: Box<DiskModelStreamer>,
+    pub(super) early_upload: EarlyGpuUpload,
     pub(super) t_start: u64,
     pub(super) last_ui_ns: u64,
 }
@@ -34,8 +36,82 @@ pub(super) struct StreamDiskArgs {
 pub(super) struct ParseModelArgs {
     pub(super) idx: usize,
     pub(super) model_meta: DiscoveredModel,
+    pub(super) arena_phys: u64,
     pub(super) job: ParseApJob,
+    pub(super) early_upload: EarlyGpuUpload,
     pub(super) load_ms: u64,
+}
+
+fn step_early_upload(
+    early: &mut EarlyGpuUpload,
+    arena_phys: u64,
+    total_bytes: u64,
+    ready_bytes: u64,
+    max_seq_len: usize,
+    backend: PreferredBackend,
+    budget_ns: u64,
+) {
+    if let EarlyGpuUpload::NotProbed { last_probe_ready } = early {
+        if backend == PreferredBackend::Cpu {
+            *early = EarlyGpuUpload::Skipped;
+            return;
+        }
+        if !crate::nvgpu_exec::is_llm_compute_ready() {
+            return;
+        }
+        let min_probe = (64 * 1024u64).min(total_bytes);
+        if ready_bytes < min_probe
+            || (ready_bytes < total_bytes
+                && ready_bytes < last_probe_ready.saturating_add(512 * 1024))
+        {
+            return;
+        }
+        *last_probe_ready = ready_bytes;
+        let prefix =
+            unsafe { core::slice::from_raw_parts(arena_phys as *const u8, ready_bytes as usize) };
+        match cranos_llm::stream_plan::probe_dense_q8_stream_plan(
+            prefix,
+            total_bytes as usize,
+            max_seq_len,
+        ) {
+            Ok(None) => return,
+            Ok(Some(None)) | Err(_) => {
+                *early = EarlyGpuUpload::Skipped;
+                return;
+            }
+            Ok(Some(Some(plan))) => match crate::nvgpu_llm::begin_streaming_upload(plan) {
+                Ok(Some(job)) => *early = EarlyGpuUpload::Active(job),
+                Ok(None) => {
+                    *early = EarlyGpuUpload::Skipped;
+                    return;
+                }
+                Err(err) => {
+                    *early =
+                        EarlyGpuUpload::Failed(Box::new(EarlyGpuUploadError { job: None, err }));
+                    return;
+                }
+            },
+        }
+    }
+    if let EarlyGpuUpload::Active(job) = early {
+        match job.step_streaming(ready_bytes, budget_ns) {
+            Ok(UploadStep::Pending { .. }) => {}
+            Ok(UploadStep::Done(ok)) => {
+                *early = EarlyGpuUpload::Ready(ok);
+            }
+            Err(err) => {
+                let prev = core::mem::replace(early, EarlyGpuUpload::Skipped);
+                let failed_job = match prev {
+                    EarlyGpuUpload::Active(j) => Some(j),
+                    _ => None,
+                };
+                *early = EarlyGpuUpload::Failed(Box::new(EarlyGpuUploadError {
+                    job: failed_job,
+                    err,
+                }));
+            }
+        }
+    }
 }
 
 pub(super) struct ZeroKvArgs {
@@ -60,11 +136,22 @@ impl ActiveModelLoad {
             model,
             arena_phys,
             mut streamer,
+            mut early_upload,
             t_start,
             mut last_ui_ns,
         } = args;
         match streamer.poll(FOREGROUND_STEP_BUDGET_NS) {
             None => {
+                let ready = streamer.contiguous_ready_bytes();
+                step_early_upload(
+                    &mut early_upload,
+                    arena_phys,
+                    model.size_bytes,
+                    ready,
+                    task.max_seq_len,
+                    task.profile.backend,
+                    FOREGROUND_STEP_BUDGET_NS / 2,
+                );
                 let mut redraw = false;
                 let now = cpu::now_nanos();
                 if now.saturating_sub(last_ui_ns) >= UI_PROGRESS_INTERVAL_NS {
@@ -89,6 +176,7 @@ impl ActiveModelLoad {
                     model,
                     arena_phys,
                     streamer,
+                    early_upload,
                     t_start,
                     last_ui_ns,
                 };
@@ -111,13 +199,16 @@ impl ActiveModelLoad {
                 task.stage = LoadStage::ParsingModel {
                     idx,
                     model,
+                    arena_phys,
                     job,
+                    early_upload,
                     load_ms,
                 };
                 self.task = Some(task);
                 true
             }
             Some(Err(err)) => {
+                detach_early_upload(early_upload);
                 drop(streamer);
                 self.fail_task(task, shared, &model.path, err, false);
                 true
@@ -135,15 +226,30 @@ impl ActiveModelLoad {
         let ParseModelArgs {
             idx,
             model_meta,
+            arena_phys,
             mut job,
+            mut early_upload,
             load_ms,
         } = args;
         match job.poll() {
             None => {
+                if matches!(early_upload, EarlyGpuUpload::Active(_)) {
+                    step_early_upload(
+                        &mut early_upload,
+                        arena_phys,
+                        model_meta.size_bytes,
+                        model_meta.size_bytes,
+                        task.max_seq_len,
+                        task.profile.backend,
+                        FOREGROUND_STEP_BUDGET_NS,
+                    );
+                }
                 task.stage = LoadStage::ParsingModel {
                     idx,
                     model: model_meta,
+                    arena_phys,
                     job,
+                    early_upload,
                     load_ms,
                 };
                 self.task = Some(task);
@@ -151,6 +257,73 @@ impl ActiveModelLoad {
             }
             Some(Ok(parsed)) => {
                 drop(job);
+                match early_upload {
+                    EarlyGpuUpload::Ready(ok) => {
+                        let state = parsed
+                            .state
+                            .unwrap_or_else(|| Box::new(parsed.model.new_state_without_dense_kv()));
+                        let compute = llm_session::compute_from_upload_result(Ok(ok));
+                        self.finish_session(
+                            idx,
+                            model_meta,
+                            parsed.model,
+                            state,
+                            parsed.parse_ms,
+                            load_ms,
+                            compute,
+                            None,
+                            task,
+                            shared,
+                            session,
+                        );
+                        return true;
+                    }
+                    EarlyGpuUpload::Failed(failed) => {
+                        let state = parsed
+                            .state
+                            .unwrap_or_else(|| Box::new(parsed.model.new_state_without_dense_kv()));
+                        let compute = llm_session::compute_from_upload_result(Err(failed.err));
+                        self.finish_session(
+                            idx,
+                            model_meta,
+                            parsed.model,
+                            state,
+                            parsed.parse_ms,
+                            load_ms,
+                            compute,
+                            failed.job.map(GpuUploadJob::Dense),
+                            task,
+                            shared,
+                            session,
+                        );
+                        return true;
+                    }
+                    EarlyGpuUpload::Active(upload_job) => {
+                        let state = parsed
+                            .state
+                            .unwrap_or_else(|| Box::new(parsed.model.new_state_without_dense_kv()));
+                        {
+                            let mut s = shared.borrow_mut();
+                            if let Some(lp) = s.loading_progress.as_mut() {
+                                assign_str(&mut lp.stage, "Uploading weights to graphics card...");
+                            }
+                            s.notify();
+                        }
+                        task.stage = LoadStage::UploadingGpu {
+                            idx,
+                            model_meta,
+                            model: parsed.model,
+                            state,
+                            job: GpuUploadJob::Dense(upload_job),
+                            parse_ms: parsed.parse_ms,
+                            load_ms,
+                            last_ui_ns: cpu::now_nanos(),
+                        };
+                        self.task = Some(task);
+                        return true;
+                    }
+                    EarlyGpuUpload::NotProbed { .. } | EarlyGpuUpload::Skipped => {}
+                }
                 if let Some(state) = parsed.state {
                     self.enter_gpu_upload(
                         idx,
@@ -211,6 +384,7 @@ impl ActiveModelLoad {
                 true
             }
             Some(Err(err)) => {
+                detach_early_upload(early_upload);
                 drop(job);
                 self.fail_task(task, shared, &model_meta.path, err, true);
                 true

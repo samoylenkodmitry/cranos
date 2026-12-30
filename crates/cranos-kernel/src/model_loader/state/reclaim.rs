@@ -8,12 +8,53 @@ use crate::gpu_bridge;
 use crate::mem;
 use crate::ui::UiShared;
 
-use super::stages::LoadStage;
+use super::stages::{EarlyGpuUpload, LoadStage};
+
+pub(in crate::model_loader) fn detach_early_upload(early: EarlyGpuUpload) {
+    let shared_active =
+        crate::nvgpu_exec::is_shared_compute_ready() || crate::nvgpu_exec::is_shared_compute_lost();
+    match early {
+        EarlyGpuUpload::Active(mut job) => {
+            if shared_active {
+                job.detach_for_async_reclaim();
+            }
+            drop(job);
+        }
+        EarlyGpuUpload::Failed(failed) => {
+            if let Some(mut job) = failed.job {
+                if shared_active {
+                    job.detach_for_async_reclaim();
+                }
+                drop(job);
+            }
+        }
+        EarlyGpuUpload::Ready(true) => {
+            crate::nvgpu_llm::detach_active_for_async_unload();
+        }
+        EarlyGpuUpload::NotProbed { .. }
+        | EarlyGpuUpload::Skipped
+        | EarlyGpuUpload::Ready(false) => {}
+    }
+}
 
 pub(in crate::model_loader) fn detach_stage_for_async_reclaim(stage: LoadStage) {
     let shared_active =
         crate::nvgpu_exec::is_shared_compute_ready() || crate::nvgpu_exec::is_shared_compute_lost();
     match stage {
+        LoadStage::StreamingDisk {
+            early_upload,
+            streamer,
+            ..
+        } => {
+            detach_early_upload(early_upload);
+            drop(streamer);
+        }
+        LoadStage::ParsingModel {
+            early_upload, job, ..
+        } => {
+            detach_early_upload(early_upload);
+            drop(job);
+        }
         LoadStage::UploadingGpu { mut job, .. } => {
             if shared_active {
                 job.detach_for_async_reclaim();

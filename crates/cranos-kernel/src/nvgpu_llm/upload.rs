@@ -2,9 +2,10 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use cranos_llm::Model;
+use cranos_llm::stream_plan::DenseQ8StreamPlan;
+use cranos_llm::{GgmlType, Model};
 
-use super::repack::{align256, f32_slab_bytes, q8_slab_bytes};
+use super::repack::{align256, f32_slab_bytes, q8_slab_bytes, q8_slab_bytes_len};
 use super::{LayerGpu, NvGpuLlm, Q8MatGpu, SLOT_STRIDE, clear_active_for_reupload};
 use crate::cpu;
 use crate::kprintln;
@@ -62,9 +63,44 @@ impl GpuUploadJob {
     }
 }
 
+pub(super) struct DenseUploadConfig {
+    pub(super) name: String,
+    pub(super) embed_dim: usize,
+    pub(super) ffn_dim: usize,
+    pub(super) n_heads: usize,
+    pub(super) n_kv_heads: usize,
+    pub(super) head_dim: usize,
+    pub(super) vocab_size: usize,
+    pub(super) requested_max_seq: usize,
+    pub(super) rms_norm_eps: f32,
+    pub(super) rope_freq_base: f32,
+    pub(super) rope_neox: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StreamItemKind {
+    Q8 {
+        dst: Q8MatGpu,
+    },
+    Norm {
+        dst_va: u64,
+        elems: usize,
+        ty: GgmlType,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct StreamUploadItem {
+    pub(super) file_off: usize,
+    pub(super) byte_len: usize,
+    pub(super) kind: StreamItemKind,
+}
+
 pub(super) enum DenseStage {
     ResetArena,
-    MapArena,
+    MapArena {
+        waiting: bool,
+    },
     AllocSlab {
         idx: u8,
         waiting: bool,
@@ -84,6 +120,10 @@ pub(super) enum DenseStage {
         which: u8,
         blk_done: usize,
     },
+    UploadStreamItems {
+        idx: usize,
+        blk_done: usize,
+    },
     BuildGraph,
     CloseWindow,
     Finished,
@@ -92,6 +132,7 @@ pub(super) enum DenseStage {
 /// Stepped dense `Q8_0` weight uploader backed by 3 contiguous VRAM slabs and optional `ReadWindow` DMA.
 pub struct DenseUploadJob {
     pub(super) t0: u64,
+    pub(super) config: DenseUploadConfig,
     pub(super) n_layers: usize,
     pub(super) max_seq_len: usize,
     pub(super) arena_pa: u64,
@@ -111,6 +152,10 @@ pub struct DenseUploadJob {
     pub(super) rope_cos_va: u64,
     pub(super) rope_sin_va: u64,
     pub(super) layers_gpu: Vec<LayerGpu>,
+    pub(super) streaming_mode: bool,
+    pub(super) stream_plan: Option<DenseQ8StreamPlan>,
+    pub(super) stream_items: Vec<StreamUploadItem>,
+    pub(super) norm_scratch: Vec<f32>,
     pub(super) x_va: u64,
     pub(super) q_va: u64,
     pub(super) k_va: u64,
@@ -135,71 +180,56 @@ pub struct DenseUploadJob {
     pub(super) max_substep: &'static str,
 }
 
+fn compute_act_and_graph_bytes(c: &DenseUploadConfig, n_layers: usize) -> (u64, usize) {
+    let dim = c.embed_dim;
+    let ffn = c.ffn_dim;
+    let nh = c.n_heads;
+    let nkvh = c.n_kv_heads;
+    let hd = c.head_dim;
+    let kv_dim = nkvh * hd;
+    let vocab = c.vocab_size;
+    let max_act = dim.max(ffn);
+    let total_slots = 1 + n_layers * 13 + 3;
+    let graph_bytes = total_slots * SLOT_STRIDE;
+    let act_bytes = align256((dim * 4) as u64)
+        + align256((nh * hd * 4) as u64) * 2
+        + align256((kv_dim * 4) as u64) * 2
+        + align256((ffn * 4) as u64) * 2
+        + align256(max_act as u64)
+        + align256(((max_act / 32) * 4) as u64)
+        + align256((vocab * 4) as u64)
+        + align256(graph_bytes as u64)
+        + (1 << 20);
+    (act_bytes, graph_bytes)
+}
+
+fn arena_window_range() -> (u64, u64) {
+    if let Some(w) = mem::model_weights_window() {
+        (w.hpa(), w.bytes())
+    } else {
+        let (p, cap) = mem::model_arena_cap_range();
+        (p, cap as u64)
+    }
+}
+
 impl DenseUploadJob {
-    #[inline(never)]
-    fn start(model: &Model<'_>) -> Result<Option<Box<Self>>, String> {
-        let Some(view) = model.dense_q8_view() else {
-            kprintln!(
-                "[nvgpu-llm] '{}' ({}) is not pure-Q8_0 head_dim=128; staying on CPU",
-                model.config.name,
-                model.config.arch
-            );
-            return Ok(None);
-        };
-        let c = &model.config;
-        let dim = c.embed_dim;
-        let ffn = c.ffn_dim;
-        let nh = c.n_heads;
-        let nkvh = c.n_kv_heads;
-        let hd = c.head_dim;
-        let kv_dim = nkvh * hd;
-        let vocab = c.vocab_size;
-        let max_seq = c.max_seq_len;
-        let n_layers = view.layers.len();
+    fn new_common(
+        config: DenseUploadConfig,
+        n_layers: usize,
+        w_bytes: u64,
+        streaming_mode: bool,
+        stream_plan: Option<DenseQ8StreamPlan>,
+    ) -> Box<Self> {
+        let kv_dim = config.n_kv_heads * config.head_dim;
+        let max_seq = config.requested_max_seq;
         let kv_layer_bytes = align256((max_seq * kv_dim * 2) as u64);
-        let kv_total_bytes = (n_layers as u64) * 2 * kv_layer_bytes;
-
-        let mut w_bytes = f32_slab_bytes(view.output_norm.len())
-            + f32_slab_bytes(view.rope_cos.len())
-            + f32_slab_bytes(view.rope_sin.len())
-            + q8_slab_bytes(view.token_embd)?
-            + q8_slab_bytes(view.output)?;
-        for l in &view.layers {
-            w_bytes += f32_slab_bytes(l.attn_norm.len())
-                + f32_slab_bytes(l.ffn_norm.len())
-                + q8_slab_bytes(l.attn_q)?
-                + q8_slab_bytes(l.attn_k)?
-                + q8_slab_bytes(l.attn_v)?
-                + q8_slab_bytes(l.attn_output)?
-                + q8_slab_bytes(l.ffn_gate)?
-                + q8_slab_bytes(l.ffn_up)?
-                + q8_slab_bytes(l.ffn_down)?;
-        }
-        w_bytes += 2 << 20;
-
-        let max_act = dim.max(ffn);
-        let total_slots = 1 + n_layers * 13 + 3;
-        let graph_bytes = total_slots * SLOT_STRIDE;
-        let act_bytes = align256((dim * 4) as u64)
-            + align256((nh * hd * 4) as u64) * 2
-            + align256((kv_dim * 4) as u64) * 2
-            + align256((ffn * 4) as u64) * 2
-            + align256(max_act as u64)
-            + align256(((max_act / 32) * 4) as u64)
-            + align256((vocab * 4) as u64)
-            + align256(graph_bytes as u64)
-            + (1 << 20);
-
-        let (arena_pa, arena_cap) = if let Some(w) = mem::model_weights_window() {
-            (w.hpa(), w.bytes())
-        } else {
-            let (p, cap) = mem::model_arena_cap_range();
-            (p, cap as u64)
-        };
-
+        let kv_total_bytes = ((n_layers as u64) * 2 * kv_layer_bytes) as usize;
+        let (act_bytes, graph_bytes) = compute_act_and_graph_bytes(&config, n_layers);
+        let (arena_pa, arena_cap) = arena_window_range();
         let zero_mat = Q8MatGpu { qs_va: 0, ds_va: 0 };
-        Ok(Some(Box::new(Self {
+        Box::new(Self {
             t0: cpu::now_nanos(),
+            config,
             n_layers,
             max_seq_len: max_seq,
             arena_pa,
@@ -207,7 +237,7 @@ impl DenseUploadJob {
             arena_gpu_va: 0,
             w_bytes,
             kv_layer_bytes,
-            kv_total_bytes: kv_total_bytes as usize,
+            kv_total_bytes,
             act_bytes,
             raw_stage_va: 0,
             chunk_blocks: 1,
@@ -219,6 +249,10 @@ impl DenseUploadJob {
             rope_cos_va: 0,
             rope_sin_va: 0,
             layers_gpu: Vec::with_capacity(n_layers),
+            streaming_mode,
+            stream_plan,
+            stream_items: Vec::new(),
+            norm_scratch: Vec::new(),
             x_va: 0,
             q_va: 0,
             k_va: 0,
@@ -241,7 +275,100 @@ impl DenseUploadJob {
             finished: false,
             max_substep_us: 0,
             max_substep: "none",
-        })))
+        })
+    }
+
+    #[inline(never)]
+    fn start(model: &Model<'_>) -> Result<Option<Box<Self>>, String> {
+        let Some(view) = model.dense_q8_view() else {
+            kprintln!(
+                "[nvgpu-llm] '{}' ({}) is not pure-Q8_0 head_dim=128; staying on CPU",
+                model.config.name,
+                model.config.arch
+            );
+            return Ok(None);
+        };
+        let c = &model.config;
+        let n_layers = view.layers.len();
+        let mut w_bytes = f32_slab_bytes(view.output_norm.len())
+            + f32_slab_bytes(view.rope_cos.len())
+            + f32_slab_bytes(view.rope_sin.len())
+            + q8_slab_bytes(view.token_embd)?
+            + q8_slab_bytes(view.output)?;
+        for l in &view.layers {
+            w_bytes += f32_slab_bytes(l.attn_norm.len())
+                + f32_slab_bytes(l.ffn_norm.len())
+                + q8_slab_bytes(l.attn_q)?
+                + q8_slab_bytes(l.attn_k)?
+                + q8_slab_bytes(l.attn_v)?
+                + q8_slab_bytes(l.attn_output)?
+                + q8_slab_bytes(l.ffn_gate)?
+                + q8_slab_bytes(l.ffn_up)?
+                + q8_slab_bytes(l.ffn_down)?;
+        }
+        w_bytes += 2 << 20;
+
+        let config = DenseUploadConfig {
+            name: c.name.clone(),
+            embed_dim: c.embed_dim,
+            ffn_dim: c.ffn_dim,
+            n_heads: c.n_heads,
+            n_kv_heads: c.n_kv_heads,
+            head_dim: c.head_dim,
+            vocab_size: c.vocab_size,
+            requested_max_seq: c.max_seq_len,
+            rms_norm_eps: c.rms_norm_eps,
+            rope_freq_base: c.rope_freq_base,
+            rope_neox: c.rope_neox,
+        };
+        Ok(Some(Self::new_common(
+            config, n_layers, w_bytes, false, None,
+        )))
+    }
+
+    #[inline(never)]
+    fn start_streaming(plan: DenseQ8StreamPlan) -> Result<Box<Self>, String> {
+        let n_layers = plan.layers.len();
+        let rope_elems = plan.max_seq_len.saturating_mul(plan.head_dim / 2);
+        let mut w_bytes = f32_slab_bytes(plan.output_norm.elems)
+            + f32_slab_bytes(rope_elems) * 2
+            + q8_slab_bytes_len(plan.token_embd.byte_len)?;
+        if !plan.tied_output {
+            w_bytes += q8_slab_bytes_len(plan.output.byte_len)?;
+        }
+        for l in &plan.layers {
+            w_bytes += f32_slab_bytes(l.attn_norm.elems)
+                + f32_slab_bytes(l.ffn_norm.elems)
+                + q8_slab_bytes_len(l.attn_q.byte_len)?
+                + q8_slab_bytes_len(l.attn_k.byte_len)?
+                + q8_slab_bytes_len(l.attn_v.byte_len)?
+                + q8_slab_bytes_len(l.attn_output.byte_len)?
+                + q8_slab_bytes_len(l.ffn_gate.byte_len)?
+                + q8_slab_bytes_len(l.ffn_up.byte_len)?
+                + q8_slab_bytes_len(l.ffn_down.byte_len)?;
+        }
+        w_bytes += 2 << 20;
+
+        let config = DenseUploadConfig {
+            name: plan.name.clone(),
+            embed_dim: plan.embed_dim,
+            ffn_dim: plan.ffn_dim,
+            n_heads: plan.n_heads,
+            n_kv_heads: plan.n_kv_heads,
+            head_dim: plan.head_dim,
+            vocab_size: plan.vocab_size,
+            requested_max_seq: plan.max_seq_len,
+            rms_norm_eps: plan.rms_norm_eps,
+            rope_freq_base: plan.rope_freq_base,
+            rope_neox: plan.rope_neox,
+        };
+        Ok(Self::new_common(
+            config,
+            n_layers,
+            w_bytes,
+            true,
+            Some(plan),
+        ))
     }
 
     /// True while waiting on an asynchronous GPU-service `CardTake`/`CardGive` RPC.
@@ -253,12 +380,16 @@ impl DenseUploadJob {
         let total = self.n_layers + 2;
         let done = match self.stage {
             DenseStage::ResetArena
-            | DenseStage::MapArena
+            | DenseStage::MapArena { .. }
             | DenseStage::AllocSlab { .. }
             | DenseStage::UploadBaseF32 { .. }
             | DenseStage::ZeroKv { .. } => 0,
             DenseStage::UploadBase { .. } => 1,
             DenseStage::UploadLayer { li, .. } => 1 + li,
+            DenseStage::UploadStreamItems { idx, .. } => {
+                let n = self.stream_items.len().max(1);
+                1 + (idx.saturating_mul(self.n_layers) / n)
+            }
             DenseStage::BuildGraph | DenseStage::CloseWindow => self.n_layers + 1,
             DenseStage::Finished => total,
         };
@@ -268,7 +399,7 @@ impl DenseUploadJob {
     pub(super) fn stage_label(&self) -> &'static str {
         match self.stage {
             DenseStage::ResetArena => "reset_arena",
-            DenseStage::MapArena => "map_arena",
+            DenseStage::MapArena { .. } => "map_arena",
             DenseStage::AllocSlab { idx: 0, .. } => "alloc_raw_stage",
             DenseStage::AllocSlab { idx: 1, .. } => "alloc_w_slab",
             DenseStage::AllocSlab { idx: 2, .. } => "alloc_kv_slab",
@@ -279,6 +410,7 @@ impl DenseUploadJob {
             DenseStage::ZeroKv { .. } => "zero_kv",
             DenseStage::UploadBase { .. } => "upload_base_q8",
             DenseStage::UploadLayer { .. } => "upload_layer",
+            DenseStage::UploadStreamItems { .. } => "upload_stream",
             DenseStage::BuildGraph => "build_graph",
             DenseStage::CloseWindow => "close_window",
             DenseStage::Finished => "finished",
@@ -326,6 +458,18 @@ pub fn begin_upload(model: &Model<'_>) -> Result<Option<GpuUploadJob>, String> {
         return Ok(crate::nvgpu_qwen4::begin_upload(q4)?.map(GpuUploadJob::Qwen4));
     }
     Ok(DenseUploadJob::start(model)?.map(GpuUploadJob::Dense))
+}
+
+/// Begins an overlapped streaming GPU upload from a probed GGUF header plan while the model file
+/// is still streaming from NVMe into the model arena.
+pub fn begin_streaming_upload(
+    plan: DenseQ8StreamPlan,
+) -> Result<Option<Box<DenseUploadJob>>, String> {
+    clear_active_for_reupload();
+    if !nvgpu_exec::is_llm_compute_ready() {
+        return Ok(None);
+    }
+    Ok(Some(DenseUploadJob::start_streaming(plan)?))
 }
 
 /// Uploads and compiles the hardware-chained QMD graph for a supported GPU model synchronously.

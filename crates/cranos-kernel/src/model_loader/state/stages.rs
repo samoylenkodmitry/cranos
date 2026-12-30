@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -9,7 +10,7 @@ use crate::model_stream::DiskModelStreamer;
 use crate::net::HttpClient;
 use crate::nvgpu::GspInitJob;
 use crate::nvgpu_card::{SharedCardLeaveJob, SharedCardOpenJob};
-use crate::nvgpu_llm::GpuUploadJob;
+use crate::nvgpu_llm::{DenseUploadJob, GpuUploadJob};
 use crate::read_later::Look;
 
 use super::super::parse_ap::ParseApJob;
@@ -33,6 +34,19 @@ pub(in crate::model_loader) enum PostCloseAction {
         parse_ms: u64,
         load_ms: u64,
     },
+}
+
+pub(in crate::model_loader) struct EarlyGpuUploadError {
+    pub(in crate::model_loader) job: Option<Box<DenseUploadJob>>,
+    pub(in crate::model_loader) err: String,
+}
+
+pub(in crate::model_loader) enum EarlyGpuUpload {
+    NotProbed { last_probe_ready: u64 },
+    Skipped,
+    Active(Box<DenseUploadJob>),
+    Ready(bool),
+    Failed(Box<EarlyGpuUploadError>),
 }
 
 pub(in crate::model_loader) enum LoadStage {
@@ -72,14 +86,17 @@ pub(in crate::model_loader) enum LoadStage {
         idx: usize,
         model: DiscoveredModel,
         arena_phys: u64,
-        streamer: DiskModelStreamer,
+        streamer: Box<DiskModelStreamer>,
+        early_upload: EarlyGpuUpload,
         t_start: u64,
         last_ui_ns: u64,
     },
     ParsingModel {
         idx: usize,
         model: DiscoveredModel,
+        arena_phys: u64,
         job: ParseApJob,
+        early_upload: EarlyGpuUpload,
         load_ms: u64,
     },
     ZeroingKv {

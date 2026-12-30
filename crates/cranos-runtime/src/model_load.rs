@@ -405,3 +405,68 @@ impl UploadPriority {
         }
     }
 }
+
+/// Tracks the highest monotonically ready prefix `[0, ready_end)` of a streamed file when parallel
+/// copy workers finish disjoint byte ranges slightly out of order.
+#[derive(Clone, Debug, Default)]
+pub struct ContiguousWatermark {
+    ready_end: u64,
+    pending: Vec<(u64, u64)>,
+}
+
+impl ContiguousWatermark {
+    /// Creates an empty watermark starting at byte offset `0`.
+    pub const fn new() -> Self {
+        Self {
+            ready_end: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Highest byte offset `N` such that every byte in `[0, N)` has finished landing in RAM.
+    #[inline]
+    pub const fn ready_end(&self) -> u64 {
+        self.ready_end
+    }
+
+    /// Records that `[offset, offset + len)` is now materialized and returns the updated monotonic
+    /// contiguous watermark.
+    pub fn mark_ready(&mut self, offset: u64, len: u64) -> u64 {
+        if len == 0 {
+            return self.ready_end;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            return self.ready_end;
+        };
+        if end <= self.ready_end {
+            return self.ready_end;
+        }
+        if offset <= self.ready_end {
+            self.ready_end = end;
+            let mut drain = 0usize;
+            while drain < self.pending.len() && self.pending[drain].0 <= self.ready_end {
+                self.ready_end = self.ready_end.max(self.pending[drain].1);
+                drain += 1;
+            }
+            if drain > 0 {
+                self.pending.drain(..drain);
+            }
+            return self.ready_end;
+        }
+        let idx = self.pending.partition_point(|&(s, _)| s < offset);
+        self.pending.insert(idx, (offset, end));
+        let mut i = idx.saturating_sub(1);
+        while i + 1 < self.pending.len() {
+            if self.pending[i].1 >= self.pending[i + 1].0 {
+                self.pending[i].1 = self.pending[i].1.max(self.pending[i + 1].1);
+                self.pending.remove(i + 1);
+            } else {
+                i += 1;
+                if i > idx {
+                    break;
+                }
+            }
+        }
+        self.ready_end
+    }
+}

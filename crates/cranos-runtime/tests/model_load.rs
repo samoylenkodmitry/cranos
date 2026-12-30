@@ -35,7 +35,10 @@ fn cursor_covers_holes_reads_and_unaligned_tail() {
     assert_eq!(
         steps,
         vec![
-            StreamStep::Zero { file_off: 0, len: 1024 },
+            StreamStep::Zero {
+                file_off: 0,
+                len: 1024
+            },
             StreamStep::Read {
                 disk_off: 4096,
                 read_len: 1024,
@@ -50,9 +53,18 @@ fn cursor_covers_holes_reads_and_unaligned_tail() {
                 file_off: 2048,
                 copy_len: 476,
             },
-            StreamStep::Zero { file_off: 2524, len: 700 },
-            StreamStep::Zero { file_off: 3224, len: 600 },
-            StreamStep::Zero { file_off: 3824, len: 200 },
+            StreamStep::Zero {
+                file_off: 2524,
+                len: 700
+            },
+            StreamStep::Zero {
+                file_off: 3224,
+                len: 600
+            },
+            StreamStep::Zero {
+                file_off: 3824,
+                len: 200
+            },
         ]
     );
 }
@@ -102,19 +114,40 @@ fn cursor_aligns_unaligned_disk_offset_and_chunks_large_zero_gap() {
 #[test]
 fn cursor_rejects_overlapping_or_out_of_bounds_extents() {
     let overlap = vec![
-        DiskExtent { file_off: 0, disk_off: 0, len: 4096, zero: false },
-        DiskExtent { file_off: 2048, disk_off: 4096, len: 4096, zero: false },
+        DiskExtent {
+            file_off: 0,
+            disk_off: 0,
+            len: 4096,
+            zero: false,
+        },
+        DiskExtent {
+            file_off: 2048,
+            disk_off: 4096,
+            len: 4096,
+            zero: false,
+        },
     ];
     assert!(ExtentCursor::new(overlap, 8192, 65536, 512, 4096, 4096).is_none());
 
-    let oob = vec![DiskExtent { file_off: 0, disk_off: 65000, len: 4096, zero: false }];
+    let oob = vec![DiskExtent {
+        file_off: 0,
+        disk_off: 65000,
+        len: 4096,
+        zero: false,
+    }];
     assert!(ExtentCursor::new(oob, 4096, 65536, 512, 4096, 4096).is_none());
 }
 
 #[test]
 fn upload_priority_yields_background_to_drawing_windows_and_pause() {
-    assert_eq!(UploadPriority::Foreground.step_budget_ns(), FOREGROUND_STEP_BUDGET_NS);
-    assert_eq!(UploadPriority::Background.step_budget_ns(), BACKGROUND_STEP_BUDGET_NS);
+    assert_eq!(
+        UploadPriority::Foreground.step_budget_ns(),
+        FOREGROUND_STEP_BUDGET_NS
+    );
+    assert_eq!(
+        UploadPriority::Background.step_budget_ns(),
+        BACKGROUND_STEP_BUDGET_NS
+    );
 
     let t = 1_000_000_000;
     // Foreground never yields to background window activity.
@@ -257,4 +290,29 @@ fn write_queue_remove_hides_pending_file_and_tracks_completion() {
     assert!(q.end(Ok(())).is_some());
     assert_eq!(q.result(rm_num), Some(Ok(())));
     assert_eq!(q.newest_state("esp0:/EFI/cranos/GSP.TRY"), None);
+}
+
+#[test]
+fn contiguous_watermark_tracks_out_of_order_and_gap_bridging_ranges() {
+    use cranos_runtime::model_load::ContiguousWatermark;
+
+    let mut wm = ContiguousWatermark::new();
+    assert_eq!(wm.ready_end(), 0);
+    assert_eq!(wm.mark_ready(0, 0), 0);
+
+    // Out-of-order arrivals above offset 0 do not advance the contiguous prefix.
+    assert_eq!(wm.mark_ready(1024, 512), 0);
+    assert_eq!(wm.mark_ready(2048, 512), 0);
+    assert_eq!(wm.mark_ready(1536, 512), 0);
+    // Completing [0, 512) advances only to 512 while [512, 1024) is still missing.
+    assert_eq!(wm.mark_ready(0, 512), 512);
+    // Duplicate/stale completions never regress the watermark.
+    assert_eq!(wm.mark_ready(0, 256), 512);
+    assert_eq!(wm.mark_ready(256, 256), 512);
+    // Bridging [512, 1024) unlocks all coalesced ranges through 2560 in one step.
+    assert_eq!(wm.mark_ready(512, 512), 2560);
+    // Subsequent in-order and overlapping completions advance monotonically.
+    assert_eq!(wm.mark_ready(2560, 1024), 3584);
+    assert_eq!(wm.mark_ready(3072, 1024), 4096);
+    assert_eq!(wm.ready_end(), 4096);
 }

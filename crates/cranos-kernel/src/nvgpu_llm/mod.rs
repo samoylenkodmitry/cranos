@@ -12,12 +12,15 @@ mod forward;
 mod graph;
 mod infer;
 mod repack;
+mod stream_upload;
 mod upload;
 mod upload_steps;
 
 pub use forward::Output;
 pub use infer::{begin_token, cancel_token, poll_token, token_pending};
-pub use upload::{GpuUploadJob, UploadStep, begin_upload, try_load_model};
+pub use upload::{
+    DenseUploadJob, GpuUploadJob, UploadStep, begin_streaming_upload, begin_upload, try_load_model,
+};
 
 use alloc::boxed::Box;
 use alloc::string::String;

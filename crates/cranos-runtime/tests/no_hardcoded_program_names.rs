@@ -69,7 +69,7 @@ const ALLOWED_UI_TEXT_FILES: &[(&str, &str)] = &[
         "preinstalled native CranGram Telegram client display subtitle",
     ),
     (
-        "crates/cranos-kernel/src/system_ui/installer.rs",
+        "crates/cranos-kernel/src/system_ui/installer/search.rs",
         "package search page example chips",
     ),
 ];

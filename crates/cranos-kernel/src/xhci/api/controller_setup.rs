@@ -198,8 +198,15 @@ pub(super) fn configure_and_start_slot(slot: &ControllerSlot, has_intel_ehci: bo
     ctrl.wr64(ir0 + 0x10, slot.erst_phys); // ERSTBA
     ctrl.wr32(ir0, 0); // IMAN polling mode
 
-    // Run controller (RS = 1)
+    // Run controller (RS = 1) and flush the posted MMIO write so fast hardware clears
+    // USBSTS.HCH within the same boot tick instead of sitting in `Starting` across the
+    // next synchronous device probe.
     ctrl.wr32(ctrl.op_base, 1);
+    let _ = ctrl.rd32(ctrl.op_base);
+    let dl = cpu::now_nanos().saturating_add(100_000);
+    while (ctrl.rd32(ctrl.op_base + 0x04) & 1) != 0 && cpu::now_nanos() < dl {
+        core::hint::spin_loop();
+    }
 }
 
 pub(super) fn halt_controller(ctrl: &XhciController) {

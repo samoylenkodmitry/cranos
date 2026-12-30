@@ -153,6 +153,8 @@ pub(in crate::xhci) struct ParallelPortBatch {
     pub(super) addr_done_ns: u64,
     pub(super) ep0_done_ns: u64,
     pub(super) bind_work_ns: u64,
+    pub(super) last_step_ns: u64,
+    pub(super) max_step_gap_ns: u64,
     pub(super) probes: Vec<Option<ParallelPortProbe>>,
     pub(super) phase: BatchPhase,
 }

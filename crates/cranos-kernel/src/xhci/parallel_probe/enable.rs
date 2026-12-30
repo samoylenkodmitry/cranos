@@ -92,6 +92,8 @@ impl XhciController {
             addr_done_ns: now_ns,
             ep0_done_ns: now_ns,
             bind_work_ns: 0,
+            last_step_ns: now_ns,
+            max_step_gap_ns: 0,
             probes,
             phase: BatchPhase::Enabling {
                 cmds,

@@ -26,6 +26,10 @@ impl XhciController {
             let Some(mut p) = batch.probes[idx].take() else {
                 continue;
             };
+            let port = p.port;
+            let speed = p.speed;
+            let vendor = p.usb_info.vendor;
+            let product = p.usb_info.product;
             let t_bind_one = cpu::now_nanos();
             let outcome = match p.stage {
                 PortEp0Stage::ReadyToBind => self.finalize_probed_device(
@@ -60,8 +64,31 @@ impl XhciController {
             batch.bind_work_ns = batch
                 .bind_work_ns
                 .saturating_add(cpu::now_nanos().saturating_sub(t_bind_one));
+            let port_total_ms = p.timing.addr_ms
+                + p.timing.dev_ms
+                + p.timing.cfg_ms
+                + p.timing.setcfg_ms
+                + p.timing.bind_ms;
+            if port_total_ms >= 20 {
+                kprintln!(
+                    "[xhci] {:02x}:{:02x}.{} port {} [{:04x}:{:04x}] spd={} probe={}ms (addr={}ms dev={}ms cfg={}ms setcfg={}ms bind={}ms)",
+                    self.pci_loc.0,
+                    self.pci_loc.1,
+                    self.pci_loc.2,
+                    port,
+                    vendor,
+                    product,
+                    speed,
+                    port_total_ms,
+                    p.timing.addr_ms,
+                    p.timing.dev_ms,
+                    p.timing.cfg_ms,
+                    p.timing.setcfg_ms,
+                    p.timing.bind_ms
+                );
+            }
             if outcome == ProbeOutcome::NonHid {
-                self.port_probe_attempts[p.port as usize] = 255;
+                self.port_probe_attempts[port as usize] = 255;
             }
             if *next_idx >= batch.probes.len() {
                 let now_end = cpu::now_nanos();
@@ -69,8 +96,9 @@ impl XhciController {
                 let ep0_wall_ms = batch.ep0_done_ns.saturating_sub(batch.t_addr_ns) / 1_000_000;
                 let bind_wall_ms = batch.bind_work_ns / 1_000_000;
                 let total_wall_ms = now_end.saturating_sub(batch.t_total_ns) / 1_000_000;
+                let max_gap_ms = batch.max_step_gap_ns / 1_000_000;
                 kprintln!(
-                    "[xhci] {:02x}:{:02x}.{} parallel-probed {} port(s) in {}ms (addr_done={}ms addr+ep0={}ms bind={}ms)",
+                    "[xhci] {:02x}:{:02x}.{} parallel-probed {} port(s) in {}ms (addr_done={}ms addr+ep0={}ms bind={}ms max_gap={}ms)",
                     self.pci_loc.0,
                     self.pci_loc.1,
                     self.pci_loc.2,
@@ -78,7 +106,8 @@ impl XhciController {
                     total_wall_ms,
                     addr_wall_ms,
                     ep0_wall_ms,
-                    bind_wall_ms
+                    bind_wall_ms,
+                    max_gap_ms
                 );
                 return PortBatchOutcome::Done;
             }
@@ -98,6 +127,11 @@ impl XhciController {
         now_ns: u64,
         allow_bind: bool,
     ) -> PortBatchOutcome {
+        let gap = now_ns.saturating_sub(batch.last_step_ns);
+        if gap > batch.max_step_gap_ns {
+            batch.max_step_gap_ns = gap;
+        }
+        batch.last_step_ns = now_ns;
         match batch.phase {
             BatchPhase::Enabling { .. } => self.step_enabling_phase(batch, now_ns),
             BatchPhase::ActiveEp0 => self.step_active_ep0_phase(batch, now_ns),

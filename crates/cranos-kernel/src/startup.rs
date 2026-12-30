@@ -79,6 +79,10 @@ impl Startup {
         }
     }
 
+    pub(crate) fn step_xhci_early(&mut self, info: &BootInfo) {
+        self.step_xhci_background(info);
+    }
+
     fn step_xhci_background(&mut self, info: &BootInfo) {
         if self.xhci_none {
             return;
@@ -112,6 +116,7 @@ impl Startup {
                 if nvme::disk_count() > first {
                     fat32::init(first);
                 }
+                self.step_xhci_background(info);
                 if all { Probe::Sata } else { Probe::Disks }
             }
             Probe::Sata => {
@@ -119,6 +124,7 @@ impl Startup {
                 // NVMe (0..nvme) and SATA (nvme..nvme+sata) stay at fixed block indices;
                 // USB disks append at `usb_disk_start` after xHCI finishes.
                 ahci::init(info.pml4_phys_addr);
+                self.step_xhci_background(info);
                 trace.mark("sata");
                 Probe::CoreVolumes
             }
@@ -129,12 +135,14 @@ impl Startup {
                 self.ntfs = ntfs::init(named.ntfs);
                 let _ = exfat::init(named.exfat);
                 self.usb_disk_start = nvme::disk_count() + ahci::disk_count();
+                self.step_xhci_background(info);
                 trace.mark("core_volumes");
                 Probe::Audio
             }
             Probe::Audio => {
                 self.step_xhci_background(info);
                 self.audio = hda::init(info.pml4_phys_addr);
+                self.step_xhci_background(info);
                 trace.mark("audio");
                 Probe::Ethernet
             }
@@ -143,6 +151,7 @@ impl Startup {
                 let wired = net::init(info.pml4_phys_addr, info);
                 self.network |= wired;
                 self.core_ready = true;
+                self.step_xhci_background(info);
                 let _ = self.step_wifi_background(info, false);
                 trace.mark("ethernet");
                 Probe::Usb {
@@ -150,9 +159,7 @@ impl Startup {
                 }
             }
             Probe::Usb { started } => {
-                let wifi_progressed = self.step_wifi_background(info, false);
-                let xhci_sleep = blocking_settle && !wifi_progressed;
-                let usb_done = if self.xhci_none {
+                let mut usb_done = if self.xhci_none {
                     true
                 } else if !started && !self.xhci_started {
                     self.xhci_started = true;
@@ -160,11 +167,17 @@ impl Startup {
                         self.xhci_none = true;
                         true
                     } else {
-                        xhci::step_init(info.pml4_phys_addr, xhci_sleep)
+                        xhci::step_init(info.pml4_phys_addr, false)
                     }
                 } else {
-                    xhci::step_init(info.pml4_phys_addr, xhci_sleep)
+                    xhci::step_init(info.pml4_phys_addr, false)
                 };
+                if !usb_done {
+                    let wifi_progressed = self.step_wifi_background(info, false);
+                    if blocking_settle && !wifi_progressed && !self.xhci_none {
+                        usb_done = xhci::step_init(info.pml4_phys_addr, true);
+                    }
+                }
                 if usb_done {
                     trace.mark("usb");
                     Probe::UsbVolumes

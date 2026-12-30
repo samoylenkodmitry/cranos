@@ -206,6 +206,9 @@ class Computer:
         wait(f"new reads of {name}", seconds, look)
 
     def end(self, surface):
+        # Only the program in front takes the request.
+        self.d.post("/desktop", {"action": "focus", "app": "guest", "surface_id": surface})
+        wait("the program in front", 10, lambda: self.d.get("/vm/window").get("surface_id") == surface)
         self.d.post("/desktop", {"action": "quit", "app": "guest", "surface_id": surface})
         wait("end of the program", 30, lambda: surface not in surfaces(self.d.get("/vm/window")))
         for copy in self.d.get("/vm/snapshots")["snapshots"]:

@@ -2,7 +2,8 @@ use cranos_runtime::block_volume::{PhysicalExtent, places};
 use cranos_runtime::storage_service::{
     CLAIMED_WRITE, DirectRead, FileMap, FsKind, FsProbe, LeasedPartitionSlot, PartitionDesc,
     PartitionOwner, Restarts, STORAGE_PART_MMIO_BASE, STORAGE_PART_MMIO_STRIDE, StorageLeaseTable,
-    VIRTIO_BLK_ID_BYTES, detect_fs_from_probe, ext4_is_settled, parts_from_bytes, parts_to_bytes, parts_with_holes,
+    VIRTIO_BLK_ID_BYTES, detect_fs_from_probe, ext4_is_settled, parts_from_bytes, parts_to_bytes,
+    parts_with_holes,
 };
 use cranos_runtime::unsaved_files::Unsaved;
 
@@ -604,7 +605,11 @@ fn a_file_that_cranos_only_reads_can_have_holes() {
     assert_eq!((files[0].path.as_str(), &files[0].parts), (path, &good));
     assert!(table.read_files_of_service(first + 1).is_empty());
     // A second claim, and a write of the service into the file.
-    assert!(table.claim_file(0, "/vol0/two.img", vec![place(0, 65536, 4096)]).is_err());
+    assert!(
+        table
+            .claim_file(0, "/vol0/two.img", vec![place(0, 65536, 4096)])
+            .is_err()
+    );
     assert!(table.confirm_mounted(first, "vol0", true));
     assert!(table.bounds_check_io(first, 0, 65536, 4096, false).is_ok());
     assert_eq!(

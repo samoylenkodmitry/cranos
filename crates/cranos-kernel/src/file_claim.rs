@@ -295,11 +295,7 @@ struct Question<'a> {
 }
 
 impl<'a> Question<'a> {
-    fn new(
-        generation: u64,
-        path: &'a str,
-        steps: &'static Steps,
-    ) -> Result<Self, &'static str> {
+    fn new(generation: u64, path: &'a str, steps: &'static Steps) -> Result<Self, &'static str> {
         if !LEASES.lock().protects_files(generation) {
             return Err(TOO_OLD);
         }
@@ -493,7 +489,12 @@ impl Opening {
     /// The service ended first.
     pub fn cancel(self, broker: &mut StorageRpcBroker) {
         let reads = self.reads.into_iter().map(|(ticket, _)| ticket);
-        for ticket in self.claims.into_iter().map(|(ticket, _)| ticket).chain(reads) {
+        for ticket in self
+            .claims
+            .into_iter()
+            .map(|(ticket, _)| ticket)
+            .chain(reads)
+        {
             broker.cancel(ticket);
         }
     }

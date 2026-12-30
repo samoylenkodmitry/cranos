@@ -776,7 +776,10 @@ fn an_image_without_a_claim_stays_with_the_service() {
     drop(left);
     assert!(step(&mut next).is_pending());
     assert!(serve(0, &holes()) && serve(0, &[]) && serve(0, &holes()));
-    assert!(is(&[READ, LEAVE, READ]), "a release after the next question");
+    assert!(
+        is(&[READ, LEAVE, READ]),
+        "a release after the next question"
+    );
     assert!(found(&mut next).unwrap().is_safe());
     assert!(is(&[LEAVE]));
     // The service starts again during the question.
@@ -809,7 +812,14 @@ fn a_restart_of_the_service_keeps_the_places_or_ends_them() {
     for (protects, status, payload) in [
         (true, -22, vec![]),
         (true, 0, vec![]),
-        (true, 0, [HOLE, 16384].iter().flat_map(|n: &u64| n.to_le_bytes()).collect()),
+        (
+            true,
+            0,
+            [HOLE, 16384]
+                .iter()
+                .flat_map(|n: &u64| n.to_le_bytes())
+                .collect(),
+        ),
         (false, 0, vec![]),
     ] {
         generation = mount(true, true);

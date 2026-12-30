@@ -588,12 +588,20 @@ fn production_c_guest_tools_contain_no_hardcoded_program_names_or_gpu_cmdline_ch
 fn vr_games_and_net_routes_have_no_title_keyword_or_default_chrome_fallbacks() {
     let root = repo_root();
 
-    let vr_games = fs::read_to_string(root.join("crates/cranos-kernel/src/vr_games.rs"))
-        .expect("read vr_games.rs");
-    assert!(
-        !vr_games.contains("item.title"),
-        "vr_games.rs must resolve running VR containers by entry properties (e.g. entry.vrbus), never item.title"
+    let mut vr_games_files = Vec::new();
+    collect_rs_files(
+        &root.join("crates/cranos-kernel/src/vr_games"),
+        &mut vr_games_files,
     );
+    assert!(!vr_games_files.is_empty(), "expected files under vr_games/");
+    for path in vr_games_files {
+        let vr_games = fs::read_to_string(&path).expect("read vr_games file");
+        assert!(
+            !vr_games.contains("item.title"),
+            "{}: vr_games must resolve running VR containers by entry properties (e.g. entry.vrbus), never item.title",
+            path.display()
+        );
+    }
 
     let mut net_files = Vec::new();
     collect_rs_files(&root.join("crates/cranos-kernel/src/net"), &mut net_files);

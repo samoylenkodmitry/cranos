@@ -34,32 +34,44 @@ pub(super) fn f32_slab_bytes(len: usize) -> u64 {
 }
 
 #[inline]
-pub(super) fn q8_block_count(raw: &[u8]) -> Result<u64, String> {
-    if !raw.len().is_multiple_of(34) {
+fn q8_block_count_len(byte_len: usize) -> Result<u64, String> {
+    if !byte_len.is_multiple_of(34) {
         let mut msg = String::with_capacity(44);
-        append_invalid_q8_len_err_into(raw.len(), &mut msg);
+        append_invalid_q8_len_err_into(byte_len, &mut msg);
         return Err(msg);
     }
-    Ok((raw.len() / 34) as u64)
+    Ok((byte_len / 34) as u64)
+}
+
+#[inline]
+pub(super) fn q8_slab_bytes_len(byte_len: usize) -> Result<u64, String> {
+    let blocks = q8_block_count_len(byte_len)?;
+    Ok(align256(blocks * 32) + align256(blocks * 2))
 }
 
 #[inline]
 pub(super) fn q8_slab_bytes(raw: &[u8]) -> Result<u64, String> {
-    let blocks = q8_block_count(raw)?;
-    Ok(align256(blocks * 32) + align256(blocks * 2))
+    q8_slab_bytes_len(raw.len())
 }
 
-pub(super) fn alloc_q8_in_slab(slab: &mut VramSlab, raw: &[u8]) -> Result<Q8MatGpu, String> {
-    let blocks = q8_block_count(raw)?;
+pub(super) fn alloc_q8_len_in_slab(
+    slab: &mut VramSlab,
+    byte_len: usize,
+) -> Result<Q8MatGpu, String> {
+    let blocks = q8_block_count_len(byte_len)?;
     let qs_va = slab.alloc(blocks * 32, 256)?;
     let ds_va = slab.alloc(blocks * 2, 256)?;
     Ok(Q8MatGpu { qs_va, ds_va })
 }
 
+pub(super) fn alloc_q8_in_slab(slab: &mut VramSlab, raw: &[u8]) -> Result<Q8MatGpu, String> {
+    alloc_q8_len_in_slab(slab, raw.len())
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn repack_q8_chunk(
+pub(super) fn repack_q8_phys_chunk(
     st: &mut ComputeState,
-    raw_q8: &[u8],
+    slice_pa: u64,
     mat: Q8MatGpu,
     blk_done: usize,
     take_blks: usize,
@@ -68,10 +80,7 @@ pub(super) fn repack_q8_chunk(
     arena_cap: u64,
     arena_gpu_va: u64,
 ) -> Result<(), String> {
-    let byte_start = blk_done * 34;
     let byte_len = take_blks * 34;
-    let slice = &raw_q8[byte_start..byte_start + byte_len];
-    let slice_pa = slice.as_ptr() as u64;
     if arena_gpu_va != 0
         && slice_pa >= arena_pa
         && slice_pa.saturating_add(byte_len as u64) <= arena_pa.saturating_add(arena_cap)
@@ -79,6 +88,7 @@ pub(super) fn repack_q8_chunk(
         let src_va = arena_gpu_va + (slice_pa - arena_pa);
         st.dma_copy_sync(raw_stage_va, src_va, byte_len)?;
     } else {
+        let slice = unsafe { core::slice::from_raw_parts(slice_pa as *const u8, byte_len) };
         st.upload_bytes_to_vram(raw_stage_va, slice)?;
     }
     let mut p = [0u8; 28];
@@ -109,4 +119,32 @@ pub(super) fn repack_q8_chunk(
         );
     }
     res
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn repack_q8_chunk(
+    st: &mut ComputeState,
+    raw_q8: &[u8],
+    mat: Q8MatGpu,
+    blk_done: usize,
+    take_blks: usize,
+    raw_stage_va: u64,
+    arena_pa: u64,
+    arena_cap: u64,
+    arena_gpu_va: u64,
+) -> Result<(), String> {
+    let byte_start = blk_done * 34;
+    let byte_len = take_blks * 34;
+    let slice = &raw_q8[byte_start..byte_start + byte_len];
+    repack_q8_phys_chunk(
+        st,
+        slice.as_ptr() as u64,
+        mat,
+        blk_done,
+        take_blks,
+        raw_stage_va,
+        arena_pa,
+        arena_cap,
+        arena_gpu_va,
+    )
 }

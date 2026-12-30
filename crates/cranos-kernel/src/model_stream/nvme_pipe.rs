@@ -3,11 +3,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use cranos_runtime::model_load::{ExtentCursor, StreamStep};
+use cranos_runtime::model_load::{ContiguousWatermark, ExtentCursor, StreamStep};
 
 use crate::cpu;
 use crate::nvme::{self, Stream, Ticket};
 use crate::spare_work::{self, Work};
+use crate::sync::SpinMutex;
 
 use super::copy_pool::{
     CopyShared, MAX_INFLIGHT_COPIES, SPARE_HELP_NS, drain_inflight_copies, make_copy_work,
@@ -34,6 +35,8 @@ impl NvmePipeline {
         let shared = Arc::new(CopyShared {
             dst_phys,
             copied_bytes: AtomicU64::new(0),
+            contiguous_bytes: AtomicU64::new(0),
+            watermark: SpinMutex::new(ContiguousWatermark::new()),
             inflight: AtomicUsize::new(0),
             cancelled: AtomicBool::new(false),
         });
@@ -48,6 +51,10 @@ impl NvmePipeline {
 
     pub(super) fn copied_bytes(&self) -> u64 {
         self.shared.copied_bytes.load(Ordering::Acquire)
+    }
+
+    pub(super) fn contiguous_ready_bytes(&self) -> u64 {
+        self.shared.contiguous_bytes.load(Ordering::Acquire)
     }
 
     pub(super) fn cancel_and_drain(&mut self) {

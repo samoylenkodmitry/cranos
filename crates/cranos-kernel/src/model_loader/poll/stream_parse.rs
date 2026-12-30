@@ -13,21 +13,28 @@ use crate::kprintln;
 use crate::llm_session::{self, LlmSession};
 use crate::mem;
 use crate::model_stream::DiskModelStreamer;
+use crate::nvgpu_card::SharedCardOpenJob;
 use crate::nvgpu_llm::{GpuUploadJob, UploadStep};
 use crate::power;
 use crate::ui::UiShared;
 
 use super::super::parse_ap::ParseApJob;
 use super::super::state::{
-    ActiveModelLoad, EarlyGpuUpload, EarlyGpuUploadError, KV_ZERO_CHUNK_ELEMS,
-    KV_ZERO_STEP_BUDGET_NS, LoadStage, LoadTask, UI_PROGRESS_INTERVAL_NS, detach_early_upload,
+    ActiveModelLoad, CARD_OPEN_STREAM_BUDGET_NS, EARLY_UPLOAD_STREAM_BUDGET_NS, EarlyGpuUpload,
+    EarlyGpuUploadError, KV_ZERO_CHUNK_ELEMS, KV_ZERO_STEP_BUDGET_NS, LoadStage, LoadTask,
+    UI_PROGRESS_INTERVAL_NS, detach_card_open, detach_early_upload,
 };
+use super::gpu_setup::poll_overlapped_card_open;
+
+const STREAM_REFILL_THRESHOLD_NS: u64 = 200_000;
+const STREAM_REFILL_BUDGET_NS: u64 = 500_000;
 
 pub(super) struct StreamDiskArgs {
     pub(super) idx: usize,
     pub(super) model: DiscoveredModel,
     pub(super) arena_phys: u64,
     pub(super) streamer: Box<DiskModelStreamer>,
+    pub(super) card_open: Option<Box<SharedCardOpenJob>>,
     pub(super) early_upload: EarlyGpuUpload,
     pub(super) t_start: u64,
     pub(super) last_ui_ns: u64,
@@ -38,6 +45,7 @@ pub(super) struct ParseModelArgs {
     pub(super) model_meta: DiscoveredModel,
     pub(super) arena_phys: u64,
     pub(super) job: ParseApJob,
+    pub(super) card_open: Option<Box<SharedCardOpenJob>>,
     pub(super) early_upload: EarlyGpuUpload,
     pub(super) load_ms: u64,
 }
@@ -125,6 +133,40 @@ pub(super) struct ZeroKvArgs {
 }
 
 impl ActiveModelLoad {
+    #[allow(clippy::too_many_arguments)]
+    fn finish_stream_to_parse(
+        &mut self,
+        idx: usize,
+        model: DiscoveredModel,
+        arena_phys: u64,
+        card_open: Option<Box<SharedCardOpenJob>>,
+        early_upload: EarlyGpuUpload,
+        t_start: u64,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+    ) {
+        let load_ms = cpu::now_nanos().saturating_sub(t_start) / 1_000_000;
+        {
+            let mut s = shared.borrow_mut();
+            if let Some(lp) = s.loading_progress.as_mut() {
+                lp.done_bytes = model.size_bytes;
+                assign_str(&mut lp.stage, "Parsing GGUF weights and KV buffers...");
+            }
+            s.notify();
+        }
+        let job = unsafe { ParseApJob::start(arena_phys, model.size_bytes, task.max_seq_len) };
+        task.stage = LoadStage::ParsingModel {
+            idx,
+            model,
+            arena_phys,
+            job,
+            card_open,
+            early_upload,
+            load_ms,
+        };
+        self.task = Some(task);
+    }
+
     pub(super) fn poll_streaming_disk(
         &mut self,
         args: StreamDiskArgs,
@@ -136,12 +178,26 @@ impl ActiveModelLoad {
             model,
             arena_phys,
             mut streamer,
+            mut card_open,
             mut early_upload,
             t_start,
             mut last_ui_ns,
         } = args;
-        match streamer.poll(FOREGROUND_STEP_BUDGET_NS) {
-            None => {
+        let first_res = streamer.poll(FOREGROUND_STEP_BUDGET_NS);
+        let stream_res = if first_res.is_some() {
+            first_res
+        } else {
+            let mut redraw = false;
+            let work_t0 = cpu::now_nanos();
+            if card_open.is_some() {
+                redraw |= poll_overlapped_card_open(
+                    &mut card_open,
+                    CARD_OPEN_STREAM_BUDGET_NS,
+                    &mut task,
+                    shared,
+                );
+            }
+            if card_open.is_none() {
                 let ready = streamer.contiguous_ready_bytes();
                 step_early_upload(
                     &mut early_upload,
@@ -150,9 +206,17 @@ impl ActiveModelLoad {
                     ready,
                     task.max_seq_len,
                     task.profile.backend,
-                    FOREGROUND_STEP_BUDGET_NS / 2,
+                    EARLY_UPLOAD_STREAM_BUDGET_NS,
                 );
-                let mut redraw = false;
+            }
+            // Refill NVMe immediately after GPU card-open/DMA work so Queue #2 never drains dry.
+            let refill_res =
+                if cpu::now_nanos().saturating_sub(work_t0) >= STREAM_REFILL_THRESHOLD_NS {
+                    streamer.poll(STREAM_REFILL_BUDGET_NS)
+                } else {
+                    None
+                };
+            if refill_res.is_none() {
                 let now = cpu::now_nanos();
                 if now.saturating_sub(last_ui_ns) >= UI_PROGRESS_INTERVAL_NS {
                     last_ui_ns = now;
@@ -176,43 +240,39 @@ impl ActiveModelLoad {
                     model,
                     arena_phys,
                     streamer,
+                    card_open,
                     early_upload,
                     t_start,
                     last_ui_ns,
                 };
                 self.task = Some(task);
-                redraw
+                return redraw;
             }
+            refill_res
+        };
+        match stream_res {
             Some(Ok(())) => {
                 drop(streamer);
-                let load_ms = cpu::now_nanos().saturating_sub(t_start) / 1_000_000;
-                {
-                    let mut s = shared.borrow_mut();
-                    if let Some(lp) = s.loading_progress.as_mut() {
-                        lp.done_bytes = model.size_bytes;
-                        assign_str(&mut lp.stage, "Parsing GGUF weights and KV buffers...");
-                    }
-                    s.notify();
-                }
-                let job =
-                    unsafe { ParseApJob::start(arena_phys, model.size_bytes, task.max_seq_len) };
-                task.stage = LoadStage::ParsingModel {
+                self.finish_stream_to_parse(
                     idx,
                     model,
                     arena_phys,
-                    job,
+                    card_open,
                     early_upload,
-                    load_ms,
-                };
-                self.task = Some(task);
+                    t_start,
+                    task,
+                    shared,
+                );
                 true
             }
             Some(Err(err)) => {
+                detach_card_open(card_open);
                 detach_early_upload(early_upload);
                 drop(streamer);
                 self.fail_task(task, shared, &model.path, err, false);
                 true
             }
+            None => false,
         }
     }
 
@@ -228,12 +288,22 @@ impl ActiveModelLoad {
             model_meta,
             arena_phys,
             mut job,
+            mut card_open,
             mut early_upload,
             load_ms,
         } = args;
         match job.poll() {
             None => {
-                if matches!(early_upload, EarlyGpuUpload::Active(_)) {
+                let mut redraw = false;
+                if card_open.is_some() {
+                    redraw |= poll_overlapped_card_open(
+                        &mut card_open,
+                        FOREGROUND_STEP_BUDGET_NS,
+                        &mut task,
+                        shared,
+                    );
+                }
+                if card_open.is_none() && matches!(early_upload, EarlyGpuUpload::Active(_)) {
                     step_early_upload(
                         &mut early_upload,
                         arena_phys,
@@ -249,14 +319,39 @@ impl ActiveModelLoad {
                     model: model_meta,
                     arena_phys,
                     job,
+                    card_open,
                     early_upload,
                     load_ms,
                 };
                 self.task = Some(task);
-                false
+                redraw
             }
             Some(Ok(parsed)) => {
                 drop(job);
+                if let Some(cjob) = card_open {
+                    detach_early_upload(early_upload);
+                    let state = parsed
+                        .state
+                        .unwrap_or_else(|| Box::new(parsed.model.new_state_without_dense_kv()));
+                    {
+                        let mut s = shared.borrow_mut();
+                        if let Some(lp) = s.loading_progress.as_mut() {
+                            assign_str(&mut lp.stage, "Attaching shared graphics card...");
+                        }
+                        s.notify();
+                    }
+                    task.stage = LoadStage::ReopeningSharedCard {
+                        idx,
+                        model_meta,
+                        model: parsed.model,
+                        state,
+                        job: *cjob,
+                        parse_ms: parsed.parse_ms,
+                        load_ms,
+                    };
+                    self.task = Some(task);
+                    return true;
+                }
                 match early_upload {
                     EarlyGpuUpload::Ready(ok) => {
                         let state = parsed
@@ -384,6 +479,7 @@ impl ActiveModelLoad {
                 true
             }
             Some(Err(err)) => {
+                detach_card_open(card_open);
                 detach_early_upload(early_upload);
                 drop(job);
                 self.fail_task(task, shared, &model_meta.path, err, true);

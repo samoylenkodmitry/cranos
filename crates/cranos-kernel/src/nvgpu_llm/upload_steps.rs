@@ -5,7 +5,9 @@ use core::sync::atomic::Ordering;
 
 use cranos_llm::Model;
 use cranos_runtime::kernel_llm_loader_audio_idt_hotpath::append_vram_shortfall_err_into;
-use cranos_runtime::vram_layout::{KvCacheSizingRequest, plan_remainder_kv_cache};
+use cranos_runtime::vram_layout::{
+    KvCacheSizingRequest, VRAM_ZERO_SEED_BYTES, plan_remainder_kv_cache,
+};
 
 use super::repack::{align256, alloc_q8_in_slab, repack_q8_chunk};
 use super::upload::{
@@ -338,11 +340,16 @@ impl DenseUploadJob {
                         if off >= self.kv_total_bytes {
                             self.stage = next_after_kv;
                         } else {
+                            let zero_step = if self.streaming_mode {
+                                (KV_ZERO_STEP_BYTES / 2).max(VRAM_ZERO_SEED_BYTES)
+                            } else {
+                                KV_ZERO_STEP_BYTES
+                            };
                             off = st.step_zero_vram_range(
                                 self.kv_slab_va,
                                 self.kv_total_bytes,
                                 off,
-                                KV_ZERO_STEP_BYTES,
+                                zero_step,
                             )?;
                             self.stage = if off >= self.kv_total_bytes {
                                 next_after_kv

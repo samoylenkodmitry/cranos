@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use core::cell::RefCell;
 
 use cranos_runtime::tools_script_mload_hotpath::resolve_model_selector_index;
@@ -6,9 +7,18 @@ use crate::cpu;
 use crate::ext4::DiscoveredModel;
 use crate::gpu_bridge;
 use crate::mem;
+use crate::nvgpu_card::SharedCardOpenJob;
 use crate::ui::UiShared;
 
 use super::stages::{EarlyGpuUpload, LoadStage};
+
+pub(in crate::model_loader) fn detach_card_open(card_open: Option<Box<SharedCardOpenJob>>) {
+    if let Some(job) = card_open
+        && let Some(leave_job) = job.into_leave_job()
+    {
+        mem::adopt_pending_leave_job(leave_job);
+    }
+}
 
 pub(in crate::model_loader) fn detach_early_upload(early: EarlyGpuUpload) {
     let shared_active =
@@ -42,16 +52,22 @@ pub(in crate::model_loader) fn detach_stage_for_async_reclaim(stage: LoadStage) 
         crate::nvgpu_exec::is_shared_compute_ready() || crate::nvgpu_exec::is_shared_compute_lost();
     match stage {
         LoadStage::StreamingDisk {
+            card_open,
             early_upload,
             streamer,
             ..
         } => {
+            detach_card_open(card_open);
             detach_early_upload(early_upload);
             drop(streamer);
         }
         LoadStage::ParsingModel {
-            early_upload, job, ..
+            card_open,
+            early_upload,
+            job,
+            ..
         } => {
+            detach_card_open(card_open);
             detach_early_upload(early_upload);
             drop(job);
         }
@@ -64,7 +80,7 @@ pub(in crate::model_loader) fn detach_stage_for_async_reclaim(stage: LoadStage) 
         LoadStage::ClosingLostCard { leave_job, .. } => {
             mem::adopt_pending_leave_job(leave_job);
         }
-        LoadStage::OpeningSharedCard { job, .. } | LoadStage::ReopeningSharedCard { job, .. } => {
+        LoadStage::ReopeningSharedCard { job, .. } => {
             if let Some(leave_job) = job.into_leave_job() {
                 mem::adopt_pending_leave_job(leave_job);
             }

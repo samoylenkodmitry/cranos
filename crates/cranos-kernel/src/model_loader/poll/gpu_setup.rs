@@ -1,9 +1,9 @@
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::RefCell;
 
 use cranos_runtime::kernel_subsys_iommu_zygote_vr_hotpath::assign_str;
-use cranos_runtime::model_load::FOREGROUND_STEP_BUDGET_NS;
 use cranos_runtime::tools_script_mload_hotpath::write_gpu_start_failed_toast_into;
 
 use crate::cpu;
@@ -123,16 +123,14 @@ impl ActiveModelLoad {
         }
         match after {
             PostCloseAction::OpenAndStream { idx, model } => {
-                if can_open_shared_card() {
-                    task.stage = LoadStage::OpeningSharedCard {
-                        idx,
-                        model,
-                        job: SharedCardOpenJob::start(),
-                    };
-                    self.task = Some(task);
-                } else {
-                    self.enter_disk_stream(idx, model, task, shared, session);
-                }
+                self.enter_disk_stream_with_card_open(
+                    idx,
+                    model,
+                    task,
+                    shared,
+                    session,
+                    can_open_shared_card(),
+                );
             }
             PostCloseAction::ReopenAndUpload {
                 idx,
@@ -169,31 +167,33 @@ impl ActiveModelLoad {
         }
         true
     }
+}
 
-    pub(super) fn poll_opening_shared_card(
-        &mut self,
-        idx: usize,
-        model: DiscoveredModel,
-        mut job: SharedCardOpenJob,
-        mut task: LoadTask,
-        shared: &Rc<RefCell<UiShared>>,
-        session: &mut Option<LlmSession>,
-    ) -> bool {
-        let Some(res) = job.poll(FOREGROUND_STEP_BUDGET_NS) else {
-            task.stage = LoadStage::OpeningSharedCard { idx, model, job };
-            self.task = Some(task);
-            return false;
-        };
-        let ready = match res {
-            Ok(shared_card) => crate::nvgpu_exec::install_shared_compute(shared_card),
-            Err(err) => {
-                kprintln!("[nvgpu-card] shared compute attach skipped: {}", err);
-                false
-            }
-        };
-        kprintln!("[llm] shared graphics card attach complete: ready={ready}");
-        update_shared_card_status(shared, ready);
-        self.enter_disk_stream(idx, model, task, shared, session);
-        true
-    }
+pub(super) fn poll_overlapped_card_open(
+    card_open: &mut Option<Box<SharedCardOpenJob>>,
+    budget_ns: u64,
+    task: &mut LoadTask,
+    shared: &Rc<RefCell<UiShared>>,
+) -> bool {
+    let Some(job) = card_open.as_mut() else {
+        return false;
+    };
+    let t0 = cpu::now_nanos();
+    let res = job.poll(budget_ns);
+    task.load_prof
+        .record("open_card", cpu::now_nanos().saturating_sub(t0));
+    let Some(res) = res else {
+        return false;
+    };
+    *card_open = None;
+    let ready = match res {
+        Ok(shared_card) => crate::nvgpu_exec::install_shared_compute(shared_card),
+        Err(err) => {
+            kprintln!("[nvgpu-card] shared compute attach skipped: {}", err);
+            false
+        }
+    };
+    kprintln!("[llm] shared graphics card attach complete: ready={ready}");
+    update_shared_card_status(shared, ready);
+    true
 }

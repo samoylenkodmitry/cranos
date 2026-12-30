@@ -4,9 +4,9 @@
 layers  A small program checks the folder in the guest. A new home shows the files of the image and keeps its
         own changes. An update of the image reaches the files that the home did not change. A home from the
         time before keeps every file. The volume gets only normal files, folders and links.
-wine    With --wine: Wine Notepad opens in a new home without a new setup of Wine. A home that Wine filled
-        itself keeps every file byte for byte. After an update of the image Wine renews the registry of the
-        home, and the files of the person stay.
+wine    With --wine: Wine Notepad opens in a new home without a new setup of Wine. The registry keeps a value
+        from the moment before a Quit. A home that Wine filled itself keeps every file byte for byte. After an
+        update of the image Wine renews the registry of the home, and the files of the person stay.
 
 The test needs KVM with nested AMD SVM and guest kernels. The Wine part needs the packages of Arch Linux.
 """
@@ -70,7 +70,14 @@ exit 3
 export WINEDEBUG=-all
 echo "$(cd "$WINEPREFIX" && sha256sum -c --quiet "$HOME/list" 2>&1 | head -c 600)" >"$HOME/report"
 """ + NOTEPAD,
-    "open": "#!/bin/bash\nexport WINEDEBUG=-all\n" + NOTEPAD,
+    # Wine holds its registry in the memory of its server. It writes the files after some seconds or at its end.
+    "open": """#!/bin/bash
+export WINEDEBUG=-all
+{
+    while [[ ! -e $HOME/set ]]; do sleep .1; [[ -d /proc/$$ ]] || exit; done
+    wine reg add 'HKCU\\Software\\CranOS' /v setting /d "$(<"$HOME/set")" /f && echo yes >"$HOME/was-set"
+} >/dev/null 2>&1 &
+""" + NOTEPAD,
 }
 
 
@@ -114,7 +121,7 @@ def wine_images(tmp):
     image.base(tmp)
     image.wine(None, None, [], [], None)
     add_tools(image, tmp, WINE)
-    for command in ("find", "sha256sum", "head", "rm"):
+    for command in ("find", "sha256sum", "head", "rm", "sleep"):
         image.binary(f"/usr/bin/{command}")
     prepared = root / "prefix"
     prepared.rename(tmp / "prefix")
@@ -171,7 +178,7 @@ class Boot:
     def quit(self, surface):
         d = self.d
         d.post("/desktop", dict(action="focus", app="guest", surface_id=surface))
-        time.sleep(0.5)
+        began = time.monotonic()
         d.post("/desktop", dict(action="quit", app="guest", surface_id=surface))
 
         def ended():
@@ -181,7 +188,9 @@ class Boot:
                     time.sleep(0.5)
             return surface not in surfaces(d.get("/vm/window"))
         wait_for("end of Notepad", ended, 60)
+        took = time.monotonic() - began
         time.sleep(2)
+        return took
 
 
 CHANGED = "changed=person %skept=%s own=person program/ renamed=one "
@@ -225,11 +234,21 @@ def has_own_wine(d, home):
 def wine(boot, limit):
     d = boot.d
     boot.make_homes("wine-new", "wine-old")
+    lost = 0
     for turn in ("first", "second"):
         surface, took = boot.notepad("wine-new", f"new-{turn}", 60)
         print(f"PASS the {turn} start in a new home takes {took:.1f} s", flush=True)
         assert took < limit, took
-        boot.quit(surface)
+        folder = f"{HOMES}/wine-new"
+        must(vfs(d, "write", f"{folder}/set", f"{turn} turn"))
+        wait("setting of a program", 30, lambda: text(d, f"{folder}/was-set"))
+        ended = boot.quit(surface)
+        for name in ("set", "was-set"):
+            must(vfs(d, "unlink", f"{folder}/{name}"))
+        kept = f'"setting"="{turn} turn"' in (text(d, f"{folder}/prefix/user.reg") or "")
+        print(f"{'PASS' if kept else 'FAIL'} a setting from the moment before the Quit, end after {ended:.2f} s", flush=True)
+        lost += not kept
+    assert not lost, "the registry of Wine lost a setting"
     assert not has_own_wine(d, "wine-new")
     must(vfs(d, "write", f"{HOMES}/wine-new/prefix/letter.txt", "a letter of the person"))
 

@@ -173,6 +173,9 @@ mod read_later {
     ) -> Option<Result<(), &'static str>> {
         None
     }
+    pub fn failures() -> Option<usize> {
+        None
+    }
     pub async fn read_later<T>(mut reader: impl FnMut() -> T) -> T {
         reader()
     }

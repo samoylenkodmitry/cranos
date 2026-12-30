@@ -108,6 +108,18 @@ pub fn storage_snapshot(
     discovered_images: Vec<DiscoveredContainerImage>,
     sizes: fat32::Sizes,
 ) -> StorageSnapshot {
+    storage_snapshot_inner(discovered_images, sizes, true)
+}
+
+pub(super) fn storage_snapshot_for_http() -> StorageSnapshot {
+    storage_snapshot_inner(Vec::new(), fat32::Sizes::default(), false)
+}
+
+fn storage_snapshot_inner(
+    discovered_images: Vec<DiscoveredContainerImage>,
+    sizes: fat32::Sizes,
+    include_shares: bool,
+) -> StorageSnapshot {
     let count = nvme::disk_count();
     let mut disks = Vec::with_capacity(count);
     for idx in 0..count {
@@ -162,7 +174,11 @@ pub fn storage_snapshot(
         esp_total_mib: fat32::esp_total_bytes().map(|b| b >> 20),
         captures_root: crate::vr_captures::storage_root(&sizes),
         writable_volumes: sizes.data,
-        shares: share_folders(),
+        shares: if include_shares {
+            share_folders()
+        } else {
+            Vec::new()
+        },
     }
 }
 

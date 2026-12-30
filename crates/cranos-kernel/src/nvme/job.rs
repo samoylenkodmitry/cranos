@@ -128,6 +128,41 @@ impl OpenDisk {
         Ok(())
     }
 
+    pub async fn append_bulk_later(
+        &mut self,
+        mut at: u64,
+        mut len: usize,
+        data: &mut Vec<u8>,
+    ) -> Result<()> {
+        let mut stream = super::bulk::Stream::new(*self);
+        let piece = stream.piece()?;
+        while len > 0 {
+            let NvmeJobSpan {
+                start,
+                len: whole,
+                skip,
+                take,
+            } = span_with_limit(self, at, len, piece)?;
+            let mut ticket = loop {
+                if let Some(ticket) = stream.read(start, whole, true)? {
+                    break ticket;
+                }
+                cranos_runtime::checkpoint().await;
+            };
+            let answer = loop {
+                if let Some(res) = ticket.poll() {
+                    break res?;
+                }
+                cranos_runtime::checkpoint().await;
+            };
+            data.extend_from_slice(&answer.bytes()[skip..skip + take]);
+            drop(answer);
+            at += take as u64;
+            len -= take;
+        }
+        Ok(())
+    }
+
     /// See [`Self::write`].
     pub async fn write_later(&mut self, offset: u64, data: &[u8]) -> Result<()> {
         write(self, &[(offset, data.len())], data).await
@@ -143,6 +178,11 @@ impl OpenDisk {
 fn span(disk: &OpenDisk, at: u64, len: usize) -> Result<NvmeJobSpan> {
     let (controller, _, sector) = locate(disk.index, at, len as u64)?;
     plan_nvme_job_span(at, len, sector, controller.max_xfer_bytes)
+}
+
+fn span_with_limit(disk: &OpenDisk, at: u64, len: usize, limit: usize) -> Result<NvmeJobSpan> {
+    let (controller, _, sector) = locate(disk.index, at, len as u64)?;
+    plan_nvme_job_span(at, len, sector, controller.max_xfer_bytes.min(limit))
 }
 
 async fn read(disk: &mut OpenDisk, ranges: &[(u64, usize)]) -> Result<Vec<u8>> {

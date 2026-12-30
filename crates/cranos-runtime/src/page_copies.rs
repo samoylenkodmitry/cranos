@@ -154,6 +154,34 @@ impl PageSet {
         Self(map)
     }
 
+    // The pages that appear in at least two of the three sets: `(a ∩ b) ∪ (b ∩ c) ∪ (a ∩ c)`.
+    fn in_at_least_two(a: &Self, b: &Self, c: &Self) -> Self {
+        let mut map = BTreeMap::new();
+        let mut add_both = |left: &Self, right: &Self| {
+            let (small, large) = if left.0.len() <= right.0.len() {
+                (&left.0, &right.0)
+            } else {
+                (&right.0, &left.0)
+            };
+            for (&piece, bits) in small {
+                let Some(others) = large.get(&piece) else {
+                    continue;
+                };
+                let masked = core::array::from_fn(|word| bits[word] & others[word]);
+                if count(&masked) > 0 {
+                    let entry = map.entry(piece).or_insert([0u64; PAGES / 64]);
+                    for word in 0..(PAGES / 64) {
+                        entry[word] |= masked[word];
+                    }
+                }
+            }
+        };
+        add_both(a, b);
+        add_both(b, c);
+        add_both(a, c);
+        Self(map)
+    }
+
     // Counts intersecting set pages without allocating a temporary `BTreeMap`.
     fn count_both(&self, other: &Self) -> usize {
         let (small, large) = if self.0.len() <= other.0.len() {
@@ -226,6 +254,7 @@ fn pages_of(bits: &[u64; PAGES / 64]) -> impl Iterator<Item = usize> + '_ {
 /// guest runs. Without them the processor of the guest stops at the first write to each group of pages.
 #[derive(Default)]
 pub struct StartPages {
+    prev: Option<PageSet>,
     last: Option<PageSet>,
     known: Arc<PageSet>,
     // What the disk has.
@@ -237,26 +266,33 @@ impl StartPages {
     /// A quarter of the memory of a guest with 4 GiB. A copy of it takes less than a quarter of a second.
     pub const MOST: usize = 1 << 18;
 
-    /// One more container changed these pages. A page counts when the last two containers changed it, so the
-    /// memory of one large program does not go to all later containers.
+    /// One more container changed these pages. A page counts once at least two of the last three
+    /// containers changed it (while a single cold container counts alone so the second start is
+    /// already fast). That keeps one-off large programs out of later containers while preventing a
+    /// single fast start from evicting boundary pages and oscillating between fast and slow starts.
     pub fn learn(&mut self, changed: PageSet) {
-        let known = self
-            .last
-            .as_ref()
-            .map_or_else(|| changed.clone(), |last| last.both(&changed));
+        let known = match (&self.prev, &self.last) {
+            (Some(prev), Some(last)) => PageSet::in_at_least_two(prev, last, &changed),
+            (None, Some(last)) => last.both(&changed),
+            _ => changed.clone(),
+        };
         self.known = Arc::new(known.up_to(Self::MOST));
-        self.last = Some(changed);
+        self.prev = self.last.replace(changed);
         let same = self.known.count_both(&self.saved);
         let most = self.known.count().max(self.saved.count());
         self.is_new = most - same > most / 8;
     }
 
-    /// The pages from the disk. The next container counts alone when there are none.
+    /// The pages from the disk. Both recent slots start from the verified on-disk set so a single
+    /// unusually fast or small start does not evict proven pages, while pages unused across two
+    /// consecutive starts still retire cleanly. When the disk has no pages, the next container
+    /// counts alone.
     pub fn from_disk(saved: PageSet) -> Self {
         let known = Arc::new(saved.up_to(Self::MOST));
-        let last = (known.count() > 0).then(|| PageSet::clone(&known));
+        let seed = (known.count() > 0).then(|| PageSet::clone(&known));
         Self {
-            last,
+            prev: seed.clone(),
+            last: seed,
             saved: known.clone(),
             known,
             is_new: false,

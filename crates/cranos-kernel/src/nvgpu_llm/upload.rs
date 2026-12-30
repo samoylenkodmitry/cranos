@@ -13,7 +13,9 @@ use crate::nvgpu_card::GpuSysBuf;
 use crate::nvgpu_exec;
 use crate::nvgpu_qwen4::VramSlab;
 
-pub(super) const KV_ZERO_STEP_BYTES: usize = 8 << 20;
+use cranos_runtime::vram_layout::{VRAM_ZERO_BATCH_COPIES, VRAM_ZERO_SEED_BYTES};
+
+pub(super) const KV_ZERO_STEP_BYTES: usize = VRAM_ZERO_SEED_BYTES * VRAM_ZERO_BATCH_COPIES;
 pub(super) const REPACK_CHUNK_MAX_BYTES: usize = 4 << 20;
 
 /// Incremental progress returned by [`GpuUploadJob::step`].

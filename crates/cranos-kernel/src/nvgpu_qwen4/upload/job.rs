@@ -165,9 +165,12 @@ impl Qwen4UploadJob {
                     Q4UploadStage::ZeroState { mut off } => {
                         let slabs = self.slabs.as_ref().expect("q4 slabs missing");
                         if off < slabs.state_total {
-                            let take = (slabs.state_total - off).min(Q4_ZERO_STEP_BYTES);
-                            st.zero_vram_range(slabs.state_slab_va + off as u64, take)?;
-                            off += take;
+                            off = st.step_zero_vram_range(
+                                slabs.state_slab_va,
+                                slabs.state_total,
+                                off,
+                                Q4_ZERO_STEP_BYTES,
+                            )?;
                         }
                         self.stage = if off >= slabs.state_total {
                             Q4UploadStage::ZeroKv { off: 0 }
@@ -179,9 +182,12 @@ impl Qwen4UploadJob {
                         let slabs = self.slabs.as_ref().expect("q4 slabs missing");
                         let kv_tot = slabs.kv_total as usize;
                         if off < kv_tot {
-                            let take = (kv_tot - off).min(Q4_ZERO_STEP_BYTES);
-                            st.zero_vram_range(slabs.kv_slab_va + off as u64, take)?;
-                            off += take;
+                            off = st.step_zero_vram_range(
+                                slabs.kv_slab_va,
+                                kv_tot,
+                                off,
+                                Q4_ZERO_STEP_BYTES,
+                            )?;
                         }
                         self.stage = if off >= kv_tot {
                             Q4UploadStage::UploadBase

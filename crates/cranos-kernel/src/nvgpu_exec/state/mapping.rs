@@ -1,6 +1,9 @@
 use alloc::string::String;
 
 use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::write_nvexec_fixed_range_err_into;
+use cranos_runtime::vram_layout::{
+    VRAM_ZERO_BATCH_COPIES, VRAM_ZERO_SEED_BYTES, fill_vram_seed_copies,
+};
 
 use crate::nvgpu::flush_dma_pub;
 use crate::nvgpu_kernels::NvKernelBlob;
@@ -188,6 +191,39 @@ impl ComputeState {
         }
     }
 
+    pub fn replicate_vram_seed_sync(
+        &mut self,
+        dst_va: u64,
+        seed_va: u64,
+        seed_len: usize,
+        len: usize,
+    ) -> Result<(), String> {
+        if len == 0 || seed_len == 0 {
+            return Ok(());
+        }
+        if let ComputeBackend::Shared(s) = &mut self.backend {
+            return s.replicate_vram_seed_sync(dst_va, seed_va, seed_len, len);
+        }
+        let mut copies = [(0u64, 0u64, 0usize); VRAM_ZERO_BATCH_COPIES];
+        let mut off = 0usize;
+        while off < len {
+            let (count, advanced) = fill_vram_seed_copies(
+                dst_va + off as u64,
+                seed_va,
+                seed_len,
+                len - off,
+                &mut copies,
+            );
+            if count == 0 {
+                break;
+            }
+            let target = self.dma_copy_batch_async(&copies[..count])?;
+            self.wait_copy_sem(target, 4_000, "vram_zero_seed")?;
+            off += advanced;
+        }
+        Ok(())
+    }
+
     pub fn zero_vram_range(&mut self, dst_va: u64, len: usize) -> Result<(), String> {
         if len == 0 {
             return Ok(());
@@ -195,21 +231,45 @@ impl ComputeState {
         match &mut self.backend {
             ComputeBackend::Shared(s) => s.zero_vram_range(dst_va, len),
             ComputeBackend::Native(n) => {
-                let clear_len = len.min(n.stage_bytes);
+                let seed_len = len.min(VRAM_ZERO_SEED_BYTES).min(n.stage_bytes);
                 let stage_pa = n.stage_sys_pa;
                 let stage_va = n.stage_sys_va;
                 unsafe {
-                    core::ptr::write_bytes(stage_pa as *mut u8, 0, clear_len);
+                    core::ptr::write_bytes(stage_pa as *mut u8, 0, seed_len);
                 }
-                flush_dma_pub(stage_pa, clear_len);
-                let mut off = 0usize;
-                while off < len {
-                    let chunk = (len - off).min(clear_len);
-                    self.dma_copy_sync(dst_va + off as u64, stage_va, chunk)?;
-                    off += chunk;
+                flush_dma_pub(stage_pa, seed_len);
+                self.dma_copy_sync(dst_va, stage_va, seed_len)?;
+                if len > seed_len {
+                    self.replicate_vram_seed_sync(
+                        dst_va + seed_len as u64,
+                        dst_va,
+                        seed_len,
+                        len - seed_len,
+                    )?;
                 }
                 Ok(())
             }
         }
+    }
+
+    pub fn step_zero_vram_range(
+        &mut self,
+        dst_va: u64,
+        total: usize,
+        off: usize,
+        step_bytes: usize,
+    ) -> Result<usize, String> {
+        if off >= total || total == 0 {
+            return Ok(total);
+        }
+        if off == 0 {
+            let seed_len = total.min(VRAM_ZERO_SEED_BYTES).min(self.stage_bytes.max(1));
+            self.zero_vram_range(dst_va, seed_len)?;
+            return Ok(seed_len);
+        }
+        let seed_len = off.min(VRAM_ZERO_SEED_BYTES);
+        let take = (total - off).min(step_bytes.max(1));
+        self.replicate_vram_seed_sync(dst_va + off as u64, dst_va, seed_len, take)?;
+        Ok(off + take)
     }
 }

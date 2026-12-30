@@ -25,7 +25,7 @@ impl ActiveModelLoad {
         idx: usize,
         model_meta: DiscoveredModel,
         model: Box<Model<'static>>,
-        state: Box<InferenceState>,
+        mut state: Box<InferenceState>,
         parse_ms: u64,
         load_ms: u64,
         compute: Compute,
@@ -34,6 +34,23 @@ impl ActiveModelLoad {
         shared: &Rc<RefCell<UiShared>>,
         session: &mut Option<LlmSession>,
     ) {
+        if compute != Compute::Gpu
+            && !state.has_dense_kv()
+            && let Err(err) = state.attach_dense_kv(&model, |elements| {
+                let cache = unsafe { mem::reserve_dense_kv(elements)? };
+                kprintln!(
+                    "[llm] Dense KV cache attached on CPU fallback: {} bytes",
+                    core::mem::size_of_val(cache)
+                );
+                Ok(cache)
+            })
+        {
+            if let Some(job) = failed_upload {
+                llm_session::retire_failed_upload(job, None);
+            }
+            self.fail_task(task, shared, &model_meta.path, err, true);
+            return;
+        }
         let mut result = LlmSession::from_parts(model, state, parse_ms, task.profile, compute);
         if let Some(job) = failed_upload {
             llm_session::retire_failed_upload(job, result.as_mut().ok());

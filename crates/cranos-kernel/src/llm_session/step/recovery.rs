@@ -52,6 +52,19 @@ impl LlmSession {
             self.inference.gpu_attached(),
             self.inference.compute.cpu_reason(),
         )?;
+        if !self.inference.gpu_attached()
+            && let Some(state) = self.state.as_deref_mut()
+            && !state.has_dense_kv()
+        {
+            state.attach_dense_kv(&self.model, |elements| {
+                let cache = unsafe { crate::mem::reserve_dense_kv(elements)? };
+                kprintln!(
+                    "[llm] Dense KV cache attached on runtime CPU fallback: {} bytes",
+                    core::mem::size_of_val(cache)
+                );
+                Ok(cache)
+            })?;
+        }
         if !rebuild {
             return Ok(());
         }

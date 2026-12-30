@@ -2686,6 +2686,36 @@ pub const C5B5_COPY_WORDS: usize = 9;
 pub const C5B5_SEM_WORDS: usize = 6;
 /// Maximum byte length of one linear `TURING_DMA_COPY_A (0xC5B5)` copy command (1 GiB).
 pub const C5B5_MAX_COPY_CHUNK: usize = 1 << 30;
+/// Seed slice copied once from host staging into VRAM before VRAM-to-VRAM zero replication.
+/// Sized at 2 MiB to stay resident inside GPU L2 while saturating GDDR6 write bandwidth.
+pub const VRAM_ZERO_SEED_BYTES: usize = 2 << 20;
+/// Maximum VRAM-to-VRAM seed replication copies packed into one async copy-engine batch (`64 MiB`).
+pub const VRAM_ZERO_BATCH_COPIES: usize = 32;
+
+/// Fills `out` with up to `out.len()` disjoint `(dst_va, seed_va, chunk_len)` copies replicating
+/// a pre-zeroed VRAM seed `[seed_va .. seed_va + seed_len)` across `[dst_va .. dst_va + len)`.
+/// Returns `(copy_count, bytes_covered)`.
+#[inline]
+pub fn fill_vram_seed_copies(
+    dst_va: u64,
+    seed_va: u64,
+    seed_len: usize,
+    len: usize,
+    out: &mut [(u64, u64, usize)],
+) -> (usize, usize) {
+    if seed_len == 0 || len == 0 || out.is_empty() {
+        return (0, 0);
+    }
+    let mut off = 0usize;
+    let mut count = 0usize;
+    while off < len && count < out.len() {
+        let chunk = (len - off).min(seed_len);
+        out[count] = (dst_va + off as u64, seed_va, chunk);
+        off += chunk;
+        count += 1;
+    }
+    (count, off)
+}
 /// GSP r570 command/message queue page size in bytes.
 pub const GSP_PAGE_BYTES: usize = 4096;
 /// GSP r570 message envelope header size in bytes (`0x30`).

@@ -66,7 +66,7 @@ class PointsDesktop(Desktop):
             return super().control(timeout, **want)
         except AssertionError:
             # The error of the parent class lists the whole screen, with names of files and programs.
-            raise AssertionError(f"no control {' '.join(want.values())} for a click") from None
+            raise AssertionError(f"no control {' '.join(map(str, want.values()))} for a click") from None
 
 
 class Points(Live):
@@ -390,7 +390,8 @@ def slow_web_page(m, args):
         assert not m.d.get("/desktop")["launcher"], "the launcher stays open"
         pause, waits = m.pause(), reader.is_alive()
         m.steps.value("longest answer beside a slow web page", max(times) * 1000, "ms")
-        assert max(times) < ANSWER_LIMIT and pause < LONGEST_PAUSE, f"the desktop stood still for {pause:.0f} ms"
+        assert max(times) < ANSWER_LIMIT and pause < LONGEST_PAUSE, (
+            f"an answer took {max(times) * 1000:.0f} ms, and the desktop stood still for {pause:.0f} ms")
         assert waits, "the request ended before the answer"
     finally:
         answer.set()
@@ -416,18 +417,18 @@ def look(m, args):
         return light[len(light) // 2]
 
     def choose(name):
+        # The window of the program can cover the settings.
+        m.d.post("/desktop", dict(action="open", app="system"))
         m.d.press(tag=f"look:{name}")
         wait_for("look in the settings", lambda: m.d.get("/config")["desktop"]["appearance"] == name, 10)
-        m.d.post("/desktop", dict(action="focus", app="guest", surface_id=surface))
     m.settings("appearance")
-    m.undo.append(lambda: m.d.press(tag=f"look:{old}"))
+    m.undo.append(lambda: choose(old))
     for name in ("light", "dark") if old == "dark" else ("dark", "light"):
-        m.d.post("/desktop", dict(action="open", app="system"))
         choose(name)
+        m.d.post("/desktop", dict(action="focus", app="guest", surface_id=surface))
         began = time.monotonic()
         wait_for(f"program in the look {name}", lambda: (middle() > 150) == (name == "light"), 20, 0.5)
         m.steps.value(f"program follows the look {name}", time.monotonic() - began, "s")
-    m.d.post("/desktop", dict(action="open", app="system"))
     m.put_back()
     m.end(surface, force=True)
 

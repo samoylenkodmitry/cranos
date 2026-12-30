@@ -4,7 +4,8 @@
 The disk has one program with a home. A person used CranOS before: a file lies beside the own folder of the check, and
 the dock has other icons. All of this must be the same at the end. For the faults the client of the script changes the
 state behind the back of a check, as a broken CranOS would. Then exactly the points of this check must fail.
-The test runs on Linux with KVM and nested SVM. It needs no GPU, so the look of a program stays out.
+The test runs on Linux with KVM and nested SVM. It needs no GPU. With --look-image the disk also has an image with a
+program of GTK 3 that follows Dark and Light. The program has the name of the image.
 """
 import argparse
 import json
@@ -100,7 +101,8 @@ def is_same(d, old):
     assert vfs(d, "read", "/vol0/notes.txt")["text"] == "of a person"
     names = [entry["name"] for entry in vfs(d, "readdir", "/vol0")["entries"]]
     assert not [name for name in names if name.startswith("CranOS check")], names
-    left = [s["name"] for s in d.get("/vm/snapshots")["snapshots"] if s["name"].startswith("app:")]
+    # CranOS can prepare a program of a person after its use. The own entry draws without the card, so its name is short.
+    left = [s["name"] for s in d.get("/vm/snapshots")["snapshots"] if s["name"] == "app:pvfs/calc_persist"]
     assert not left and not d.get("/vm/window").get("sessions"), left
 
 
@@ -108,6 +110,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for option in ("efi", "app-kernel", "storage-kernel", "capture"):
         parser.add_argument("--" + option, required=True, type=Path)
+    parser.add_argument("--look-image", type=Path)
     args = parser.parse_args()
     args.capture.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cranos-check-points-") as directory:
@@ -115,12 +118,17 @@ def main():
         build_initrd(tmp / "CRANOSBL.CPO")
         build_storage_initrd(tmp / "STORAGE.CPO")
         build_test_image(tmp / "pvfs.img")
-        (tmp / "LINUX.CFG").write_text(CATALOG)
+        program = args.look_image.stem if args.look_image else None
+        (tmp / "LINUX.CFG").write_text(CATALOG + (f"{program} {program} Follows\n" if program else ""))
+        (tmp / "extra/cranos").mkdir(parents=True)
+        if program:
+            shutil.copyfile(args.look_image, tmp / f"extra/cranos/{program}.img")
         build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
             (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
         store = tmp / "store"
         store.write_bytes(b"\1" * (1 << 30))
-        build_data_disk(tmp / "pvfs.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel, store=store)
+        build_data_disk(tmp / "pvfs.img", tmp / "data.img", tmp / "root", args.app_kernel, args.storage_kernel,
+                        tmp / "extra", store)
         store.unlink()
         proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8, memory_mib=12288, network=True)
         d = Desktop(CranosClient("127.0.0.1", port), args.capture)
@@ -129,8 +137,10 @@ def main():
             c.wait_for("stored Linux", lambda: checkpoint(d), 90)
             assert vfs(d, "write", "/vol0/notes.txt", "of a person")["ok"]
             old = d.get("/config")
-            code, states = run(port, args.capture / "good", "--linux", NAME, "--pictures")
-            assert (code, states) == (0, dict.fromkeys(POINTS, "pass") | {119: "not run"}), (code, states)
+            more = ["--look", "Follows"] if program else []
+            code, states = run(port, args.capture / "good", "--linux", NAME, "--pictures", *more)
+            look = {119: "pass" if program else "not run"}
+            assert (code, states) == (0, dict.fromkeys(POINTS, "pass") | look), (code, states)
             is_same(d, old)
             print("PASS the check confirms its points and leaves nothing", flush=True)
 
@@ -142,6 +152,12 @@ def main():
                 assert found == (1, dict.fromkeys(points, "fail")), (fault, found)
                 is_same(d, old)
                 print(f"PASS the check finds the fault: {fault}", flush=True)
+
+            # This program never follows the look.
+            found = run(port, args.capture / "look", "--look", "Plain", "--only", "119")
+            assert found == (1, {119: "fail"}), found
+            is_same(d, old)
+            print("PASS the check finds a program that does not follow the look", flush=True)
 
             Fault.name = "stop"
             try:

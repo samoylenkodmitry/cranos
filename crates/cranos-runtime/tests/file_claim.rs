@@ -12,7 +12,7 @@ macro_rules! kprintln {
 }
 use kprintln;
 
-#[path = "../../cranos-kernel/src/file_claim.rs"]
+#[path = "../../cranos-kernel/src/file_claim/mod.rs"]
 mod file_claim;
 #[path = "../../cranos-kernel/src/storage_bridge/rpc.rs"]
 mod rpc;

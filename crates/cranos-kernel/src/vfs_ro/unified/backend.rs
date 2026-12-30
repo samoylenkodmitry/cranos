@@ -43,6 +43,9 @@ impl UnifiedVfsBackend for KernelUnifiedBackend {
     ) -> Result<(Vec<u8>, u64), &'static str> {
         let p = host_path.trim();
         let cap = max_bytes.min(4 * 1024 * 1024);
+        if let Some(live) = crate::storage_bridge::try_read_bytes_live(p, offset, cap) {
+            return live.map_err(|_| "read failed");
+        }
         if p.starts_with("/ntfs") {
             return crate::ntfs::read_file_range(p, offset, cap);
         }

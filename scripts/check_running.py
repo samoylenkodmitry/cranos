@@ -349,6 +349,16 @@ class Live(Machine):
     def uefi(self):
         return self.d.get("/vm/uefi/status")
 
+    def stored_windows(self, disk):
+        """Return the state of the stored Windows, when a start with `disk` can use it."""
+        stored = self.d.get("/vm/uefi/stored")
+        if not stored["present"]:
+            raise NotRun("there is no stored Windows")
+        # CranOS replaces its copy after a start with another disk.
+        if f"{disk} " not in stored["about"]:
+            raise NotRun("the stored Windows belongs to another disk than --disk")
+        return stored
+
     def start_windows(self, exe, disk):
         if self.uefi()["running"]:
             raise NotRun("a Windows program runs")
@@ -377,8 +387,12 @@ class Live(Machine):
         wait_for("Windows program in front", self.windows_in_front, 10)
         return seconds
 
+    def windows_host(self):
+        """Return the window in front when it belongs to the Windows program."""
+        return next((host for host, w in self.windows().items() if host not in self.other_windows and w["focused"]), None)
+
     def windows_in_front(self):
-        return any(w["focused"] for host, w in self.windows().items() if host not in self.other_windows)
+        return self.windows_host() is not None
 
     def windows_draws(self):
         """An arrow key must bring more pictures than the same time without a key."""
@@ -565,12 +579,7 @@ def prepared_program(m, args):
 
 def windows_program(m, args):
     steps = m.steps
-    stored = m.d.get("/vm/uefi/stored")
-    if not stored["present"]:
-        raise NotRun("there is no stored Windows")
-    # CranOS replaces its copy after a start with another disk.
-    if f"{args.disk} " not in stored["about"]:
-        raise NotRun("the stored Windows belongs to another disk than --disk")
+    stored = m.stored_windows(args.disk)
     # An older CranOS names no number and has one processor for Windows.
     count = stored.get("processors", 1)
     steps.note(f"processors of the stored Windows: {count}")

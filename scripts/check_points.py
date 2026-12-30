@@ -158,7 +158,7 @@ class Points(Live):
     def clean(self):
         self.put_back()
         self.finish_all()
-        for end in (self.forget, self.remove_entry, self.forget, self.remove_folder):
+        for end in (self.forget, self.remove_entry, self.forget, self.remove_folder, self.stop_windows):
             try:
                 end()
             except (AssertionError, LookupError, *NO_ANSWER) as error:
@@ -406,31 +406,45 @@ def shared_volume(m, args):
     assert volume and volume["rw"] and volume["owner"] == "storage_service", "the storage service cannot write beside the store"
 
 
-def look(m, args):
+def follows(m, host):
+    """The program must have the look of the desktop at its start and after each change."""
     old = m.d.get("/config")["desktop"]["appearance"]
-    surface, host, _ = m.start(args.look)
-    time.sleep(3)
 
-    def middle():
+    def has(name):
         view = m.content(host)
         light = sorted(0.114 * view[i] + 0.587 * view[i + 1] + 0.299 * view[i + 2] for i in range(0, len(view) - 2, 303))
-        return light[len(light) // 2]
+        return (light[len(light) // 2] > 150) == (name == "light")
 
     def choose(name):
-        # The window of the program can cover the settings.
+        # The settings close again, because they can cover the program.
         m.d.post("/desktop", dict(action="open", app="system"))
+        m.d.press(tag="settings:appearance")
         m.d.press(tag=f"look:{name}")
         wait_for("look in the settings", lambda: m.d.get("/config")["desktop"]["appearance"] == name, 10)
-    m.settings("appearance")
+        m.d.post("/desktop", dict(action="close", app="system"))
+    if "system" in m.own_windows():
+        raise NotRun("a person has the settings open")
+    wait_for(f"program in the look {old} at its start", lambda: has(old), 20, 0.5)
     m.undo.append(lambda: choose(old))
     for name in ("light", "dark") if old == "dark" else ("dark", "light"):
         choose(name)
-        m.d.post("/desktop", dict(action="focus", app="guest", surface_id=surface))
         began = time.monotonic()
-        wait_for(f"program in the look {name}", lambda: (middle() > 150) == (name == "light"), 20, 0.5)
+        wait_for(f"program in the look {name}", lambda: has(name), 20, 0.5)
         m.steps.value(f"program follows the look {name}", time.monotonic() - began, "s")
     m.put_back()
+
+
+def look(m, args):
+    surface, host, _ = m.start(args.look)
+    follows(m, host)
     m.end(surface, force=True)
+
+
+def windows_look(m, args):
+    m.stored_windows(args.disk)
+    m.start_windows(args.windows, args.disk)
+    follows(m, m.windows_host())
+    m.stop_windows()
 
 
 def both_clocks(m):
@@ -471,6 +485,7 @@ CHECKS = (
     ("a slow web page", slow_web_page, (16,), ()),
     ("the store beside the storage service", shared_volume, (22,), ()),
     ("a program follows the look", look, (119,), ("look",)),
+    ("a Windows program follows the look", windows_look, (119,), ("windows",)),
     ("the clock", clock_rate, (33,), ()),
 )
 
@@ -482,12 +497,16 @@ def main(words=None):
     parser.add_argument("--folder", type=Path, required=True, help="folder for the results")
     parser.add_argument("--linux", metavar="NAME", help="Linux program with a home and the graphics card")
     parser.add_argument("--look", metavar="NAME", help="Linux program that follows Dark and Light")
+    parser.add_argument("--windows", metavar="EXE", help="path of a program inside of Windows that follows Dark and Light")
+    parser.add_argument("--disk", default="", help="image or disk of Windows, for example vol0:/cranos/windows.img")
     parser.add_argument("--own-address", help="address of this computer for CranOS")
     parser.add_argument("--only", default="", help="numbers of points, with commas")
     parser.add_argument("--pictures", action="store_true", help="keep a picture of the screen of a failed step")
     args = parser.parse_args(words)
     if Path(__file__).resolve().parents[1] in args.folder.resolve().parents:
         parser.error("--folder must be outside of the repository. It holds private names")
+    if args.windows and not args.disk:
+        parser.error("--windows needs --disk")
     args.token, args.gpu = os.environ.get("CRANOS_TOKEN"), True
     only = {int(number) for number in args.only.split(",") if number}
     m = Points(args, args.folder / time.strftime("points-%Y%m%d-%H%M%S"))
@@ -514,7 +533,9 @@ def main(words=None):
                 step(m, args)
             m.put_back()
             m.finish_all()
-            states |= dict.fromkeys(points, m.steps.state(name))
+            for point in points:
+                # Each step of a point must pass.
+                states[point] = min(states.get(point, "pass"), m.steps.state(name), key=("fail", "not run", "pass").index)
             assert m.answers(), "CranOS does not answer any more"
     finally:
         if m.answers():

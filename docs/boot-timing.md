@@ -104,13 +104,22 @@ a boot partition on an NVMe disk waits for all of them. The log has a line for e
 firmware with the ACPI table `FPDT` records this time, and CranOS writes it into its log:
 
 ```
-[firmware-load] before_us=17133437 load_us=352238
+[firmware-load] before_us=17105481 load_us=424235
 ```
 
 `before_us` is the time from the reset to the start of this load. `load_us` ends at the first instruction of the boot
-file. The example is from Linux on the test laptop with a boot file of 32 MB. So each MB of the EFI needs about 11 ms
-there. A boot menu can stand between the firmware and CranOS. The times then belong to the menu. The firmware of QEMU
+file. A boot menu can stand between the firmware and CranOS. The times then belong to the menu. The firmware of QEMU
 has no such table, and the line is missing.
+
+The size of the EFI decides this time. The build therefore leaves the symbols out of the kernel in the EFI and packs it
+with LZ4. Two power-ons of the test laptop with each file and the same kernel gave these times:
+
+| EFI file | load by the firmware | `loader` | both |
+| --- | --- | --- | --- |
+| 94.4 MB, plain with symbols | 754 and 821 ms | 145 and 146 ms | 899 and 967 ms |
+| 43.8 MB, packed without symbols | 406 and 424 ms | 163 and 163 ms | 569 and 588 ms |
+
+Each MB of the EFI needs about 7 ms there. The unpacking needs about 18 ms more than the copy of the plain kernel.
 
 ## The end of the firmware
 

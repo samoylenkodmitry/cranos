@@ -669,6 +669,7 @@ name = "cranos-boot"
 version = "0.22.0"
 dependencies = [
  "cranos-boot-info",
+ "lz4_flex",
 ]
 
 [[package]]

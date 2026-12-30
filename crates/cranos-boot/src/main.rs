@@ -4,6 +4,7 @@
 mod board_key;
 mod drivers;
 mod elf;
+mod packed;
 mod paging;
 mod pci;
 mod slot_ab;
@@ -34,7 +35,7 @@ use uefi::{
 };
 
 // Embedded higher-half bare-metal kernel ELF (set by scripts/build.sh).
-static KERNEL_ELF: &[u8] = include_bytes!(env!("CRANOS_KERNEL_ELF"));
+static KERNEL_PACKED: &[u8] = include_bytes!(env!("CRANOS_KERNEL_PACKED"));
 
 fn halt_forever() -> ! {
     loop {
@@ -978,11 +979,14 @@ pub unsafe extern "efiapi" fn efi_main(
         .unwrap_or_default();
     let selected = device.and_then(|d| slot_ab::select(bs, st, d));
     let (kernel, active_slot, update) = selected.unwrap_or_else(|| {
-        let kernel = elf::load_kernel_elf(bs, KERNEL_ELF).unwrap_or_else(|msg| {
-            print_ascii(st, "[cranos-boot] FATAL ELF: ");
-            print_ascii(st, msg);
-            halt_forever();
-        });
+        let kernel = packed::Packed::parse(KERNEL_PACKED)
+            .ok_or("no packed kernel")
+            .and_then(|p| elf::load_packed_elf(bs, p.head, p.len, |out| p.unpack(out)))
+            .unwrap_or_else(|msg| {
+                print_ascii(st, "[cranos-boot] FATAL ELF: ");
+                print_ascii(st, msg);
+                halt_forever();
+            });
         let hash = *include_bytes!(concat!(env!("OUT_DIR"), "/recovery.sha256"));
         (kernel, RECOVERY, BootUpdate::verified(0, hash))
     });

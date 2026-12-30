@@ -373,11 +373,13 @@ jobs:
           sudo python3 -B scripts/x_server/test_x_server.py target/guest-tools.cpio.gz
           python3 - <<'PY'
           from pathlib import Path
-          kernel = Path("target/x86_64-cranos/release/cranos-kernel").read_bytes()
+          kernel = Path("target/x86_64-cranos/release/cranos-kernel.elf").read_bytes()
           tools = Path("target/guest-tools.cpio.gz").read_bytes()
           linux = Path("dist/guest-kernel/bzImage").read_bytes()
           agent = Path("target/cranos-win-agent.exe").read_bytes()
-          assert kernel and kernel in Path("dist/cranos.efi").read_bytes()
+          # The build unpacks this file again and compares it with the kernel.
+          packed = Path("target/x86_64-cranos/release/cranos-kernel.lz4").read_bytes()
+          assert packed and packed in Path("dist/cranos.efi").read_bytes()
           assert tools and tools in kernel
           assert linux and linux in kernel
           assert agent and agent in kernel
@@ -396,7 +398,14 @@ jobs:
           path: |
             dist/cranos.efi
             dist/linux-source.txt
-            target/x86_64-cranos/release/cranos-kernel
+            target/x86_64-cranos/release/cranos-kernel.elf
+          if-no-files-found: error
+          retention-days: 1
+      # The same kernel with its symbol table gives the function at a fault address.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kernel-symbols
+          path: target/x86_64-cranos/release/cranos-kernel
           if-no-files-found: error
           retention-days: 1
       # The cache action saves these directories after the job succeeds.
@@ -498,6 +507,7 @@ jobs:
           "$RUNNER_TEMP/trampoline"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/fb/blend.rs -o "$RUNNER_TEMP/blend"
           "$RUNNER_TEMP/blend"
+          CRANOS_KERNEL_ELF="$PWD/Cargo.toml" cargo +nightly test --locked --release -p cranos-boot --example pack_kernel
           rustc +nightly --edition 2024 --test crates/cranos-boot/src/elf.rs -o "$RUNNER_TEMP/elf"
           "$RUNNER_TEMP/elf"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/build_job.rs -o "$RUNNER_TEMP/build_job"
@@ -584,6 +594,7 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/test_tone.c -lasound -lm -o "$RUNNER_TEMP/test-tone"
           python3 -B scripts/test_audio_capture.py
           python3 -B scripts/test_check_running.py
+          python3 -B scripts/test_boot_kernel.py
           python3 -m py_compile scripts/test_audio_guests_boot.py scripts/test_audio_loss_boot.py scripts/test_audio_stall_boot.py
           python3 -m py_compile scripts/test_wifi_input_boot.py
           python3 -m py_compile scripts/test_persistent_captures_boot.py

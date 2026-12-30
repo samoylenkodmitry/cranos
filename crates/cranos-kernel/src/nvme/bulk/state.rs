@@ -13,7 +13,10 @@ pub(in super::super) const QUEUE: u16 = 2;
 pub const PLACES: usize = 16;
 pub(super) const PIECE: usize = 512 * 1024;
 pub(super) const PAGE: usize = 4096;
-pub(super) const PLACES_LATER: usize = 4;
+/// Idle background share of the second queue when no foreground I/O uses the first queue.
+/// Leaves `PLACES - PLACES_LATER` (4) slots immediately free for an urgent start while allowing
+/// background snapshot loads (up to 12) and saves (up to `PLACES / 2` = 8) to saturate NVMe.
+pub const PLACES_LATER: usize = 12;
 pub(super) const OTHERS_NS: u64 = 5_000_000;
 const MAX_BREAKS: u8 = 2;
 

@@ -1430,8 +1430,9 @@ fn parity_acpi_nvme_and_snapshot_create() {
     assert_eq!(nvme_bulk_piece_bytes(10_000, 512 * 1024, 4096), 8192);
     assert!(nvme_bulk_transfer_valid(4096, 8192, 4096, 512 * 1024));
     assert!(!nvme_bulk_transfer_valid(512, 4096, 4096, 512 * 1024));
-    assert_eq!(nvme_bulk_share(true, true, 16, 4), 16);
-    assert_eq!(nvme_bulk_share(false, true, 16, 4), 1);
+    assert_eq!(nvme_bulk_share(true, true, 16, 12), 16);
+    assert_eq!(nvme_bulk_share(false, true, 16, 12), 1);
+    assert_eq!(nvme_bulk_share(false, false, 16, 12), 12);
     assert_eq!(nvme_bulk_share(false, false, 16, 4), 4);
 
     // Snapshot store unmounted JSON across all 4 phases

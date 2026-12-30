@@ -27,8 +27,10 @@ impl Guest<'_> {
             (u128::from(SLICE_BUDGET_NS) * u128::from(self.tsc_hz) / 1_000_000_000) as u64;
         (p.slice_start_ns, p.slice_deadline_tsc, p.slice_exits) =
             (now_ns, now_tsc.saturating_add(slice_ticks), 0);
-        let woken = UEFI_WAKES[p.id].load(Ordering::Acquire) != p.wakes;
+        // An event is there shortly before its wake. The processor can come at this moment for its own work, so it reads
+        // the wakes last.
         let has_event = p.id == 0 && self.has_event();
+        let woken = UEFI_WAKES[p.id].load(Ordering::Acquire) != p.wakes;
         // Many wakes come for an interrupt that the processor found itself before. Such a rest ends early.
         p.overslept = p.long_rest.is_some_and(|ends_ns| now_ns >= ends_ns) && !woken && !has_event;
         if p.id != 0 {

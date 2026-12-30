@@ -145,10 +145,17 @@ class Person:
         """Open a file of the current folder in a program from the menu Open With."""
         self.d.press(tag=f"files:item:{name}")
         self.d.press(tag="files:open-with")
-        rows = wait_for("menu", lambda: [c for c in self.d.controls(clickable=True)
-                                         if c["tag"].startswith("files:with:")], 10)
-        found = [c for c in rows if program.lower() in c["label"].lower()]
-        assert found, (f"{program} is not in the menu", [c["label"] for c in rows])
+
+        def rows():
+            return [c for c in self.d.controls(clickable=True) if c["tag"].startswith("files:with:")]
+
+        def matches():
+            return [c for c in rows() if program.lower() in c["label"].lower()]
+        wait_for("menu", rows, 10)
+        if not matches():
+            # The program does not name this kind of file.
+            self.d.press(tag="files:others")
+        found = wait_for(f"{program} in the menu", matches, 10)
         self.steps.picture("the menu Open With")
         self.d.click(self.d.center(found[0]))
 

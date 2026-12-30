@@ -1044,6 +1044,8 @@ pub fn write_intent_resolution_json_into(
             push_json_str(out, &c.label);
             out.push_str(",\"detail\":");
             push_json_str(out, &c.detail);
+            out.push_str(",\"fits\":");
+            push_bool_json(out, c.fits);
             out.push_str(",\"is_default\":");
             push_bool_json(out, c.is_default);
             out.push_str(",\"is_user_override\":");

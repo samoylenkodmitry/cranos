@@ -1,5 +1,5 @@
 use cranos_runtime::intent::{
-    IntentTarget, IntentVerb, KEPT_OPEN_NS, KeptOpen, MediaType, NativeHandler, describe_binary_preview, resolve_intent,
+    IntentBinding, IntentTarget, IntentVerb, KEPT_OPEN_NS, KeptOpen, MediaType, NativeHandler, describe_binary_preview, resolve_intent,
     resolve_intent_for_kind, resolve_media, sanitize_open_filename,
 };
 use cranos_runtime::linux_app::parse as parse_catalog;
@@ -254,6 +254,29 @@ fn the_package_of_a_program_decides_what_it_opens() {
     let html = open("page.html");
     assert_eq!(place(&html, "three/webcam"), html.candidates.len() - 1);
     assert_eq!(place(&html, "four/gamma"), 3);
+    // Only the programs that fit stand in the first menu. A text editor also fits a page.
+    let fitting = |res: &cranos_runtime::intent::IntentResolution| -> Vec<String> {
+        res.candidates
+            .iter()
+            .filter(|c| c.fits)
+            .filter_map(|c| match &c.target {
+                IntentTarget::Container { key } => Some(key.clone()),
+                IntentTarget::Native(_) => None,
+            })
+            .collect()
+    };
+    assert_eq!(fitting(&html), ["four/gamma", "one/alpha"]);
+    assert_eq!(fitting(&open("shot.png")), ["two/beta", "four/gamma"]);
+    assert_eq!(fitting(&open("disk.iso")), [""; 0]);
+    assert!(html.candidates.iter().all(|c| c.fits || matches!(c.target, IntentTarget::Container { .. })));
+    // A program that a person chose fits, also without data.
+    let chosen = [IntentBinding {
+        media: MediaType::ImagePng,
+        verb: IntentVerb::View,
+        target: container("five/audacious"),
+    }];
+    let png = resolve_intent_for_kind("shot.png", false, None, None, &chosen, &catalog, &programs);
+    assert_eq!(fitting(&png), ["five/audacious", "two/beta", "four/gamma"]);
     // Source code is plain text for the package.
     let code = open("main.rs");
     assert!(place(&code, "one/alpha") < place(&code, "two/beta"));

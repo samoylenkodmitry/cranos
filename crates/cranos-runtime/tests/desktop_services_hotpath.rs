@@ -717,6 +717,7 @@ fn parity_zero_alloc_and_500_adversarial_probes() {
             target: IntentTarget::Native(NativeHandler::CodeEditor),
             label: String::from("Code Studio"),
             detail: String::from("Native editor"),
+            fits: true,
             is_default: true,
             is_user_override: true,
         }],

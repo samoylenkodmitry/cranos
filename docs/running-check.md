@@ -80,6 +80,7 @@ python3 scripts/check_points.py --host ADDRESS --folder ~/cranos-checks \
 | A program starts with a home folder on the Linux volume. A Temporary start opens a second program beside the saved one. After a change of a file in the home the program starts without its old memory. | 19, 22, 97 |
 | The files of a program are on the disk after its end. | 125 |
 | A program opens a text file from the menu Open With and saves it. A second file opens in the program that already runs. A closed program comes back from its memory with the file. The desktop shows no words of developers. | 1, 2, 18, 27 |
+| The menu **Open With** names an editor for a text. It names the editor for a picture only behind **Other Programs**. | 39 |
 | Files makes, renames, copies and moves files. A file comes back from the Trash. | 6 |
 | Home, End, Ctrl+A, undo, redo and the mouse work in a text field. | 28, 56, 57 |
 | The windows of CranOS show no old names and no words of developers. | 75, 78 |

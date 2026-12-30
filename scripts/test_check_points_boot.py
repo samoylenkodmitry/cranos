@@ -30,7 +30,7 @@ NAME, HOME = "Folder", "/vol0/homes/one"
 CATALOG = f"pvfs calc_persist+render=venus+home=dir:{HOME} {NAME}\npvfs calc_shared1 Plain\n"
 POINTS = {point for _, _, points, wants in c.CHECKS if not {"look", "windows", "editor"} & set(wants) for point in points}
 c.FAST_NETWORK = 3  # The network of an emulator is slower than a cable.
-EDITS = (1, 2, 18, 27)
+EDITS = (1, 2, 18, 27, 39)
 WINDOWS = ("--windows", "program.exe", "--disk", "disk")
 
 
@@ -91,6 +91,13 @@ class Fault(c.PointsClient):
 
     def folder_desktop_controls(self, body):
         body["controls"].append(dict(body["controls"][0], tag="files:item:CRANCFG.DAT", label=""))
+
+    def menu_desktop_controls(self, body):
+        """The first menu has all programs."""
+        for control in body["controls"]:
+            if control["tag"] == "files:others":
+                body["controls"].append(dict(control, tag="files:with:99", label=c.OWN_ENTRY))
+                break
 
     def zone_config(self, body):
         body["time"]["zone"] = "Asia/Tokyo"
@@ -217,12 +224,13 @@ def main():
             print("PASS the check finds a program that does not follow the look", flush=True)
 
             if program:
-                Fault.name = "letter"
-                found = run(port, args.capture / "letter", "--editor", "Editor", "--only", ",".join(map(str, EDITS)))
-                Fault.name = None
-                assert found == (1, dict.fromkeys(EDITS, "fail")), found
-                is_same(d, old)
-                print("PASS the check finds a program that does not save a file", flush=True)
+                for fault, points in (("letter", EDITS[:4]), ("menu", (39,))):
+                    Fault.name = fault
+                    found = run(port, args.capture / fault, "--editor", "Editor", "--only", ",".join(map(str, points)))
+                    Fault.name = None
+                    assert found == (1, dict.fromkeys(points, "fail")), (fault, found)
+                    is_same(d, old)
+                    print(f"PASS the check finds the fault of an editor: {fault}", flush=True)
 
                 found = run(port, args.capture / "half", "--look", "Follows", "--only", "119")
                 assert found == (0, {119: "not run"}), found

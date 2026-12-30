@@ -482,6 +482,8 @@ pub struct IntentCandidate {
     pub target: IntentTarget,
     pub label: String,
     pub detail: String,
+    /// The program is made for the file, or the person chose it for this kind of file.
+    pub fits: bool,
     pub is_default: bool,
     pub is_user_override: bool,
 }
@@ -577,6 +579,7 @@ fn recycle_native_candidate(
         cand.target = IntentTarget::Native(handler);
         assign_str_clear(&mut cand.label, handler.label());
         assign_str_clear(&mut cand.detail, detail);
+        cand.fits = true;
         cand.is_default = false;
         cand.is_user_override = false;
         return cand;
@@ -586,6 +589,7 @@ fn recycle_native_candidate(
         cand.target = IntentTarget::Native(handler);
         assign_str_clear(&mut cand.label, handler.label());
         assign_str_clear(&mut cand.detail, detail);
+        cand.fits = true;
         cand.is_default = false;
         cand.is_user_override = false;
         return cand;
@@ -599,6 +603,7 @@ fn recycle_native_candidate(
         target: IntentTarget::Native(handler),
         label,
         detail: det,
+        fits: true,
         is_default: false,
         is_user_override: false,
     }
@@ -624,6 +629,7 @@ fn recycle_container_candidate(
         assign_str_clear(&mut cand.label, label);
         cand.detail.clear();
         write_container_detail(entry.program(), media, score, &mut cand.detail);
+        cand.fits = score >= FITS;
         cand.is_default = false;
         cand.is_user_override = false;
         return cand;
@@ -640,6 +646,7 @@ fn recycle_container_candidate(
         assign_str_clear(&mut cand.label, label);
         cand.detail.clear();
         write_container_detail(entry.program(), media, score, &mut cand.detail);
+        cand.fits = score >= FITS;
         cand.is_default = false;
         cand.is_user_override = false;
         return cand;
@@ -654,6 +661,7 @@ fn recycle_container_candidate(
         target: IntentTarget::Container { key },
         label: lbl,
         detail,
+        fits: score >= FITS,
         is_default: false,
         is_user_override: false,
     }
@@ -675,6 +683,7 @@ fn recycle_container_override_candidate(
         }
         assign_str_clear(&mut cand.label, label);
         assign_str_clear(&mut cand.detail, "Linux container (saved default)");
+        cand.fits = true;
         cand.is_default = true;
         cand.is_user_override = true;
         return cand;
@@ -689,6 +698,7 @@ fn recycle_container_override_candidate(
         cand.target = IntentTarget::Container { key };
         assign_str_clear(&mut cand.label, label);
         assign_str_clear(&mut cand.detail, "Linux container (saved default)");
+        cand.fits = true;
         cand.is_default = true;
         cand.is_user_override = true;
         return cand;
@@ -703,6 +713,7 @@ fn recycle_container_override_candidate(
         target: IntentTarget::Container { key },
         label: lbl,
         detail: det,
+        fits: true,
         is_default: true,
         is_user_override: true,
     }
@@ -713,7 +724,7 @@ fn write_container_detail(program: &str, media: MediaType, score: u8, out: &mut 
     out.push_str(program);
     if media.is_link() {
         out.push(')');
-    } else if score >= 2 {
+    } else if score >= FITS {
         out.push_str(", live zero-copy grant)");
     } else {
         out.push_str(", live capability grant)");
@@ -805,7 +816,7 @@ pub fn resolve_default_media(
         } else {
             overflow_seen.push(idx);
         }
-        if score >= 2 && score > best_score {
+        if score >= FITS && score > best_score {
             best_score = score;
             best_idx = Some(idx);
         }
@@ -1102,7 +1113,7 @@ pub fn resolve_media_into(
     scored_slice.sort_by_key(|item| core::cmp::Reverse(item.0));
     let best_container_idx = scored_slice
         .first()
-        .filter(|&&(score, _)| score >= 2)
+        .filter(|&&(score, _)| score >= FITS)
         .map(|&(_, idx)| idx);
     for &(score, idx) in scored_slice.iter() {
         let entry = &catalog[idx];
@@ -1226,6 +1237,7 @@ pub fn resolve_media_into(
     for cand in &mut out.candidates {
         if cand.target == out.default {
             cand.is_default = true;
+            cand.fits = true;
             cand.is_user_override = is_user_override;
         }
     }
@@ -1302,13 +1314,18 @@ fn target_available(target: &IntentTarget, catalog: &[Entry]) -> bool {
     }
 }
 
-// How well a program fits a file: 3 for a listed type, 2 for a type that every browser shows,
+/// A program with this affinity or more is made for the file.
+const FITS: u8 = 2;
+
+// How well a program fits a file: 3 for a listed type, 2 for a type that every browser or text editor shows,
 // 1 for another type and 0 for a program that takes no file.
 fn package_affinity(media: MediaType, opens: &Opens) -> u8 {
     if *opens == Opens::Nothing {
         0
     } else if opens.lists(media) {
         3
+    } else if media.is_text_like() && opens.lists(MediaType::PlainText) {
+        2
     } else if opens.is_browser()
         && (media.is_image()
             || matches!(

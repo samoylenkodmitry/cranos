@@ -253,7 +253,7 @@ A program opens an `http`, `https` or `mailto` address with `xdg-open` or its ow
 
 A closed program can come back from its kept memory. The page of the container in Settings has the switch "Keep programs after a close". It is on for each new container. With the switch off a closed program ends, and CranOS never saves its memory. The desktop gives it the file or the link after its guest runs again. A program that was closed under an older image cannot take one more item. The desktop waits five seconds for it. Then it shows a message with the name of the program and of the file. The program needs a fresh start for this file.
 
-CranOS reads the file types of an older image from the desktop entries in its folder `/usr/share/applications`. The entry with the command of the start script counts. A program without such an entry never becomes a default by itself. The person can still choose it in **Open with** or in Settings.
+CranOS reads the file types of an older image from the desktop entries in its folder `/usr/share/applications`. The entry with the command of the start script counts. A program without such an entry never becomes a default by itself. The person can still choose it in **Open With** behind **Other Programs**. This second menu holds the programs that do not name the kind of the file.
 
 An image from an older builder gets a link as a small page and a file as before. An older desktop refuses the request, so `xdg-open` ends with an error. The [boot test](../scripts/test_guest_links_boot.py) runs three guests with new and old images. It needs KVM with nested AMD SVM. The option `--old-desktop` checks a new image on an older desktop.
 

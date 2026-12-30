@@ -7,7 +7,7 @@
  * open file, so a claim never stops an unmount.
  *
  * The desktop only reads the image of a program. A claim for reading lets others read the file too. The file can
- * have holes.
+ * have holes. It can also be on NTFS. The driver of NTFS moves no block of a file that nobody changes.
  */
 #ifndef CRANOS_FILE_CLAIMS_H
 #define CRANOS_FILE_CLAIMS_H
@@ -75,10 +75,15 @@ static int is_on_disk(int fd) {
     return pages[1] == 0 && pages[2] == 0 ? 0 : -EBUSY;
 }
 
-/* The journal can keep the bytes of such a file and write them again later. */
-static int has_journaled_data(int fd) {
+/* The blocks of some files do not hold their bytes. The journal of ext4 can keep the data of a file and write it
+ * again later. NTFS does not know these flags. It can pack or encrypt a file, and its driver tells this another way. */
+static int hides_data(int fd) {
     int flags = 0;
-    return ioctl(fd, FS_IOC_GETFLAGS, &flags) != 0 || (flags & FS_JOURNAL_DATA_FL);
+    if (ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0) return (flags & FS_JOURNAL_DATA_FL) != 0;
+    const uint64_t hidden = STATX_ATTR_COMPRESSED | STATX_ATTR_ENCRYPTED;
+    struct statx st;
+    return errno != ENOTTY || statx(fd, "", AT_EMPTY_PATH, STATX_TYPE, &st) != 0
+        || (st.stx_attributes_mask & hidden) != hidden || (st.stx_attributes & hidden) != 0;
 }
 
 /* Adds a part to `g_claim_parts`. Returns the new number of parts or an error. */
@@ -142,7 +147,7 @@ static int take_claim(const char *path, uint64_t bytes, int only_reads) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -errno;
     int count = fstat(fd, &st) == 0 ? 0 : -errno;
-    if (count == 0 && (!S_ISREG(st.st_mode) || bytes == 0 || (uint64_t)st.st_size < bytes || has_journaled_data(fd)))
+    if (count == 0 && (!S_ISREG(st.st_mode) || bytes == 0 || (uint64_t)st.st_size < bytes || hides_data(fd)))
         count = -EINVAL;
     if (count == 0) count = only_reads ? is_on_disk(fd) : leave_cache(fd);
     if (count == 0) count = find_parts(fd, bytes, only_reads);

@@ -18,7 +18,8 @@ use cranos_runtime::fb_kvm_stream_hotpath::{
 use cranos_runtime::storage_rpc::{RpcTicket, StorageRpcBroker, VfsMessage};
 use cranos_runtime::storage_service::{FileMap, ReadFile, parts_from_bytes, parts_with_holes};
 use cranos_runtime::vfs_bridge::{
-    OP_CLAIM_FILE, STATUS_EBUSY, STATUS_EINVAL, STATUS_EIO, STATUS_EROFS, STATUS_OK,
+    OP_CLAIM_FILE, STATUS_EBUSY, STATUS_EINVAL, STATUS_EIO, STATUS_EOPNOTSUPP, STATUS_EROFS,
+    STATUS_OK,
 };
 
 use crate::ext4;
@@ -35,6 +36,7 @@ pub const NEEDS_SERVICE: &str =
 pub const UNSUITABLE: &str =
     "This file has empty or shared blocks. Create it again with all its blocks.";
 const READ_ONLY: &str = "This disk is read-only now, so CranOS cannot write to the file on it.";
+const OTHER_SYSTEM: &str = "CranOS cannot read this file system itself.";
 /// Running `STORAGE.CPO` does not support protecting claimed files.
 pub const TOO_OLD: &str =
     "STORAGE.CPO is too old for this file. Update it or eject the disks first.";
@@ -223,6 +225,10 @@ impl ReadClaim {
         }
         let mut question = Question::new(generation, path, &READS)?;
         let parts = question.ask(vol, bytes).await?;
+        // A service that knows no readers takes the question for a release.
+        if parts.is_empty() {
+            return Err(TOO_OLD);
+        }
         let extents = parts_with_holes(&partition, bytes, &parts).ok_or(UNSUITABLE)?;
         // The service can stop and start again before this core sees the answer.
         if find().is_none_or(|(_, now)| now != map) {
@@ -335,6 +341,7 @@ impl<'a> Question<'a> {
             (STATUS_EBUSY | STATUS_EIO, _) => Err(LATER),
             (STATUS_EINVAL, _) => Err(UNSUITABLE),
             (STATUS_EROFS, _) => Err(READ_ONLY),
+            (STATUS_EOPNOTSUPP, _) => Err(OTHER_SYSTEM),
             _ => Err("The storage service cannot open this file."),
         }
     }

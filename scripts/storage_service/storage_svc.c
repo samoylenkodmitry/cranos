@@ -1032,7 +1032,9 @@ static int handle_claim(const struct place *p, uint32_t step, uint64_t bytes, co
         return count;
     }
     int part = count == 0 ? part_of(path) : -1;
-    if (count == 0 && (part < 0 || !g_parts[part].rw || strcmp(g_parts[part].fs, "ext4") != 0)) count = -EROFS;
+    if (count == 0 && (part < 0 || !g_parts[part].rw)) count = -EROFS;
+    if (count == 0 && strcmp(g_parts[part].fs, "ext4") != 0 && !(only_reads && strcmp(g_parts[part].fs, "ntfs3") == 0))
+        count = only_reads ? -EOPNOTSUPP : -EROFS;
     if (count == 0) count = take_claim(path, bytes, only_reads);
     size_t len = count > 0 ? (size_t)count * sizeof(g_claim_parts[0]) : 0;
     if (used_len == 0 || (len == used_len && memcmp(g_claim_parts, used, len) == 0)) return count;

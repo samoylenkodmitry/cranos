@@ -1,9 +1,9 @@
 use super::super::{
-    Direct, MAX_VFS_BULK_PAYLOAD_BYTES, OP_READ, OP_READDIR, STATUS_OK, String, Vec,
-    copy_str_stack, direct_read, execute_vfs2_rpc, execute_vfs2_rpc_async, iter_readdir_page,
+    Direct, FLAG_IS_DIR, MAX_VFS_BULK_PAYLOAD_BYTES, OP_READ, OP_READDIR, OP_STAT, STATUS_ENOENT,
+    STATUS_OK, String, Vec, copy_str_stack, direct_read, execute_vfs2_rpc, execute_vfs2_rpc_async, iter_readdir_page,
     split_normalized_service_path, vec_into_utf8_lossy, write_storage_status_err_into,
 };
-use super::lifecycle::parse_live_service_target_into;
+use super::lifecycle::{checked, parse_live_service_target_into};
 
 /// Refuses a read of a disk whose last changes are not at their place yet.
 pub fn may_read_direct(host_path: &str) -> Result<(), String> {
@@ -121,6 +121,37 @@ pub fn try_read_text_live(host_path: &str, max_bytes: usize) -> Option<Result<St
         return Some(Err(msg));
     }
     Some(Ok(vec_into_utf8_lossy(rep.payload)))
+}
+
+/// Reads a part of a file by the storage service and returns it with the size of the file. A new file is there at
+/// once, but its place on the disk can follow a minute later. Returns `None` for a volume without the service.
+pub fn try_read_bytes_live(
+    host_path: &str,
+    offset: u64,
+    max_bytes: usize,
+) -> Option<Result<(Vec<u8>, u64), String>> {
+    let mut svc_path = String::with_capacity(host_path.len().saturating_add(4));
+    let Some((vol_len, _)) = parse_live_service_target_into(host_path, &mut svc_path) else {
+        return may_read_direct(host_path).err().map(Err);
+    };
+    let vol = split_normalized_service_path(&svc_path, vol_len)?.0;
+    let read = || {
+        let path = svc_path.as_bytes().to_vec();
+        let reply = execute_vfs2_rpc(vol, false, OP_STAT, 0, 0, 0, 0, path);
+        if matches!(&reply, Ok(reply) if reply.status == STATUS_ENOENT) {
+            return Err(String::from("path not found"));
+        }
+        let stat = checked(OP_STAT, reply)?;
+        if stat.arg1 & FLAG_IS_DIR != 0 {
+            return Err(String::from("this is a folder"));
+        }
+        let total = stat.arg0;
+        let mut data = alloc::vec![0; total.saturating_sub(offset).min(max_bytes as u64) as usize];
+        let done = read_file_range(vol, &svc_path, offset, &mut data)?;
+        data.truncate(done);
+        Ok((data, total))
+    };
+    Some(read())
 }
 
 /// Reads an arbitrary byte slice from a file owned by `storage-service` (e.g. a newly installed

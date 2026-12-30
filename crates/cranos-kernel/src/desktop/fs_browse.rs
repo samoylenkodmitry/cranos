@@ -180,6 +180,14 @@ pub fn read_any_text(path: &str) -> Result<String, String> {
 /// Reads up to `max_bytes` from any mounted CranOS filesystem, returning `(bytes, total_size)`.
 /// Always rejects restricted secret files and parent-directory traversal.
 pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), String> {
+    let p = checked_path(path)?;
+    if let Some(live) = crate::storage_bridge::try_read_bytes_live(p, 0, max_bytes) {
+        return live;
+    }
+    read_disk_bytes(p, max_bytes)
+}
+
+fn checked_path(path: &str) -> Result<&str, String> {
     let p = path.trim();
     if p.is_empty() || p.split('/').any(|seg| seg == "..") {
         return Err(String::from("invalid file path"));
@@ -187,6 +195,13 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
     if crate::wifi::is_restricted_secret_path(p) {
         return Err(String::from("access denied: reserved credential file"));
     }
+    Ok(p)
+}
+
+/// Reads the disk without the storage service. This is faster for many files, but it can miss the changes of the
+/// last minute.
+pub fn read_disk_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), String> {
+    let p = checked_path(path)?;
     if p.starts_with("/ram/") {
         let txt =
             crate::cranscript::ram_read(p).ok_or_else(|| String::from("file not found in /ram"))?;

@@ -68,7 +68,7 @@ use cranos_runtime::vfs_bridge::{
     FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_FSYNC, OP_MKDIR,
     OP_OPEN_VOLUME, OP_READ, OP_READDIR, OP_RENAME, OP_REPLACE, OP_RMDIR, OP_STAT, OP_STATFS,
     OP_SYNC_UNMOUNT, OP_SYNC_VOLUME, OP_UNLINK, OP_WRITE, REPLACE_LATER, STATUS_EEXIST, STATUS_EIO,
-    STATUS_EROFS, STATUS_OK, VFS2_MAGIC,
+    STATUS_ENOENT, STATUS_EROFS, STATUS_OK, VFS2_MAGIC,
 };
 use cranos_runtime::volume_identity::VOLUMES_MAP_PATH;
 use cranos_runtime::windows_disk::WindowsDisk;
@@ -234,7 +234,7 @@ use host_fs::*;
 pub use host_fs::{
     GuestFolder, LivePartitionStatus, ensure_dir_all, ensure_service_ready, host_vfs_op,
     may_read_direct, partitions, read_file_later, read_file_range, snapshot_status, start_early,
-    try_list_dir_live, try_read_text_live, write_in_place, write_text,
+    try_list_dir_live, try_read_bytes_live, try_read_text_live, write_in_place, write_text,
 };
 pub(crate) use volumes::note_page_fault;
 #[allow(unused_imports)]

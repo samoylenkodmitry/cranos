@@ -119,7 +119,7 @@ pub fn build_index(root: &str, max_files: usize, max_mb: usize) -> Result<IndexS
                 continue;
             }
             let child = join_path(&dir, &name);
-            let Ok((raw, _)) = crate::desktop::read_any_bytes(&child, size as usize) else {
+            let Ok((raw, _)) = crate::desktop::read_disk_bytes(&child, size as usize) else {
                 idx.skipped += 1;
                 continue;
             };
@@ -188,7 +188,7 @@ pub async fn build_index_later(
             }
             let child = join_path(&dir, &name);
             let Ok((raw, _)) = crate::read_later::read_later(|| {
-                crate::desktop::read_any_bytes(&child, size as usize)
+                crate::desktop::read_disk_bytes(&child, size as usize)
             })
             .await
             else {

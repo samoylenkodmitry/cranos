@@ -20,7 +20,8 @@ pub use cranos_ui_host::desktop::{
 pub use apps::{EditorUiState, KiwixUiState, WebUiState};
 pub(crate) use fs_browse::normalize_ext4_vol_path;
 pub use fs_browse::{
-    is_any_dir, list_any_dir, parent_dir, read_any_bytes, read_any_text, sort_dir_entries,
+    is_any_dir, list_any_dir, parent_dir, read_any_bytes, read_any_text, read_disk_bytes,
+    sort_dir_entries,
 };
 pub use json::format_desktop_state_json;
 pub use state::{ChoiceMenu, DesktopState};

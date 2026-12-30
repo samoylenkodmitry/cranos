@@ -386,6 +386,30 @@ def use_window(f):
     print("PASS Several items go away for good after a question, and a link keeps its target", flush=True)
 
 
+def show_new_files(f):
+    """The storage guest writes the place of a new file to the disk later, but the person sees the file at once."""
+    def kind(name):
+        return json.loads(f.client.get(f"/intents?path=/vol0/docs/{name}")[0])["category"]
+
+    f.write("/vol0/docs/letter", "#!/bin/sh\n")
+    assert kind("letter") == "Text", "CranOS does not know the kind of a new file"
+    f.write("/vol0/docs/other.pdf", "%PDF-1.4 other")
+    for text in ("first", "second"):
+        f.write("/vol0/docs/new.pdf", f"%PDF-1.4 {text}")
+        f.open("vol0:/docs", "new.pdf")
+        f.click("other.pdf")
+        f.wait(lambda: f.says("PDF Header: %PDF-1.4 other"), "no preview of the other new file", 5)
+        f.click("new.pdf")
+        f.wait(lambda: f.says(f"PDF Header: %PDF-1.4 {text}"), f"the preview does not show the {text} text", 5)
+    f.d.screen("files-new-file")
+    names = [f"/vol0/docs/{name}" for name in ("letter", "other.pdf", "new.pdf")]
+    f.change("trash", *names)
+    f.change("empty_trash", "/vol0", confirm=True)
+    code, reply = f.client.post_json("/files/open", {"path": names[-1], "target": "native:files"})
+    assert (code, json.loads(reply)["error"]) == (400, "path not found"), "the preview shows a file that is gone"
+    print("PASS Files shows a new file and a changed file at once", flush=True)
+
+
 def use_file_system(f, fs, vol):
     top = f"/{vol}/work"
     f.change("new_folder", f"/{vol}", name="work")
@@ -480,6 +504,7 @@ def put_windows_to_sleep(f, person, ntfs, others):
 
 def first_boot(f, disk):
     use_window(f)
+    show_new_files(f)
     ext4, windows = {}, {}
     for part in json.loads(f.client.get("/storage/service")[0])["partitions"]:
         print(f"  {part}", flush=True)

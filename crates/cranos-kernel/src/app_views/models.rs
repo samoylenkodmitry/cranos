@@ -2,9 +2,11 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::ModelSourcePrefix;
 use cranos_runtime::ui_apps_drvhost_hotpath::{
     write_counted_header_into, write_model_detail_into, write_model_loading_speed_into,
-    write_percent_label_into, write_prefixed_str_into, write_prefixed_u64_into,
+    write_model_place_into, write_percent_label_into, write_prefixed_str_into,
+    write_prefixed_u64_into,
 };
 use cranos_shell::controls::{
     Badge, ButtonKind, Details, EmptyState, Group, GroupRow, Note, PageTitle, PushButton,
@@ -15,7 +17,7 @@ use cranos_shell::theme::{palette, radius, size, space, text};
 use cranpose::prelude::*;
 
 use crate::desktop::AppId;
-use crate::ext4::DiscoveredModel;
+use crate::ext4::{DiscoveredModel, ModelSource};
 use crate::ui::{ModelLoadProgress, UiAction};
 use crate::ui_kit::{Shared, act};
 
@@ -31,6 +33,18 @@ pub struct ModelsState {
     pub loading: Option<ModelLoadProgress>,
     pub error: Option<String>,
     pub scanned: bool,
+    pub volume_counts: [usize; 3],
+}
+
+pub(crate) fn model_place(model: &DiscoveredModel, volume_counts: [usize; 3]) -> String {
+    let (kind, count) = match model.source {
+        ModelSource::Ext4 => (ModelSourcePrefix::Ext4, volume_counts[0]),
+        ModelSource::Exfat => (ModelSourcePrefix::Exfat, volume_counts[1]),
+        ModelSource::Iso => (ModelSourcePrefix::Iso, volume_counts[2]),
+    };
+    let mut out = String::with_capacity(24 + model.path.len());
+    write_model_place_into(kind, model.vol_idx, count, &model.path, &mut out);
+    out
 }
 
 /// Models on the disks. The page Diagnostics has the facts about the computer that runs them.
@@ -180,9 +194,9 @@ fn model_rows(state: &Rc<ModelsState>, shared: &Shared) {
             } else {
                 &model.arch
             };
-            let display_path = model.display_path();
-            let mut detail = String::with_capacity(24 + kind.len() + display_path.len());
-            write_model_detail_into(&mut detail, model.size_bytes, kind, &display_path);
+            let place = model_place(model, st.volume_counts);
+            let mut detail = String::with_capacity(24 + kind.len() + place.len());
+            write_model_detail_into(&mut detail, model.size_bytes, kind, &place);
             let (sh, active) = (Rc::clone(&sh), st.active == Some(index));
             GroupRow(title, detail, move || {
                 if active {

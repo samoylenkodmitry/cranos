@@ -152,8 +152,12 @@ pub(in crate::ui) fn fp_editor(ed: &EditorUiState) -> UiFingerprint {
 
 pub(in crate::ui) fn fp_models(s: &UiShared) -> UiFingerprint {
     let mut h = UiFingerprintHasher::new();
+    h.write_usize(s.ext4_count);
+    h.write_usize(crate::exfat::volume_count());
+    h.write_usize(crate::iso9660::volume_count());
     h.write_usize(s.discovered_models.len());
     for m in &s.discovered_models {
+        h.write_u64(m.source as u64);
         h.write_usize(m.vol_idx);
         h.write_u64(u64::from(m.inode));
         h.write_str(&m.path);

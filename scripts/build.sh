@@ -97,10 +97,9 @@ ls -lh "$KERNEL_ELF"
 echo "==> [2/2] Building cranos-boot (x86_64-unknown-uefi, $PROFILE)..."
 # Cargo can relink a cached kernel with an older timestamp when switching
 # features. Give include_bytes! a fresh input whenever the payload changes.
+# This input holds the loaded parts only. The symbols stay in $KERNEL_ELF.
 BOOT_INPUT="$KERNEL_ELF.elf"
-if ! cmp -s "$KERNEL_ELF" "$BOOT_INPUT"; then
-    cp "$KERNEL_ELF" "$BOOT_INPUT"
-fi
+python3 -B "$ROOT/scripts/boot_kernel.py" "$KERNEL_ELF" "$BOOT_INPUT"
 CRANOS_KERNEL_ELF="$BOOT_INPUT" \
     cargo "+$TOOLCHAIN" build \
     -p cranos-boot \

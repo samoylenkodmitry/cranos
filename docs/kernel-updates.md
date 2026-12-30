@@ -17,6 +17,11 @@ The kernel accepts a named build artifact through `boot_slots` with action
 before it arms B. The loader and kernel accept images from 256 KiB through
 128 MiB. The ordinary ESP rescue writer retains its 512 KiB limit.
 
+The build writes two files. `cranos-kernel` has a symbol table. The EFI and a
+new slot B hold `cranos-kernel.elf`, the loaded parts of the same kernel. The
+firmware then reads 13 MB less at each start. Keep `cranos-kernel` of an
+installed build. Only this file gives the function at a fault address.
+
 An installer can prepare a trial with `scripts/offline_rebuild_slot_b.sh`.
 The installer must preserve an existing promoted B before replacing any
 files. The managed staging path does this automatically. A direct overwrite

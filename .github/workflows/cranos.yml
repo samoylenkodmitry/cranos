@@ -373,7 +373,7 @@ jobs:
           sudo python3 -B scripts/x_server/test_x_server.py target/guest-tools.cpio.gz
           python3 - <<'PY'
           from pathlib import Path
-          kernel = Path("target/x86_64-cranos/release/cranos-kernel").read_bytes()
+          kernel = Path("target/x86_64-cranos/release/cranos-kernel.elf").read_bytes()
           tools = Path("target/guest-tools.cpio.gz").read_bytes()
           linux = Path("dist/guest-kernel/bzImage").read_bytes()
           agent = Path("target/cranos-win-agent.exe").read_bytes()
@@ -584,6 +584,7 @@ jobs:
           cc -O2 -Wall -Wextra -Werror scripts/test_tone.c -lasound -lm -o "$RUNNER_TEMP/test-tone"
           python3 -B scripts/test_audio_capture.py
           python3 -B scripts/test_check_running.py
+          python3 -B scripts/test_boot_kernel.py
           python3 -m py_compile scripts/test_audio_guests_boot.py scripts/test_audio_loss_boot.py scripts/test_audio_stall_boot.py
           python3 -m py_compile scripts/test_wifi_input_boot.py
           python3 -m py_compile scripts/test_persistent_captures_boot.py

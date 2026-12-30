@@ -26,20 +26,35 @@ read_uptime() {
 # launch.sh has started its services before this moment. The first program starts later.
 read_uptime
 session_began=$uptime
+# The clock of a process has steps of 10 ms. The number of the last process tells the order in the same step.
+read -r _ _ _ _ last_service </proc/loadavg || last_service=0
 
-# The files that a process from the message bus writes, and the time of the last change.
-bus_files=() bus_changed=()
+# What is known about a process from the message bus: the files that it writes, the end of its work, and if it can
+# show a window.
+bus_files=() bus_until=() bus_shows=()
+# The time when the last window went away. "person_quit" is set when the person ended the programs.
+window_gone=0 person_quit=
 
-# True while the process $1 from the message bus, started at $2, does the work of a program. A program can ask
-# the bus to start the process with the window and end at once, so a young process gets 30 seconds for its
-# window. A process can also copy files without a window. It ends its work when it opens no new file for
-# writing and moves in none for 10 seconds. $3 is its state: D waits for a disk.
-bus_process_works() {
-    local fd key value one flags files= told=
+# True for the processes of any program that write into the log. A new line moves its place for all of them.
+is_log() {
+    [[ $1 -ef /tmp/output || $1 -ef /dev/fd/1 || $1 -ef /dev/fd/2 ]]
+}
+
+# True while the process $1 from the message bus, started at $2, holds the session. $3 is its state: D waits
+# for a disk.
+# - A process can copy files without a window. It ends its work when it opens no new file for writing and moves
+#   in none for 10 seconds. The first look tells little, so it counts for one second,
+#   or for 0.3 seconds after a Quit.
+# - A program can ask the bus to start the process with its next window and end at once. Such a process is not
+#   more than 10 seconds older than the end of the last window. It gets 30 seconds for its window. After 2 seconds
+#   it has loaded its libraries. Without one for a display it is a service.
+# - After a Quit no later window is wanted. A service without an open file does not count at all then.
+bus_process_counts() {
+    local fd key value one flags files= told= maps
     for fd in /proc/$1/fd/*; do
         [[ -L $fd ]] || continue
         told=1
-        [[ -f $fd ]] || continue
+        [[ -f $fd ]] && ! is_log "$fd" || continue
         one=$fd flags=0
         while read -r key value; do
             case $key in pos:|ino:) one+=" $value" ;; flags:) flags=$value ;; esac
@@ -48,10 +63,27 @@ bus_process_works() {
     done
     # Linux tells nothing about this process.
     [[ -n $told ]] || return 0
-    if [[ ${bus_files[$1]-new} != "$files" || $3 == D ]]; then
-        bus_files[$1]=$files bus_changed[$1]=$uptime
+    if [[ -z ${bus_until[$1]:-} ]]; then
+        bus_until[$1]=$uptime
+        if [[ -z $person_quit ]]; then
+            (( bus_until[$1] += 100 ))
+        elif [[ -n $files ]]; then
+            (( bus_until[$1] += 30 ))
+        fi
+    elif [[ ${bus_files[$1]} != "$files" || $3 == D ]]; then
+        bus_until[$1]=$((uptime + 1000))
     fi
-    (( $2 + 3000 > uptime || bus_changed[$1] + 1000 > uptime ))
+    bus_files[$1]=$files
+    (( bus_until[$1] <= uptime )) || return 0
+    [[ -z $person_quit ]] && (( $2 + 1000 >= window_gone && $2 + 3000 > uptime )) || return 1
+    (( $2 + 200 <= uptime )) || return 0
+    if [[ -z ${bus_shows[$1]:-} ]]; then
+        bus_shows[$1]=1
+        if { maps=$(<"/proc/$1/maps"); } 2>/dev/null; then
+            [[ $maps == */libX11.so* || $maps == */libxcb.so* || $maps == */libwayland-client.so* ]] || bus_shows[$1]=0
+        fi
+    fi
+    (( bus_shows[$1] ))
 }
 
 # True for a process that the message bus started, and for its children. The bus puts these names into their
@@ -67,24 +99,22 @@ started_by_bus() {
 # True while a process does the work of a program. A start script can end before its program, and a
 # program can leave its process group. The display processes have the group of this script. These
 # processes are services, they stay after the program:
-# - A service of launch.sh is older than this session.
-# - The message bus starts services. The caller asks only while no window is there, so such a process is a
-#   service when it does no work.
-# - The names belong to services that a program can start itself.
+# - A service of launch.sh or of cranos_init is older than this session.
+# - The message bus starts services. bus_process_counts() has the rule for them.
+# - The names belong to services that a program starts itself. Nothing tells them from a program.
 any_program_runs() {
-    local stat line fields pid name uptime
-    read_uptime
+    local stat line fields pid name
     for stat in /proc/[0-9]*/stat; do
         { [[ -O $stat ]] && read -r line <"$stat"; } 2>/dev/null || continue
         fields=(${line##*) })
         [[ ${fields[0]} != Z && ${fields[2]} != "$own_group" ]] || continue
-        (( ${fields[19]:-session_began} >= session_began )) || continue
         pid=${line%% *} name=${line#*(}
+        (( ${fields[19]:-0} > session_began || (${fields[19]:-0} == session_began && pid > last_service) )) || continue
         case ${name%)*} in
-            cranos*|dbus-*|dconf-*|at-spi*|gvfs*|xdg-*|gnome-keyring*|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kded*|kiod*|kioworker*|kglobalaccel*|kwalletd*|ksecretd|xfconfd|ibus-*|tumblerd) ;;
+            cranos*|dbus-*|xdg-dbus-proxy|gpg-agent|ssh-agent|pipewire*|wireplumber|pulseaudio|kioworker*|ibus-*) ;;
             *)
                 started_by_bus "$pid" || return 0
-                ! bus_process_works "$pid" "${fields[19]:-0}" "${fields[0]}" || return 0
+                ! bus_process_counts "$pid" "${fields[19]:-0}" "${fields[0]}" || return 0
                 ;;
         esac
     done
@@ -285,7 +315,12 @@ check_clients() {
     elif (( ${#running[@]} )) || [[ ! -e /tmp/cranos-no-window ]]; then
         no_window=0 no_program=0
     else
-        (( ++no_window, ++no_program ))
+        read_uptime
+        (( ++no_window > 1 )) || window_gone=$uptime
+        (( ++no_program ))
+        # The display process writes this word into its file.
+        person_quit=
+        { read -r person_quit </tmp/cranos-no-window; } 2>/dev/null || true
         if any_program_runs; then no_program=0; fi
         if (( no_program > 1 || (failed_status && no_window > 4) )); then
             tail -n 32 /tmp/output

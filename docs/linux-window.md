@@ -227,6 +227,11 @@ One home folder is open in one guest at a time. Two guests cannot see the file l
 - CranOS cannot keep the guest while an application starts or ends. The close waits for it. After its limit it asks the applications to end.
 - Quit asks all applications to end and keeps nothing. After 10 seconds it stops the guest.
 - A container ends as a logout does, also with one application. The programs end first. Then the services of the session get SIGTERM and time for their files, because a service can hold a change in its memory. The display ends last. A service that writes nothing for half a second does not hold the end. [One file](../scripts/linux_app/session_services.h) has the rule. A process is a part of the session when its environment has the number of the session or the address of its message bus.
+- A container ends by itself after its last window and its last program. `any_program_runs` in the [start script](../scripts/linux_app/session.sh) tells a program from a service.
+  - A process from the message bus counts while it writes a file.
+  - A program can ask the bus for the process with its next window and end at once. So a new process from the bus also counts for 30 seconds when it has a library for windows.
+  - After a Quit no later window is wanted. Then only the writes count.
+  - A program can start a service without the bus, for example a sound server. Nothing tells this service from a program, so the script has a short list of names. [Issue 415](https://github.com/samoylenkodmitry/cranos/issues/415) names this gap.
 - A launch fails with a message when the guest has other settings, takes no more applications or closes at this moment. It never starts a second guest with the same home.
 - A guest gets a live grant for a file from Files. It cannot open a copy of a file.
 - A dedicated launch and a temporary launch do not use the home of the group. A program with a headset and a container with one application keep their own guest.

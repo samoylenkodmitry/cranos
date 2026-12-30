@@ -13,6 +13,7 @@ shared  Two programs share one home. One writes many small files and ends. The o
         after the end of the first program.
 service A program leaves a service that holds a change in its memory. The service writes it when it gets SIGTERM,
         as the settings service of XFCE does. One program has its own container, the other one a shared container.
+        The first container ends by itself after a Quit. CranOS does not have to end it.
 slow    The disk answers each flush late. The program is gone from the screen at once, and it can start again.
         CranOS says that it still saves. A stop of the storage service, as before a restart, waits for the disk.
 refused The disk refuses each write. The person reads that the program could not save.
@@ -85,7 +86,8 @@ done
 SERVICE = """/usr/bin/setsid /usr/bin/bash -c 'trap "echo kept >held; exit 0" TERM; echo yes >ready; while :; do sleep .05; done' &
 while [[ ! -e ready ]]; do sleep .05; done
 """
-KEEPER = MAKE + WINDOW + SERVICE + "wait $window\n"
+# The message bus starts most services. CranOS knows them by this entry. Such a service does not hold a Quit.
+KEEPER = MAKE + WINDOW + "DBUS_STARTER_BUS_TYPE=session " + SERVICE + "wait $window\n"
 HOLDER = MAKE + "# xcalc\n" + SERVICE
 PROGRAMS = {"writer": WRITER, "owner": WRITER, "runner": RUNNER, "first": FIRST, "second": SECOND, "keeper": KEEPER, "holder": HOLDER, "spare": SECOND}
 ROWS = """guest writer+home=dir:/vol0/homes/writer Writer
@@ -247,6 +249,8 @@ def service(run):
         wait(f"end of {name}", 90, lambda: surfaces(run.d.get("/vm/window")) == before and not run.saving())
         if text(run.d, f"/vol0/homes/{name}/held") != "kept\n":
             faults.append(f"the change in the memory of the service of {name} is lost")
+    if held := re.findall(r"'Keeper' ended by CranOS with these processes: .*", run.log.read_text(errors="replace")):
+        faults.append(f"a service holds the container after a Quit: {held}")
     return faults
 
 

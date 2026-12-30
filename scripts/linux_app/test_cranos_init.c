@@ -14,6 +14,10 @@ static const char *test_path(const char *name);
 #define CRANOS_BLOCK_DIR getenv("HOME")
 #include "cranos_init.c"
 
+static const char *no_window_path;
+#define CRANOS_NO_WINDOW_PATH no_window_path
+#include "session_end.h"
+
 #include <assert.h>
 
 static const char *test_path(const char *name) {
@@ -321,9 +325,30 @@ static void put_file(const char *path, const char *text) {
     assert(file && fputs(text, file) >= 0 && fclose(file) == 0);
 }
 
+/* The display process writes the file and this supervisor reads it. */
+static void test_quit_mark(const struct cranos_init_cfg *cfg) {
+    no_window_path = cfg->no_window_path;
+    assert(unsetenv("CRANOS_SESSION_PID") == 0 && ask_session_to_end() == 0);
+    tell_windows(0);
+    assert(access(no_window_path, F_OK) == 0 && !read_last_window(cfg, 0).quit);
+    /* The last window can go away before the Quit or after it. */
+    person_quits();
+    assert(read_last_window(cfg, 0).quit);
+    tell_windows(1);
+    assert(access(no_window_path, F_OK) != 0 && !read_last_window(cfg, 0).quit);
+    tell_windows(0);
+    assert(read_last_window(cfg, 0).quit);
+    /* A program can ask a question. The person goes on with it and closes it later. */
+    tell_windows(1);
+    session_windows.quit_until -= QUIT_SECONDS;
+    tell_windows(0);
+    assert(!read_last_window(cfg, 0).quit);
+    tell_windows(1);
+}
+
 static void test_empty_session(const char *self, const char *td) {
     static const char editor[] = "700 (editor) S 1 700 700 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 500008 0\n";
-    static const char xfconf[] = "700 (xfconfd) S 1 700 700 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 500008 0\n";
+    static const char bus[] = "700 (dbus-daemon) S 1 700 700 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 500008 0\n";
     struct session_paths paths;
     struct cranos_init_cfg cfg;
     fill_session_cfg(self, td, &paths, &cfg);
@@ -332,12 +357,13 @@ static void test_empty_session(const char *self, const char *td) {
     snprintf(process, sizeof(process), "%s/stat", folder);
     snprintf(envpath, sizeof(envpath), "%s/environ", folder);
     assert(mkdir(paths.proc, 0700) == 0 && mkdir(folder, 0700) == 0);
+    test_quit_mark(&cfg);
 
-    /* A D-Bus-activated desktop settings daemon must not delay clean container shutdown. */
+    /* The message bus is no program. */
     {
         struct session_supervisor sess = {.seen_first_present = 1, .failed_status = 0};
         put_file(paths.no_window, "");
-        put_file(process, xfconf);
+        put_file(process, bus);
         put_file(envpath, "DBUS_STARTER_BUS_TYPE=session");
         assert(!is_empty_session(&cfg, &sess));
         wait_ms(EMPTY_SESSION_MS + 10);
@@ -375,8 +401,9 @@ static void test_empty_session(const char *self, const char *td) {
         put_file(process, editor);
         assert(!is_empty_session(&cfg, &sess));
         char names[8] = "";
-        assert(find_programs(&cfg, names, sizeof(names)) && strcmp(names, "editor") == 0);
-        assert(find_programs(&cfg, names, sizeof(names)) && strcmp(names, "editor ") == 0);
+        struct last_window last = read_last_window(&cfg, 0);
+        assert(find_programs(&cfg, &last, names, sizeof(names)) && strcmp(names, "editor") == 0);
+        assert(find_programs(&cfg, &last, names, sizeof(names)) && strcmp(names, "editor ") == 0);
         wait_ms(FAILED_SESSION_MS + 10);
         assert(is_empty_session(&cfg, &sess) == status);
         assert(unlink(process) == 0);

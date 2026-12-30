@@ -2617,7 +2617,8 @@ class CranosInitParityTests(unittest.TestCase):
                     self.assertLess(time.monotonic() - began, 5)
 
     def _prepare_dual_keep_alive(self, runner: str, bridge: str, seconds: str, clients: dict[str, str],
-                                 extra_env: dict[str, str] | None = None, others: tuple = (), real_processes: bool = False):
+                                 extra_env: dict[str, str] | None = None, others: tuple = (), real_processes: bool = False,
+                                 last_process: int = 699):
         """`others` are the processes outside the groups of the clients: (name, from the bus, start). They
         have the numbers from 700. Their start is in hundredths of a second after the start of Linux."""
         server = f"#!{sys.executable}\n" + """
@@ -2644,18 +2645,22 @@ sys.exit(4)
             (root / f"proc/{number}/stat").write_text(
                 f"{number} ({name}) S 1 {number} {number} 0 -1 {'0 ' * 13}{start} 0\n", encoding="utf-8")
             starter = "DBUS_STARTER_BUS_TYPE=session\0" if from_bus else ""
+            # "idle" has a library for windows. "service" has none. Both only read.
+            library = "libc" if from_bus == "service" else "libX11"
+            (root / f"proc/{number}/maps").write_text(f"7f00-7f01 r--p 0 0:1 9  /usr/lib/{library}.so.6\n", encoding="utf-8")
             (root / f"proc/{number}/environ").write_text(f"HOME={td}\0{starter}LANG=C\0", encoding="utf-8")
-            # The process reads one file and has another one open for writing.
-            for fd, flags in (("3", "0100000"), ("5", "0100002")):
+            # The process writes into the log, reads one file and has another one open for writing.
+            for fd, flags in (("1", "0100001"), ("3", "0100000"), ("5", "0100000" if from_bus in ("idle", "service") else "0100002")):
                 for part in ("fd", "fdinfo"):
                     (root / f"proc/{number}/{part}").mkdir(exist_ok=True)
-                (root / f"proc/{number}/fd/{fd}").symlink_to(HERE / "session.sh")
+                (root / f"proc/{number}/fd/{fd}").symlink_to(root / "output" if fd == "1" else HERE / "session.sh")
                 (root / f"proc/{number}/fdinfo/{fd}").write_text(f"pos:\t7\nflags:\t{flags}\nino:\t9\n", encoding="utf-8")
         if real_processes:
             (root / "proc").symlink_to("/proc")
         else:
             (root / "proc").mkdir(exist_ok=True)
             (root / "proc/uptime").write_text("5000.08 1.00\n", encoding="utf-8")
+            (root / "proc/loadavg").write_text(f"0.00 0.00 0.00 1/9 {last_process}\n", encoding="utf-8")
 
         first_name = next(iter(clients))
         env = {
@@ -2678,6 +2683,7 @@ sys.exit(4)
                 .replace("/mnt/", td + "/")
                 .replace("/proc/diskstats", f"{td}/diskstats")
                 .replace("/proc/uptime", f"{td}/proc/uptime")
+                .replace("/proc/loadavg", f"{td}/proc/loadavg")
                 .replace("/proc/$1/", f"{td}/proc/$1/")
                 # The first list of processes is the one of any_program_runs().
                 .replace("/proc/[0-9]*", f"{td}/proc/[0-9]*", 1)
@@ -2751,31 +2757,41 @@ sys.exit(4)
         empty = "echo bye; touch /tmp/cranos-first-present /tmp/cranos-no-window; "
         crashed = [134, ["bye", "client ended with status 134"]]
         later, bus = 500008, ("dbus-daemon", False, 500000)
-        # A second of the guest takes a tenth of a second. One process writes for a minute, first one long
-        # file and then small ones. The service only reads.
+        # A second of the guest takes a tenth of a second. Process 702 writes for a minute with pauses, first
+        # one long file and then small ones. Process 703 writes without a pause. An old bash looks only once in
+        # a second.
         clock = """
 put() { echo "$2" >"$HOME/new" && mv "$HOME/new" "$HOME/proc/$1"; }
 for ((n = 1; n < 250; n++)); do
-    put uptime "$((5000 + n)).00 1.00"
-    [[ ! -d $HOME/proc/701 ]] || put 701/fdinfo/3 $'pos:\\t'$n$'\\nflags:\\t0100000\\nino:\\t9'
+    [[ ! -d $HOME/proc/701 ]] || put 701/fdinfo/1 $'pos:\\t'$n$'\\nflags:\\t0100001\\nino:\\t9'
+    ((n != 28)) || echo "28 s later" >>"$HOME/output"
     if [[ -d $HOME/proc/702 ]] && ((n <= 60)); then
         ((n > 30)) && place=8 file=$((n / 5)) || place=$((n / 5)) file=9
         put 702/fdinfo/5 $'pos:\\t'$place$'\\nflags:\\t0100001\\nino:\\t'$file
-        ((n != 60)) || echo "last write" >>"$HOME/output"
     fi
-    sleep .1
-done"""
+    [[ ! -d $HOME/proc/703 ]] || ((n > 60)) || put 703/fdinfo/5 $'pos:\\t'$n$'\\nflags:\\t0100001\\nino:\\t9'
+    [[ ! -d $HOME/proc/702 ]] || ((n != 60)) || echo "last write" >>"$HOME/output"
+    put uptime "$((5000 + n)).00 1.00"
+    sleep TICK
+done""".replace("TICK", ".2" if sys.platform == "darwin" else ".1")
+        quits = "echo bye; echo quit >/tmp/cranos-no-window; touch /tmp/cranos-first-present; "
+        waits = "until read -r t _ <$HOME/proc/uptime && ((${t%.*} > 5011)); do sleep .05; done 2>/dev/null; "
         stays = [13, ["bye", "X server ended with status 4"]]
         for label, expected, others, client in (
             ("crash", crashed, (("editor", False, later),), f"{empty} exit 134"),
             ("clean end", [0, ["bye"]], (("dbus-daemon", False, later), ("cranos_notify", False, later)), empty),
-            ("desktop settings daemons from bus", [0, ["bye"]],
-             (("xfconfd", True, later), ("kwalletd6", True, later), ("ibus-daemon", True, later)), empty),
+            ("a service of the bus", [0, ["bye"]], (bus, ("settings", "service", 500050)), empty),
+            ("a service of the bus that could show a window", [0, ["bye"]], (bus, ("portal", "idle", 500050)), waits + empty),
+            ("a service of the bus after a quit", [0, ["bye"]], (bus, ("portal", "idle", 500050)), quits),
+            ("a process of the bus that writes after a quit", [0, ["bye", "28 s later", "last write"]],
+             (bus, ("settings", "service", 500050), ("keys", "service", 500050), ("files", True, 500050)), quits),
             ("a service of launch.sh", [0, ["bye"]], (("sound", False, 500007),), empty),
-            ("a process of the bus after its last window", [0, ["bye"]], (bus, ("terminal", True, 500050)), empty),
-            ("a process of the bus before its first window", stays, (bus, ("terminal", True, 500050)), empty),
-            ("a process of the bus that writes without a window", [0, ["bye", "last write"]],
-             (bus, ("settings", True, 500050), ("files", True, 500050)), empty),
+            ("a service from the moment of the session start", [0, ["bye"]], (("sound", False, later),), empty),
+            ("a process of the bus after its last window", [0, ["bye", "28 s later"]],
+             (bus, ("terminal", "idle", 500050)), empty),
+            ("a process of the bus before its first window", stays, (bus, ("terminal", "idle", 500050)), empty),
+            ("a process of the bus that writes without a window", [0, ["bye", "28 s later", "last write"]],
+             (bus, ("settings", "service", 500050), ("files", True, 500050)), empty),
             ("the program outlives its start script", stays, (("sound", False, 1), ("editor", False, later)), empty),
             ("the program runs without a window", stays, (), f"{empty} exec sleep 5"),
             ("a window comes back", stays, (("editor", False, later),),
@@ -2788,7 +2804,7 @@ done"""
                     self._prepare_dual_keep_alive(
                         runner, clock if bus in others else "exec sleep 25", "2.5" if expected is stays else "20",
                         {"client": client},
-                        others=others,
+                        others=others, last_process=700 if ("sound", False, later) in others else 699,
                     ),
                 ))
 

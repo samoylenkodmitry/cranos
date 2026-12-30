@@ -2855,6 +2855,8 @@ static void wm_v2_dispatch_event(struct server_state *srv, uint64_t packed,
         }
         break;
     case CRANOS_EV_CLOSE_REQUEST:
+        if (a & CRANOS_CLOSE_SESSION)
+            person_quits();
         if (target->xdg_toplevel) {
             struct surface_state *child = find_mapped_child_dialog(srv, target);
             if (child) {

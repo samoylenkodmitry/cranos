@@ -32,10 +32,26 @@ impl ImageSource {
     /// The data ends at the end of the image.
     pub async fn read(self, offset: u64, len: usize) -> Result<Vec<u8>, &'static str> {
         match self {
-            Self::Ext4(file) => read_ext4(file, offset, len).await,
+            Self::Ext4(file) => read_ext4(file, offset, len, false).await,
             Self::Service { vol, path } => {
                 crate::storage_bridge::read_file_later(vol, path, offset, len).await
             }
+        }
+    }
+
+    pub async fn read_prefetch(self, offset: u64, len: usize) -> Result<Vec<u8>, &'static str> {
+        match self {
+            Self::Ext4(file) => read_ext4(file, offset, len, true).await,
+            Self::Service { vol, path } => {
+                crate::storage_bridge::read_file_later(vol, path, offset, len).await
+            }
+        }
+    }
+
+    pub fn prefetch_concurrency(&self) -> usize {
+        match self {
+            Self::Ext4(file) if file.lock().has_queue() => (crate::nvme::PLACES * 3 / 4).max(4),
+            _ => 4,
         }
     }
 
@@ -82,6 +98,7 @@ async fn read_ext4(
     file: Arc<SpinMutex<OpenFile>>,
     offset: u64,
     len: usize,
+    use_bulk_queue: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let (index, places) = read_later(|| file.lock().places(offset, len)).await?;
     let mut data = Vec::with_capacity(len);
@@ -96,6 +113,7 @@ async fn read_ext4(
     for (place, len) in places {
         match place {
             None => data.resize(data.len() + len, 0),
+            Some(at) if use_bulk_queue => disk.append_bulk_later(at, len, &mut data).await?,
             Some(at) => disk.append_later(at, len, &mut data).await?,
         }
     }

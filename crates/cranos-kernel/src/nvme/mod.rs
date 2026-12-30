@@ -23,7 +23,7 @@ use crate::{cpu, kprintln, mem, pass_time, read_later};
 use state::{NVME_CTRLS, NVME_DISKS, log, rd32, wr32, wr64};
 
 pub use background::WAIT as RECOVERY_WAIT;
-pub use bulk::{Piece, Stream, Ticket, has_lost_write};
+pub use bulk::{PLACES, Piece, Stream, Ticket, has_lost_write};
 pub use disk::{OpenDisk, is_recovering, is_silent, read_bytes, read_bytes_phys};
 pub use health::{
     ControllerHealth, collect_health, error_log_report, format_error_log, format_smart_alerts,

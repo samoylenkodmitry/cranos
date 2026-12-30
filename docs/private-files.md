@@ -37,7 +37,7 @@ Two zero banks mean an empty directory. The reader refuses a nonempty slot with 
 
 Each application holds a file grant. Each file request takes an owned copy of its message. The scheduler polls the request between desktop updates. The driver checks the completion queue once per desktop turn. A pending operation releases the CPU immediately. Each controller accepts one asynchronous command at a time. Another file request retries on its next turn. A synchronous caller drains the current command before it reuses the queue. A save can still wait for that command. The completed reply stays with its original owner. The test volume has a dedicated controller.
 
-The [driver](../crates/cranos-kernel/src/nvme/background.rs) uses its own DMA buffer. Each command owns a separate reply. Only a live request can copy its response into an application. A stop drops the request and cancels future transfers. The controller completes an already submitted write and its flush even if the receiver exits. A later read may therefore see a committed update.
+The [driver](../crates/cranos-kernel/src/nvme/background/mod.rs) uses its own DMA buffer. Each command owns a separate reply. Only a live request can copy its response into an application. A stop drops the request and cancels future transfers. The controller completes an already submitted write and its flush even if the receiver exits. A later read may therefore see a committed update.
 
 The [command queue](../crates/cranos-kernel/src/nvme/queue.rs) keeps the DMA buffer after a timeout. The driver reuses the buffer only after one of these events: the completion of the lost command arrives, a disabled controller reports `CSTS.RDY = 0`, or the device leaves the bus. Command identifiers continue after a reset. An old completion never ends a new command. The driver never repeats a failed write.
 
@@ -108,7 +108,7 @@ The last test needs QEMU 11. An older version cannot remove a namespace. The tes
 
 ## The memory of stored programs
 
-The saved memory of programs can have some GiB. A [second queue](../crates/cranos-kernel/src/nvme/bulk.rs) of the controller reads and writes it. The driver sends up to 16 requests of 512 KiB at one time. A start that a person waits for can use all of them. The other loads and the saves use four. While a guest or a file uses the drive, they use one, so they never stop. The first queue stays free for these users. A controller with one queue gets one request after the other in the first queue. The log says so.
+The saved memory of programs can have some GiB. A [second queue](../crates/cranos-kernel/src/nvme/bulk/mod.rs) of the controller reads and writes it. The driver sends up to 16 requests of 512 KiB at one time. A start that a person waits for can use all of them. The other loads and the saves use four. While a guest or a file uses the drive, they use one, so they never stop. The first queue stays free for these users. A controller with one queue gets one request after the other in the first queue. The log says so.
 
 The driver owns a buffer for each request. It can be used again when the drive has answered or the reset has ended, and when no core reads the data. A load that ends early leaves its requests to the driver. Each command has a number of its own, also after a cancel. A command without an answer after 5 s ends all requests of this queue with an error, and the recovery begins. The recovery makes both queues again.
 

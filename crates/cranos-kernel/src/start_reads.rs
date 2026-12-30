@@ -166,6 +166,7 @@ impl StartReads {
                 ahead
             }
         };
+        let most_asked = source.prefetch_concurrency();
         let start = Self {
             source,
             image: String::from(image),
@@ -174,7 +175,9 @@ impl StartReads {
             recording: AtomicBool::new(true),
             active: AtomicBool::new(true),
             state: SpinMutex::new(State {
-                ahead: ahead.with_room(crate::mem::heap_free_bytes() / FREE_PART),
+                ahead: ahead
+                    .with_room(crate::mem::heap_free_bytes() / FREE_PART)
+                    .with_most_asked(most_asked),
                 seen: Some(Reads::default()),
             }),
             desk: SpinMutex::new(Desk {
@@ -205,7 +208,7 @@ impl StartReads {
             }
             let on_their_way = desk.pieces.len();
             while let Some((at, len)) = self.next() {
-                let read = self.source.clone().read(at, len);
+                let read = self.source.clone().read_prefetch(at, len);
                 desk.pieces.push_back((at, Work::new(read).without_wait()));
             }
             if desk.pieces.len() == on_their_way {

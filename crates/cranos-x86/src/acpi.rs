@@ -309,6 +309,50 @@ pub fn parse_mcfg_segment0(mcfg: &[u8]) -> Option<McfgAllocation> {
     })
 }
 
+/// Bytes of the table with the boot times that `parse_boot_times` needs. Its basic record comes first.
+pub const BOOT_TIMES_LEN: usize = 256;
+
+/// When the firmware loaded the boot file and when it started it, in nanoseconds after the reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirmwareBootTimes {
+    /// The firmware begins to read the boot file.
+    pub load: u64,
+    /// The firmware starts the first instruction of the boot file.
+    pub start: u64,
+}
+
+/// The first performance record of the given kind and length. Each record names its kind and its length.
+fn performance_record(mut records: &[u8], kind: u16, len: usize) -> Option<&[u8]> {
+    loop {
+        let size = usize::from(*records.get(2)?);
+        let record = records.get(..size.max(4))?;
+        if record[..2] == kind.to_le_bytes() && size >= len {
+            return Some(record);
+        }
+        records = &records[record.len()..];
+    }
+}
+
+/// The physical address of the table with the boot times, from the ACPI table `FPDT`.
+pub fn parse_fpdt(fpdt: &[u8]) -> Option<u64> {
+    let len = (parse_sdt_header(fpdt)?.length as usize).min(fpdt.len());
+    let record = performance_record(fpdt.get(SDT_HEADER_LEN..len)?, 0, 16)?;
+    let address = u64::from_le_bytes(record[8..16].try_into().ok()?);
+    (address != 0).then_some(address)
+}
+
+/// The times of the boot file from the table `FBPT`. A firmware that does not record them writes zero.
+pub fn parse_boot_times(fbpt: &[u8]) -> Option<FirmwareBootTimes> {
+    if fbpt.get(..4)? != b"FBPT" {
+        return None;
+    }
+    let len = u32::from_le_bytes(fbpt.get(4..8)?.try_into().ok()?) as usize;
+    let record = performance_record(fbpt.get(8..len.min(fbpt.len()))?, 2, 48)?;
+    let time = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().unwrap_or_default());
+    let (load, start) = (time(16), time(24));
+    (load != 0 && load <= start).then_some(FirmwareBootTimes { load, start })
+}
+
 /// Parses Local APIC base address and enabled APIC / x2APIC IDs from a raw ACPI `MADT` (`APIC`) buffer.
 pub fn parse_madt_bytes(madt: &[u8]) -> Option<MadtInfo> {
     let hdr = parse_sdt_header(madt)?;

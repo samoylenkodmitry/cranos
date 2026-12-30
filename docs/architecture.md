@@ -60,7 +60,7 @@ CranOS separates interactive desktop readiness (`193 ms` UEFI to first frame on 
   - Hybrid GPU+CPU LLM turns reclaim only *idle* AP workers non-blockingly (`LlmComputePoolClaim`) and yield cores immediately when live container demand rises (`#715`).
 ### Memory with a fault
 
-The [memory check](../crates/cranos-kernel/src/memory_check.rs) starts ten seconds after boot. An idle core tests free memory in blocks of up to 2 MiB. The check yields to guest work, disk access, audio and VR. It pauses on battery power. The [test logic](../crates/cranos-runtime/src/memory_check.rs) requires a mismatch on two passes before it marks a page bad. The guest allocator excludes the whole affected frame for this boot.
+The [memory check](../crates/cranos-kernel/src/memory_check/mod.rs) starts ten seconds after boot. An idle core tests free memory in blocks of up to 2 MiB. The check yields to guest work, disk access, audio and VR. It pauses on battery power. The [test logic](../crates/cranos-runtime/src/memory_check.rs) requires a mismatch on two passes before it marks a page bad. The guest allocator excludes the whole affected frame for this boot.
 
 The [fault list](../crates/cranos-boot-info/src/bad_memory.rs) in `CRANMEM.DAT` identifies the memory modules and holds up to 64 ranges and 4,096 pages. The loader tries to reserve the listed pages before loading the kernel. It ignores a damaged list or a different set of modules. Diagnostics and `GET /health` report faults and any listed pages still in use. The [emulator test](../scripts/test_bad_memory_boot.py) changes a bit from outside the guest.
 

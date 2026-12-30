@@ -63,6 +63,11 @@ impl<'a> Image<'a> {
     }
 
     fn parse(elf: &'a [u8]) -> Result<Self, &'static str> {
+        Self::parse_head(elf, elf.len())
+    }
+
+    /// `elf` has at least the headers of a file with `len` bytes.
+    fn parse_head(elf: &'a [u8], len: usize) -> Result<Self, &'static str> {
         if elf.len() < ELF64_HDR_SIZE {
             return Err("kernel ELF too small");
         }
@@ -107,7 +112,7 @@ impl<'a> Image<'a> {
                 && ph
                     .offset
                     .checked_add(ph.filesz)
-                    .is_none_or(|n| n > elf.len() as u64)
+                    .is_none_or(|n| n > len as u64)
             {
                 return Err("segment extends past ELF end");
             }
@@ -128,6 +133,31 @@ impl<'a> Image<'a> {
             .ok_or("kernel image too large")?;
         image.ordered = ordered;
         Ok(image)
+    }
+
+    /// Let `unpack` write the file without its first `head` bytes to `ram`, which is the memory of the kernel. This
+    /// needs a file with the same layout as the memory. The build checks it.
+    fn fill(
+        &self,
+        ram: &mut [u8],
+        head: usize,
+        len: usize,
+        unpack: impl FnOnce(&mut [u8]) -> Option<()>,
+    ) -> Result<(), &'static str> {
+        const LAYOUT: &str = "the packed kernel has another layout";
+        let body = len.checked_sub(head).ok_or(LAYOUT)?;
+        for ph in self.segments().filter(|ph| ph.memsz != 0) {
+            let end = ph.vaddr - self.base + ph.filesz;
+            let in_place = ph.filesz == 0 || ph.offset.checked_sub(head as u64) == Some(ph.vaddr - self.base);
+            // The memory after the file is empty. A part that wants empty memory before this place has no such bytes.
+            if !in_place || (ph.memsz > ph.filesz && end < body as u64) {
+                return Err(LAYOUT);
+            }
+        }
+        let (body, empty) = ram.split_at_mut_checked(body).ok_or(LAYOUT)?;
+        unpack(body).ok_or("the packed kernel is damaged")?;
+        empty.fill(0);
+        Ok(())
     }
 
     // The caller owns at least self.size writable bytes at dst, disjoint
@@ -167,8 +197,11 @@ pub struct LoadedKernel {
 }
 
 #[cfg(not(test))]
-pub fn load_kernel_elf(bs: &BootServices, elf: &[u8]) -> Result<LoadedKernel, &'static str> {
-    let image = Image::parse(elf)?;
+fn load(
+    bs: &BootServices,
+    image: &Image,
+    write: impl FnOnce(*mut u8) -> Result<(), &'static str>,
+) -> Result<LoadedKernel, &'static str> {
     let mut phys_base = 0u64;
     let status = (bs.allocate_pages)(
         ALLOCATE_ANY_PAGES,
@@ -179,12 +212,38 @@ pub fn load_kernel_elf(bs: &BootServices, elf: &[u8]) -> Result<LoadedKernel, &'
     if status != EFI_SUCCESS {
         return Err("failed to allocate kernel pages");
     }
-    unsafe { image.populate(phys_base as *mut u8) };
+    write(phys_base as *mut u8)?;
     Ok(LoadedKernel {
         entry_virt: image.entry,
         virt_base: image.base,
         phys_base,
         size: image.size as u64,
+    })
+}
+
+#[cfg(not(test))]
+pub fn load_kernel_elf(bs: &BootServices, elf: &[u8]) -> Result<LoadedKernel, &'static str> {
+    let image = Image::parse(elf)?;
+    load(bs, &image, |dst| {
+        unsafe { image.populate(dst) };
+        Ok(())
+    })
+}
+
+/// Load a kernel whose file has `len` bytes and starts with `head`. `unpack` writes the bytes after `head`. It writes
+/// them to their final place, so nothing copies them again.
+#[cfg(not(test))]
+pub fn load_packed_elf(
+    bs: &BootServices,
+    head: &[u8],
+    len: usize,
+    unpack: impl FnOnce(&mut [u8]) -> Option<()>,
+) -> Result<LoadedKernel, &'static str> {
+    let image = Image::parse_head(head, len)?;
+    load(bs, &image, |dst| {
+        // SAFETY: the firmware gave these pages to the loader, and no other part has them.
+        let ram = unsafe { core::slice::from_raw_parts_mut(dst, image.size) };
+        image.fill(ram, head.len(), len, unpack)
     })
 }
 

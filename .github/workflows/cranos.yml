@@ -377,7 +377,9 @@ jobs:
           tools = Path("target/guest-tools.cpio.gz").read_bytes()
           linux = Path("dist/guest-kernel/bzImage").read_bytes()
           agent = Path("target/cranos-win-agent.exe").read_bytes()
-          assert kernel and kernel in Path("dist/cranos.efi").read_bytes()
+          # The build unpacks this file again and compares it with the kernel.
+          packed = Path("target/x86_64-cranos/release/cranos-kernel.lz4").read_bytes()
+          assert packed and packed in Path("dist/cranos.efi").read_bytes()
           assert tools and tools in kernel
           assert linux and linux in kernel
           assert agent and agent in kernel
@@ -505,6 +507,7 @@ jobs:
           "$RUNNER_TEMP/trampoline"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/fb/blend.rs -o "$RUNNER_TEMP/blend"
           "$RUNNER_TEMP/blend"
+          CRANOS_KERNEL_ELF="$PWD/Cargo.toml" cargo +nightly test --locked --release -p cranos-boot --example pack_kernel
           rustc +nightly --edition 2024 --test crates/cranos-boot/src/elf.rs -o "$RUNNER_TEMP/elf"
           "$RUNNER_TEMP/elf"
           rustc +nightly --edition 2024 --test crates/cranos-kernel/src/build_job.rs -o "$RUNNER_TEMP/build_job"

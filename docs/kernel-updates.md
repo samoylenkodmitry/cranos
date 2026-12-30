@@ -19,9 +19,12 @@ before it arms B. The loader and kernel accept images from 256 KiB through
 
 The build writes two files. `cranos-kernel` has a symbol table. The EFI and a
 new slot B hold `cranos-kernel.elf`, the loaded parts of the same kernel. The
-firmware then reads 13 MB less at each start. Keep `cranos-kernel` of an
-installed build. Only this file gives the function at a fault address. CI has it
-in the artifact `kernel-symbols`.
+EFI holds it packed with LZ4, because the firmware reads the whole EFI at each
+power-on. The loader unpacks it to its final place. The slots stay unpacked,
+and the hash of a kernel always belongs to the unpacked file.
+
+Keep `cranos-kernel` of an installed build. Only this file gives the function
+at a fault address. CI has it in the artifact `kernel-symbols`.
 
 An installer can prepare a trial with `scripts/offline_rebuild_slot_b.sh`.
 The installer must preserve an existing promoted B before replacing any

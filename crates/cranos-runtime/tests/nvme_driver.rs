@@ -14,8 +14,8 @@ mod background;
 #[path = "../../cranos-kernel/src/blk_channel.rs"]
 #[allow(dead_code)] // The kernel uses the rest.
 mod blk_channel;
-#[path = "../../cranos-kernel/src/nvme/bulk.rs"]
-#[allow(dead_code)] // The kernel uses the rest.
+#[path = "../../cranos-kernel/src/nvme/bulk/mod.rs"]
+#[allow(dead_code, unused_imports)] // The kernel uses the rest.
 mod bulk;
 #[path = "../../cranos-kernel/src/nvme/controller/mod.rs"]
 #[allow(dead_code, unused_imports)] // The kernel uses the rest.

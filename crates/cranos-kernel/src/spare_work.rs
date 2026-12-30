@@ -55,13 +55,22 @@ pub fn run(mut is_free: impl FnMut() -> bool) -> bool {
     while waits() && is_free() {
         let mut next = None;
         put(|queue| next = queue.pop_front());
-        let Some(Work(work)) = next else { break };
-        match work() {
-            // The data of this work is near, so its rest comes first.
-            Some(rest) => put(|queue| queue.push_front(rest)),
-            None => _ = OPEN.fetch_sub(1, Ordering::AcqRel),
-        }
+        let Some(mut work) = next else { break };
         worked = true;
+        loop {
+            match (work.0)() {
+                // Keep the continuation hot in this core's cache while it stays free.
+                Some(rest) if is_free() => work = rest,
+                Some(rest) => {
+                    put(|queue| queue.push_front(rest));
+                    break;
+                }
+                None => {
+                    OPEN.fetch_sub(1, Ordering::AcqRel);
+                    break;
+                }
+            }
+        }
     }
     worked
 }

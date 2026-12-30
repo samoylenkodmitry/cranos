@@ -178,6 +178,9 @@ pub struct DenseUploadJob {
     pub(super) finished: bool,
     pub(super) max_substep_us: u64,
     pub(super) max_substep: &'static str,
+    pub(super) map_done_ms: u32,
+    pub(super) alloc_done_ms: u32,
+    pub(super) kv_done_ms: u32,
 }
 
 fn compute_act_and_graph_bytes(c: &DenseUploadConfig, n_layers: usize) -> (u64, usize) {
@@ -275,6 +278,9 @@ impl DenseUploadJob {
             finished: false,
             max_substep_us: 0,
             max_substep: "none",
+            map_done_ms: 0,
+            alloc_done_ms: 0,
+            kv_done_ms: 0,
         })
     }
 

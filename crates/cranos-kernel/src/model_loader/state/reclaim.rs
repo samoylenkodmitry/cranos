@@ -12,6 +12,13 @@ use crate::ui::UiShared;
 
 use super::stages::{EarlyGpuUpload, LoadStage};
 
+pub(in crate::model_loader) fn can_open_shared_card() -> bool {
+    !crate::nvgpu_exec::is_compute_ready()
+        && crate::gpu_bridge::is_card_service_ready()
+        && !crate::nvgpu_card::is_shared_card_unsupported()
+        && crate::gpu_bridge::is_card_link_closed()
+}
+
 pub(in crate::model_loader) fn detach_card_open(card_open: Option<Box<SharedCardOpenJob>>) {
     if let Some(job) = card_open
         && let Some(leave_job) = job.into_leave_job()
@@ -51,6 +58,9 @@ pub(in crate::model_loader) fn detach_stage_for_async_reclaim(stage: LoadStage) 
     let shared_active =
         crate::nvgpu_exec::is_shared_compute_ready() || crate::nvgpu_exec::is_shared_compute_lost();
     match stage {
+        LoadStage::Discovering { card_open, .. } => {
+            detach_card_open(card_open);
+        }
         LoadStage::StreamingDisk {
             card_open,
             early_upload,

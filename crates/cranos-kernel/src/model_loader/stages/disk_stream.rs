@@ -19,7 +19,9 @@ use crate::power;
 use crate::ui::{ModelLoadProgress, UiShared};
 use crate::vram_arbiter;
 
-use super::super::state::{ActiveModelLoad, EarlyGpuUpload, LoadProfile, LoadStage, LoadTask};
+use super::super::state::{
+    ActiveModelLoad, EarlyGpuUpload, LoadProfile, LoadStage, LoadTask, detach_card_open,
+};
 
 impl ActiveModelLoad {
     #[allow(clippy::too_many_arguments)]
@@ -30,6 +32,30 @@ impl ActiveModelLoad {
         max_seq_len: usize,
         profile: BootProfile,
         http_client: Option<HttpClient>,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+    ) {
+        self.begin_with_resolved_model_with_card(
+            idx,
+            model,
+            max_seq_len,
+            profile,
+            http_client,
+            None,
+            shared,
+            session,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::model_loader) fn begin_with_resolved_model_with_card(
+        &mut self,
+        idx: usize,
+        model: DiscoveredModel,
+        max_seq_len: usize,
+        profile: BootProfile,
+        http_client: Option<HttpClient>,
+        card_open: Option<Box<SharedCardOpenJob>>,
         shared: &Rc<RefCell<UiShared>>,
         session: &mut Option<LlmSession>,
     ) {
@@ -87,6 +113,7 @@ impl ActiveModelLoad {
         }
 
         if mem::is_model_arena_release_pending() {
+            detach_card_open(card_open);
             {
                 let mut s = shared.borrow_mut();
                 if let Some(lp) = s.loading_progress.as_mut() {
@@ -97,6 +124,11 @@ impl ActiveModelLoad {
             let mut task = task;
             task.stage = LoadStage::DrainingPreviousArena { idx, model };
             self.task = Some(task);
+            return;
+        }
+
+        if let Some(job) = card_open {
+            self.enter_disk_stream_with_card_job(idx, model, task, shared, session, Some(job));
             return;
         }
 
@@ -111,17 +143,30 @@ impl ActiveModelLoad {
         shared: &Rc<RefCell<UiShared>>,
         session: &mut Option<LlmSession>,
     ) {
-        self.enter_disk_stream_with_card_open(idx, model, task, shared, session, false);
+        self.enter_disk_stream_with_card_job(idx, model, task, shared, session, None);
     }
 
     pub(in crate::model_loader) fn enter_disk_stream_with_card_open(
         &mut self,
         idx: usize,
         model: DiscoveredModel,
-        mut task: LoadTask,
+        task: LoadTask,
         shared: &Rc<RefCell<UiShared>>,
         session: &mut Option<LlmSession>,
         open_shared_card: bool,
+    ) {
+        let card_open = open_shared_card.then(|| Box::new(SharedCardOpenJob::start()));
+        self.enter_disk_stream_with_card_job(idx, model, task, shared, session, card_open);
+    }
+
+    fn enter_disk_stream_with_card_job(
+        &mut self,
+        idx: usize,
+        model: DiscoveredModel,
+        mut task: LoadTask,
+        shared: &Rc<RefCell<UiShared>>,
+        session: &mut Option<LlmSession>,
+        card_open: Option<Box<SharedCardOpenJob>>,
     ) {
         // Drop previous session and reclaim the 2 MiB-aligned physical Model Arena first.
         if let Some(mut prev) = session.take() {
@@ -139,6 +184,7 @@ impl ActiveModelLoad {
             s.phase = SessionPhase::Idle;
         }
         if mem::is_model_arena_release_pending() {
+            detach_card_open(card_open);
             {
                 let mut s = shared.borrow_mut();
                 if let Some(lp) = s.loading_progress.as_mut() {
@@ -154,6 +200,7 @@ impl ActiveModelLoad {
         let arena_phys = match mem::acquire_model_arena(model.size_bytes as usize) {
             Ok(p) => p,
             Err(err) => {
+                detach_card_open(card_open);
                 kprintln!("[llm] Model arena error for {}: {}", model.path, err);
                 self.fail_task(task, shared, &model.path, err, false);
                 return;
@@ -183,7 +230,6 @@ impl ActiveModelLoad {
         );
         power::tick(true);
         let streamer = Box::new(unsafe { DiskModelStreamer::start(model.clone(), arena_phys) });
-        let card_open = open_shared_card.then(|| Box::new(SharedCardOpenJob::start()));
         task.stage = LoadStage::StreamingDisk {
             idx,
             model,

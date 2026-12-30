@@ -18,8 +18,10 @@ use super::profile::LoadProfile;
 
 pub(in crate::model_loader) const STOP_IDLE_GPU_TIMEOUT_NS: u64 = 2_500_000_000;
 pub(in crate::model_loader) const UI_PROGRESS_INTERVAL_NS: u64 = 50_000_000;
+pub(in crate::model_loader) const CARD_OPEN_DISCOVER_BUDGET_NS: u64 = 2_000_000;
 pub(in crate::model_loader) const CARD_OPEN_STREAM_BUDGET_NS: u64 = 500_000;
 pub(in crate::model_loader) const EARLY_UPLOAD_STREAM_BUDGET_NS: u64 = 1_000_000;
+pub(in crate::model_loader) const EARLY_UPLOAD_PARSE_BUDGET_NS: u64 = 2_000_000;
 pub(in crate::model_loader) const KV_ZERO_CHUNK_ELEMS: usize = 2_097_152; // 4 MiB of f16 (u16) per sub-step
 pub(in crate::model_loader) const KV_ZERO_STEP_BUDGET_NS: u64 = 3_000_000;
 
@@ -55,6 +57,7 @@ pub(in crate::model_loader) enum LoadStage {
     Discovering {
         look: Look<Vec<DiscoveredModel>>,
         selector: String,
+        card_open: Option<Box<SharedCardOpenJob>>,
     },
     DrainingPreviousArena {
         idx: usize,

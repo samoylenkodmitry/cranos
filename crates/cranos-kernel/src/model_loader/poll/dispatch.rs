@@ -35,9 +35,11 @@ impl ActiveModelLoad {
         let stage = core::mem::replace(&mut task.stage, LoadStage::Empty);
         let stage_redraw = match stage {
             LoadStage::Empty => false,
-            LoadStage::Discovering { look, selector } => {
-                self.poll_discovering(look, selector, task, shared, session)
-            }
+            LoadStage::Discovering {
+                look,
+                selector,
+                card_open,
+            } => self.poll_discovering(look, selector, card_open, task, shared, session),
             LoadStage::DrainingPreviousArena { idx, model } => {
                 let _ = mem::poll_pending_model_arena_release();
                 if mem::is_model_arena_release_pending() {

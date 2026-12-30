@@ -61,7 +61,10 @@ pub(super) fn make_copy_work(
                 .watermark
                 .lock()
                 .mark_ready(file_off, copy_len as u64);
-            _guard.0.contiguous_bytes.store(ready, Ordering::Release);
+            _guard
+                .0
+                .contiguous_bytes
+                .fetch_max(ready, Ordering::Release);
         }
         drop(answer);
         None
@@ -83,7 +86,10 @@ pub(super) fn make_zero_work(shared: Arc<CopyShared>, file_off: u64, len: usize)
                 .copied_bytes
                 .fetch_add(len as u64, Ordering::Release);
             let ready = _guard.0.watermark.lock().mark_ready(file_off, len as u64);
-            _guard.0.contiguous_bytes.store(ready, Ordering::Release);
+            _guard
+                .0
+                .contiguous_bytes
+                .fetch_max(ready, Ordering::Release);
         }
         None
     })

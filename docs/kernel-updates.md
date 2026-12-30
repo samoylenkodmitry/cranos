@@ -20,7 +20,8 @@ before it arms B. The loader and kernel accept images from 256 KiB through
 The build writes two files. `cranos-kernel` has a symbol table. The EFI and a
 new slot B hold `cranos-kernel.elf`, the loaded parts of the same kernel. The
 firmware then reads 13 MB less at each start. Keep `cranos-kernel` of an
-installed build. Only this file gives the function at a fault address.
+installed build. Only this file gives the function at a fault address. CI has it
+in the artifact `kernel-symbols`.
 
 An installer can prepare a trial with `scripts/offline_rebuild_slot_b.sh`.
 The installer must preserve an existing promoted B before replacing any
@@ -84,7 +85,7 @@ cargo test -p cranos-boot-info
 bash scripts/build.sh
 bash scripts/build_user.sh
 python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf \
-  --kernel target/x86_64-cranos/release/cranos-kernel --boundary
+  --kernel target/x86_64-cranos/release/cranos-kernel.elf --boundary
 ```
 
 The kernel replaces a file on a FAT volume in a fixed order. It writes the
@@ -129,7 +130,7 @@ compilation remains a separate milestone.
 
 ```sh
 python3 scripts/test_kernel_staging.py --efi dist/cranos.efi \
-  --kernel target/x86_64-cranos/release/cranos-kernel \
+  --kernel target/x86_64-cranos/release/cranos-kernel.elf \
   --guest-kernel /path/to/vmlinuz-linux-lts --builder /path/to/slotb_builder.img \
   --initrd /path/to/CRANOSBL.CPO
 ```

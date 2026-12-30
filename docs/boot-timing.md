@@ -23,7 +23,7 @@ The slot test needs the default release kernel and the cadence application
 from the build commands below.
 
 ```sh
-python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel
+python3 scripts/test_efi_slots.py --efi dist/cranos.efi --app dist/cadence.elf --kernel target/x86_64-cranos/release/cranos-kernel.elf
 ```
 
 The first boot verifies the trial watchdog and application presentation.

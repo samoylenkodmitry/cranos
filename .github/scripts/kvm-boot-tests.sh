@@ -7,7 +7,8 @@ tmp=${RUNNER_TEMP:-$(mktemp -d)}
 summary=${GITHUB_STEP_SUMMARY:-/dev/stdout}
 efi=(--efi dist/cranos.efi)
 driver=("${efi[@]}" --driver dist/driver-probe.elf)
-kernel=target/x86_64-cranos/release/cranos-kernel
+# The kernel inside the EFI. The slots compare its hash.
+kernel=target/x86_64-cranos/release/cranos-kernel.elf
 failed=0
 
 # A runner has the device, but its user has no right to open it.

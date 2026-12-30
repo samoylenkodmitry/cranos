@@ -156,7 +156,7 @@ These rules define the target. The [gap table](#implementation-gaps) records exc
 
 ### Application routing
 
-The [catalog](../crates/cranos-runtime/src/app_catalog_policy.rs) selects a compatible group from the [app and container profiles](../crates/cranos-runtime/src/app_model.rs). The [application interface](../crates/cranos-kernel/src/applications.rs) tracks each run by handle. The desktop routes input to the focused window and preserves the app identity in the dock. The [Linux bridge](../crates/cranos-kernel/src/zygote_bridge.rs) tracks each launch in a running group. The [Windows adapter](../crates/cranos-kernel/src/win_agent_host/mod.rs) waits for the matching guest desktop before dispatch.
+The [catalog](../crates/cranos-runtime/src/app_catalog_policy.rs) selects a compatible group from the [app and container profiles](../crates/cranos-runtime/src/app_model.rs). The [application interface](../crates/cranos-kernel/src/applications.rs) tracks each run by handle. The desktop routes input to the focused window and preserves the app identity in the dock. The [Linux bridge](../crates/cranos-kernel/src/zygote_bridge/mod.rs) tracks each launch in a running group. The [Windows adapter](../crates/cranos-kernel/src/win_agent_host/mod.rs) waits for the matching guest desktop before dispatch.
 
 #### Cold power-on test
 

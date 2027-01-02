@@ -1,7 +1,7 @@
 // Bare-metal `wgpu::custom` external GPU backend for CranOS, decomposed into single-concept
 // submodules behind a thin re-export root.
 
-#[path = "../wgpu_wgsl.rs"]
+#[path = "../wgpu_wgsl/mod.rs"]
 mod wgsl_compiler;
 
 mod backdrop;

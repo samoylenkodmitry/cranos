@@ -3,79 +3,20 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use cranos_runtime::kernel_adb_ui_openai_snap_hotpath::{
-    ui_chat_pinned_to_bottom, ui_scroll_moved, ui_scroll_needs_advance,
-};
-use cranos_runtime::kernel_ui_sys_appviews_crandesk_hotpath::str_char_count_fast;
 use cranos_runtime::text_edit::{History, TextEdit};
 use cranpose::prelude::*;
 
 use crate::desktop::{
-    APP_COUNT, AppId, DesktopState, EditorUiState, InputTarget, KiwixUiState, TerminalUiState,
-    WebUiState,
+    APP_COUNT, DesktopState, EditorUiState, InputTarget, KiwixUiState, TerminalUiState, WebUiState,
 };
 use crate::ext4::DiscoveredModel;
 use crate::llm_session::{PerfMetrics, SessionPhase};
+use crate::ui::types::{
+    ChatMessage, ContainerEditorDraft, ModelLoadProgress, SystemSummary, UiAction,
+};
 use crate::zim::ZimArchiveInfo;
 
-use super::types::{
-    ChatMessage, ContainerEditorDraft, ModelLoadProgress, SystemSummary, UiAction, WifiUiSnapshot,
-};
-
-#[derive(Default)]
-pub struct WifiUiState {
-    pub ssid_input: String,
-    pub passphrase_input: String,
-    pub open_network: bool,
-    pub save_profile: bool,
-    pub auto_connect: bool,
-    pub notice: cranos_runtime::wifi::notice::WifiUiNotice,
-}
-
-impl core::fmt::Debug for WifiUiState {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("WifiUiState")
-            .field("ssid_input", &self.ssid_input)
-            .field(
-                "passphrase_len",
-                &str_char_count_fast(&self.passphrase_input),
-            )
-            .field("open_network", &self.open_network)
-            .field("save_profile", &self.save_profile)
-            .field("auto_connect", &self.auto_connect)
-            .field("notice", &self.notice)
-            .finish()
-    }
-}
-
-impl WifiUiState {
-    pub fn clear_passphrase(&mut self) {
-        // Zeroize live bytes before clearing so prior keystrokes do not linger in the buffer.
-        // A deleted letter can stay behind the end of the text, so this covers the whole buffer.
-        unsafe {
-            let buffer = self.passphrase_input.as_mut_vec();
-            for at in 0..buffer.capacity() {
-                core::ptr::write_volatile(buffer.as_mut_ptr().add(at), 0);
-            }
-        }
-        self.passphrase_input.clear();
-    }
-
-    pub fn take_passphrase(&mut self) -> String {
-        core::mem::take(&mut self.passphrase_input)
-    }
-
-    pub fn redacted_snapshot(&self) -> WifiUiSnapshot {
-        WifiUiSnapshot {
-            ssid_input: self.ssid_input.clone(),
-            passphrase_len: str_char_count_fast(&self.passphrase_input),
-            open_network: self.open_network,
-            save_profile: self.save_profile,
-            auto_connect: self.auto_connect,
-            notice: self.notice.clone(),
-        }
-    }
-}
+use super::wifi::WifiUiState;
 
 pub struct UiShared {
     pub sys: SystemSummary,
@@ -224,103 +165,6 @@ impl UiShared {
         if let Some(state) = self.rev_state {
             state.set(self.rev_counter);
         }
-    }
-
-    pub fn active_scroll(&self) -> Option<ScrollState> {
-        let id = self.desktop.focused().unwrap_or(AppId::Chat);
-        self.win_scrolls[id.index()]
-    }
-
-    pub fn request_scroll_to_bottom(&mut self, force: bool) {
-        if force {
-            self.pin_to_bottom = true;
-            self.auto_scroll_requested = true;
-        } else if self.pin_to_bottom {
-            self.auto_scroll_requested = true;
-        }
-    }
-
-    pub fn scroll_app_by(&mut self, id: AppId, delta: f32) -> bool {
-        if id == AppId::Files {
-            return match (
-                self.files.reading,
-                self.files_preview_scroll,
-                self.files_list_scroll,
-            ) {
-                (true, Some(text), _) => ui_scroll_moved(text.dispatch_raw_delta(delta)),
-                (false, _, Some(list)) => ui_scroll_moved(list.dispatch_scroll_delta(-delta)),
-                _ => false,
-            };
-        }
-        if let Some(st) = self.win_scrolls[id.index()] {
-            let moved = ui_scroll_moved(st.dispatch_raw_delta(delta));
-            if id == AppId::Chat {
-                let val = st.value_non_reactive();
-                let max = st.max_value();
-                self.pin_to_bottom = ui_chat_pinned_to_bottom(val, max);
-            }
-            return moved;
-        }
-        false
-    }
-
-    pub fn scroll_by(&mut self, delta: f32) -> bool {
-        let id = self.desktop.focused().unwrap_or(AppId::Chat);
-        self.scroll_app_by(id, delta)
-    }
-
-    pub fn scroll_to_end(&mut self) -> bool {
-        if let Some(st) = self.win_scrolls[AppId::Chat.index()] {
-            let max = st.max_value();
-            let cur = st.value_non_reactive();
-            self.pin_to_bottom = true;
-            if ui_scroll_needs_advance(cur, max) {
-                st.scroll_to(max);
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn scroll_app_to_end(&mut self, id: AppId) {
-        if id == AppId::Files {
-            self.scroll_app_by(id, 1.0e6);
-            return;
-        }
-        if let Some(st) = self.win_scrolls[id.index()] {
-            let max = st.max_value();
-            st.scroll_to(max);
-        }
-    }
-
-    pub fn scroll_app_to_top(&mut self, id: AppId) {
-        if id == AppId::Files {
-            if let Some(list) = self.files_list_scroll {
-                list.scroll_to_item(0, 0.0);
-            }
-            if let Some(text) = self.files_preview_scroll {
-                text.scroll_to(0.0);
-            }
-            return;
-        }
-        if let Some(st) = self.win_scrolls[id.index()] {
-            st.scroll_to(0.0);
-        }
-    }
-
-    pub fn scroll_to_top(&mut self) -> bool {
-        if self.desktop.is_focused(AppId::Files) {
-            self.scroll_app_to_top(AppId::Files);
-            return true;
-        }
-        if let Some(st) = self.active_scroll() {
-            let cur = st.value_non_reactive();
-            if cur > 0.5 {
-                st.scroll_to(0.0);
-                return true;
-            }
-        }
-        false
     }
 }
 

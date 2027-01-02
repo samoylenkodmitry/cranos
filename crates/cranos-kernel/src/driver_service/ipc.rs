@@ -78,7 +78,7 @@ fn format_completed_reply_json(name: &str, rep: &ServiceReply) -> String {
 /// Polls the status or completed reply for an IPC request previously submitted via `service_call`.
 pub fn reply_json(name: &str, req_id: u64) -> String {
     let sup = supervisor();
-    if let Some(svc) = sup.get_service(name) {
+    if let Some(svc) = sup.service(name) {
         if let Some(rep) = svc.find_reply(req_id) {
             return format_completed_reply_json(name, rep);
         }
@@ -115,7 +115,7 @@ pub fn cancel_call_json(body: &str) -> Result<String, String> {
     let req_id = req.req_id;
     let mut sup = supervisor();
     let cancelled = sup
-        .get_service_mut(name)
+        .service_mut(name)
         .and_then(|s| s.running.as_mut())
         .and_then(|r| r.proc.service_ipc_mut())
         .is_some_and(|ch| ch.cancel_request(req_id));

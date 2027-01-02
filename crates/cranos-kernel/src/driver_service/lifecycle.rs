@@ -90,7 +90,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
     let instance_id = run.instance_id;
     let active_grants = run.proc.active_grant_count();
     sup.prune_inactive_history(Some(&manifest.name));
-    let entry = sup.get_or_insert_service_mut(&manifest);
+    let entry = sup.service_or_insert_mut(&manifest);
     entry.policy.on_manual_start()?;
     entry.revision = manifest.revision;
     entry.elf_sha256 = manifest.elf_sha256;

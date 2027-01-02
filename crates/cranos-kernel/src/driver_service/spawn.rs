@@ -176,7 +176,7 @@ pub(super) fn execute_automated_rollback(name: &str, watchdog_ns: u64) -> bool {
             };
             let inst = run.instance_id;
             sup.prune_inactive_history(Some(&manifest.name));
-            let entry = sup.get_or_insert_service_mut(&manifest);
+            let entry = sup.service_or_insert_mut(&manifest);
             let _ = entry.policy.on_manual_start();
             entry.revision = manifest.revision;
             entry.elf_sha256 = manifest.elf_sha256;

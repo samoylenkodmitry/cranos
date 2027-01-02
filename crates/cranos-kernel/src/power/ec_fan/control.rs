@@ -1,31 +1,15 @@
 use core::sync::atomic::Ordering;
 
 use cranos_runtime::power_policy::{
-    CLEVO_ALL_CHANNELS_MASK, CLEVO_EC_FBUF, CLEVO_EC_FCMD, CLEVO_EC_FDAT, ClevoEcIo, FanCurve,
-    PowerProfile, WorkloadState, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
-    select_fan_curves, select_fan_duty_step,
+    FanCurve, PowerProfile, WorkloadState, select_fan_curves, select_fan_duty_step,
 };
 
-use super::state::{
-    CLEVO_LOGGED_ENABLED, CLEVO_MANUAL_MASK, CLEVO_SUBSYS, CPU_EMERG_STREAK, HAS_CLEVO_EC,
-    LAST_CPU_DUTY, LAST_GPU_DUTY, LAST_WRITTEN_CPU, LAST_WRITTEN_GPU, MANUAL_CPU_FAN,
-    MANUAL_GPU_FAN,
+use super::super::state::{
+    CLEVO_LOGGED_ENABLED, CLEVO_SUBSYS, CPU_EMERG_STREAK, LAST_CPU_DUTY, LAST_GPU_DUTY,
+    LAST_WRITTEN_CPU, LAST_WRITTEN_GPU, MANUAL_CPU_FAN, MANUAL_GPU_FAN,
 };
-use crate::cpu;
+use super::clevo::clevo_write_fan_duties;
 use crate::kprintln;
-use crate::serial::{inb, outb};
-
-// Standard ACPI Embedded Controller I/O ports (Clevo NH5xAx DSDT/SSDT4 _CRS)
-const EC_DATA_PORT: u16 = 0x62;
-pub(super) const EC_CMD_PORT: u16 = 0x66;
-const EC_CMD_READ: u8 = 0x80;
-const EC_CMD_WRITE: u8 = 0x81;
-const EC_STAT_OBF: u8 = 0x01;
-const EC_STAT_IBF: u8 = 0x02;
-
-// Clevo NH5xAx EC81 RAM mailbox offsets (ssdt4.dsl OperationRegion EC81)
-const CLEVO_EC_FBF1: u8 = 0xFB;
-const CLEVO_EC_CMD_READ_INFO: u8 = 0xC0;
 
 // Exact QUIET-90-84 silent idle fan curves (base target = 95 C)
 const QUIET95_CPU_T: [u8; 7] = [55, 85, 90, 93, 96, 98, 99];
@@ -49,153 +33,6 @@ const TURBO_GPU_D: [u8; 7] = [50, 95, 140, 175, 210, 240, 255];
 const GPU_FAIL_DUTY_IDLE: u8 = 64;
 const GPU_FAIL_DUTY_ACTIVE: u8 = 165;
 
-fn ec_wait_ibf_clear() -> bool {
-    for _ in 0..40_000 {
-        if (unsafe { inb(EC_CMD_PORT) } & EC_STAT_IBF) == 0 {
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-    false
-}
-
-fn ec_wait_obf_set() -> bool {
-    for _ in 0..40_000 {
-        if (unsafe { inb(EC_CMD_PORT) } & EC_STAT_OBF) != 0 {
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-    false
-}
-
-fn ec_write_ram(offset: u8, val: u8) -> bool {
-    if !ec_wait_ibf_clear() {
-        return false;
-    }
-    unsafe { outb(EC_CMD_PORT, EC_CMD_WRITE) };
-    if !ec_wait_ibf_clear() {
-        return false;
-    }
-    unsafe { outb(EC_DATA_PORT, offset) };
-    if !ec_wait_ibf_clear() {
-        return false;
-    }
-    unsafe { outb(EC_DATA_PORT, val) };
-    ec_wait_ibf_clear()
-}
-
-fn ec_read_ram(offset: u8) -> Option<u8> {
-    if !ec_wait_ibf_clear() {
-        return None;
-    }
-    unsafe { outb(EC_CMD_PORT, EC_CMD_READ) };
-    if !ec_wait_ibf_clear() {
-        return None;
-    }
-    unsafe { outb(EC_DATA_PORT, offset) };
-    if !ec_wait_obf_set() {
-        return None;
-    }
-    Some(unsafe { inb(EC_DATA_PORT) })
-}
-
-/// Asks the controller for its next event. The ACPI standard defines both the bit and the command.
-/// Zero means no event.
-pub fn controller_event() -> Option<u8> {
-    const EVENT_WAITS: u8 = 1 << 5;
-    const QUERY: u8 = 0x84;
-    let status = unsafe { inb(EC_CMD_PORT) };
-    // A port without a device reads as ones.
-    if status == 0xFF || status & EVENT_WAITS == 0 || !ec_wait_ibf_clear() {
-        return None;
-    }
-    unsafe { outb(EC_CMD_PORT, QUERY) };
-    if !ec_wait_ibf_clear() || !ec_wait_obf_set() {
-        return None;
-    }
-    Some(unsafe { inb(EC_DATA_PORT) }).filter(|event| *event != 0)
-}
-
-pub(super) fn read_clevo_ec_gpu_temp_c() -> Option<u8> {
-    if !HAS_CLEVO_EC.load(Ordering::Acquire) {
-        return None;
-    }
-    if !ec_write_ram(CLEVO_EC_FDAT, 0x00) || !ec_write_ram(CLEVO_EC_FCMD, CLEVO_EC_CMD_READ_INFO) {
-        return None;
-    }
-    cpu::busy_wait_us(150);
-    let b0 = ec_read_ram(CLEVO_EC_FDAT);
-    let b1 = ec_read_ram(CLEVO_EC_FBUF);
-    let b2 = ec_read_ram(CLEVO_EC_FBF1);
-    let _ = ec_write_ram(CLEVO_EC_FCMD, 0x00);
-
-    // In Clevo NH5xAx `0x64` (`Fan2Info`), (FDAT, FBUF) carry GPU remote/local temperatures
-    // and FBF1 carries the duty byte. Taking the max plausible temperature across (b0, b1)
-    // is order-independent and fail-safe if remote/local positions vary across EC revisions.
-    let mut best = 0u8;
-    for opt in [b0, b1] {
-        if let Some(v) = opt
-            && (25..=110).contains(&v)
-            && v > best
-        {
-            best = v;
-        }
-    }
-    if best == 0
-        && let Some(v) = b2
-        && (35..=105).contains(&v)
-        && v.abs_diff(LAST_WRITTEN_GPU.load(Ordering::Relaxed)) > 3
-    {
-        best = v;
-    }
-    if best >= 25 { Some(best) } else { None }
-}
-
-struct KernelClevoEcIo;
-
-impl ClevoEcIo for KernelClevoEcIo {
-    fn write_ram(&mut self, offset: u8, val: u8) -> bool {
-        ec_write_ram(offset, val)
-    }
-
-    fn delay_us(&mut self, us: u64) {
-        cpu::busy_wait_us(us);
-    }
-}
-
-pub(super) fn clevo_write_fan_duties(cpu_duty: u8, gpu_duty: u8) -> bool {
-    if !HAS_CLEVO_EC.load(Ordering::Acquire) {
-        return false;
-    }
-    let mut io = KernelClevoEcIo;
-    if !clevo_write_fan_duties_with(&CLEVO_MANUAL_MASK, cpu_duty, gpu_duty, &mut io) {
-        LAST_WRITTEN_CPU.store(0, Ordering::Release);
-        LAST_WRITTEN_GPU.store(0, Ordering::Release);
-        return false;
-    }
-    LAST_WRITTEN_CPU.store(cpu_duty, Ordering::Release);
-    LAST_WRITTEN_GPU.store(gpu_duty, Ordering::Release);
-    true
-}
-
-/// Immediately restores all manual Clevo EC fan channels back to firmware automatic control
-/// (exact ACPI WMBB 0x69 / payload 0x0f rollback). Keeps un-restored channel bits armed on
-/// partial EC failures so subsequent calls retry until all channels return to automatic control.
-/// Safe to call from reboot/panic/exception.
-pub fn restore_auto_fans() {
-    if !HAS_CLEVO_EC.load(Ordering::Acquire) {
-        return;
-    }
-    if (CLEVO_MANUAL_MASK.load(Ordering::Acquire) & CLEVO_ALL_CHANNELS_MASK) == 0 {
-        return;
-    }
-    LAST_WRITTEN_CPU.store(0, Ordering::Release);
-    LAST_WRITTEN_GPU.store(0, Ordering::Release);
-    let mut io = KernelClevoEcIo;
-    let _ = clevo_restore_auto_fans_with(&CLEVO_MANUAL_MASK, &mut io);
-}
-
 fn interpolate_curve_shifted(temp_c: u8, ts: &[u8; 7], ds: &[u8; 7], shift_down: u8) -> u8 {
     let eff = temp_c.saturating_add(shift_down);
     if eff <= ts[0] {
@@ -215,18 +52,18 @@ fn interpolate_curve_shifted(temp_c: u8, ts: &[u8; 7], ds: &[u8; 7], shift_down:
     ds[ts.len() - 1]
 }
 
-pub(super) struct FanStep {
-    pub(super) prof: PowerProfile,
-    pub(super) workload: WorkloadState,
-    pub(super) cpu_t: u8,
-    pub(super) smooth_cpu_t: u8,
-    pub(super) gpu_t: u8,
-    pub(super) smooth_gpu_t: u8,
-    pub(super) shift_down: u8,
-    pub(super) dt_ms: u64,
+pub(in crate::power) struct FanStep {
+    pub(in crate::power) prof: PowerProfile,
+    pub(in crate::power) workload: WorkloadState,
+    pub(in crate::power) cpu_t: u8,
+    pub(in crate::power) smooth_cpu_t: u8,
+    pub(in crate::power) gpu_t: u8,
+    pub(in crate::power) smooth_gpu_t: u8,
+    pub(in crate::power) shift_down: u8,
+    pub(in crate::power) dt_ms: u64,
 }
 
-pub(super) fn update_clevo_fans(step: FanStep) {
+pub(in crate::power) fn update_clevo_fans(step: FanStep) {
     let FanStep {
         prof,
         workload,

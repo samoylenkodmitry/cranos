@@ -1,160 +1,21 @@
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use crate::kprintln;
 use crate::nvgpu;
-use cranos_runtime::kernel_nvexec_net_fat32_vfs_hotpath::{
-    write_nvexec_promote_fail_err_into, write_nvexec_promote_missing_err_into,
-};
 use cranos_runtime::nvgpu_host_hotpath::push_fifo_engine_entry_into;
 
-use super::super::mmu::{
-    CMD_DMA_UNSET_PAGE_DIRECTORY, CMD_FIFO_GET_DEVICE_INFO_TABLE, CMD_GPU_PROMOTE_CTX,
-    CMD_KGR_GET_CONTEXT_BUFFERS_INFO, CMD_VASPACE_COPY_SERVER_RESERVED_PDES, FERMI_VASPACE_A,
-    GPU_VA_RESERVED_PDES, GPU_VA_RESERVED_SIZE, GpuMmu, NV01_DEVICE_0, NV01_ROOT, NV20_SUBDEVICE_0,
-    PRIV_ROOT, align_up, rd32_le, wr_mem_desc, wr16_le, wr32_le, wr64_le,
+use super::super::super::mmu::{
+    CMD_FIFO_GET_DEVICE_INFO_TABLE, CMD_KGR_GET_CONTEXT_BUFFERS_INFO,
+    CMD_VASPACE_COPY_SERVER_RESERVED_PDES, FERMI_VASPACE_A, GPU_VA_RESERVED_PDES,
+    GPU_VA_RESERVED_SIZE, GpuMmu, NV01_DEVICE_0, NV20_SUBDEVICE_0, PRIV_ROOT, align_up, rd32_le,
+    wr_mem_desc, wr32_le, wr64_le,
 };
-use super::lifecycle::InitCleanup;
+use super::super::lifecycle::InitCleanup;
+use super::client::{alloc_rm_client, gen_h};
+use super::promote::promote_ctx;
+use super::types::{GoldenGrContext, GrCtxDesc, PromoteChan};
 
-#[derive(Clone, Copy)]
-pub(super) struct PromoteChan {
-    pub(super) client: u32,
-    pub(super) subdev: u32,
-    pub(super) ch_obj: u32,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct GrCtxDesc {
-    pub(super) id: u16,
-    pub(super) size: u64,
-    pub(super) global: bool,
-    pub(super) init: bool,
-    pub(super) ro: bool,
-}
-
-pub(super) struct GoldenGrContext {
-    pub(super) gr_runlist: u32,
-    pub(super) copy_eng: u32,
-    pub(super) copy_runlist: u32,
-    pub(super) priv_gr_ch: u32,
-    pub(super) grctx_descs: [GrCtxDesc; 9],
-    pub(super) golden_bufs: Vec<(u16, u64, u64)>,
-}
-
-pub(in crate::nvgpu_exec) fn gen_h(next: &mut u32) -> u32 {
-    let h = *next;
-    *next = next.wrapping_add(1);
-    h
-}
-
-pub(super) fn alloc_rm_client(client: u32) -> Result<(), String> {
-    let mut p = [0u8; 120]; // NV0000_ALLOC_PARAMETERS (r570_gsp_client_ctor)
-    wr32_le(&mut p, 0, client); // hClient
-    wr32_le(&mut p, 4, 0xFFFF_FFFF); // processID = ~0
-    nvgpu::rpc_rm_alloc(client, 0, client, NV01_ROOT, &p)
-}
-
-pub(super) fn unset_page_dir(client: u32, dev: u32, vas: u32) {
-    let mut p = [0u8; 8];
-    wr32_le(&mut p, 0, vas);
-    wr32_le(&mut p, 4, 1); // subDeviceId
-    let _ = nvgpu::rpc_rm_control(client, dev, CMD_DMA_UNSET_PAGE_DIRECTORY, &p);
-}
-
-pub(super) fn promote_ctx(
-    label: &str,
-    mmu: &mut GpuMmu,
-    chan: PromoteChan,
-    golden: bool,
-    descs: &[GrCtxDesc],
-    golden_bufs: Option<&[(u16, u64, u64)]>,
-) -> Result<Vec<(u16, u64, u64)>, String> {
-    let PromoteChan {
-        client,
-        subdev,
-        ch_obj,
-    } = chan;
-    // Matches nouveau r535_gr_promote_ctx (upstream TU106 r570 flow):
-    // - golden=true initializes all buffers; bufferId 10 (PRIV_ACCESS_MAP) has bNonmapped=1.
-    // - golden=false allocates fresh MAIN(0) and PATCH(2), skips 11 (UNRESTRICTED_PRIV_ACCESS_MAP),
-    //   and promotes the already-mapped global VAs (3,4,5,6,9,10) with bInitialize=0.
-    let mut params = [0u8; 560]; // NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS
-    wr32_le(&mut params, 0, 1); // engineType = GRAPHICS
-    wr32_le(&mut params, 12, client); // hChanClient
-    wr32_le(&mut params, 16, ch_obj); // hObject
-    let mut out = Vec::with_capacity(descs.len());
-    let mut count = 0u32;
-    for d in descs {
-        if d.size == 0 {
-            continue;
-        }
-        let alloc = golden || !d.global;
-        if !alloc && d.id == 11 {
-            // Skip UNRESTRICTED_PRIV_ACCESS_MAP on non-golden channels.
-            continue;
-        }
-        let b_init = d.init && alloc;
-        let b_nonmapped = alloc && d.id == 10;
-        let (va, pa) = if alloc {
-            let align = if d.id == 5 {
-                d.size.next_power_of_two().max(2 << 20)
-            } else {
-                0x1000
-            };
-            mmu.valloc_vram_flags(d.size, align, true, false, true, d.ro)?
-        } else {
-            let prev = golden_bufs
-                .and_then(|s| s.iter().find(|e| e.0 == d.id))
-                .ok_or_else(|| {
-                    let mut msg = String::with_capacity(label.len() + 40);
-                    write_nvexec_promote_missing_err_into(label, d.id, &mut msg);
-                    msg
-                })?;
-            (prev.1, prev.2)
-        };
-        let off = 48 + (count as usize) * 32;
-        wr64_le(&mut params, off, if b_init { pa } else { 0 });
-        wr64_le(&mut params, off + 8, if !b_nonmapped { va } else { 0 });
-        wr64_le(&mut params, off + 16, if b_init { d.size } else { 0 });
-        wr32_le(&mut params, off + 24, if b_init { 0x4 } else { 0 }); // physAttr = VID_MEM
-        wr16_le(&mut params, off + 28, d.id);
-        params[off + 30] = if b_init { 1 } else { 0 }; // bInitialize
-        params[off + 31] = if b_nonmapped { 1 } else { 0 }; // bNonmapped
-        out.push((d.id, va, pa));
-        count += 1;
-    }
-    wr32_le(&mut params, 40, count);
-    mmu.flush_tlb();
-    nvgpu::rpc_rm_control(client, subdev, CMD_GPU_PROMOTE_CTX, &params).map_err(|e| {
-        let mut msg = String::with_capacity(label.len() + e.len() + 32);
-        write_nvexec_promote_fail_err_into(label, count, &e, &mut msg);
-        msg
-    })?;
-    Ok(out)
-}
-
-pub(super) fn setup_golden_gr_context(
-    mmu: &mut GpuMmu,
-    nh: &mut u32,
-    nv_classes: cranos_nv::NvClassIds,
-    cl: &mut InitCleanup,
-) -> Result<GoldenGrContext, String> {
-    // --- 1. Private client: golden GR context image (TU106 r570) ---
-    alloc_rm_client(PRIV_ROOT)?;
-    cl.priv_up = true;
-
-    let mut dev_p = [0u8; 56];
-    wr32_le(&mut dev_p, 4, PRIV_ROOT); // hClientShare
-    let p_dev = gen_h(nh);
-    nvgpu::rpc_rm_alloc(PRIV_ROOT, PRIV_ROOT, p_dev, NV01_DEVICE_0, &dev_p)?;
-
-    let p_sub = gen_h(nh);
-    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_sub, NV20_SUBDEVICE_0, &[0u8; 4])?;
-
-    let p_vas = gen_h(nh);
-    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_vas, FERMI_VASPACE_A, &[0u8; 48])?;
-
-    // Fetch engine/runlist table.
+fn query_fifo_engines(p_sub: u32) -> Result<(u32, u32, u32), String> {
     let di_req = [0u8; 3212];
     let di_resp = nvgpu::rpc_rm_control(PRIV_ROOT, p_sub, CMD_FIFO_GET_DEVICE_INFO_TABLE, &di_req)?;
     let di_cnt = rd32_le(&di_resp, 4).min(32) as usize;
@@ -187,7 +48,10 @@ pub(super) fn setup_golden_gr_context(
         copy_eng,
         copy_runlist
     );
+    Ok((gr_runlist, copy_eng, copy_runlist))
+}
 
+fn copy_server_reserved_pdes(mmu: &mut GpuMmu, p_vas: u32) -> Result<(), String> {
     // Copy server-reserved top 3 PDE levels (512 MiB window at GPU_VA_RESERVED_PDES).
     let top3 = mmu.ensure_top3(GPU_VA_RESERVED_PDES)?;
     let mut copy_p = [0u8; 184];
@@ -214,7 +78,16 @@ pub(super) fn setup_golden_gr_context(
         CMD_VASPACE_COPY_SERVER_RESERVED_PDES,
         &copy_p,
     )?;
+    Ok(())
+}
 
+fn alloc_golden_gpfifo_channel(
+    mmu: &mut GpuMmu,
+    nh: &mut u32,
+    p_dev: u32,
+    p_vas: u32,
+    gpfifo_class: u32,
+) -> Result<u32, String> {
     // Allocate golden GPFIFO channel (0xC46F Turing, 0xC56F Ampere/Ada).
     let (gg_va, gg_pa) = mmu.valloc_vram(0x1000, 0x1000, true, false)?;
     let (_, g_ramfc_pa) = mmu.valloc_vram(0x1000, 0x1000, true, false)?;
@@ -233,8 +106,11 @@ pub(super) fn setup_golden_gr_context(
     wr_mem_desc(&mut gg_p, 216, g_mthd_pa, 0x5000, 2, 0); // mthdbufMem
     wr32_le(&mut gg_p, 244, 0x1A); // internalFlags
     let p_ch = gen_h(nh);
-    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_ch, nv_classes.gpfifo, &gg_p)?;
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_ch, gpfifo_class, &gg_p)?;
+    Ok(p_ch)
+}
 
+fn query_gr_ctx_descs(p_sub: u32) -> Result<([GrCtxDesc; 9], u64, u64), String> {
     // Query GR context buffer sizes from GSP (matches nouveau r535_gr_get_ctxbuf_info).
     let ctx_req = [0u8; 1664];
     let ctx_resp =
@@ -250,7 +126,7 @@ pub(super) fn setup_golden_gr_context(
     let gr_sz = ctx_info(0, 0x4_0000, None);
     let patch_sz = ctx_info(16, 0, None);
     let pam_sz = ctx_info(24, 0, None);
-    let grctx_descs = [
+    let descs = [
         GrCtxDesc {
             id: 0,
             size: gr_sz,
@@ -315,6 +191,35 @@ pub(super) fn setup_golden_gr_context(
             ro: true,
         }, // UNRESTRICTED_PRIV_ACCESS_MAP
     ];
+    Ok((descs, gr_sz, patch_sz))
+}
+
+pub(in crate::nvgpu_exec::init) fn setup_golden_gr_context(
+    mmu: &mut GpuMmu,
+    nh: &mut u32,
+    nv_classes: cranos_nv::NvClassIds,
+    cl: &mut InitCleanup,
+) -> Result<GoldenGrContext, String> {
+    // --- 1. Private client: golden GR context image (TU106 r570) ---
+    alloc_rm_client(PRIV_ROOT)?;
+    cl.priv_up = true;
+
+    let mut dev_p = [0u8; 56];
+    wr32_le(&mut dev_p, 4, PRIV_ROOT); // hClientShare
+    let p_dev = gen_h(nh);
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, PRIV_ROOT, p_dev, NV01_DEVICE_0, &dev_p)?;
+
+    let p_sub = gen_h(nh);
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_sub, NV20_SUBDEVICE_0, &[0u8; 4])?;
+
+    let p_vas = gen_h(nh);
+    nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_vas, FERMI_VASPACE_A, &[0u8; 48])?;
+
+    let (gr_runlist, copy_eng, copy_runlist) = query_fifo_engines(p_sub)?;
+    copy_server_reserved_pdes(mmu, p_vas)?;
+    let p_ch = alloc_golden_gpfifo_channel(mmu, nh, p_dev, p_vas, nv_classes.gpfifo)?;
+    let (grctx_descs, gr_sz, patch_sz) = query_gr_ctx_descs(p_sub)?;
+
     let golden_bufs = promote_ctx(
         "golden",
         mmu,

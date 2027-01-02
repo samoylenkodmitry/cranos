@@ -32,7 +32,7 @@ pub(super) fn poll_boot_autostart(sup: &mut ServiceSupervisor, busy: &mut bool) 
                 Ok((args, run))
             });
         sup.prune_inactive_history(Some(&manifest.name));
-        let entry = sup.get_or_insert_service_mut(&manifest);
+        let entry = sup.service_or_insert_mut(&manifest);
         entry.revision = manifest.revision;
         entry.elf_sha256 = manifest.elf_sha256;
         match launch_res {

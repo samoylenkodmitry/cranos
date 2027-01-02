@@ -137,7 +137,7 @@ A computer without a password saves the memory of closed programs without encryp
 
 The first password and a removal have the same steps. The first password also makes the main keys and asks the loader for another key of the firmware. After a removal the main key of the programs lies in the file without encryption, so the kept programs go on. The next password makes a new main key.
 
-**Copies from before the password.** After the first password some copies of programs still lie open. After a removal and a new password some copies have a main key that lay open. [CranOS closes both](../crates/cranos-kernel/src/vm_snapshot_store/close.rs) while no program starts and no other copy is on its way:
+**Copies from before the password.** After the first password some copies of programs still lie open. After a removal and a new password some copies have a main key that lay open. [CranOS closes both](../crates/cranos-kernel/src/vm_snapshot_store/close/mod.rs) while no program starts and no other copy is on its way:
 
 1. It reads one copy, encrypts it with a new key and the present main key, and writes it to a free place. Then comes a flush.
 2. The index names the new place, and a flush follows. A power cut before this step leaves the old copy. The copy keeps its age and its program.

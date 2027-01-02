@@ -2,136 +2,19 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cranos_runtime::application::Content;
-use cranos_runtime::kernel_app_reg_launch_zim_dev_hotpath::assign_opt_string_reusing_capacity;
 use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
-    write_app_open_tag_into, write_rust_app_build_detail_into, write_rust_app_window_id_into,
+    write_rust_app_build_detail_into, write_rust_app_window_id_into,
 };
 use cranos_runtime::kernel_ui_registry_launcher_hotpath::StackOrSpillList;
 use cranos_runtime::saved_apps::SLOTS;
-use cranos_shell::controls::{Action, ButtonKind, PushButton, ToggleButton};
+use cranos_shell::controls::{Action, ButtonKind, PushButton};
 use cranos_shell::theme::{palette, radius, size, space, text};
 use cranpose::{BasicTextField, TextFieldState, prelude::*, rememberWindowStateAt};
 
 use crate::app_window::{AppWindow, first_place};
+use crate::interactive::storage::{apps, has_visible, now};
 
-use super::storage::{apps, dirty, has_any, has_visible, now, sync_visible};
-
-enum Control {
-    Button(usize, Option<TextFieldState>),
-    Hide,
-    Save,
-    Undo,
-}
-
-fn draft_changed(surface: u64, text: &str) {
-    let mut list = apps();
-    let Some(app) = list
-        .iter_mut()
-        .find(|app| app.life.status().surface == Some(surface))
-    else {
-        return;
-    };
-    if app.session.input() == Some(text) {
-        app.draft = None;
-    } else {
-        assign_opt_string_reusing_capacity(&mut app.draft, text);
-    }
-    app.fault = false;
-    dirty();
-}
-
-fn click(surface: u64, control: Control) {
-    let mut list = apps();
-    let Some(app) = list
-        .iter_mut()
-        .find(|a| a.life.status().surface == Some(surface))
-    else {
-        return;
-    };
-    let mut replace = None;
-    let result = match control {
-        Control::Button(i, editor) => {
-            let input = editor.as_ref().map(|e| e.text());
-            let result = app.press(i, input.as_deref());
-            if result.is_ok()
-                && let Some(editor) = editor
-                && let Some(value) = app.session.input()
-                && Some(value) != input.as_deref()
-            {
-                replace = Some((editor, String::from(value)));
-            }
-            result
-        }
-        Control::Hide => app.hide(),
-        Control::Save => app.save(),
-        Control::Undo => app.undo(),
-    };
-    app.fault = result.is_err();
-    if let Err(e) = result {
-        crate::kprintln!("[rust_app] {}: {}", app.name, e);
-    }
-    sync_visible(&list);
-    // Updating the editor triggers its listener synchronously.
-    drop(list);
-    if let Some((editor, value)) = replace {
-        editor.set_text(value);
-    }
-    dirty();
-}
-
-fn launcher_items() -> StackOrSpillList<(u64, String, bool), SLOTS> {
-    let mut out = StackOrSpillList::new();
-    if !has_any() {
-        return out;
-    }
-    let list = apps();
-    for app in list.iter() {
-        let status = app.life.status();
-        out.push((status.handle, app.name.clone(), status.surface.is_some()));
-    }
-    out
-}
-
-pub fn window_state(handle: u64) -> Option<WindowState> {
-    apps()
-        .iter()
-        .find(|a| a.life.status().handle == handle && a.life.status().surface.is_some())
-        .and_then(|a| a.window)
-}
-
-/// Surface ID of the app window with this state.
-pub fn surface_of(state: WindowState) -> Option<u64> {
-    apps()
-        .iter()
-        .filter(|a| a.window == Some(state))
-        .find_map(|a| a.life.status().surface)
-}
-
-fn bind_window(surface: u64, window: WindowState) {
-    if let Some(app) = apps()
-        .iter_mut()
-        .find(|a| a.life.status().surface == Some(surface))
-        && app.window != Some(window)
-    {
-        app.window = Some(window);
-    }
-}
-
-#[composable(no_skip)]
-pub fn Launcher(revision: u64) {
-    let _ = revision;
-    let mut items = launcher_items();
-    if items.is_empty() {
-        return;
-    }
-    items.drain_each(|(handle, name, active)| {
-        let mut tag = String::with_capacity(28);
-        write_app_open_tag_into(&mut tag, handle);
-        ToggleButton(tag, name, active, move || {
-            let _ = crate::applications::open(handle);
-        });
-    });
-}
+use super::actions::{Control, bind_window, click, draft_changed};
 
 #[composable]
 pub fn Windows(revision: u64, front: Option<WindowState>) {
